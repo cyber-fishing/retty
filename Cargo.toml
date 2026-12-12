@@ -4,12 +4,19 @@ version = "0.1.0"
 edition = "2024"
 description = "A fast, focused terminal multiplexer built with Rust and Rune"
 
+[workspace]
+members = [".", "daemon", "net"]
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
 portable-pty = "0.9.0"
 vt100 = "0.18.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+retty-net = { path = "net" }
+
+[target.'cfg(unix)'.dependencies]
+retty-daemon = { path = "daemon" }
 
 # Rune documents that crates.io patches do not flow through a git dependency.
 # Keep these pins at the same immutable revision as the Rune dependency.

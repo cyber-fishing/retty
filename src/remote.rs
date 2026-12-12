@@ -1,0 +1,305 @@
+//! Talks to the Retty daemon that keeps local terminals alive while no window is open.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use retty_daemon::{
+    Client, CreateSpec, DaemonInfo, Frame, SessionId, SessionInfo, ShutdownHandle, Size, Status,
+};
+
+use crate::terminal::{LaunchCommand, SessionStatus};
+
+/// Frame rate for terminals nobody is looking at.
+const BACKGROUND_INTERVAL: Duration = Duration::from_secs(1);
+const FOREGROUND_INTERVAL: Duration = Duration::from_millis(16);
+
+/// A reachable daemon socket.
+#[derive(Clone, Debug)]
+pub struct DaemonLink {
+    socket: PathBuf,
+    /// What the daemon said about itself, or why it couldn't.
+    pub info: Option<DaemonInfo>,
+    /// Set when the running daemon is older or newer than this program.
+    pub mismatch: Option<String>,
+}
+
+impl DaemonLink {
+    /// Connects to an already running daemon.
+    pub fn connect(socket: PathBuf) -> Result<Self, String> {
+        let mut client =
+            Client::connect(&socket).map_err(|error| format!("无法连接 Retty daemon：{error}"))?;
+        let (info, mismatch) = match client.hello() {
+            Ok(info) if info.build == retty_daemon::build_id() => (Some(info), None),
+            Ok(info) => {
+                let message = format!(
+                    "后台 daemon 版本为 {}，当前程序为 {}",
+                    info.build,
+                    retty_daemon::build_id()
+                );
+                (Some(info), Some(message))
+            }
+            Err(_) => (None, Some("后台 daemon 来自较旧的 Retty 版本".to_owned())),
+        };
+        Ok(Self {
+            socket,
+            info,
+            mismatch,
+        })
+    }
+
+    /// Connects to the user's daemon, starting `retty --daemon` in the background when needed.
+    /// A daemon from another build is replaced when it has no running shells.
+    pub fn connect_or_start() -> Result<Self, String> {
+        let socket = retty_daemon::socket_path().map_err(|error| error.to_string())?;
+        if let Ok(link) = Self::connect(socket.clone())
+            && (link.mismatch.is_none() || !link.replace_if_idle())
+        {
+            return Ok(link);
+        }
+        start_daemon(&socket)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Self::connect(socket.clone()) {
+                Ok(link) => return Ok(link),
+                Err(error) if Instant::now() >= deadline => return Err(error),
+                Err(_) => std::thread::sleep(Duration::from_millis(40)),
+            }
+        }
+    }
+
+    /// Stops a mismatched daemon that runs no shells. Returns whether it is gone.
+    fn replace_if_idle(&self) -> bool {
+        let Ok(mut client) = Client::connect(&self.socket) else {
+            return true;
+        };
+        let running = client
+            .list()
+            .map(|list| list.iter().any(|info| info.status == Status::Running))
+            .unwrap_or(true);
+        if running || client.shutdown(false).is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Client::connect(&self.socket).is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        Client::connect(&self.socket).is_err()
+    }
+
+    /// A short description for the UI.
+    pub fn describe(&self) -> String {
+        match (&self.info, &self.mismatch) {
+            (_, Some(mismatch)) => {
+                format!("daemon（{mismatch}，关闭全部终端后重启 Retty 即可升级）")
+            }
+            (Some(info), None) => format!("daemon pid {}", info.pid),
+            (None, None) => "daemon".to_owned(),
+        }
+    }
+
+    fn client(&self) -> Result<Client, String> {
+        Client::connect(&self.socket).map_err(|error| format!("连接 daemon 失败：{error}"))
+    }
+
+    pub fn sessions(&self) -> Result<Vec<SessionInfo>, String> {
+        self.client()?
+            .list()
+            .map_err(|error| format!("读取 daemon 会话失败：{error}"))
+    }
+
+    pub fn create(&self, launch: &LaunchCommand, size: (u16, u16)) -> Result<SessionInfo, String> {
+        let mut env = vec![("TERM_PROGRAM".into(), "Retty".into())];
+        env.extend(launch.env.iter().cloned());
+        let spec = CreateSpec {
+            cwd: launch.cwd.clone().filter(|dir| dir.is_dir()),
+            size: Size {
+                rows: size.0.clamp(2, 200),
+                cols: size.1.clamp(10, 400),
+            },
+            shell: Some(PathBuf::from(&launch.program)),
+            args: launch.args.clone(),
+            env,
+        };
+        self.client()?
+            .create(spec)
+            .map_err(|error| format!("daemon 创建终端失败：{error}"))
+    }
+
+    pub fn close(&self, id: SessionId) {
+        if let Ok(mut client) = self.client() {
+            let _ = client.close(id);
+        }
+    }
+
+    /// Subscribes to a session's screen and opens a command channel for it.
+    pub fn open(
+        &self,
+        info: &SessionInfo,
+        frames: mpsc::Sender<Box<Frame>>,
+        ended: mpsc::Sender<SessionStatus>,
+    ) -> Result<DaemonSession, String> {
+        let id = info.id;
+        let mut attachment = Client::attach(&self.socket, id)
+            .map_err(|error| format!("挂接 daemon 会话失败：{error}"))?;
+        let detach = attachment.shutdown_handle().ok();
+        std::thread::Builder::new()
+            .name(format!("retty-attach-{id}"))
+            .spawn(move || {
+                let mut last_status = Status::Running;
+                let status = loop {
+                    match attachment.recv() {
+                        Ok(frame) => {
+                            last_status = frame.session.status.clone();
+                            if frames.send(Box::new(frame)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(error) => break ended_status(&last_status, &error),
+                    }
+                };
+                drop(frames);
+                let _ = ended.send(status);
+            })
+            .map_err(|error| format!("创建挂接线程失败：{error}"))?;
+
+        let (commands, command_rx) = mpsc::channel::<Command>();
+        let mut client = self.client()?;
+        std::thread::Builder::new()
+            .name(format!("retty-control-{id}"))
+            .spawn(move || {
+                while let Ok(command) = command_rx.recv() {
+                    let result = match command {
+                        Command::Input(bytes) => client.input(id, &bytes),
+                        Command::Resize(size) => client.resize(id, size),
+                        Command::Close => {
+                            let _ = client.close(id);
+                            return;
+                        }
+                    };
+                    if result.is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|error| format!("创建控制线程失败：{error}"))?;
+
+        Ok(DaemonSession {
+            id,
+            socket: self.socket.clone(),
+            commands,
+            detach,
+        })
+    }
+}
+
+fn ended_status(last: &Status, error: &io::Error) -> SessionStatus {
+    match last {
+        Status::Exited { code, .. } => SessionStatus::Exited(Some(*code)),
+        Status::Failed(reason) => SessionStatus::Lost(reason.clone()),
+        Status::Running if error.kind() == io::ErrorKind::NotFound => {
+            SessionStatus::Lost("daemon 中已找不到该会话".into())
+        }
+        Status::Running => SessionStatus::Lost(format!("与 daemon 的连接中断：{error}")),
+    }
+}
+
+enum Command {
+    Input(Vec<u8>),
+    Resize(Size),
+    Close,
+}
+
+/// The GUI's handle on one daemon session.
+pub struct DaemonSession {
+    id: SessionId,
+    socket: PathBuf,
+    commands: mpsc::Sender<Command>,
+    detach: Option<ShutdownHandle>,
+}
+
+impl Drop for DaemonSession {
+    /// Ends the frame subscription only; the shell keeps running in the daemon.
+    fn drop(&mut self) {
+        if let Some(handle) = &self.detach {
+            let _ = handle.shutdown();
+        }
+    }
+}
+
+impl DaemonSession {
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// Slows the frame stream down while the terminal isn't visible.
+    pub fn set_visible(&self, visible: bool) {
+        if let Some(handle) = &self.detach {
+            let interval = if visible {
+                FOREGROUND_INTERVAL
+            } else {
+                BACKGROUND_INTERVAL
+            };
+            let _ = handle.set_interval(interval);
+        }
+    }
+
+    pub fn input(&self, bytes: Vec<u8>) {
+        let _ = self.commands.send(Command::Input(bytes));
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let _ = self.commands.send(Command::Resize(Size { rows, cols }));
+    }
+
+    pub fn close(&self) {
+        let _ = self.commands.send(Command::Close);
+    }
+
+    /// A frame scrolled `offset` rows into history. Blocking, but local and small.
+    pub fn snapshot(&self, offset: usize) -> Option<Frame> {
+        Client::connect(&self.socket)
+            .and_then(|mut client| client.snapshot(self.id, offset))
+            .ok()
+    }
+}
+
+fn start_daemon(socket: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let exe =
+        std::env::current_exe().map_err(|error| format!("找不到 Retty 可执行文件：{error}"))?;
+    let log = socket.with_file_name("daemon.log");
+    if let Some(parent) = socket.parent().filter(|dir| !dir.exists()) {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|error| format!("创建 daemon 目录失败：{error}"))?;
+    }
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut child = Command::new(exe)
+        .arg("--daemon")
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        // Its own process group: Ctrl+C in the launching terminal must not reach it.
+        .process_group(0)
+        .spawn()
+        .map_err(|error| format!("启动 Retty daemon 失败：{error}"))?;
+    // Reap it if it exits while this window is still open.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}

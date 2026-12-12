@@ -1,0 +1,46 @@
+//! Link detection, on-demand port forwarding and network sharing for Retty.
+//!
+//! * [`links`] finds URLs in terminal text ([`links::link_at`],
+//!   [`links::links_in`]), recognises links to a loopback service on the
+//!   machine that printed them ([`links::classify`]) and rewrites them to the
+//!   local end of a forward ([`links::rewrite`]), keeping path, query and
+//!   fragment byte-for-byte.
+//! * [`forward`] creates a `127.0.0.1` listener per clicked target on demand
+//!   ([`ForwardManager::ensure`]) and forwards every accepted connection
+//!   through a [`Connector`] — normally [`SshConnector`], i.e. `ssh -W` over
+//!   the machine's OpenSSH ControlMaster. Mappings without connections are
+//!   reclaimed after an idle lease (default 15 min, checked every 5 s);
+//!   pinned mappings are kept.
+//! * [`share`] builds the `ssh` arguments and remote environment for the
+//!   optional "use my network" feature (reverse dynamic SOCKS forward).
+//!
+//! Everything is std-only and thread based; no async runtime is required.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//! use retty_net::{links, ForwardManager, SshConnector};
+//!
+//! let manager = ForwardManager::default();
+//! let line = "    http://localhost:8888/lab?token=abc#section";
+//! if let Some(link) = links::link_at(line, 10) {
+//!     let target = links::classify(&link.url);
+//!     if let (Some(host), Some(port)) = (target.connect_host(), target.port()) {
+//!         let ssh = Arc::new(SshConnector::new("devbox", "/tmp/retty-cm-devbox"));
+//!         let mapping = manager.ensure("devbox", ssh, host, port).unwrap();
+//!         let local_url = links::rewrite(&target, mapping.local_port).unwrap();
+//!         println!("open {local_url}");
+//!     }
+//! }
+//! ```
+#![forbid(unsafe_code)]
+
+pub mod forward;
+pub mod links;
+pub mod share;
+
+pub use forward::{
+    Connector, DEFAULT_IDLE_LEASE, DEFAULT_REAP_INTERVAL, ForwardManager, Mapping, RemoteStream,
+    SshConnector, StreamControl, TcpConnector,
+};
+pub use links::{Link, Target};
+pub use share::NetworkShare;

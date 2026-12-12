@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::io::Result<()> {
+fn main() -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let mut args = std::env::args_os().skip(1);
     let path = match (args.next(), args.next(), args.next()) {
@@ -12,9 +11,14 @@ async fn main() -> std::io::Result<()> {
             println!("Usage: retty-daemon [--socket /path/to/private/daemon.sock]");
             return Ok(());
         }
-        _ => return Err(Error::new(ErrorKind::InvalidInput, "usage: retty-daemon [--socket PATH]")),
+        _ => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "usage: retty-daemon [--socket PATH]",
+            ));
+        }
     };
-    retty_daemon::serve(&path).await
+    retty_daemon::run_blocking(&path)
 }
 
 #[cfg(not(unix))]

@@ -1,23 +1,44 @@
-//! Local IPC client for Retty. Run blocking control calls and frame reads off the UI thread.
+//! Local session daemon for Retty: owns PTYs and terminal state so shells outlive the GUI.
+//! The client is blocking; run its calls and frame reads off the UI thread.
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
 mod client;
+mod events;
 mod protocol;
 mod server;
 mod session;
 
-use std::io;
-use std::path::PathBuf;
-pub use client::{Attachment, Client};
-pub use protocol::{Frame, SessionId, SessionInfo, Size, Status};
+pub use client::{AttachOptions, Attachment, Client, ShutdownHandle};
+pub use protocol::{
+    DaemonInfo, Frame, PROTOCOL_VERSION, SessionId, SessionInfo, Size, Status, build_id,
+};
 pub use server::serve;
+pub use session::{CreateSpec, process_cwd};
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// Each OS user gets a private directory. An explicit path is useful for isolated tests.
 pub fn socket_path() -> io::Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("retty"))
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join(".retty")))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("retty"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".retty"))
+        })
         .ok_or_else(|| io::Error::other("set HOME or XDG_RUNTIME_DIR, or provide --socket"))?;
     Ok(base.join("daemon.sock"))
+}
+
+/// Runs [`serve`] on a new multi-threaded runtime until SIGTERM or SIGINT. Used by `retty --daemon`.
+pub fn run_blocking(path: &Path) -> io::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(serve(path))
 }

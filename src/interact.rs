@@ -1,0 +1,477 @@
+//! Pointer, wheel, selection, find and link handling for terminal panes.
+
+use std::sync::Arc;
+
+use retty_net::forward::{Connector, SshConnector, TcpConnector};
+use retty_net::links::{self, Target};
+use rune::{Drag, Phase, TextEdit, Tx, WheelEvent};
+
+use crate::app::{AppState, PANE_PAD_X, PANE_PAD_Y, Search, SelectUnit, Selection};
+use crate::terminal::KeyModes;
+use crate::terminal::{CellText, MouseKind, cells_text, encode_key, encode_mouse, row_cells};
+
+pub const SEARCH_FIELD: &str = "search-field";
+
+fn is_word_char(text: &str) -> bool {
+    text.chars()
+        .all(|ch| ch.is_alphanumeric() || "_-./~:@%+#?=&".contains(ch))
+}
+
+/// Column range of the word around `col` in a row's cells.
+fn word_bounds(cells: &[CellText], col: u16) -> (u16, u16) {
+    let Some(index) = cells.iter().rposition(|(c, _)| *c <= col) else {
+        return (col, col);
+    };
+    if !is_word_char(&cells[index].1) || cells[index].1 == " " {
+        return (cells[index].0, cells[index].0);
+    }
+    let mut start = index;
+    while start > 0 && is_word_char(&cells[start - 1].1) && cells[start - 1].1 != " " {
+        start -= 1;
+    }
+    let mut end = index;
+    while end + 1 < cells.len() && is_word_char(&cells[end + 1].1) && cells[end + 1].1 != " " {
+        end += 1;
+    }
+    (cells[start].0, cells[end].0)
+}
+
+impl AppState {
+    fn pane_terminal(&self, slot: usize) -> Option<usize> {
+        let (primary, secondary) = self.visible();
+        if slot == 0 { primary } else { secondary }
+    }
+
+    /// The cell under a point in a pane's own coordinates.
+    fn cell_at(&self, slot: usize, x: f32, y: f32) -> (u16, u16) {
+        let (rows, cols) = self.grid[slot.min(1)];
+        let col = ((x - PANE_PAD_X) / self.cell_width)
+            .floor()
+            .clamp(0.0, f32::from(cols.saturating_sub(1)));
+        let row = ((y - PANE_PAD_Y) / self.line_height())
+            .floor()
+            .clamp(0.0, f32::from(rows.saturating_sub(1)));
+        (row as u16, col as u16)
+    }
+
+    /// Mouse presses and drags in a pane: focus, links (⌘-click), mouse reporting, selection.
+    pub fn pane_drag(&mut self, slot: usize, drag: &Drag, tx: &mut Tx) {
+        let Some(id) = self.pane_terminal(slot) else {
+            return;
+        };
+        let (row, col) = self.cell_at(slot, drag.x, drag.y);
+        let mods = drag.press_mods();
+        match drag.phase {
+            Phase::Down => {
+                self.focus_slot(slot);
+                tx.focus(
+                    if slot == 0 {
+                        crate::app::PRIMARY_PANE
+                    } else {
+                        crate::app::SECONDARY_PANE
+                    },
+                    false,
+                );
+                if mods.cmd {
+                    self.open_link_at(id, row, col, tx);
+                    return;
+                }
+                if let Some(session) = self.session(id)
+                    && !mods.shift
+                    && let Some(bytes) =
+                        encode_mouse(session.screen(), MouseKind::Press(0), row, col, mods)
+                {
+                    session.send(bytes);
+                    self.mouse_report = Some((slot, 0));
+                    return;
+                }
+                self.start_selection(id, row, col, drag.clicks);
+            }
+            Phase::Move => {
+                if let Some((report_slot, button)) = self.mouse_report {
+                    if report_slot == slot
+                        && let Some(session) = self.session(id)
+                        && let Some(bytes) =
+                            encode_mouse(session.screen(), MouseKind::Drag(button), row, col, mods)
+                    {
+                        session.send(bytes);
+                    }
+                    return;
+                }
+                self.extend_selection(id, row, col);
+            }
+            Phase::Up => {
+                if let Some((report_slot, button)) = self.mouse_report.take() {
+                    if report_slot == slot
+                        && let Some(session) = self.session(id)
+                        && let Some(bytes) = encode_mouse(
+                            session.screen(),
+                            MouseKind::Release(button),
+                            row,
+                            col,
+                            mods,
+                        )
+                    {
+                        session.send(bytes);
+                    }
+                    return;
+                }
+                if self.selection.as_ref().is_some_and(Selection::is_empty) {
+                    self.selection = None;
+                }
+            }
+        }
+    }
+
+    fn start_selection(&mut self, id: usize, row: u16, col: u16, clicks: u32) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let line = session.top_line() + usize::from(row);
+        let cols = session.size().1;
+        let unit = match clicks {
+            2 => SelectUnit::Word,
+            n if n >= 3 => SelectUnit::Line,
+            _ => SelectUnit::Cell,
+        };
+        let (start, end) = match unit {
+            SelectUnit::Cell => (col, col),
+            SelectUnit::Word => word_bounds(&row_cells(session.screen(), row), col),
+            SelectUnit::Line => (0, cols.saturating_sub(1)),
+        };
+        self.selection = Some(Selection {
+            terminal: id,
+            anchor: (line, start),
+            head: (line, if unit == SelectUnit::Cell { col } else { end }),
+            anchor_end: (line, end),
+            unit,
+        });
+    }
+
+    fn extend_selection(&mut self, id: usize, row: u16, col: u16) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let line = session.top_line() + usize::from(row);
+        let cols = session.size().1;
+        let cells = row_cells(session.screen(), row);
+        let Some(selection) = self.selection.as_mut().filter(|s| s.terminal == id) else {
+            return;
+        };
+        let before = (line, col) < selection.anchor;
+        selection.head = match selection.unit {
+            SelectUnit::Cell => (line, col),
+            SelectUnit::Word => {
+                let (start, end) = word_bounds(&cells, col);
+                (line, if before { start } else { end })
+            }
+            SelectUnit::Line => (line, if before { 0 } else { cols.saturating_sub(1) }),
+        };
+    }
+
+    /// The selection of terminal `id` in that terminal's viewport coordinates.
+    pub fn selection_in_view(&self, id: usize) -> Option<((i32, u16), (i32, u16))> {
+        let selection = self
+            .selection
+            .as_ref()
+            .filter(|s| s.terminal == id && !s.is_empty())?;
+        let top = self.session(id)?.top_line() as i64;
+        let ((l0, c0), (l1, c1)) = selection.range();
+        let row = |line: usize| (line as i64 - top).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        Some(((row(l0), c0), (row(l1), c1)))
+    }
+
+    /// Text of the current selection, lines joined with newlines.
+    pub fn selected_text(&mut self) -> Option<String> {
+        let selection = self.selection.clone().filter(|s| !s.is_empty())?;
+        let ((l0, c0), (l1, c1)) = selection.range();
+        let session = self.session_mut(selection.terminal)?;
+        let top = session.top_line();
+        let rows = usize::from(session.size().0);
+        // Visible selections read the screen; others page through history.
+        let lines: Vec<Vec<CellText>> = if l0 >= top && l1 < top + rows {
+            (l0..=l1)
+                .map(|line| row_cells(session.screen(), (line - top) as u16))
+                .collect()
+        } else {
+            session
+                .all_lines()
+                .get(l0..=l1.min(l0.max(1) + 100_000))?
+                .to_vec()
+        };
+        let last = lines.len().saturating_sub(1);
+        let text: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, cells)| {
+                let from = if i == 0 { c0 } else { 0 };
+                let to = if i == last { c1 } else { u16::MAX };
+                cells_text(cells, from, to).trim_end().to_owned()
+            })
+            .collect();
+        Some(text.join("\n"))
+    }
+
+    /// Selects the whole visible screen of the focused terminal.
+    pub fn select_all(&mut self) {
+        let Some(id) = self.focused_id() else { return };
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let top = session.top_line();
+        let (rows, cols) = session.size();
+        self.selection = Some(Selection {
+            terminal: id,
+            anchor: (top, 0),
+            head: (top + usize::from(rows) - 1, cols - 1),
+            anchor_end: (top, 0),
+            unit: SelectUnit::Cell,
+        });
+    }
+
+    /// The last `count` non-empty lines of the focused terminal, history included.
+    pub fn recent_output(&mut self, count: usize) -> Option<String> {
+        let id = self.focused_id()?;
+        let lines = self.session_mut(id)?.all_lines();
+        let mut text: Vec<String> = lines
+            .iter()
+            .map(|cells| cells_text(cells, 0, u16::MAX).trim_end().to_owned())
+            .collect();
+        while text.last().is_some_and(String::is_empty) {
+            text.pop();
+        }
+        let start = text.len().saturating_sub(count);
+        Some(text[start..].join("\n"))
+    }
+
+    /// ⌘K: forget history and redraw the prompt.
+    pub fn clear_history(&mut self) {
+        if let Some(id) = self.focused_id()
+            && let Some(session) = self.session_mut(id)
+        {
+            session.clear_history();
+            session.send(vec![0x0c]);
+        }
+        self.selection = None;
+    }
+
+    /// Wheel over a pane: program mouse reports, arrow keys in full-screen programs, or history.
+    pub fn pane_wheel(&mut self, slot: usize, event: &WheelEvent) -> bool {
+        let Some(id) = self.pane_terminal(slot) else {
+            return false;
+        };
+        let line_height = self.line_height();
+        self.wheel_accum += event.dy / line_height;
+        let lines = self.wheel_accum.trunc() as i32;
+        if lines == 0 {
+            return true;
+        }
+        self.wheel_accum -= lines as f32;
+        let (row, col) = self.cell_at(slot, event.x, event.y);
+        let Some(session) = self.session_mut(id) else {
+            return false;
+        };
+        let up = lines > 0;
+        let kind = if up {
+            MouseKind::WheelUp
+        } else {
+            MouseKind::WheelDown
+        };
+        if !event.mods.shift && encode_mouse(session.screen(), kind, row, col, event.mods).is_some()
+        {
+            for _ in 0..lines.unsigned_abs() {
+                if let Some(bytes) = encode_mouse(session.screen(), kind, row, col, event.mods) {
+                    session.send(bytes);
+                }
+            }
+        } else if session.screen().alternate_screen() {
+            let key = rune::KeyEvent::from(if up { rune::Key::Up } else { rune::Key::Down });
+            if let Some(bytes) = encode_key(&key, KeyModes::of(session.screen())) {
+                for _ in 0..lines.unsigned_abs() {
+                    session.send(bytes.clone());
+                }
+            }
+        } else {
+            session.scroll_by(lines as isize);
+        }
+        true
+    }
+
+    // ---- links ---------------------------------------------------------------------------
+
+    /// ⌘-click: open the link under the cell, forwarding remote loopback services first.
+    pub fn open_link_at(&mut self, id: usize, row: u16, col: u16, tx: &mut Tx) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let cells = row_cells(session.screen(), row);
+        let line: String = cells.iter().map(|(_, text)| text.as_str()).collect();
+        let char_index = cells
+            .iter()
+            .take_while(|(c, _)| *c < col)
+            .map(|(_, t)| t.chars().count())
+            .sum();
+        let Some(link) = links::link_at(&line, char_index) else {
+            return;
+        };
+        match self.resolve_link(id, &link.url) {
+            Ok(url) => {
+                if let Err(error) = tx.open_url(&url) {
+                    self.notice = Some(format!("无法打开 {url}：{error:?}"));
+                }
+            }
+            Err(error) => self.notice = Some(error),
+        }
+    }
+
+    /// The URL to open for a link printed in terminal `id`: remote loopback services get a
+    /// local forward (reused when it exists) and the URL is rewritten to it.
+    pub fn resolve_link(&mut self, id: usize, url: &str) -> Result<String, String> {
+        let session = self.session(id).ok_or("终端不存在")?;
+        let target = links::classify(url);
+        let Target::Loopback { port, .. } = target else {
+            return Ok(url.to_owned());
+        };
+        if !session.is_remote() {
+            return Ok(url.to_owned());
+        }
+        let page = self.config.page(&session.page_id).ok_or("工作页不存在")?;
+        let machine = self
+            .config
+            .machine(&page.machine_id)
+            .ok_or("Machine 不存在")?
+            .clone();
+        let connector: Arc<dyn Connector> = match machine.destination() {
+            Some(destination) => Arc::new(SshConnector {
+                destination,
+                port: machine.port,
+                identity_file: machine.identity_file.clone(),
+                control_path: crate::terminal::ssh_control_path(&machine.id),
+            }),
+            None => Arc::new(TcpConnector),
+        };
+        let host = target.connect_host().unwrap_or("127.0.0.1").to_owned();
+        let mapping = self
+            .forwards
+            .ensure(&machine.id, connector, &host, port)
+            .map_err(|error| format!("建立端口转发失败：{error}"))?;
+        let local = links::rewrite(&target, mapping.local_port).ok_or("无法改写链接")?;
+        self.notice = Some(format!(
+            "{} 的 {host}:{port} 已转发到本机 {}，正在打开浏览器",
+            machine.name, mapping.local_port
+        ));
+        Ok(local)
+    }
+
+    // ---- find ----------------------------------------------------------------------------
+
+    /// ⌘F: show the find bar for the focused terminal.
+    pub fn open_search(&mut self, tx: &mut Tx) {
+        let Some(id) = self.focused_id() else { return };
+        let text = self
+            .search
+            .as_ref()
+            .map(|search| search.edit.text.clone())
+            .or_else(|| self.selected_text().filter(|text| !text.contains('\n')))
+            .unwrap_or_default();
+        let mut edit = TextEdit::new(text.clone());
+        edit.anchor = 0;
+        edit.focus = text.len();
+        self.focus_requested = false;
+        self.search = Some(Search {
+            terminal: id,
+            edit,
+            indexed: None,
+            matches: Vec::new(),
+            current: None,
+        });
+        tx.focus(SEARCH_FIELD, false);
+    }
+
+    pub fn close_search(&mut self) {
+        if let Some(search) = self.search.take()
+            && let Some(session) = self.session_mut(search.terminal)
+        {
+            session.scroll_to(0);
+        }
+        self.focus_requested = true;
+    }
+
+    /// Moves to the previous (older) or next match and scrolls it into view.
+    pub fn search_step(&mut self, older: bool) {
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
+        let id = search.terminal;
+        let query = search.edit.text.to_lowercase();
+        if query.is_empty() {
+            return;
+        }
+        if search.indexed.as_deref() != Some(query.as_str()) {
+            let Some(session) = self.session_mut(id) else {
+                return;
+            };
+            let lines = session.all_lines();
+            let matches: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, cells)| {
+                    cells_text(cells, 0, u16::MAX)
+                        .to_lowercase()
+                        .contains(&query)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if let Some(search) = self.search.as_mut() {
+                search.indexed = Some(query);
+                search.matches = matches;
+                // Start below the newest line so the first step finds the newest match.
+                search.current = None;
+            }
+        }
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        if search.matches.is_empty() {
+            return;
+        }
+        let last = search.matches.len() - 1;
+        let next = match (search.current, older) {
+            (None, _) => last,
+            (Some(0), true) => last,
+            (Some(i), true) => i - 1,
+            (Some(i), false) if i >= last => 0,
+            (Some(i), false) => i + 1,
+        };
+        search.current = Some(next);
+        let line = search.matches[next];
+        if let Some(session) = self.session_mut(id) {
+            session.reveal_line(line);
+        }
+    }
+
+    /// The query to highlight in terminal `id`, if the find bar is open for it.
+    pub fn search_query(&self, id: usize) -> &str {
+        match &self.search {
+            Some(search) if search.terminal == id => search.edit.text.as_str(),
+            _ => "",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_extend_over_paths_and_stop_at_spaces() {
+        let cells: Vec<CellText> = "ls /tmp/a.txt now"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| (i as u16, c.to_string()))
+            .collect();
+        assert_eq!(word_bounds(&cells, 5), (3, 12));
+        assert_eq!(word_bounds(&cells, 0), (0, 1));
+        assert_eq!(word_bounds(&cells, 2), (2, 2));
+    }
+}

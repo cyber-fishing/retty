@@ -1,10 +1,43 @@
-use std::{io, path::PathBuf};
+//! Wire format: one version byte, a 4-byte big-endian length, then a UTF-8 JSON body.
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
 
 pub type SessionId = uuid::Uuid;
-pub(crate) const INPUT_LIMIT: usize = 64 * 1024;
-// One version byte followed by a big-endian length, then UTF-8 JSON.
+/// Framing version byte. Message-level compatibility is tracked by [`PROTOCOL_VERSION`].
 const VERSION: u8 = 1;
+
+/// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
+macro_rules! protocol_version {
+    () => {
+        2
+    };
+}
+
+/// Message protocol version reported by `hello`. A GUI should restart a daemon that differs.
+pub const PROTOCOL_VERSION: u32 = protocol_version!();
+
+/// Crate version plus protocol version, e.g. `0.1.0+protocol.2`. Deterministic for a given build.
+pub fn build_id() -> &'static str {
+    concat!(env!("CARGO_PKG_VERSION"), "+protocol.", protocol_version!())
+}
+
+/// Answer to `hello`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonInfo {
+    pub protocol: u32,
+    pub build: String,
+    pub pid: u32,
+    /// Sessions in the table, including exited ones that were not closed yet.
+    pub sessions: usize,
+}
+
+/// Bounds for an attachment's minimum time between frames.
+pub(crate) const MIN_FRAME_INTERVAL_MS: u64 = 16;
+pub(crate) const MAX_FRAME_INTERVAL_MS: u64 = 5000;
+/// Largest `Input` payload in one request. [`crate::Client::input`] splits longer input.
+pub(crate) const INPUT_LIMIT: usize = 64 * 1024;
+/// JSON encodes each input byte as up to 4 characters, so a full input chunk still fits.
 pub(crate) const REQUEST_LIMIT: usize = 300 * 1024;
 pub(crate) const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -17,14 +50,22 @@ pub struct Size {
 impl Size {
     pub(crate) fn validate(self) -> io::Result<Self> {
         if !(2..=200).contains(&self.rows) || !(10..=400).contains(&self.cols) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "size outside 2..=200 rows or 10..=400 columns"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "size outside 2..=200 rows or 10..=400 columns",
+            ));
         }
         Ok(self)
     }
 }
 
 impl Default for Size {
-    fn default() -> Self { Self { rows: 30, cols: 100 } }
+    fn default() -> Self {
+        Self {
+            rows: 30,
+            cols: 100,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,53 +81,159 @@ pub struct SessionInfo {
     pub id: SessionId,
     pub pid: u32,
     pub shell: PathBuf,
+    /// Arguments passed to `shell`.
+    pub args: Vec<String>,
     /// Starting directory, not a prediction of the shell's current directory.
     pub initial_cwd: PathBuf,
     pub size: Size,
     pub status: Status,
+    /// Bumped on every output batch, resize and status change.
     pub revision: u64,
+    /// Last OSC 7 directory if the shell reported one, otherwise the shell process's working
+    /// directory as of the last `list`, `snapshot` or attach. `None` if unknown.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
 }
 
 /// A self-contained viewport. Replacing an older frame never requires replaying shell input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Frame {
     pub session: SessionInfo,
+    /// Scrollback rows above the live screen that this viewport is shifted by.
     pub offset: usize,
     pub history_rows: usize,
     pub alternate_screen: bool,
-    /// VT escape sequences for a fresh viewport of `session.size`.
+    /// Last OSC 0/2 window title.
+    pub title: String,
+    pub application_cursor: bool,
+    pub bracketed_paste: bool,
+    /// VT escape sequences that reproduce the viewport in a fresh parser of `session.size`.
     pub vt: String,
+    /// Last directory reported with OSC 7 (`ESC ] 7 ; file://host/path BEL`), percent-decoded.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// Most recent OSC 52 clipboard write as `(sequence, text)`. The sequence starts at 1 and
+    /// increases per write, so a viewer copies each request once.
+    #[serde(default)]
+    pub clipboard: Option<(u64, String)>,
+    /// Number of bells (BEL outside escape sequences) since the session started.
+    #[serde(default)]
+    pub bell: u64,
 }
 
 impl Frame {
     pub fn screen(&self) -> io::Result<vt100::Screen> {
         let size = self.session.size.validate()?;
-        let mut parser = vt100::Parser::new(size.rows.try_into().unwrap(), size.cols.try_into().unwrap(), 0);
+        let (rows, cols) = (size.rows.try_into().unwrap(), size.cols.try_into().unwrap());
+        let mut parser = vt100::Parser::new(rows, cols, 0);
         parser.process(self.vt.as_bytes());
         Ok(parser.screen().clone())
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Request {
+    /// Version handshake; answered with `Hello`.
+    Hello,
+    /// Ends all sessions and stops the daemon. Refused with `busy` while sessions run, unless forced.
+    Shutdown {
+        #[serde(default)]
+        force: bool,
+    },
     List,
-    Create { cwd: Option<PathBuf>, size: Size },
-    Attach { id: SessionId },
-    Input { id: SessionId, bytes: Vec<u8> },
-    Resize { id: SessionId, size: Size },
-    Snapshot { id: SessionId, offset: usize },
-    Close { id: SessionId },
+    Create {
+        cwd: Option<PathBuf>,
+        size: Size,
+        shell: Option<PathBuf>,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<(String, String)>,
+    },
+    /// Turns the connection into a frame stream: `Frame` responses until the session ends.
+    Attach {
+        id: SessionId,
+        /// Minimum milliseconds between frames, clamped to 16..=5000. Omitted means 16.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u64>,
+    },
+    /// Only valid on an attach connection, after `Attach`: changes the frame interval.
+    Interval {
+        ms: u64,
+    },
+    Input {
+        id: SessionId,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        id: SessionId,
+        size: Size,
+    },
+    Snapshot {
+        id: SessionId,
+        offset: usize,
+    },
+    Close {
+        id: SessionId,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ErrorCode {
+    NotFound,
+    InvalidInput,
+    InvalidData,
+    BrokenPipe,
+    Busy,
+    Other,
+}
+
+impl From<io::ErrorKind> for ErrorCode {
+    fn from(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::NotFound => Self::NotFound,
+            io::ErrorKind::InvalidInput => Self::InvalidInput,
+            io::ErrorKind::InvalidData => Self::InvalidData,
+            io::ErrorKind::BrokenPipe => Self::BrokenPipe,
+            io::ErrorKind::ResourceBusy => Self::Busy,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl From<ErrorCode> for io::ErrorKind {
+    fn from(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::NotFound => Self::NotFound,
+            ErrorCode::InvalidInput => Self::InvalidInput,
+            ErrorCode::InvalidData => Self::InvalidData,
+            ErrorCode::BrokenPipe => Self::BrokenPipe,
+            ErrorCode::Busy => Self::ResourceBusy,
+            ErrorCode::Other => Self::Other,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Response {
+    Hello(DaemonInfo),
     Sessions(Vec<SessionInfo>),
     Created(SessionInfo),
-    Frame(Frame),
+    Frame(Box<Frame>),
     Ack,
-    Error(String),
+    Error { code: ErrorCode, message: String },
+}
+
+impl Response {
+    pub(crate) fn error(error: &io::Error) -> Self {
+        Self::Error {
+            code: error.kind().into(),
+            message: error.to_string(),
+        }
+    }
 }
 
 pub(crate) fn invalid(reason: &str) -> io::Error {
@@ -97,19 +244,173 @@ pub(crate) fn encode(message: &impl Serialize, limit: usize) -> io::Result<Vec<u
     let mut buf = vec![VERSION, 0, 0, 0, 0];
     serde_json::to_writer(&mut buf, message)?;
     let len = buf.len() - 5;
-    if len > limit { return Err(invalid("oversized frame")); }
+    if len > limit {
+        return Err(invalid("oversized frame"));
+    }
     buf[1..5].copy_from_slice(&(len as u32).to_be_bytes());
     Ok(buf)
 }
 
 pub(crate) fn length(header: [u8; 5], limit: usize) -> io::Result<usize> {
     let [version, a, b, c, d] = header;
-    if version != VERSION { return Err(invalid("unsupported IPC version")); }
+    if version != VERSION {
+        return Err(invalid("unsupported IPC version"));
+    }
     let len = u32::from_be_bytes([a, b, c, d]) as usize;
-    if !(1..=limit).contains(&len) { return Err(invalid("invalid frame length")); }
+    if !(1..=limit).contains(&len) {
+        return Err(invalid("invalid frame length"));
+    }
     Ok(len)
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Blocking read of one message. A closed stream yields `UnexpectedEof`.
+pub(crate) fn read_message<T: DeserializeOwned>(
+    reader: &mut impl Read,
+    limit: usize,
+) -> io::Result<T> {
+    let mut header = [0; 5];
+    reader.read_exact(&mut header)?;
+    let mut body = vec![0; length(header, limit)?];
+    reader.read_exact(&mut body)?;
+    decode(&body)
+}
+
+pub(crate) fn write_message(
+    writer: &mut impl Write,
+    message: &impl Serialize,
+    limit: usize,
+) -> io::Result<()> {
+    writer.write_all(&encode(message, limit)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let request = Request::Input {
+            id: SessionId::new_v4(),
+            bytes: b"echo hi\r".to_vec(),
+        };
+        let bytes = encode(&request, REQUEST_LIMIT).unwrap();
+        assert_eq!(bytes[0], VERSION);
+        assert_eq!(
+            length(bytes[..5].try_into().unwrap(), REQUEST_LIMIT).unwrap(),
+            bytes.len() - 5
+        );
+        let decoded: Request = read_message(&mut &bytes[..], REQUEST_LIMIT).unwrap();
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn limits_and_versions() {
+        let full = Request::Input {
+            id: SessionId::nil(),
+            bytes: vec![255; INPUT_LIMIT],
+        };
+        assert!(
+            encode(&full, REQUEST_LIMIT).is_ok(),
+            "a full input chunk must fit in a request"
+        );
+        let over = Request::Input {
+            id: SessionId::nil(),
+            bytes: vec![255; REQUEST_LIMIT],
+        };
+        assert_eq!(
+            encode(&over, REQUEST_LIMIT).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let header = |v: u8, len: u32| {
+            let mut h = [v, 0, 0, 0, 0];
+            h[1..].copy_from_slice(&len.to_be_bytes());
+            h
+        };
+        assert!(length(header(VERSION, 10), 10).is_ok());
+        assert!(length(header(VERSION, 11), 10).is_err());
+        assert!(length(header(VERSION, 0), 10).is_err());
+        assert!(length(header(2, 5), 10).is_err());
+        // An oversized header is rejected before the body is read.
+        let mut stream = &header(VERSION, u32::MAX)[..];
+        assert!(read_message::<Request>(&mut stream, REQUEST_LIMIT).is_err());
+    }
+
+    #[test]
+    fn truncated_and_malformed() {
+        let bytes = encode(&Request::List, REQUEST_LIMIT).unwrap();
+        let err =
+            read_message::<Request>(&mut &bytes[..bytes.len() - 1], REQUEST_LIMIT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let bad = encode(
+            &serde_json::json!({"op": "resize", "id": SessionId::nil()}),
+            REQUEST_LIMIT,
+        )
+        .unwrap();
+        let err = read_message::<Request>(&mut &bad[..], REQUEST_LIMIT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn build_id_tracks_protocol_version() {
+        assert!(build_id().starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(build_id().ends_with(&format!("+protocol.{PROTOCOL_VERSION}")));
+        const { assert!(PROTOCOL_VERSION >= 2) };
+    }
+
+    #[test]
+    fn new_requests_stay_compatible() {
+        // Default attaches look exactly like protocol 1, so older daemons still accept them.
+        let attach = Request::Attach {
+            id: SessionId::nil(),
+            interval_ms: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&attach).unwrap(),
+            serde_json::json!({"op": "attach", "id": SessionId::nil()})
+        );
+        let old: Request =
+            serde_json::from_value(serde_json::json!({"op": "attach", "id": SessionId::nil()}))
+                .unwrap();
+        assert_eq!(old, attach);
+        let shutdown: Request = serde_json::from_str(r#"{"op":"shutdown"}"#).unwrap();
+        assert_eq!(shutdown, Request::Shutdown { force: false });
+        let interval: Request = serde_json::from_str(r#"{"op":"interval","ms":500}"#).unwrap();
+        assert_eq!(interval, Request::Interval { ms: 500 });
+        let hello = serde_json::to_value(Response::Hello(DaemonInfo {
+            protocol: 2,
+            build: "b".into(),
+            pid: 7,
+            sessions: 1,
+        }))
+        .unwrap();
+        assert_eq!(
+            hello,
+            serde_json::json!({"hello": {"protocol": 2, "build": "b", "pid": 7, "sessions": 1}})
+        );
+    }
+
+    #[test]
+    fn error_codes_map_to_kinds() {
+        let busy = Response::error(&io::Error::new(io::ErrorKind::ResourceBusy, "running"));
+        let Response::Error { code, .. } = busy else {
+            panic!()
+        };
+        assert_eq!(code, ErrorCode::Busy);
+        assert_eq!(io::ErrorKind::from(code), io::ErrorKind::ResourceBusy);
+        let response = Response::error(&io::Error::new(io::ErrorKind::NotFound, "session lost"));
+        let Response::Error { code, .. } = response else {
+            panic!()
+        };
+        assert_eq!(io::ErrorKind::from(code), io::ErrorKind::NotFound);
+        assert_eq!(ErrorCode::from(io::ErrorKind::TimedOut), ErrorCode::Other);
+        assert_eq!(
+            Size { rows: 1, cols: 80 }.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }

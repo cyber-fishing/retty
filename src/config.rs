@@ -1,18 +1,40 @@
+//! Saved definitions (machines and work pages) and the runtime state that lets Retty find its
+//! terminals again after a restart.
+
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use retty_net::share::{NetworkShare, default_share_port};
 use serde::{Deserialize, Serialize};
+
+use crate::terminal::{TerminalTarget, default_shell, ssh_control_path};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Machine {
     pub id: String,
     pub name: String,
+    /// SSH host. `None` means this computer.
+    #[serde(default)]
     pub host: Option<String>,
+    #[serde(default)]
     pub user: Option<String>,
+    #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
     pub identity_file: Option<PathBuf>,
+    /// Program for local terminals. Defaults to `$SHELL`.
+    #[serde(default)]
+    pub shell: Option<String>,
+    /// Starting directory for new work pages on this machine.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// Let remote programs reach the network through this computer (reverse SOCKS over SSH).
+    #[serde(default)]
+    pub share_network: bool,
 }
 
 impl Machine {
@@ -24,14 +46,72 @@ impl Machine {
             user: None,
             port: None,
             identity_file: None,
+            shell: None,
+            cwd: None,
+            share_network: false,
         }
     }
 
+    /// A new SSH machine with a unique id.
+    pub fn ssh(name: &str, host: &str) -> Self {
+        Self {
+            id: unique_id("machine"),
+            name: name.to_owned(),
+            host: Some(host.to_owned()),
+            ..Self::local()
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.host.as_deref().is_none_or(str::is_empty)
+    }
+
     pub fn destination(&self) -> Option<String> {
-        self.host.as_ref().map(|host| match self.user.as_deref() {
-            Some(user) if !user.is_empty() => format!("{user}@{host}"),
-            _ => host.clone(),
+        self.host
+            .as_ref()
+            .filter(|host| !host.is_empty())
+            .map(|host| match self.user.as_deref() {
+                Some(user) if !user.is_empty() => format!("{user}@{host}"),
+                _ => host.clone(),
+            })
+    }
+
+    pub fn target(&self) -> TerminalTarget {
+        match self.destination() {
+            Some(destination) => {
+                let share = self.network_share();
+                TerminalTarget::Ssh {
+                    destination,
+                    port: self.port,
+                    identity_file: self.identity_file.clone(),
+                    control_path: ssh_control_path(&self.id),
+                    extra_args: share
+                        .as_ref()
+                        .map(NetworkShare::ssh_args)
+                        .unwrap_or_default(),
+                    remote_env: share.as_ref().map(NetworkShare::env).unwrap_or_default(),
+                }
+            }
+            None => TerminalTarget::Local {
+                shell: self.shell.clone().unwrap_or_else(default_shell),
+            },
+        }
+    }
+
+    /// The reverse SOCKS entry remote programs use when network sharing is on.
+    pub fn network_share(&self) -> Option<NetworkShare> {
+        (self.share_network && !self.is_local()).then(|| NetworkShare {
+            remote_port: default_share_port(&self.id),
         })
+    }
+
+    /// Where new work pages start: the configured directory, else home (`~` remotely).
+    pub fn default_cwd(&self) -> PathBuf {
+        match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None if self.is_local() => home_dir(),
+            None => PathBuf::from("~"),
+        }
     }
 }
 
@@ -40,7 +120,27 @@ pub struct WorkPage {
     pub id: String,
     pub name: String,
     pub machine_id: String,
+    /// Root directory new terminals in this page start in.
     pub cwd: PathBuf,
+    /// Environment variables set in every new terminal of this page.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Commands typed into every new terminal after it starts (e.g. activating a virtualenv).
+    #[serde(default)]
+    pub init: Vec<String>,
+}
+
+impl WorkPage {
+    pub fn new(name: &str, machine: &Machine) -> Self {
+        Self {
+            id: unique_id("page"),
+            name: name.to_owned(),
+            machine_id: machine.id.clone(),
+            cwd: machine.default_cwd(),
+            env: BTreeMap::new(),
+            init: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,7 +149,15 @@ pub struct AppConfig {
     pub machines: Vec<Machine>,
     pub pages: Vec<WorkPage>,
     pub active_page_id: String,
+    /// Host local terminals in the Retty daemon so they survive closing the window.
+    pub persist_sessions: bool,
+    /// Terminal font size in points.
+    pub font_size: f32,
+    /// Minutes an unused port forward is kept before it is closed.
+    pub forward_idle_minutes: u64,
 }
+
+pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -57,54 +165,53 @@ impl Default for AppConfig {
             machines: vec![Machine::local()],
             pages: vec![WorkPage {
                 id: "page-1".into(),
-                name: "General".into(),
-                machine_id: "local".into(),
-                cwd: home_dir(),
+                ..WorkPage::new("General", &Machine::local())
             }],
             active_page_id: "page-1".into(),
+            persist_sessions: true,
+            font_size: DEFAULT_FONT_SIZE,
+            forward_idle_minutes: 15,
         }
     }
 }
 
 impl AppConfig {
-    pub fn load() -> (Self, PathBuf) {
-        let path = config_path();
-        let mut config = fs::read(&path)
+    pub fn load_from(path: &Path) -> Self {
+        let mut config = fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
             .unwrap_or_default();
         config.repair();
-        (config, path)
+        config
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let temporary = path.with_extension("json.tmp");
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(temporary, path)
+        write_json(path, self)
     }
 
-    fn repair(&mut self) {
+    pub fn repair(&mut self) {
         if self.machines.is_empty() {
             self.machines.push(Machine::local());
         }
-        self.pages.retain(|page| {
-            self.machines.iter().any(|machine| machine.id == page.machine_id)
-        });
-        if self.pages.is_empty() {
-            let machine = self.machines.first().expect("machine was repaired");
-            self.pages.push(WorkPage {
-                id: "page-1".into(),
-                name: "General".into(),
-                machine_id: machine.id.clone(),
-                cwd: home_dir(),
-            });
+        let mut seen = std::collections::HashSet::new();
+        self.machines
+            .retain(|machine| seen.insert(machine.id.clone()));
+        let machines = &self.machines;
+        self.pages
+            .retain(|page| machines.iter().any(|machine| machine.id == page.machine_id));
+        let mut seen = std::collections::HashSet::new();
+        self.pages.retain(|page| seen.insert(page.id.clone()));
+        if !self.machines.iter().any(Machine::is_local) {
+            self.machines.insert(0, Machine::local());
         }
+        if self.pages.is_empty() {
+            let page = WorkPage::new("General", &self.machines[0]);
+            self.pages.push(page);
+        }
+        if !(8.0..=32.0).contains(&self.font_size) {
+            self.font_size = DEFAULT_FONT_SIZE;
+        }
+        self.forward_idle_minutes = self.forward_idle_minutes.clamp(1, 24 * 60);
         if !self.pages.iter().any(|page| page.id == self.active_page_id) {
             self.active_page_id.clone_from(&self.pages[0].id);
         }
@@ -118,18 +225,148 @@ impl AppConfig {
         self.pages.iter().find(|page| page.id == id)
     }
 
-    pub fn new_page(&mut self) -> String {
-        let number = self.pages.iter().filter(|page| page.machine_id == "local").count() + 1;
-        let id = unique_id("page");
-        self.pages.push(WorkPage {
-            id: id.clone(),
-            name: format!("Work page {number}"),
-            machine_id: self.machines[0].id.clone(),
-            cwd: home_dir(),
-        });
-        self.active_page_id.clone_from(&id);
-        id
+    pub fn active_page(&self) -> &WorkPage {
+        self.page(&self.active_page_id)
+            .unwrap_or_else(|| &self.pages[0])
     }
+
+    pub fn pages_of<'a>(&'a self, machine_id: &'a str) -> impl Iterator<Item = &'a WorkPage> + 'a {
+        self.pages
+            .iter()
+            .filter(move |page| page.machine_id == machine_id)
+    }
+
+    /// Adds a page on `machine_id`, makes it active and returns its id.
+    pub fn new_page(&mut self, machine_id: &str) -> Option<String> {
+        let machine = self.machine(machine_id)?.clone();
+        let taken: Vec<&str> = self.pages.iter().map(|page| page.name.as_str()).collect();
+        let name = (1..)
+            .map(|number| format!("Work page {number}"))
+            .find(|name| !taken.contains(&name.as_str()))
+            .expect("an unused name exists");
+        let page = WorkPage::new(&name, &machine);
+        let id = page.id.clone();
+        // Keep pages grouped: insert after the machine's last page.
+        let at = self
+            .pages
+            .iter()
+            .rposition(|page| page.machine_id == machine.id)
+            .map_or(self.pages.len(), |index| index + 1);
+        self.pages.insert(at, page);
+        self.active_page_id.clone_from(&id);
+        Some(id)
+    }
+
+    pub fn rename_page(&mut self, id: &str, name: &str) -> bool {
+        let name = name.trim();
+        match self.pages.iter_mut().find(|page| page.id == id) {
+            Some(page) if !name.is_empty() => {
+                page.name = name.to_owned();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Moves a page up (negative) or down among the pages of its machine.
+    pub fn move_page(&mut self, id: &str, delta: isize) -> bool {
+        let Some(index) = self.pages.iter().position(|page| page.id == id) else {
+            return false;
+        };
+        let machine = self.pages[index].machine_id.clone();
+        let siblings: Vec<usize> = (0..self.pages.len())
+            .filter(|i| self.pages[*i].machine_id == machine)
+            .collect();
+        let at = siblings.iter().position(|i| *i == index).unwrap_or(0) as isize;
+        let target = at + delta;
+        if target < 0 || target >= siblings.len() as isize {
+            return false;
+        }
+        self.pages.swap(index, siblings[target as usize]);
+        true
+    }
+
+    /// Adds or replaces a machine (matched by id).
+    pub fn upsert_machine(&mut self, machine: Machine) {
+        match self.machines.iter_mut().find(|m| m.id == machine.id) {
+            Some(existing) => *existing = machine,
+            None => self.machines.push(machine),
+        }
+    }
+
+    /// Removes a remote machine and its pages. The local machine stays.
+    pub fn remove_machine(&mut self, id: &str) -> Vec<String> {
+        if self.machine(id).is_none_or(Machine::is_local) {
+            return Vec::new();
+        }
+        self.machines.retain(|machine| machine.id != id);
+        let removed: Vec<String> = self
+            .pages
+            .iter()
+            .filter(|page| page.machine_id == id)
+            .map(|page| page.id.clone())
+            .collect();
+        self.pages.retain(|page| page.machine_id != id);
+        self.repair();
+        removed
+    }
+
+    /// Removes a page. The last page of all can't be removed.
+    pub fn remove_page(&mut self, id: &str) -> bool {
+        if self.pages.len() <= 1 {
+            return false;
+        }
+        let Some(index) = self.pages.iter().position(|page| page.id == id) else {
+            return false;
+        };
+        self.pages.remove(index);
+        if self.active_page_id == id {
+            self.active_page_id
+                .clone_from(&self.pages[index.min(self.pages.len() - 1)].id);
+        }
+        true
+    }
+}
+
+/// Which daemon sessions belong to which page, and how the page was laid out.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PageRuntime {
+    /// Daemon session ids in tab order.
+    pub sessions: Vec<String>,
+    pub active: Option<String>,
+    pub secondary: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RuntimeState {
+    pub pages: BTreeMap<String, PageRuntime>,
+}
+
+impl RuntimeState {
+    pub fn load_from(path: &Path) -> Self {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_json(path, self)
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let bytes =
+        serde_json::to_vec_pretty(value).map_err(|error| io::Error::other(error.to_string()))?;
+    let temporary = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&temporary)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(temporary, path)
 }
 
 pub fn home_dir() -> PathBuf {
@@ -139,22 +376,24 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub fn config_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("RETTY_CONFIG") {
+pub fn config_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("RETTY_CONFIG_DIR") {
         return PathBuf::from(path);
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config"));
-    base.join("retty").join("config.json")
+    base.join("retty")
 }
 
 pub fn unique_id(prefix: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    format!("{prefix}-{millis}")
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{millis:x}{count:x}")
 }
 
 #[cfg(test)]
@@ -167,13 +406,114 @@ mod tests {
         assert_eq!(config.machines, vec![Machine::local()]);
         assert_eq!(config.pages.len(), 1);
         assert_eq!(config.pages[0].machine_id, "local");
+        assert!(config.persist_sessions);
     }
 
     #[test]
-    fn machine_builds_an_ssh_destination() {
+    fn machine_builds_an_ssh_destination_and_target() {
         let mut machine = Machine::local();
+        machine.id = "gpu".into();
         machine.host = Some("example.test".into());
         machine.user = Some("dev".into());
         assert_eq!(machine.destination().as_deref(), Some("dev@example.test"));
+        assert!(!machine.is_local());
+        assert!(matches!(machine.target(), TerminalTarget::Ssh { .. }));
+        assert_eq!(machine.default_cwd(), PathBuf::from("~"));
+    }
+
+    #[test]
+    fn repair_drops_orphans_and_fixes_the_active_page() {
+        let mut config = AppConfig {
+            machines: vec![],
+            pages: vec![WorkPage {
+                id: "orphan".into(),
+                machine_id: "gone".into(),
+                ..WorkPage::new("Orphan", &Machine::local())
+            }],
+            active_page_id: "missing".into(),
+            persist_sessions: false,
+            font_size: 100.0,
+            forward_idle_minutes: 0,
+        };
+        config.repair();
+        assert_eq!(config.machines, vec![Machine::local()]);
+        assert_eq!(config.pages.len(), 1);
+        assert_eq!(config.active_page_id, config.pages[0].id);
+        assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(config.forward_idle_minutes, 1);
+    }
+
+    #[test]
+    fn pages_are_renamed_and_reordered_within_their_machine() {
+        let mut config = AppConfig::default();
+        let remote = Machine::ssh("GPU", "gpu.test");
+        let remote_id = remote.id.clone();
+        config.upsert_machine(remote);
+        let a = config.pages[0].id.clone();
+        let r = config.new_page(&remote_id).unwrap();
+        let b = config.new_page("local").unwrap();
+        // b is grouped with the other local page, before the remote one.
+        let order: Vec<&str> = config.pages.iter().map(|page| page.id.as_str()).collect();
+        assert_eq!(order, [a.as_str(), b.as_str(), r.as_str()]);
+        assert!(config.move_page(&b, -1));
+        assert_eq!(config.pages[0].id, b);
+        assert!(!config.move_page(&b, -1));
+        assert!(!config.move_page(&r, 1));
+        assert!(config.rename_page(&b, "  Build  "));
+        assert_eq!(config.page(&b).unwrap().name, "Build");
+        assert!(!config.rename_page(&b, "   "));
+        assert_eq!(config.remove_machine(&remote_id), vec![r.clone()]);
+        assert!(config.page(&r).is_none());
+        assert!(config.remove_machine("local").is_empty());
+    }
+
+    #[test]
+    fn pages_are_created_named_and_removed() {
+        let mut config = AppConfig::default();
+        let id = config.new_page("local").unwrap();
+        assert_eq!(config.active_page_id, id);
+        assert_eq!(config.page(&id).unwrap().name, "Work page 1");
+        let second = config.new_page("local").unwrap();
+        assert_ne!(id, second);
+        assert_eq!(config.page(&second).unwrap().name, "Work page 2");
+        assert!(config.new_page("nope").is_none());
+        assert!(config.remove_page(&second));
+        assert_ne!(config.active_page_id, second);
+        assert!(config.remove_page(&id));
+        assert!(!config.remove_page(&config.pages[0].id.clone()));
+    }
+
+    #[test]
+    fn config_and_runtime_round_trip_through_json_files() {
+        let dir = std::env::temp_dir().join(unique_id("retty-config-test"));
+        let config_path = dir.join("config.json");
+        let mut config = AppConfig::default();
+        config.new_page("local");
+        config.save(&config_path).unwrap();
+        let loaded = AppConfig::load_from(&config_path);
+        assert_eq!(loaded.pages, config.pages);
+        assert_eq!(loaded.active_page_id, config.active_page_id);
+
+        let state_path = dir.join("state.json");
+        let mut state = RuntimeState::default();
+        state.pages.insert(
+            "page-1".into(),
+            PageRuntime {
+                sessions: vec!["a".into(), "b".into()],
+                active: Some("b".into()),
+                secondary: Some("a".into()),
+            },
+        );
+        state.save(&state_path).unwrap();
+        assert_eq!(RuntimeState::load_from(&state_path), state);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn older_config_files_without_new_fields_still_load() {
+        let json = br#"{"machines":[{"id":"local","name":"Local machine","host":null,"user":null,"port":null,"identity_file":null}],"pages":[{"id":"page-1","name":"General","machine_id":"local","cwd":"/"}],"active_page_id":"page-1"}"#;
+        let config: AppConfig = serde_json::from_slice(json).unwrap();
+        assert_eq!(config.machines[0], Machine::local());
+        assert!(config.persist_sessions);
     }
 }
