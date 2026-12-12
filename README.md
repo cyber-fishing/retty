@@ -1,22 +1,31 @@
 # Retty
 
-Retty 是一个面向日常本地与远程工作的终端复用器，关注快速响应、低资源占用，以及精美、高效的交互体验。
+Retty is a local-first terminal workspace built with Rust and the Rune native UI framework.
+The first vertical slice starts a native PTY, renders its VT screen in Rune, and routes keyboard
+input to the shell.
 
-项目采用 OpenCode 团队的 [Rune 原生 GUI 框架](https://github.com/anomalyco/rune) 方向。目前处于产品与技术设计阶段。
+## Requirements
 
-## 设计重点
+- Rust toolchain with edition 2024 support
+- A system graphics backend supported by Rune
 
-- 用 Machine 管理执行环境、连接配置和 SSH 连接复用。
-- 用工作页组织需要共同维护状态、环境和重建流程的终端。随手打开终端时可以直接使用。
-- 将工作页放在左侧导航，同一页内通过终端标签切换，主要支持单终端与左右双终端。
-- 点击远程终端中的服务链接，自动配置端口转发并打开本地浏览器，闲置后自动回收。
-- 优化客户端与 daemon 的延迟、带宽和资源占用，支持会话保持与断线重连。
-- 提供可选的本地网络共享，让远程工具通过反向 SSH 通道使用本机网络。
+Rune is pinned to an immutable upstream revision in `Cargo.toml`. Its required Cargo patches are
+kept at the same revision so builds resolve a single Rune source tree.
 
-## 产品设计
+## Run
 
-[完整设计文档](docs/design.md) 保存了讨论中的产品原则、对象关系、界面交互、状态与重建、网络功能、性能研究方向，以及 AI／CLI 的取舍。
+```sh
+cargo run
+```
 
-文档分别标注已确定方向、设计提案和待验证问题。第二层对象暂称“工作页”，最终名称待定。
+The window opens a local shell using `$SHELL` and `$HOME`. Use the plus button or **New terminal**
+to open another PTY. Click a terminal pane to focus it. The UI currently provides the first local
+interaction loop. Remote Machines, persistent work pages, session restoration, SSH reuse, and
+service forwarding remain future implementation work.
 
-> 我们要用这个 80% 的精力去解决 80% 的问题，而不是用 80% 的精力去解决 20% 的问题。
+## Check
+
+```sh
+cargo test
+cargo fmt --check
+```

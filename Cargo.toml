@@ -1,0 +1,19 @@
+[package]
+name = "retty"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, focused terminal multiplexer built with Rust and Rune"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+portable-pty = "0.9.0"
+vt100 = "0.18.1"
+
+# Rune documents that crates.io patches do not flow through a git dependency.
+# Keep these pins at the same immutable revision as the Rune dependency.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
