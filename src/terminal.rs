@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -10,8 +10,21 @@ const INITIAL_ROWS: u16 = 30;
 const INITIAL_COLS: u16 = 100;
 const SCROLLBACK: usize = 4_000;
 
+pub enum TerminalTarget {
+    Local {
+        shell: String,
+    },
+    Ssh {
+        destination: String,
+        port: Option<u16>,
+        identity_file: Option<PathBuf>,
+        control_path: PathBuf,
+    },
+}
+
 pub struct TerminalSession {
     pub id: usize,
+    pub page_id: String,
     pub title: String,
     pub cwd: PathBuf,
     pub shell_name: String,
@@ -21,10 +34,17 @@ pub struct TerminalSession {
     input: mpsc::Sender<Vec<u8>>,
     output: mpsc::Receiver<Vec<u8>>,
     pub screen: String,
+    last_size: (u16, u16),
 }
 
 impl TerminalSession {
-    pub fn spawn(id: usize, wake: Arc<Mutex<Option<Waker>>>) -> Result<Self, String> {
+    pub fn spawn(
+        id: usize,
+        page_id: String,
+        cwd: PathBuf,
+        target: TerminalTarget,
+        wake: Arc<Mutex<Option<Waker>>>,
+    ) -> Result<Self, String> {
         let system = native_pty_system();
         let pair = system
             .openpty(PtySize {
@@ -35,26 +55,54 @@ impl TerminalSession {
             })
             .map_err(|error| format!("打开本地 PTY 失败：{error}"))?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| {
-            if cfg!(windows) {
-                "powershell.exe".into()
-            } else {
-                "/bin/sh".into()
-            }
-        });
-        let cwd = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let shell_name = PathBuf::from(&shell)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("shell")
-            .to_owned();
-        let mut command = CommandBuilder::new(shell);
-        command.cwd(&cwd);
+        let (program, shell_name) = match &target {
+            TerminalTarget::Local { shell } => (
+                shell.clone(),
+                Path::new(shell)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("shell")
+                    .to_owned(),
+            ),
+            TerminalTarget::Ssh { .. } => ("ssh".to_owned(), "ssh".to_owned()),
+        };
+        let mut command = CommandBuilder::new(program);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        match &target {
+            TerminalTarget::Local { .. } => {
+                command.cwd(&cwd);
+            }
+            TerminalTarget::Ssh {
+                destination,
+                port,
+                identity_file,
+                control_path,
+            } => {
+                command.arg("-tt");
+                command.arg("-o");
+                command.arg("ControlMaster=auto");
+                command.arg("-o");
+                command.arg("ControlPersist=10m");
+                command.arg("-o");
+                command.arg(format!("ControlPath={}", control_path.display()));
+                if let Some(port) = port {
+                    command.arg("-p");
+                    command.arg(port.to_string());
+                }
+                if let Some(identity_file) = identity_file {
+                    command.arg("-i");
+                    command.arg(identity_file);
+                }
+                command.arg(destination);
+                if cwd != Path::new(".") {
+                    command.arg(format!(
+                        "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+                        shell_quote(&cwd.to_string_lossy())
+                    ));
+                }
+            }
+        }
 
         let child = pair
             .slave
@@ -111,6 +159,7 @@ impl TerminalSession {
 
         Ok(Self {
             id,
+            page_id,
             title: format!("Terminal {id}"),
             cwd,
             shell_name,
@@ -124,6 +173,7 @@ impl TerminalSession {
             input,
             output,
             screen: String::new(),
+            last_size: (INITIAL_ROWS, INITIAL_COLS),
         })
     }
 
@@ -134,6 +184,9 @@ impl TerminalSession {
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let rows = rows.clamp(2, 200);
         let cols = cols.clamp(10, 400);
+        if self.last_size == (rows, cols) {
+            return;
+        }
         if self
             .master
             .resize(PtySize {
@@ -146,6 +199,7 @@ impl TerminalSession {
             && let (Some(rows), Some(cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols))
         {
             self.parser.set_size(rows, cols);
+            self.last_size = (rows, cols);
         }
     }
 
@@ -170,6 +224,20 @@ impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
     }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub fn ssh_control_path(machine_id: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    machine_id.hash(&mut hasher);
+    let uid = std::env::var("UID").unwrap_or_else(|_| "user".into());
+    std::env::temp_dir()
+        .join(format!("retty-{uid}"))
+        .join(format!("{:016x}", hasher.finish()))
 }
 
 pub fn encode_key(key: &rune::KeyEvent) -> Option<Vec<u8>> {
@@ -215,6 +283,20 @@ mod tests {
 
     fn event(key: Key, mods: Mods) -> KeyEvent {
         KeyEvent { key, mods }
+    }
+
+    #[test]
+    fn shell_quote_preserves_path_with_spaces_and_quotes() {
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("a'b"), "'a'\''b'");
+    }
+
+    #[test]
+    fn control_socket_paths_are_short_and_machine_specific() {
+        let first = ssh_control_path("machine-a");
+        let second = ssh_control_path("machine-b");
+        assert_ne!(first, second);
+        assert!(first.to_string_lossy().len() < 100);
     }
 
     #[test]

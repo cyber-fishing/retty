@@ -2631,6 +2631,8 @@ version = "0.1.0"
 dependencies = [
  "portable-pty",
  "rune",
+ "serde",
+ "serde_json",
  "vt100",
 ]
 
