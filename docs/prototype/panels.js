@@ -51,7 +51,8 @@ function behavior(){
     ['receive',L('自动收件','Receive automatically'),L('将已连接服务器发来的文件保存到收件箱。','Save files from connected servers to Inbox.')],
     ['paste',L('多行粘贴前确认','Confirm multiline paste'),L('执行多行命令前先看一遍内容。','Review multiline commands before sending them.')],
     ['clipboard',L('允许终端写入剪贴板','Allow clipboard writes'),L('用于远程编辑器通过 OSC 52 复制文本。','Let remote editors copy text through OSC 52.')],
-    ['reduced',L('减少动态效果','Reduce motion'),L('省略侧栏、菜单和窗口的弹簧过渡。','Skip spring transitions for panels, menus and windows.')]
+    ['reduced',L('减少动态效果','Reduce motion'),L('关闭弹簧过渡与短暂的焦点高亮。','Skip spring transitions and focus highlights.')],
+    ['tray',L('显示状态栏图标','Menu bar icon'),L('在下方导览区点终端图标，试用状态栏菜单。','Use the terminal icon in the guide below to preview this menu.')]
   ].map(([k,title,note])=>setting(title,check(k,P[k],title),note)).join('')+
     `<div class="notice-box">${ico('info',16)}${L('这是交互稿。会话、文件与权限操作都使用本页示例。','Session, file and permission actions use local demo data.')}</div>`;
 }
@@ -64,10 +65,23 @@ function keysView(){
   ].map(([name,keys])=>`<div class="shortcut">${name}<span>${keys.split(' ').map(k=>`<kbd>${k}</kbd>`).join('')}</span></div>`).join('')+
     `<p class="subtle" style="margin-top:13px">${L('浏览器可能保留部分组合键，网页里也可直接点击相应控件。','Browsers reserve some shortcuts. You can also click their controls.')}</p>`;
 }
+function servers(){
+  return `<div class="hosts-head">
+    ${action('connect',L('添加服务器','Add server'),'quick','primary')}
+    ${action('connect',L('导入服务器','Import servers'),'import')}
+  </div>
+  <p class="subtle">${L('导入后保存在未连接列表中，首次打开工作页时才连接。','Imported servers stay disconnected until you open a workspace.')}</p>
+  <div class="hosts-list">${S.machines.map(m=>`<button class="result" ${act('manage-server',m.id)}>
+    ${ico(m.local?'laptop':'server',17)}
+    <span class="grow ellipsis">${esc(m.name)}</span>
+    ${!m.local&&m.live?'<span class="dot"></span>':''}
+    <span class="subtle">${m.live?L('连接与端口','Connection tools'):L('连接','Connect')}</span>${ico('chevron-right',14)}
+  </button>`).join('')}</div>`;
+}
 function preferences(){
   return heading(L('设置','Settings'),'settings')+segments('prefs-tab',[
-    ['appearance',L('外观','Appearance'),'palette'],['behavior',L('行为','Behavior'),'sliders-horizontal'],['keys',L('快捷键','Shortcuts'),'keyboard']
-  ],S.prefTab)+`<div class="content" id="pref-body">${S.prefTab==='appearance'?appearance():S.prefTab==='behavior'?behavior():keysView()}</div>`+
+    ['appearance',L('外观','Appearance'),'palette'],['behavior',L('行为','Behavior'),'sliders-horizontal'],['servers',L('服务器','Servers'),'server'],['keys',L('快捷键','Shortcuts'),'keyboard']
+  ],S.prefTab)+`<div class="content" id="pref-body">${S.prefTab==='appearance'?appearance():S.prefTab==='behavior'?behavior():S.prefTab==='servers'?servers():keysView()}</div>`+
     cancelSave('save-settings',L('完成','Done'),S.prefTab==='appearance'?action('default-appearance',L('恢复默认外观','Reset appearance'),'','link first'):'');
 }
 function changePrefs(){
@@ -80,11 +94,15 @@ function changePrefs(){
   if(selector)$(selector,$('#layer'))?.focus({preventScroll:true});
 }
 function quickResults(){
-  const list=S.machines.flatMap(m=>m.pages.map(p=>({id:p.id,kind:'page',icon:'folder',title:p.name,description:m.name})));
+  const list=S.machines.flatMap(m=>m.pages.map(p=>({id:p.id,kind:'page',icon:'folder',title:p.name,description:m.name,alias:m.user+'@'+m.host})));
   for(const [id,i,t,hint] of [
     ['new-tab','plus',L('新建终端','New terminal'),'⌘ T'],['split','columns-2',L('组合分屏','Create split'),'⌘ D'],['inbox','inbox',L('收件箱','Inbox'),'⇧ ⌘ I'],['connect','server',L('添加服务器','Add server'),'SSH'],['settings','settings',L('设置','Settings'),'⌘ ,'],['tools','panel-right',L('连接与端口','Connection tools'),'']
   ])list.push({id,kind:'action',icon:i,title:t,description:hint});
-  const results=list.filter(r=>(r.title+' '+r.description+' '+r.id).toLocaleLowerCase().includes(S.query.trim().toLocaleLowerCase()));
+  const terms=S.query.toLocaleLowerCase().trim().split(/\s+/);
+  const results=list.filter(r=>{
+    const text=[r.title,r.description,r.alias,r.id].join(' ').toLocaleLowerCase();
+    return terms.every(term=>text.includes(term));
+  });
   return results.map((r,i)=>`${i===0||r.kind!==results[i-1].kind?`<div class="group-title">${r.kind==='page'?L('工作页','Workspaces'):L('操作','Actions')}</div>`:''}<button class="result ${i===0?'selected':''}" ${act('jump',r.id)}>${ico(r.icon,16)}<span class="grow">${esc(r.title)}</span><span class="subtle">${esc(r.description)}</span></button>`).join('')||`<div class="empty">${L('找不到匹配项','No results')}</div>`;
 }
 function launcher(){
@@ -149,7 +167,8 @@ function addServers(){
   const pending=chosen.map(toMachine);
   if(!pending.length)return;
   S.machines.push(...pending);
-  closeLayer();
+  S.inactive=true;
+  dismiss();
   S.collapsed=false;refresh();
   $('#locations').scrollTop=$('#locations').scrollHeight;
   notice(L('已导入 '+pending.length+' 台服务器','Imported '+pending.length+' hosts'),'page',L('打开 ','Open ')+pending[0].name,'server',4800,pending[0].pages[0].id);
@@ -194,16 +213,17 @@ function connectionProgress(){
     <p class="subtle" style="margin-top:12px">${stage?esc(m.platform||'Linux · x86_64'):L('模拟连接','Simulated connection')}</p>
   </div><div class="foot end">${action('dismiss',L('取消','Cancel'))}</div>`;
 }
+function toolMachine(){return S.machines.find(m=>m.id===S.toolsMachine)||machine()}
 function toolPanel(){
-  const m=machine(),daemon=L('保持会话并接收文件','Keep sessions & receive files');
+  const m=toolMachine(),daemon=L('保持会话并接收文件','Keep sessions & receive files');
   const sharing=L('共享本机网络','Share local network');
-  const details=[[L('连接方式','Connection'),m.local?L('本机','Local'):m.daemon?'SSH + Retty':'SSH'],[L('系统','System'),m.local?'macOS · arm64':m.platform||'Linux · x86_64'],[L('工作目录','Directory'),current().cwd]];
+  const details=[[L('连接方式','Connection'),m.local?L('本机','Local'):m.daemon?'SSH + Retty':'SSH'],[L('系统','System'),m.local?'macOS · arm64':m.platform||'Linux · x86_64'],[L('工作目录','Directory'),m===machine()?current().cwd:m.pages[0].dir]];
   return heading(L('连接与端口','Connection tools'),'panel-right')+`<div class="content grow">
     <div class="host-detail" style="margin-top:0"><div class="line"><span class="dot"></span><span class="ellipsis">${esc(m.name)}</span></div>
       ${details.map(([key,value])=>`<div class="meta-line"><span>${key}</span><span>${esc(value)}</span></div>`).join('')}
     </div>
     ${m.local?'':m.basic?`<div class="notice-box">${ico('info',16)}${L('该设备支持普通 SSH，暂不支持会话托管。','Session hosting is unavailable. Plain SSH is supported.')}</div>`:setting(daemon,check('hosting',m.daemon,daemon),L('通过服务器上的 Retty 服务托管终端。','Use the Retty service on this server.'))}
-    ${m.local?'':setting(sharing,check('sharing',!!m.share,sharing),L('对这台服务器的新终端生效。','Applies to new sessions on this host.'))}
+    ${m.local?'':setting(sharing,check('sharing',!!m.share,sharing),m.share?'socks5h://127.0.0.1:23670':L('对这台服务器的新终端生效。','Applies to new sessions on this host.'))}
     <div class="group-title" style="margin:22px 0 2px">${L('端口转发','Port forwarding')}</div>
     ${m.local?`<p class="subtle">${L('本机终端可以直接访问本地端口。','Local terminals can access ports directly.')}</p>`:
     `<div class="port"><div class="grow"><code>localhost:6006</code><p class="subtle">${m.forward?L('已转发至本机 6006','Forwarding to local port 6006'):L('TensorBoard 服务','TensorBoard service')}</p></div>${action('forward',m.forward?L('停止','Stop'):L('转发','Forward'),'',m.forward?'':'accent')}</div>`}
@@ -228,7 +248,9 @@ function fileList(){
     const title=!i||!!f.old!==!!group[i-1].old?`<div class="group-title">${f.old?L('昨天','Yesterday'):L('今天','Today')}</div>`:'';
     return title+(active?
       `<div class="file"><span>${fileInfo(f)}</span><span class="file-info">${fileName(f)}<span class="subtle">${esc(f.source)} · ${f.paused?L('已暂停','Paused'):L('接收中','Receiving')} <span id="percent-${f.id}">${f.progress}%</span></span><span class="progress-track"><i id="track-${f.id}" style="width:${f.progress}%"></i></span></span>${iconBtn('pause',f.paused?'play':'pause',f.paused?L('继续接收','Resume'):L('暂停','Pause'),f.id)}</div>`:
-      `<button class="file" ${act('preview',f.id)}>${fileInfo(f)}<span class="file-info">${fileName(f)}<span class="subtle ellipsis">${meta}</span></span><span class="when">${f.time}</span></button>`);
+      `<div class="receipt"><button class="file" ${act('preview',f.id)}>${fileInfo(f)}<span class="file-info">${fileName(f)}<span class="subtle ellipsis">${meta}</span></span><span class="when">${f.time}</span></button>
+        <div class="receipt-actions">${iconBtn('reveal-file','folder-open',L('在 Finder 中显示','Show in Finder'),f.id)}
+        ${iconBtn('file-menu','ellipsis',L('文件操作','File actions'),f.id)}</div></div>`);
   }).join('');
 }
 function inbox(){
@@ -257,7 +279,13 @@ function filePreview(){
   const view=({md:report,png:graph(),csv:table,py:'<pre>from pathlib import Path\n\nmodel = Path("outputs/weights.pt")\nprint(model.name)</pre>'})[ext]||`<div class="empty">${ico('box',28)}${L('此文件类型暂不支持预览','No preview for this file type')}</div>`;
   return heading(L('文件预览','File preview'),'file','inbox')+`<div class="content grow"><div class="file-meta line">${fileInfo(f)}<div class="grow"><div class="file-name">${esc(f.name)}</div><p class="subtle">${esc(f.source)} · ${f.size} · ${f.time}</p></div></div>
     <article class="preview">${view}</article></div>
-    <div class="foot">${action('copy',L('复制文件名','Copy file name'),f.name,'link first','copy')}<span class="grow"></span>${action('back',L('返回收件箱','Back to Inbox'),'inbox','primary')}</div>`;
+    <div class="foot file-actions">
+      ${iconBtn('file-menu','ellipsis',L('文件操作','File actions'),f.id)}
+      ${action('reveal-file',L('在 Finder 中显示','Show in Finder'),f.id,'link')}
+      <span class="grow"></span>
+      ${action('application-menu',L('打开方式…','Open with…'),f.id,'link')}
+      ${action('open-file',L('打开','Open'),f.id,'primary')}
+    </div>`;
 }
 function receiving(){
   return heading(L('从服务器发送','Send from server'),'send','inbox')+`<div class="content grow">
@@ -325,10 +353,12 @@ function renderLayer(animate=true){
 }
 function openLayer(id,value){
   hideMenu();hideFind();clearNotice();
-  if(S.layer==='settings'&&id!=='settings')closeLayer(false);
+  if(id==='tools')S.toolsMachine=value;
+  if(id==='connect')S.fromServers=S.layer==='settings'&&S.prefTab==='servers';
+  if(S.layer==='settings'&&id!=='settings'&&id!=='connect')closeLayer(false);
   if(S.layer==='progress'&&id!=='progress')clearTimeout(connectTimer);
   if(id==='settings'&&S.layer!=='settings'){S.before={...P};S.prefTab='appearance'}
-  if(id==='connect'){S.connection={tab:'quick',imports:['nova'],address:'ssh dev@nova.example',daemon:true}}
+  if(id==='connect'){S.connection={tab:value==='import'?'import':'quick',imports:['nova'],address:'ssh dev@nova.example',daemon:true}}
   if(id==='switch')S.query='';
   if(id==='inbox'&&!['preview','receive'].includes(S.layer)){S.filter='all';S.q='';S.searchFiles=false;S.fileScroll=0}
   if(id==='preview'){
@@ -349,10 +379,17 @@ function openLayer(id,value){
   focus.focus({preventScroll:true});
   if(focus.id==='page-name')focus.select();
 }
+function dismiss(){
+  if(S.layer==='connect'&&S.fromServers){
+    S.layer='settings';S.fromServers=false;
+    renderLayer(false);showSidebar();guide();$('.dialog').focus({preventScroll:true});
+  }else closeLayer();
+}
 function closeLayer(focus=true,save=false){
   if(!S.layer)return;
   if(S.layer==='progress')clearTimeout(connectTimer);
-  if(S.layer==='settings'&&!save)P={...S.before};
+  if((S.layer==='settings'||S.layer==='connect'&&S.fromServers)&&!save)P={...S.before};
+  S.fromServers=false;
   S.layer=null;
   $('#layer').innerHTML='';
   $('#workbench').inert=false;$('#lights').inert=false;
@@ -368,18 +405,53 @@ function notice(text,id='',cta='',icon='check',duration=2800,value=''){
   noticeTimer=setTimeout(clearNotice,duration);
 }
 function hideMenu(){
-  $('#menu').innerHTML='';$('.hover-action.open')?.classList.remove('open');S.menu=null;
+  $('#menu').replaceChildren();$('[data-do].open')?.classList.remove('open');S.menu=null;
 }
 function menuFor(type,key,origin){
-  if(S.menu===key){hideMenu();return}
-  hideMenu();S.menu=key;
+  const menuId=type+':'+key;
+  if(S.menu===menuId){hideMenu();return}
+  // Nested application choices replace the old popover at the same anchor.
+  const a=origin.getBoundingClientRect();
+  hideMenu();hideTip();S.menu=menuId;
   origin.classList.add('open');
-  const m=type==='machine-menu'?S.machines.find(m=>m.id===key):machine(key);
-  const list=type==='machine-menu'?[['make-page','folder-plus',L('新建工作页','New workspace'),m.id],['page','terminal',L('打开终端','Open terminal'),m.pages[0].id]]:
-    [['rename','pen-line',L('重命名','Rename'),key],['add-here','plus',L('新建终端','New terminal'),key]];
-  if(type==='machine-menu'&&m===machine())list.push(['tools','settings-2',L('连接与端口','Connection tools'),'']);
-  const menu=$('#menu'),box=$('#window').getBoundingClientRect(),a=origin.getBoundingClientRect();
-  menu.innerHTML=`<div class="menu-pop">${list.map(([id,i,t,k])=>`<button class="menu-opt" ${act(id,k)}>${ico(i,16)}${t}</button>`).join('')}</div>`;
+  const list=[];
+  let summary='';
+  if(type==='tray-menu'){
+    const live=S.machines.filter(m=>m.live);
+    const n=live.reduce((n,m)=>n+m.pages.reduce((n,p)=>n+p.tabs.length,0),0);
+    const online=live.filter(m=>!m.local).length;
+    const channels=live.filter(m=>m.forward||m.share);
+    summary=`<div class="menu-summary">${L('运行中的终端 '+n+' · 在线服务器 '+online,'Terminals '+n+' · Online servers '+online)}</div>`;
+    list.push(['scene','square-terminal',L('显示 Retty','Show Retty'),'work'],
+      ['inbox','inbox',L('收件箱','Inbox')+' · '+unread()],
+      ...channels.map(m=>['tools','arrow-right-left',m.name+' · '+(Number(!!m.share)+Number(!!m.forward)),m.id]));
+    if(!channels.length)list.push(['tools','arrow-right-left',L('网络通道  0','Network channels  0')]);
+    list.push(['settings','settings',L('设置','Settings')],['minimize','circle-x',L('退出演示','Exit demo')]);
+  }else if(type==='file-menu'){
+    if(S.layer!=='preview')list.push(['open-file','external-link',L('打开','Open'),key],
+      ['application-menu','app-window',L('打开方式…','Open with…'),key],
+      ['reveal-file','folder-open',L('在 Finder 中显示','Show in Finder'),key]);
+    list.push(['copy-file','copy',L('复制本机文件路径','Copy file path'),key],
+      ['save-file','download',L('另存为…','Save as…'),key],
+      ['remove-menu','x',L('删除本机副本','Delete local copy'),key]);
+  }else if(type==='remove-menu'){
+    const f=S.files.find(f=>f.id===key);
+    summary=`<div class="menu-summary ellipsis">${esc(f.name)}</div>`;
+    list.push(['remove-file','x',L('确认删除副本','Confirm removal'),key]);
+  }else if(type==='application-menu'){
+    const f=S.files.find(f=>f.id===key);
+    summary=`<div class="menu-summary ellipsis">${esc(f.name)}</div>`;
+    const apps=/\.png$/i.test(f.name)?[L('预览','Preview'),L('照片','Photos')]:/\.csv$/i.test(f.name)?['Numbers',L('文本编辑','TextEdit')]:[L('文本编辑','TextEdit'),L('代码编辑器','Code editor')];
+    list.push(...apps.map(name=>['choose-app','app-window',name,key]));
+  }else if(type==='machine-menu'){
+    const m=S.machines.find(m=>m.id===key);
+    list.push(['make-page','folder-plus',L('新建工作页','New workspace'),m.id],['page','terminal',L('打开终端','Open terminal'),m.pages[0].id]);
+    if(m.live)list.push(['tools','settings-2',L('连接与端口','Connection tools'),m.id]);
+  }else{
+    list.push(['rename','pen-line',L('重命名','Rename'),key],['add-here','plus',L('新建终端','New terminal'),key]);
+  }
+  const menu=$('#menu'),box=$('#window').getBoundingClientRect();
+  menu.innerHTML=`<div class="menu-pop ${type}">${summary}${list.map(([id,i,t,k])=>`<button class="menu-opt${id.startsWith('remove-')?' danger':''}" ${act(id,k)}>${ico(i,16)}<span class="ellipsis">${esc(t)}</span></button>`).join('')}</div>`;
   menu.style.left=Math.min(box.width-menu.clientWidth-9,Math.max(8,a.left-box.left-18))+'px';
   menu.style.top=Math.min(box.height-menu.clientHeight-9,a.bottom-box.top+4)+'px';
   motion($('.menu-pop'),{opacity:0,transform:'translateY(-4px) scale(.97)'},220);

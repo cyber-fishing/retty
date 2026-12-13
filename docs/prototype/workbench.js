@@ -12,7 +12,7 @@ function iconBtn(action,icon,label,val='',key='',size=17,classes=''){
 }
 const root=document.documentElement;
 const palette=[['#b5a2ff','#7655c2'],['#86baff','#3065b4'],['#75dcca','#147868'],['#f0c484','#975a0e'],['#ff9f89','#ad4432'],['#f1a4cf','#aa3a75']];
-const defaults=()=>({theme:'night',color:0,lang:'zh',font:'nerd',ui:'manrope',size:14,system:false,reduced:false,session:true,receive:true,paste:true,clipboard:true,forward:15});
+const defaults=()=>({theme:'night',color:0,lang:'zh',font:'nerd',ui:'manrope',size:14,system:false,reduced:false,tray:true,session:true,receive:true,paste:true,clipboard:true,forward:15});
 const osTheme=window.matchMedia('(prefers-color-scheme:light)');
 const osMotion=window.matchMedia('(prefers-reduced-motion:reduce)');
 let P=defaults();
@@ -61,27 +61,46 @@ function lightbar(){
 function railButton(name,icon,title,badge='',key=''){
   return `<button class="nav-action ${S.layer===name?'active':''}" ${act(name)}>${ico(icon,17)}<span class="grow">${title}</span>${badge}${key?`<kbd>${key}</kbd>`:''}</button>`;
 }
-function showSidebar(){
-  const scroll=$('#locations')?.scrollTop||0;
-  $('#sidebar').innerHTML=`<div class="rail-body">
-    <div class="rail-head">${iconBtn('rail','panel-left',L('收起侧栏','Hide sidebar'),'','⌘B',18)}</div>
-    ${railButton('switch','search',L('快速切换','Quick switch'),'','⌘ K')}
-    ${railButton('inbox','inbox',L('收件箱','Inbox'),unread()?`<span class="counter">${unread()}</span>`:'')}
-    <div id="locations">${S.machines.map(m=>`<div class="location">
+function connectionBadge(m){
+  if(!m.live||!m.share&&!m.forward)return '';
+  const ports=[];
+  if(m.share)ports.push(L('反向共享 · 远程 23670','Reverse sharing · remote 23670'));
+  if(m.forward)ports.push(L('本机 6006 → 远程 6006','Local 6006 → remote 6006'));
+  return `<button class="channel" ${act('tools',m.id)} ${tip(ports.join(' · '))}>${ico(ports.length>1?'arrow-right-left':m.share?'arrow-left':'arrow-right',14)}${ports.length>1?'2':''}</button>`;
+}
+function inactiveSection(){
+  const hosts=S.machines.filter(m=>!m.local&&!m.live);
+  if(!hosts.length)return '';
+  return `<div class="inactive"><button class="inactive-title" ${act('inactive')} aria-expanded="${!!S.inactive}">${ico(S.inactive?'chevron-down':'chevron-right',14)}<span class="grow">${L('未连接','Disconnected')}</span>${hosts.length}</button>
+    ${S.inactive?hosts.map(machineRow).join(''):''}</div>`;
+}
+function machineRow(m){
+  return `<div class="location">
       <div class="machine ${m.open?'':'closed'}">
         <button class="main" ${act('machine',m.id)} aria-expanded="${m.open}">
           ${ico(m.local?'laptop':'server',16)}
           <span class="online"><span class="ellipsis">${esc(m.name)}</span>${!m.local&&m.live?'<span class="dot"></span>':''}</span><span class="caret">${ico('chevron-down',14)}</span>
         </button>
+        ${connectionBadge(m)}
         ${iconBtn('machine-menu','ellipsis',L('设备操作','Machine actions'),m.id,'',16,'hover-action')}
       </div>
       ${m.open?m.pages.map(p=>`<div class="page ${S.page===p.id?'selected':''}">
         <button class="main" ${act('page',p.id)} aria-current="${p.id===S.page?'page':'false'}">${ico(S.page===p.id?'folder-open':'folder',16)}<span class="ellipsis">${esc(p.name)}</span></button>
         ${iconBtn('page-menu','ellipsis',L('工作页操作','Workspace actions'),p.id,'',16,'hover-action')}
       </div>`).join(''):''}
-    </div>`).join('')}</div>
+    </div>`;
+}
+function showSidebar(){
+  const scroll=$('#locations')?.scrollTop||0;
+  $('#sidebar').innerHTML=`<div class="rail-body">
+    <div class="rail-head">${iconBtn('rail','panel-left',L('收起侧栏','Hide sidebar'),'','⌘B',18)}</div>
+    ${railButton('switch','search',L('快速切换','Quick switch'),'','⌘ K')}
+    ${railButton('inbox','inbox',L('收件箱','Inbox'),unread()?`<span class="counter">${unread()}</span>`:'')}
+    <div id="locations">
+      ${S.machines.filter(m=>m.local||m.live).map(machineRow).join('')}
+      ${inactiveSection()}
+    </div>
     <div class="rail-bottom">
-      ${railButton('connect','plus',L('添加服务器','Add server'))}
       ${railButton('settings','settings',L('设置','Settings'),'','⌘ ,')}
     </div>
   </div>`;
@@ -133,7 +152,7 @@ function guide(rebuild=false){
         ['work','square-terminal',L('终端','Terminal')],['split','columns-2',L('分屏','Split')],['inbox','inbox',L('收件箱','Inbox')],
         ['connect','server',L('连接','Connect')],['settings','sliders-horizontal',L('设置','Settings')]
       ].map(([id,i,title])=>`<button ${act('scene',id)}>${ico(i,16)}${title}</button>`).join('')}</nav>
-      <div class="guide-actions">${iconBtn('about','info',L('设计说明与操作提示','Design notes & tips'),'','?',18)}${iconBtn('reset-demo','rotate-ccw',L('重置演示','Reset demo'),'','',17,'reset-guide')}${iconBtn('full','maximize',L('沉浸查看','Focus view'),'','',17,'expand-guide')}</div>`;
+      <div class="guide-actions">${P.tray?iconBtn('tray-menu','square-terminal',L('状态栏菜单预览','Menu bar preview'),'status','',18):''}${iconBtn('about','info',L('设计说明与操作提示','Design notes & tips'),'','?',18)}${iconBtn('reset-demo','rotate-ccw',L('重置演示','Reset demo'),'','',17,'reset-guide')}${iconBtn('full','maximize',L('沉浸查看','Focus view'),'','',17,'expand-guide')}</div>`;
   }
   for(const b of $$('.modes button')){
     b.classList.toggle('chosen',b.dataset.value===activeMode());
@@ -248,10 +267,32 @@ function perform(a,v='',node){
     case 'restore':restore();break;
     case 'reset-demo':resetDemo();break;
     case 'rail':flipRail();break;
+    case 'inactive':S.inactive=!S.inactive;showSidebar();break;
+    case 'manage-server':{
+      const m=S.machines.find(h=>h.id===v);if(!m)break;
+      if(m.live)openLayer('tools',m.id);
+      else selectPage(m.pages[0].id);
+      break;
+    }
+    case 'remove-file':{
+      S.files=S.files.filter(f=>f.id!==v);
+      if(S.layer==='preview')openLayer('inbox');
+      else {showSidebar();renderLayer(false)}
+      notice(L('已移除演示副本','Demo copy removed'));break;
+    }
+    case 'copy-file':case 'save-file':
+    case 'reveal-file':case 'open-file':case 'choose-app':{
+      const file=S.files.find(f=>f.id===v);if(!file)break;
+      file.read=true;showSidebar();
+      if(S.layer==='inbox')renderLayer(false);
+      if(a==='copy-file'){copyText('~/.config/retty/inbox/'+file.id+'/files/'+file.name);break}
+      const where=a==='save-file'?L('另存为','Save as'):a==='reveal-file'?'Finder':a==='choose-app'?node.textContent.trim():L('默认应用','Default app');
+      notice(L('演示 · ','Demo · ')+where+' · '+file.name);break;
+    }
     case 'switch':case 'settings':case 'inbox':case 'receive':case 'tools':case 'connect':case 'preview':case 'about':
       restore();openLayer(a,v);break;
     case 'back':openLayer(v);break;
-    case 'dismiss':closeLayer();break;
+    case 'dismiss':dismiss();break;
     case 'new-tab':{
       const t=shell('zsh',current().cwd);w.tabs.push(t);chooseTab(t.id);
       motion($('.tab.active'),{opacity:.4,transform:'translateX(-10px) scale(.92)'},320);focusShell(true);break;
@@ -302,13 +343,13 @@ function perform(a,v='',node){
         S.connection.daemon=!S.connection.daemon;renderLayer(false);
       }else if(v==='sharing'||v==='hosting'){
         const key=v==='sharing'?'share':'daemon';
-        machine()[key]=!machine()[key];renderLayer(false);
+        const m=toolMachine();m[key]=!m[key];showSidebar();renderLayer(false);
       }else{
         P[v]=!P[v];changePrefs();
       }
       break;
     }
-    case 'forward':machine().forward=!machine().forward;renderLayer(false);break;
+    case 'forward':{const m=toolMachine();m.forward=!m.forward;showSidebar();renderLayer(false);break}
     case 'connection-tab':S.connection.tab=v;renderLayer(false);break;
     case 'pick-host':{
       const list=S.connection.imports;
@@ -350,11 +391,11 @@ document.addEventListener('pointerout',e=>{if(e.target.closest('[data-tip]'))hid
 document.addEventListener('scroll',hideTip,true);
 document.addEventListener('pointerdown',e=>{
   hideTip();
-  if(!e.target.closest('#menu,.hover-action'))hideMenu();
+  if(!e.target.closest('#menu,.hover-action,[data-do$="-menu"]'))hideMenu();
 });
 document.addEventListener('click',e=>{
   if(narrow()&&!S.collapsed&&e.target.closest('#desk,#workbench')&&!e.target.closest('#sidebar')){flipRail();return}
-  if(e.target===$('#veil')){closeLayer();return}
+  if(e.target===$('#veil')){dismiss();return}
   const target=e.target.closest('[data-do]');
   if(target&&!target.disabled){
     if(target.closest('#notices'))clearNotice();
@@ -386,7 +427,7 @@ document.addEventListener('keydown',e=>{
     else if(S.away)restore();
     else if(S.layer==='inbox'&&S.searchFiles)perform('inbox-search');
     else if(S.layer==='preview'||S.layer==='receive')openLayer('inbox');
-    else if(S.layer)closeLayer();
+    else if(S.layer)dismiss();
     else if(S.find)perform('close-find');
     else if(!S.collapsed&&narrow())flipRail();
     else if(S.full)setFull();

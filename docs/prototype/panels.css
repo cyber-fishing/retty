@@ -288,3 +288,27 @@
   .pane-label{height:30px}
 }
 #panes>.pane-splitter{z-index:3}
+
+/* Server groups and file controls share the same quiet hover treatment. */
+.inactive{margin-top:17px;padding-top:8px;border-top:1px solid var(--stroke)}
+.inactive-title{width:100%;height:32px;display:flex;align-items:center;gap:7px;border-radius:7px;padding:0 10px;color:var(--muted);text-align:left;font-size:12px;font-weight:600}
+.inactive-title:hover,.channel:hover,.channel:focus-visible{background:var(--hover);color:var(--text)}
+.inactive .location{margin-top:5px}
+.machine .channel{position:absolute;right:35px;height:22px;min-width:23px;padding:0 4px;gap:2px;border-radius:6px;color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);font-size:10px;font-weight:700}
+.machine:has(.channel) .online{max-width:calc(100% - 85px)}
+.hosts-head{display:flex;gap:9px;margin:1px 0 14px}
+.hosts-list{padding:10px 0 30px}
+.hosts-list .result{min-height:54px}
+.hosts-list .result>svg,.hosts-list .subtle{color:var(--muted)}
+.receipt{position:relative}
+.receipt .file{padding-right:8px;min-height:62px}
+.receipt .file-info{padding-right:25px}
+.receipt-actions{position:absolute;right:3px;top:50%;transform:translateY(-50%);display:flex;opacity:0;pointer-events:none;transition:opacity .14s}
+.receipt:hover .receipt-actions,.receipt:focus-within .receipt-actions,.receipt:has(.open) .receipt-actions{opacity:1;pointer-events:auto}
+.receipt:hover .when,.receipt:focus-within .when,.receipt:has(.open) .when{opacity:0}
+.file-actions{gap:6px!important;padding-inline:14px!important}
+.file-actions .link{padding:0 6px}
+.file-actions .icon,.receipt-actions .icon{width:30px;height:30px}
+.menu-summary{font-size:12px;color:var(--muted);padding:8px 10px 11px;border-bottom:1px solid var(--stroke);margin-bottom:4px}
+.menu-pop.tray-menu{width:238px}
+.menu-pop.file-menu,.menu-pop.application-menu{width:201px}
