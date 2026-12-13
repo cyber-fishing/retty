@@ -49,6 +49,10 @@ pub type Link = ();
 
 pub struct AppState {
     pub config: AppConfig,
+    applied_fonts: Option<crate::appearance::Fonts>,
+    applied_scheme: Option<rune::ColorScheme>,
+    pub font_catalog: crate::appearance::FontCatalog,
+    pub font_pickers: [rune_kit_core::ComboboxState; 2],
     persistence: Option<Storage>,
     pub sessions: Vec<TerminalSession>,
     pub pages: HashMap<String, PageView>,
@@ -199,10 +203,11 @@ impl AppState {
                 // Do not overwrite malformed or inaccessible files with an empty workspace.
                 let mut state = Self::with_config(AppConfig::default());
                 state.ensure_terminal();
-                state.notice = Some(format!("{error}。已临时打开本机终端，原文件未更改。"));
+                state.notice = Some(tr!("app.fallback", error = error));
                 return state;
             }
         };
+        config.appearance.language.apply();
         let mut state = Self::with_config(config);
         #[cfg(unix)]
         {
@@ -216,9 +221,7 @@ impl AppState {
                     #[cfg(unix)]
                     {
                         if let Some(mismatch) = &link.mismatch {
-                            state.notice = Some(format!(
-                                "{mismatch}。正在运行的终端不受影响，关闭全部终端后重启 Retty 即可升级"
-                            ));
+                            state.notice = Some(tr!("app.upgrade", mismatch = mismatch));
                         }
                         state.daemon = Some(link);
                     }
@@ -227,7 +230,7 @@ impl AppState {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    state.notice = Some(format!("{error}。本次终端将随窗口关闭。"));
+                    state.notice = Some(tr!("app.direct", error = error));
                 }
             }
         }
@@ -256,6 +259,10 @@ impl AppState {
         let forward_idle = config.forward_idle_minutes;
         Self {
             config,
+            applied_fonts: None,
+            applied_scheme: None,
+            font_catalog: Default::default(),
+            font_pickers: Default::default(),
             persistence: None,
             sessions: Vec::new(),
             pages: HashMap::new(),
@@ -300,6 +307,20 @@ impl AppState {
         }
     }
 
+    pub fn appearance(&self) -> &crate::appearance::Appearance {
+        match &self.panel {
+            Panel::Settings(form) => &form.appearance,
+            _ => &self.config.appearance,
+        }
+    }
+
+    pub fn reduce_motion(&self) -> bool {
+        match &self.panel {
+            Panel::Settings(form) => form.reduce_motion,
+            _ => self.config.reduce_motion,
+        }
+    }
+
     /// Terminal font size in points.
     pub fn font_size(&self) -> f32 {
         self.config.font_size
@@ -307,7 +328,11 @@ impl AppState {
 
     /// Height of one terminal row in points.
     pub fn line_height(&self) -> f32 {
-        (self.config.font_size * 1.38).round()
+        Self::line_height_for(self.config.font_size)
+    }
+
+    pub fn line_height_for(size: f32) -> f32 {
+        (size * 1.38).round()
     }
 
     /// Changes the font size by `delta` points (0 resets it) and keeps it in the config.
@@ -334,22 +359,24 @@ impl AppState {
         {
             if let Some(session) = self.focused_session().filter(|s| s.hosted_remote) {
                 return match session.status() {
-                    SessionStatus::Connecting(_) => "正在连接".into(),
-                    SessionStatus::Lost(_) | SessionStatus::Dormant => "远程会话未连接".into(),
-                    SessionStatus::Exited(_) => "远程会话已结束".into(),
+                    SessionStatus::Connecting(_) => tr!("session.connecting").into(),
+                    SessionStatus::Lost(_) | SessionStatus::Dormant => {
+                        tr!("session.disconnected").into()
+                    }
+                    SessionStatus::Exited(_) => tr!("session.ended").into(),
                     SessionStatus::Running => self
                         .hosts
                         .label(&machine.id)
-                        .unwrap_or_else(|| "远程会话已连接".into()),
+                        .unwrap_or_else(|| tr!("session.connected").into()),
                 };
             }
-            return "普通 SSH".into();
+            return tr!("terminal.ssh").into();
         }
         #[cfg(unix)]
         if let Some(link) = &self.daemon {
             return link.describe();
         }
-        "直连（终端随窗口关闭）".to_owned()
+        tr!("session.direct").to_owned()
     }
 
     pub fn uses_daemon(&self) -> bool {
@@ -501,7 +528,19 @@ impl AppState {
     // ---- frame loop ----------------------------------------------------------------------
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
-        let mut changed = false;
+        let mut changed = self.font_catalog.poll();
+        let scheme = self.appearance().theme.scheme();
+        if self.applied_scheme != Some(scheme) {
+            tx.set_color_scheme(scheme);
+            self.applied_scheme = Some(scheme);
+            changed = true;
+        }
+        let fonts = &self.appearance().fonts;
+        if self.applied_fonts.as_ref() != Some(fonts) {
+            fonts.apply(tx, self.applied_fonts.is_none());
+            self.applied_fonts = Some(fonts.clone());
+            changed = true;
+        }
         if let Panel::Import(form) = &mut self.panel {
             changed |= form.poll(&self.config);
         }
@@ -600,12 +639,12 @@ impl AppState {
         match session.status() {
             SessionStatus::Running => None,
             SessionStatus::Connecting(message) => Some(message.clone()),
-            SessionStatus::Dormant => Some("已断开，远程会话保留在服务器".into()),
+            SessionStatus::Dormant => Some(tr!("session.retained").into()),
             SessionStatus::Exited(Some(255)) if session.is_remote() => {
-                Some("SSH 连接已断开或无法建立（255）".into())
+                Some(tr!("session.sshFailed").into())
             }
-            SessionStatus::Exited(Some(code)) => Some(format!("进程已退出，代码 {code}")),
-            SessionStatus::Exited(None) => Some("进程已退出".into()),
+            SessionStatus::Exited(Some(code)) => Some(tr!("session.exitCode", code = code)),
+            SessionStatus::Exited(None) => Some(tr!("session.exited").into()),
             SessionStatus::Lost(reason) => Some(reason.clone()),
         }
     }

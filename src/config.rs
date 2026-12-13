@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use retty_net::share::{NetworkShare, default_share_port};
+use rune_i18n::I18n;
 use serde::{Deserialize, Serialize};
 
 use crate::terminal::{TerminalTarget, default_shell, ssh_control_path};
@@ -17,6 +18,9 @@ use crate::terminal::{TerminalTarget, default_shell, ssh_control_path};
 pub struct Machine {
     pub id: String,
     pub name: String,
+    /// Missing in older configs. Only infer defaults for the original local IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_name: Option<bool>,
     /// SSH host. `None` means this computer.
     #[serde(default)]
     pub host: Option<String>,
@@ -44,7 +48,8 @@ impl Machine {
     pub fn local() -> Self {
         Self {
             id: "local".into(),
-            name: "本机".into(),
+            name: tr!("machine.local").into(),
+            default_name: None,
             host: None,
             user: None,
             port: None,
@@ -65,6 +70,13 @@ impl Machine {
             remote_daemon: true,
             ..Self::local()
         }
+    }
+
+    pub fn display_name(&self, messages: &I18n) -> &str {
+        if self.is_local() && self.default_name.unwrap_or(self.id == "local") {
+            return crate::i18n::default_label(&self.name, messages, "machine.local");
+        }
+        &self.name
     }
 
     pub fn is_local(&self) -> bool {
@@ -135,6 +147,9 @@ impl Machine {
 pub struct WorkPage {
     pub id: String,
     pub name: String,
+    /// Missing in older configs. Only infer defaults for the original local IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_name: Option<bool>,
     pub machine_id: String,
     /// Root directory new terminals in this page start in.
     pub cwd: PathBuf,
@@ -147,10 +162,35 @@ pub struct WorkPage {
 }
 
 impl WorkPage {
+    pub fn default_for(machine: &Machine) -> Self {
+        Self {
+            default_name: Some(true),
+            ..Self::new(tr!("workspace.default"), machine)
+        }
+    }
+
+    pub fn display_name(&self, messages: &I18n) -> &str {
+        if self
+            .default_name
+            .unwrap_or(self.id == "page-1" && self.machine_id == "local")
+        {
+            return crate::i18n::default_label(&self.name, messages, "workspace.default");
+        }
+        &self.name
+    }
+
+    pub fn set_name(&mut self, name: String) {
+        if self.display_name(&crate::i18n::APP) != name {
+            self.name = name;
+            self.default_name = Some(false);
+        }
+    }
+
     pub fn new(name: &str, machine: &Machine) -> Self {
         Self {
             id: unique_id("page"),
             name: name.to_owned(),
+            default_name: None,
             machine_id: machine.id.clone(),
             cwd: machine.default_cwd(),
             env: BTreeMap::new(),
@@ -167,6 +207,7 @@ pub struct AppConfig {
     pub active_page_id: String,
     /// Host local terminals in the Retty daemon so they survive closing the window.
     pub persist_sessions: bool,
+    pub appearance: crate::appearance::Appearance,
     /// Terminal font size in points.
     pub font_size: f32,
     /// Minutes an unused port forward is kept before it is closed.
@@ -185,10 +226,11 @@ impl Default for AppConfig {
             machines: vec![Machine::local()],
             pages: vec![WorkPage {
                 id: "page-1".into(),
-                ..WorkPage::new("常用", &Machine::local())
+                ..WorkPage::default_for(&Machine::local())
             }],
             active_page_id: "page-1".into(),
             persist_sessions: true,
+            appearance: Default::default(),
             font_size: DEFAULT_FONT_SIZE,
             forward_idle_minutes: 15,
             reduce_motion: false,
@@ -230,9 +272,10 @@ impl AppConfig {
             self.machines.insert(0, local);
         }
         if self.pages.is_empty() {
-            let page = WorkPage::new("常用", &self.machines[0]);
+            let page = WorkPage::default_for(&self.machines[0]);
             self.pages.push(page);
         }
+        self.appearance.fonts.repair();
         if !(8.0..=32.0).contains(&self.font_size) {
             self.font_size = DEFAULT_FONT_SIZE;
         }
@@ -266,7 +309,7 @@ impl AppConfig {
         let machine = self.machine(machine_id)?.clone();
         let taken: Vec<&str> = self.pages.iter().map(|page| page.name.as_str()).collect();
         let name = (1..)
-            .map(|number| format!("工作页 {number}"))
+            .map(|number| tr!("workspace.number", number = number))
             .find(|name| !taken.contains(&name.as_str()))
             .expect("an unused name exists");
         let page = WorkPage::new(&name, &machine);
@@ -286,7 +329,7 @@ impl AppConfig {
         let name = name.trim();
         match self.pages.iter_mut().find(|page| page.id == id) {
             Some(page) if !name.is_empty() => {
-                page.name = name.to_owned();
+                page.set_name(name.to_owned());
                 true
             }
             _ => false,
@@ -509,10 +552,16 @@ mod tests {
         let mut config = AppConfig::default();
         let id = config.new_page("local").unwrap();
         assert_eq!(config.active_page_id, id);
-        assert_eq!(config.page(&id).unwrap().name, "工作页 1");
+        assert_eq!(
+            config.page(&id).unwrap().name,
+            tr!("workspace.number", number = 1)
+        );
         let second = config.new_page("local").unwrap();
         assert_ne!(id, second);
-        assert_eq!(config.page(&second).unwrap().name, "工作页 2");
+        assert_eq!(
+            config.page(&second).unwrap().name,
+            tr!("workspace.number", number = 2)
+        );
         assert!(config.new_page("nope").is_none());
         assert!(config.remove_page(&second));
         assert_ne!(config.active_page_id, second);

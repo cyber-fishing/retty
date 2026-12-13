@@ -208,7 +208,7 @@ fn daemon_restart_rebuilds_lost_sessions_from_page_config() {
         state
             .notice
             .as_deref()
-            .is_some_and(|n| n.contains("daemon") && n.contains("重新创建")),
+            .is_some_and(|n| n == plural!("restore.recreated", 1)),
         "{:?}",
         state.notice
     );
@@ -268,7 +268,7 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
         state
             .notice
             .as_deref()
-            .is_some_and(|n| n.contains("已转发"))
+            .is_some_and(|n| n.contains("GPU") && n.contains("18888"))
     );
 
     // Verify actual data forwarding + tools panel rendering with TcpConnector.

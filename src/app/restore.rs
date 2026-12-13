@@ -237,9 +237,7 @@ impl AppState {
             }
         }
         if lost > 0 {
-            self.notice = Some(format!(
-                "{lost} 个终端的会话已不在 daemon 中（daemon 可能重启过），已按工作页配置重新创建"
-            ));
+            self.notice = Some(plural!("restore.recreated", lost));
         }
     }
 }

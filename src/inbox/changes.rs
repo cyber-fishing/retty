@@ -27,7 +27,7 @@ impl Changes {
                     Change::Preview(record, ticket) => {
                         if ticket.strong_count() != 0 {
                             let content = preview::load(&root, &record).unwrap_or_else(|e| {
-                                preview::Content::Error(format!("无法读取本机副本。{e}"))
+                                preview::Content::Error(tr!("preview.readError", error = e))
                             });
                             sender.emit(Event::Previewed(ticket, content));
                         }
@@ -40,12 +40,12 @@ impl Changes {
                             }
                         }
                         if let Some(e) = error {
-                            sender.emit(Event::Notice(format!("保存已读状态失败：{e}")));
+                            sender.emit(Event::Notice(tr!("inbox.readStateError", error = e)));
                         }
                     }
                     Change::Pause(record, pause) => {
                         if let Err(e) = disk::set_pause(&root, &record, pause) {
-                            sender.emit(Event::Notice(format!("保存暂停状态失败：{e}")));
+                            sender.emit(Event::Notice(tr!("inbox.pauseStateError", error = e)));
                         }
                     }
                     Change::Discard(records) => {

@@ -41,7 +41,10 @@ impl Host {
         progress: impl Fn(&str),
         check: impl Fn() -> Result<(), &'static str>,
     ) -> Result<(crate::remote::DaemonLink, PathBuf), String> {
-        let mut slot = self.connection.lock().map_err(|_| "连接任务意外退出")?;
+        let mut slot = self
+            .connection
+            .lock()
+            .map_err(|_| tr!("host.interrupted"))?;
         check()?;
         // An SSH control process can outlive the service behind its Unix
         // socket. Probe the service before attempting to reuse the tunnel.
@@ -206,16 +209,19 @@ struct Request {
 
 impl Request {
     fn open(&self, source: &Shared, progress: impl Fn(&str)) -> Result<Opened, String> {
-        let check_pending = || self.pending.upgrade().map(|_| ()).ok_or("已取消连接");
+        let check_pending = || {
+            self.pending
+                .upgrade()
+                .map(|_| ())
+                .ok_or(tr!("host.cancelled"))
+        };
         let (link, home) = source.prepare(&self.machine, true, &progress, check_pending)?;
         let mut machine = self.machine.clone();
         machine.share_network = source.share.load(Ordering::Acquire);
         let mut client = link.client()?;
         let existing = if let Some(previous) = self.previous {
-            progress("正在恢复远程会话");
-            let list = client
-                .list()
-                .map_err(|e| format!("读取远程会话失败：{e}"))?;
+            progress(tr!("host.resume"));
+            let list = client.list().map_err(|e| tr!("host.list", error = e))?;
             list.into_iter().find(|i| i.id == previous)
         } else {
             None
@@ -225,13 +231,13 @@ impl Request {
             info
         } else {
             check_pending()?;
-            progress("正在创建远程终端");
+            progress(tr!("host.creating"));
             // A plain shell does not necessarily emit OSC 7. Its cached
             // prompt directory may still be the original working directory.
             let inherited = if let Some(parent) = self.inherit {
                 client
                     .list()
-                    .map_err(|e| format!("获取当前工作目录失败：{e}"))?
+                    .map_err(|e| tr!("host.cwd", error = e))?
                     .into_iter()
                     .find(|i| i.id == parent)
                     .and_then(|i| i.cwd)
@@ -254,7 +260,7 @@ impl Request {
                     env,
                     ..Default::default()
                 })
-                .map_err(|e| format!("创建远程终端失败：{e}"))?
+                .map_err(|e| tr!("host.create", error = e))?
         };
         let session = TerminalSession::from_daemon(
             self.id,
@@ -317,7 +323,7 @@ impl AppState {
         };
         self.session_mut(id)
             .unwrap()
-            .disconnect(SessionStatus::Connecting("正在连接服务器".into()));
+            .disconnect(SessionStatus::Connecting(tr!("host.connecting").into()));
         self.hosts.pending.insert(id, pending);
         let source = self
             .hosts
@@ -448,7 +454,8 @@ impl AppState {
                     match result {
                         Ok(socket) => self.inbox.watch(&host, &machine.name, socket),
                         Err(error) => {
-                            self.notice = Some(format!("{} 无法收取文件。{error}", machine.name))
+                            self.notice =
+                                Some(tr!("host.inbox", name = machine.name, error = error))
                         }
                     }
                 }
@@ -499,7 +506,7 @@ impl AppState {
                         }
                     }
                     if rebuilt {
-                        self.notice = Some("原会话已结束，已按工作页设置重建终端".into());
+                        self.notice = Some(tr!("host.recreated").into());
                     }
                     if self.focused_id() == Some(id) {
                         self.focus_requested = true;

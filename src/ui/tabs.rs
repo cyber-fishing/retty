@@ -1,6 +1,6 @@
 use super::*;
 
-fn tab(state: &AppState, id: usize) -> Option<El> {
+fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     let view = state.active_view();
     let session = state.session(id)?;
     let is_focused = state.focused_id() == Some(id);
@@ -8,13 +8,13 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
     let on_right = view.secondary == Some(id);
     let label = session.title();
     let indicator = if !session.alive() {
-        warning()
+        ui.warning
     } else if state.tab_has_bell(id) {
-        online()
+        ui.online
     } else if is_focused {
-        accent()
+        ui.accent
     } else {
-        faint()
+        ui.faint
     };
     let dragging = state
         .tab_drag
@@ -27,7 +27,7 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
             .label(label.clone())
             .h(32.0)
             .max_w(196.0)
-            .hover(foreground().alpha(0.05))
+            .hover(ui.foreground.alpha(0.05))
             .cursor(rune::Cursor::Pointer)
             .pl(4.0)
             .pr(10.0)
@@ -36,11 +36,11 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
             .radius(6.0)
             .opacity(if dragging { 0.5 } else { 1.0 })
             .fill(if is_focused {
-                selected_bg()
+                ui.selected_bg
             } else if visible {
-                sidebar_bg()
+                ui.sidebar_bg
             } else {
-                bg()
+                ui.bg
             })
             .on_press(move |s: &mut AppState, _: &mut Tx| s.activate_terminal(id))
             .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
@@ -73,8 +73,9 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
                 }
             })
             .child(icon_button(
+                ui,
                 format!("close-tab-{id}"),
-                "关闭终端",
+                tr!(ui, "terminal.close"),
                 "×",
                 move |s: &mut AppState, _: &mut Tx| s.close_terminal(id),
             ))
@@ -84,7 +85,7 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
                     .min_w(0.0)
                     .shrink()
                     .font(type_::LABEL)
-                    .color(if visible { foreground() } else { muted() })
+                    .color(if visible { ui.foreground } else { ui.muted })
                     .truncate_fade(),
             )
             .child(if on_right {
@@ -96,6 +97,7 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
 }
 
 pub(super) fn tab_bar(
+    ui: &Ui,
     state: &AppState,
     sidebar_visible: bool,
     chrome: rune::ChromeInsets,
@@ -112,12 +114,13 @@ pub(super) fn tab_bar(
         .pr(10.0 + chrome.trailing)
         .center_y()
         .gap(5.0)
-        .fill(bg())
-        .border_sides([0.0, 0.0, 1.0, 0.0], border());
+        .fill(ui.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], ui.border);
     if !sidebar_visible {
         bar = bar.child(icon_button(
+            ui,
             "expand-sidebar".into(),
-            "展开侧栏",
+            tr!(ui, "sidebar.expand"),
             "☰",
             |s, _| {
                 s.sidebar_open = true;
@@ -131,7 +134,7 @@ pub(super) fn tab_bar(
     #[cfg(unix)]
     if !sidebar_visible {
         let count = state.inbox.unread() + state.inbox.pending();
-        let mut inbox = button(row())
+        let mut inbox = button(ui, row())
             .key("quick-inbox")
             .h(25.0)
             .px(5.0)
@@ -139,19 +142,19 @@ pub(super) fn tab_bar(
             .gap(5.0)
             .radius(6.0)
             .role("button")
-            .label("收件箱")
-            .help("收件箱")
+            .label(tr!(ui, "inbox.title"))
+            .help(tr!(ui, "inbox.title"))
             .on_press(|s: &mut AppState, _: &mut Tx| s.open_inbox())
             .child(symbol(
                 &INBOX,
                 16.0,
-                if count > 0 { accent() } else { muted() },
+                if count > 0 { ui.accent } else { ui.muted },
             ));
         if count > 0 {
             inbox = inbox.child(
                 text(count.to_string())
                     .font(type_::MONO_CAPTION)
-                    .color(accent()),
+                    .color(ui.accent),
             );
         }
         bar = bar.child(inbox);
@@ -165,56 +168,89 @@ pub(super) fn tab_bar(
         .gap(4.0)
         .center_y();
     for id in &view.tabs {
-        if let Some(tab) = tab(state, *id) {
+        if let Some(tab) = tab(ui, state, *id) {
             strip = strip.child(present(state, tab, 0.0, -5.0));
         }
     }
     // With a single child Rune stretches the tab to the scroll viewport.
     // Keep tabs compact and let the empty trailing area absorb extra width.
     strip = strip.child(el().min_w(0.0).grow(1.0));
-    let add = icon_button("add-terminal".into(), "新建终端", "+", |s, _| {
-        s.add_terminal()
-    });
+    let add = icon_button(
+        ui,
+        "add-terminal".into(),
+        tr!(ui, "terminal.add"),
+        "+",
+        |s, _| s.add_terminal(),
+    );
     // Keep the new-tab action reachable when the strip scrolls horizontally.
     bar = bar.child(strip).child(add);
     if width - chrome.leading - chrome.trailing > 420.0 {
-        bar = bar.child(icon_button("find".into(), "查找", "?", |s, tx| {
-            s.open_search(tx)
-        }));
+        bar = bar.child(icon_button(
+            ui,
+            "find".into(),
+            tr!(ui, "search.title"),
+            "?",
+            |s, tx| s.open_search(tx),
+        ));
     }
     bar.child(
         icon_button(
+            ui,
             "toggle-right".into(),
             if view.secondary.is_some() {
-                "收起右侧终端"
+                tr!(ui, "terminal.hideRight")
             } else {
-                "在右侧打开"
+                tr!(ui, "terminal.openRight")
             },
             "◫",
             |s, _| s.toggle_right(),
         )
         .fill(if view.secondary.is_some() {
-            selected_bg()
+            ui.selected_bg
         } else {
-            bg()
+            ui.bg
         }),
     )
     .child(
-        icon_button("toggle-tools".into(), "连接与转发", "☷", |s, _| {
-            s.tools_open = !s.tools_open;
-            s.save();
-        })
+        icon_button(
+            ui,
+            "toggle-tools".into(),
+            tr!(ui, "tools.toggle"),
+            "☷",
+            |s, _| {
+                s.tools_open = !s.tools_open;
+                s.save();
+            },
+        )
         .fill(if state.tools_open {
-            selected_bg()
+            ui.selected_bg
         } else {
-            bg()
+            ui.bg
         }),
     )
 }
 
-pub(super) fn status_bar(state: &AppState) -> El {
+pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
     let page = state.config.active_page();
     let machine = state.config.machine(&page.machine_id).unwrap();
+    let breadcrumb = format!(
+        "{}  /  {}",
+        machine.display_name(ui.messages),
+        page.display_name(ui.messages),
+    );
+    let compact = state.main_width < 360.0;
+    let mut context = text(breadcrumb.clone())
+        .key("status-context")
+        .help(breadcrumb)
+        .font(type_::LABEL)
+        .color(ui.muted)
+        .min_w(0.0)
+        .truncate_fade();
+    context = if compact {
+        context.grow(1.0)
+    } else {
+        context.max_w(state.main_width * 0.44)
+    };
     let mut bar = row()
         .key("status-bar")
         .w_full()
@@ -222,56 +258,57 @@ pub(super) fn status_bar(state: &AppState) -> El {
         .px(13.0)
         .center_y()
         .gap(9.0)
-        .fill(bg())
-        .border_sides([1.0, 0.0, 0.0, 0.0], border())
+        .fill(ui.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
         .child(symbol(
             if machine.is_local() { &PROMPT } else { &LINK },
             14.0,
-            accent(),
+            ui.accent,
         ))
-        .child(
-            text(format!("{}  /  {}", machine.name, page.name))
-                .font(type_::LABEL)
-                .color(muted())
-                .max_w((state.main_width * 0.42).max(80.0))
-                .truncate_fade(),
-        );
+        .child(context);
     if let Some(session) = state.focused_session() {
         let (rows, cols) = session.size();
-        let cwd = session.display_cwd();
-        let path = if !session.is_remote()
-            && let Ok(rest) = cwd.strip_prefix(crate::config::home_dir())
-        {
-            if rest.as_os_str().is_empty() {
-                "~".into()
+        if !compact {
+            let cwd = session.display_cwd();
+            let path = if !session.is_remote()
+                && let Ok(rest) = cwd.strip_prefix(crate::config::home_dir())
+            {
+                if rest.as_os_str().is_empty() {
+                    "~".into()
+                } else {
+                    format!("~/{}", rest.display())
+                }
             } else {
-                format!("~/{}", rest.display())
-            }
-        } else {
-            cwd.display().to_string()
-        };
-        bar = bar.child(
-            text(path)
-                .min_w(0.0)
-                .grow(1.0)
-                .truncate_fade()
-                .font(type_::MONO_CAPTION)
-                .color(faint()),
-        );
+                cwd.display().to_string()
+            };
+            bar = bar.child(
+                text(path.clone())
+                    .key("status-path")
+                    .help(path)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .truncate_fade()
+                    .font(type_::MONO_CAPTION)
+                    .color(ui.faint),
+            );
+        }
         if state.main_width > 470.0 {
             bar = bar.child(
                 text(session.shell_name.clone())
                     .max_w(state.main_width * 0.28)
                     .truncate_fade()
                     .font(type_::MONO_CAPTION)
-                    .color(muted()),
+                    .color(ui.muted),
             );
         }
-        bar = bar.child(
-            text(format!("{cols} × {rows}"))
-                .font(type_::MONO_CAPTION)
-                .color(faint()),
-        );
+        if state.main_width >= 260.0 {
+            bar = bar.child(
+                text(format!("{cols} × {rows}"))
+                    .key("status-size")
+                    .font(type_::MONO_CAPTION)
+                    .color(ui.faint),
+            );
+        }
     }
     bar
 }

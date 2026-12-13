@@ -19,28 +19,33 @@ fn message(label: &str, color: rune::Color) -> El {
         )
 }
 
-pub(super) fn view(state: &AppState, entry: &Entry, content: &Content) -> El {
+pub(super) fn view(ui: &Ui, state: &AppState, entry: &Entry, content: &Content) -> El {
     let item = &entry.record;
     let file = &item.file;
-    let back = button(row())
+    let back = button(ui, row())
         .key("preview-back")
         .role("button")
-        .label("返回收件箱")
-        .help("返回收件箱 (Esc)")
+        .label(tr!(ui, "preview.back"))
+        .help(tr!(ui, "preview.backHint"))
         .h(34.0)
         .px(6.0)
         .center_y()
         .gap(5.0)
         .radius(6.0)
         .on_press(|s: &mut AppState| s.inbox.preview = None)
-        .child(symbol(&LEFT, 18.0, accent()))
-        .child(text("收件箱").font(type_::LABEL).color(accent()));
-    let header = row()
-        .w_full()
-        .center_y()
+        .child(symbol(&LEFT, 18.0, ui.accent))
+        .child(
+            text(tr!(ui, "inbox.title"))
+                .font(type_::LABEL)
+                .color(ui.accent),
+        );
+    const PREVIEW_WIDTH: f32 = 1080.0;
+    let header = ui
+        .panel
+        .heading(PREVIEW_WIDTH)
         .child(back)
         .child(el().grow(1.0))
-        .child(actions(state, entry));
+        .child(actions(ui, state, entry));
     let mut meta = format!(
         "{}   ·   {}   ·   {}",
         item.machine,
@@ -50,7 +55,7 @@ pub(super) fn view(state: &AppState, entry: &Entry, content: &Content) -> El {
     match content {
         Content::Text {
             truncated: true, ..
-        } => meta.push_str("   ·   仅预览开头"),
+        } => meta.push_str(&format!("   ·   {}", tr!(ui, "preview.truncated"))),
         Content::Picture {
             size: [width, height],
             ..
@@ -65,7 +70,7 @@ pub(super) fn view(state: &AppState, entry: &Entry, content: &Content) -> El {
             .child(
                 text(file.name.clone())
                     .font(TextStyle::new(20.0, 600.0))
-                    .color(foreground())
+                    .color(ui.foreground)
                     .w_full()
                     .truncate_fade()
                     .help(file.name.clone()),
@@ -73,33 +78,36 @@ pub(super) fn view(state: &AppState, entry: &Entry, content: &Content) -> El {
             .child(
                 text(meta.clone())
                     .font(type_::LABEL)
-                    .color(muted())
+                    .color(ui.muted)
                     .w_full()
                     .truncate_fade()
                     .help(meta),
             ),
     );
     let body = match content {
-        Content::Loading => message("正在读取本机副本…", muted()),
-        Content::Unsupported(hint) => message(hint, muted()),
-        Content::Error(e) => message(e, warning()),
-        Content::Text { text: source, .. } if source.is_empty() => message("空文件", muted()),
+        Content::Loading => message(tr!(ui, "preview.loading"), ui.muted),
+        Content::Unsupported(hint) => message(hint, ui.muted),
+        Content::Error(e) => message(e, ui.warning),
+        Content::Text { text: source, .. } if source.is_empty() => {
+            message(tr!(ui, "preview.empty"), ui.muted)
+        }
         Content::Text {
             text: source,
             truncated,
         } => {
             let copy = source.clone();
             description = description.child(text_button(
+                ui,
                 "preview-copy",
                 if *truncated {
-                    "复制预览"
+                    tr!(ui, "preview.copy")
                 } else {
-                    "复制文本"
+                    tr!(ui, "preview.copyText")
                 },
                 false,
                 move |s, tx| {
                     tx.copy(copy.clone());
-                    s.notice = Some("已复制预览中的文本".into());
+                    s.notice = Some(tr!("preview.copied").into());
                 },
             ));
             col()
@@ -113,7 +121,7 @@ pub(super) fn view(state: &AppState, entry: &Entry, content: &Content) -> El {
                         text(source.clone())
                             .w_full()
                             .font(TextStyle::new(14.0, 400.0).mono().lh(22.0))
-                            .color(foreground())
+                            .color(ui.foreground)
                             .wrap_anywhere()
                             .selectable(true),
                     ),
@@ -132,32 +140,37 @@ pub(super) fn view(state: &AppState, entry: &Entry, content: &Content) -> El {
         .w_full()
         .center_y()
         .gap(9.0)
-        .child(text("接收时 SHA-256").font(type_::LABEL).color(muted()))
+        .child(
+            text(tr!(ui, "preview.hash"))
+                .font(type_::LABEL)
+                .color(ui.muted),
+        )
         .child(
             text(hash.clone())
                 .min_w(0.0)
                 .grow(1.0)
                 .font(type_::MONO_CAPTION)
-                .color(faint())
+                .color(ui.faint)
                 .truncate_fade()
                 .help(hash.clone()),
         )
         .child(icon_button(
+            ui,
             "preview-digest".into(),
-            "复制接收时的 SHA-256",
+            tr!(ui, "preview.copyHash"),
             "copy",
             move |s, tx| {
                 tx.copy(hash.clone());
-                s.notice = Some("已复制 SHA-256".into());
+                s.notice = Some(tr!("preview.copiedHash").into());
             },
         ))
-        .child(el().w(1.0).h(14.0).fill(border()))
+        .child(el().w(1.0).h(14.0).fill(ui.border))
         .child(
-            button(row())
+            button(ui, row())
                 .key("preview-id")
                 .role("button")
-                .label("复制传输 ID")
-                .help(format!("复制传输 ID  {id}"))
+                .label(tr!(ui, "preview.copyId"))
+                .help(tr!(ui, "preview.copyIdHint", id = id))
                 .h(24.0)
                 .px(6.0)
                 .gap(7.0)
@@ -166,22 +179,17 @@ pub(super) fn view(state: &AppState, entry: &Entry, content: &Content) -> El {
                 .child(
                     text(format!("ID  {}", &id[..8]))
                         .font(type_::MONO_CAPTION)
-                        .color(muted()),
+                        .color(ui.muted),
                 )
-                .child(symbol(&COPY, 14.0, muted()))
+                .child(symbol(&COPY, 14.0, ui.muted))
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     tx.copy(id.clone());
-                    s.notice = Some("已复制完整传输 ID".into());
+                    s.notice = Some(tr!("preview.copiedId").into());
                 }),
         );
-    let page = col()
-        .w_full()
-        .max_w(1080.0)
-        .min_h(0.0)
-        .grow(1.0)
-        .px(24.0)
-        .py(20.0)
-        .gap(16.0)
+    let page = ui
+        .panel
+        .column(PREVIEW_WIDTH, 16.0)
         .child(header)
         .child(description)
         .child(
@@ -192,7 +200,7 @@ pub(super) fn view(state: &AppState, entry: &Entry, content: &Content) -> El {
                 .grow(1.0)
                 .radius(9.0)
                 .clip_rounded(9.0)
-                .fill(field_bg())
+                .fill(ui.field_bg)
                 .child(body),
         )
         .child(digest);

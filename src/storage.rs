@@ -21,9 +21,9 @@ impl Storage {
         let config_path = dir.join("config.json");
         let state_path = dir.join("state.json");
         let config = AppConfig::load_from(&config_path)
-            .map_err(|e| format!("读取 {} 失败：{e}", config_path.display()))?;
+            .map_err(|e| tr!("config.read", path = config_path.display(), error = e))?;
         let initial = RuntimeState::load_from(&state_path)
-            .map_err(|e| format!("读取 {} 失败：{e}", state_path.display()))?;
+            .map_err(|e| tr!("config.read", path = state_path.display(), error = e))?;
         let (signal, rx) = mpsc::sync_channel(1);
         let (report, errors) = mpsc::channel();
         let pending: Pending = Arc::default();
@@ -47,7 +47,7 @@ impl Storage {
                     })();
                     if let Err(e) = result {
                         previous = None;
-                        let _ = report.send(format!("保存设置或会话失败：{e}"));
+                        let _ = report.send(tr!("config.save", error = e));
                         wake(&waker);
                     } else {
                         previous = Some((config, state));

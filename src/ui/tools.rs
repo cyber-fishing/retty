@@ -1,14 +1,14 @@
 use super::*;
 
-fn idle_label(seconds: u64) -> String {
+fn idle_label(ui: &Ui, seconds: u64) -> String {
     match seconds {
-        0..=59 => "刚刚使用".to_owned(),
-        60..=3599 => format!("闲置 {} 分钟", seconds / 60),
-        _ => format!("闲置 {} 小时", seconds / 3600),
+        0..=59 => tr!(ui, "tools.recent").to_owned(),
+        60..=3599 => tr!(ui, "tools.minutes", minutes = seconds / 60),
+        _ => tr!(ui, "tools.hours", hours = seconds / 3600),
     }
 }
 
-pub(super) fn tools(state: &AppState) -> El {
+pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
     let page = state.config.active_page();
     let machine = state.config.machine(&page.machine_id);
     let running = state
@@ -23,33 +23,39 @@ pub(super) fn tools(state: &AppState) -> El {
         })
         .count();
 
-    let mut connection = col().w_full().gap(6.0).child(section_title("连接"));
+    let mut connection = col()
+        .w_full()
+        .gap(6.0)
+        .child(section_title(ui, tr!(ui, "tools.connection")));
     if let Some(machine) = machine {
-        connection = connection
-            .child(
-                text(machine.name.clone())
-                    .font(type_::LABEL)
-                    .color(foreground())
-                    .w_full()
-                    .wrap_anywhere(),
-            )
-            .child(
-                text(match machine.destination() {
-                    Some(destination) => format!("SSH {destination}（共享主连接）"),
-                    None => "本机".to_owned(),
-                })
-                .font(type_::MONO_CAPTION)
-                .color(muted())
+        connection = connection.child(
+            text(machine.display_name(ui.messages).to_owned())
+                .font(type_::LABEL)
+                .color(ui.foreground)
                 .w_full()
                 .wrap_anywhere(),
+        );
+        if let Some(destination) = machine.destination() {
+            connection = connection.child(
+                text(tr!(ui, "tools.ssh", destination = destination))
+                    .font(type_::MONO_CAPTION)
+                    .color(ui.muted)
+                    .w_full()
+                    .wrap_anywhere(),
             );
+        }
     }
     connection = connection.child(
-        text(format!("{running} 个终端运行中 · {}", state.daemon_label()))
-            .font(type_::LABEL)
-            .color(muted())
-            .w_full()
-            .wrap_anywhere(),
+        text(tr!(
+            ui,
+            "tools.running",
+            running = running,
+            status = state.daemon_label()
+        ))
+        .font(type_::LABEL)
+        .color(ui.muted)
+        .w_full()
+        .wrap_anywhere(),
     );
 
     #[cfg(unix)]
@@ -63,11 +69,12 @@ pub(super) fn tools(state: &AppState) -> El {
             s.alive() || matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
         });
         connection = connection.child(row().child(text_button(
+            ui,
             "host-connect",
             if connected {
-                "断开并保留会话"
+                tr!(ui, "tools.disconnect")
             } else {
-                "重新连接"
+                tr!(ui, "terminal.reconnect")
             },
             false,
             move |s, _| {
@@ -82,17 +89,20 @@ pub(super) fn tools(state: &AppState) -> El {
             },
         )));
     }
-    let mut forwards = col().w_full().gap(8.0).child(section_title("端口转发"));
+    let mut forwards = col()
+        .w_full()
+        .gap(8.0)
+        .child(section_title(ui, tr!(ui, "tools.forwards")));
     let mappings = state.forwards.list();
     if mappings.is_empty() {
         forwards = forwards.child(
             text(if cfg!(target_os = "macos") {
-                "按住 ⌘ 点击远程 localhost 链接，自动转发并打开浏览器。"
+                tr!(ui, "tools.forwardMac")
             } else {
-                "按住 Ctrl 点击远程 localhost 链接，自动转发并打开浏览器。"
+                tr!(ui, "tools.forward")
             })
             .font(type_::LABEL)
-            .color(faint())
+            .color(ui.faint)
             .w_full()
             .wrap_anywhere(),
         );
@@ -111,26 +121,31 @@ pub(super) fn tools(state: &AppState) -> El {
             .px(8.0)
             .py(8.0)
             .radius(6.0)
-            .fill(selected_bg())
+            .fill(ui.selected_bg)
             .child(
                 text(format!(
                     "{machine_name} {}:{} → localhost:{port}",
                     mapping.remote_host, mapping.remote_port
                 ))
                 .font(type_::MONO_CAPTION)
-                .color(foreground())
+                .color(ui.foreground)
                 .w_full()
                 .wrap_anywhere(),
             )
             .child(
-                text(format!(
-                    "{} 个连接 · {}{}",
-                    mapping.active_connections,
-                    idle_label(mapping.last_used.elapsed().as_secs()),
-                    if pinned { " · 已固定" } else { "" }
+                text(tr!(
+                    ui,
+                    "tools.connections",
+                    count = mapping.active_connections,
+                    idle = idle_label(ui, mapping.last_used.elapsed().as_secs()),
+                    pinned = if pinned {
+                        format!(" · {}", tr!(ui, "tools.isPinned"))
+                    } else {
+                        String::new()
+                    }
                 ))
                 .font(type_::LABEL)
-                .color(muted())
+                .color(ui.muted)
                 .w_full()
                 .wrap_anywhere(),
             );
@@ -138,7 +153,7 @@ pub(super) fn tools(state: &AppState) -> El {
             item = item.child(
                 text(error.clone())
                     .font(type_::LABEL)
-                    .color(warning())
+                    .color(ui.warning)
                     .w_full()
                     .wrap_anywhere(),
             );
@@ -156,30 +171,38 @@ pub(super) fn tools(state: &AppState) -> El {
                 .flex_wrap()
                 .child(
                     text_button(
+                        ui,
                         format!("forward-open-{id}"),
-                        "打开",
+                        tr!(ui, "file.open"),
                         false,
                         move |s: &mut AppState, tx: &mut Tx| {
                             if let Err(e) = tx.open_url(&link) {
-                                s.notice = Some(format!("无法打开转发地址：{e:?}"));
+                                s.notice =
+                                    Some(tr!("tools.openError", error = format_args!("{e:?}")));
                             }
                         },
                     )
                     .px(8.0),
                 )
                 .child(icon_button(
+                    ui,
                     format!("forward-copy-{id}"),
-                    "复制转发链接",
+                    tr!(ui, "tools.copy"),
                     "copy",
                     move |s, tx| {
                         tx.copy(copy.clone());
-                        s.notice = Some("已复制转发链接".into());
+                        s.notice = Some(tr!("tools.copied").into());
                     },
                 ))
                 .child(
                     text_button(
+                        ui,
                         format!("forward-pin-{id}"),
-                        if pinned { "取消固定" } else { "固定" },
+                        if pinned {
+                            tr!(ui, "tools.unpin")
+                        } else {
+                            tr!(ui, "tools.pin")
+                        },
                         false,
                         move |s: &mut AppState, _: &mut Tx| {
                             s.forwards.set_pinned(id, !pinned);
@@ -189,8 +212,9 @@ pub(super) fn tools(state: &AppState) -> El {
                 )
                 .child(
                     text_button(
+                        ui,
                         format!("forward-close-{id}"),
-                        "关闭",
+                        tr!(ui, "terminal.dismiss"),
                         false,
                         move |s: &mut AppState, _: &mut Tx| {
                             s.forwards.close(id);
@@ -203,7 +227,10 @@ pub(super) fn tools(state: &AppState) -> El {
         forwards = forwards.child(item);
     }
 
-    let mut share = col().w_full().gap(6.0).child(section_title("本机网络共享"));
+    let mut share = col()
+        .w_full()
+        .gap(6.0)
+        .child(section_title(ui, tr!(ui, "tools.share")));
     match machine {
         Some(machine) if !machine.is_local() => {
             let id = machine.id.clone();
@@ -214,21 +241,22 @@ pub(super) fn tools(state: &AppState) -> El {
             share = share
                 .child(
                     text(if machine.share_network {
-                        format!("已开启：远程 socks5h://127.0.0.1:{port}，新终端自动设置 ALL_PROXY 等变量")
+                        tr!(ui, "tools.shared", port = port)
                     } else {
-                        "关闭：远程程序使用服务器自己的网络".to_owned()
+                        tr!(ui, "tools.unshared").to_owned()
                     })
                     .font(type_::LABEL)
-                    .color(muted())
+                    .color(ui.muted)
                     .w_full()
                     .wrap_anywhere(),
                 )
                 .child(text_button(
+                    ui,
                     "toggle-share",
                     if machine.share_network {
-                        "关闭共享"
+                        tr!(ui, "tools.shareOff")
                     } else {
-                        "开启共享"
+                        tr!(ui, "tools.shareOn")
                     },
                     !machine.share_network,
                     move |s: &mut AppState, _: &mut Tx| s.toggle_share(&id),
@@ -236,9 +264,9 @@ pub(super) fn tools(state: &AppState) -> El {
         }
         _ => {
             share = share.child(
-                text("本机终端直接使用本机网络。")
+                text(tr!(ui, "tools.local"))
                     .font(type_::LABEL)
-                    .color(faint())
+                    .color(ui.faint)
                     .w_full()
                     .wrap_anywhere(),
             );
@@ -252,16 +280,21 @@ pub(super) fn tools(state: &AppState) -> El {
         .px(14.0)
         .pt(16.0)
         .gap(22.0)
-        .fill(sidebar_bg())
-        .border_sides([0.0, 0.0, 0.0, 1.0], border())
+        .fill(ui.sidebar_bg)
+        .border_sides([0.0, 0.0, 0.0, 1.0], ui.border)
         .child(
             row()
                 .center_y()
-                .child(text("工具").font(type_::TITLE).color(foreground()))
+                .child(
+                    text(tr!(ui, "tools.title"))
+                        .font(type_::TITLE)
+                        .color(ui.foreground),
+                )
                 .child(el().grow(1.0))
                 .child(icon_button(
+                    ui,
                     "close-tools".into(),
-                    "收起工具栏",
+                    tr!(ui, "tools.close"),
                     "›",
                     |s: &mut AppState, _: &mut Tx| {
                         s.tools_open = false;

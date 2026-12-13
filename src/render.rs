@@ -14,17 +14,34 @@ pub struct Palette {
     pub preedit: u32,
     pub selection: u32,
     pub search: u32,
+    pub ansi: &'static [u32; 16],
 }
 
 impl Default for Palette {
     fn default() -> Self {
+        Self::theme(true, false, 0x8cb5ff)
+    }
+}
+
+impl Palette {
+    pub fn theme(dark: bool, forest: bool, cursor: u32) -> Self {
+        let color = |night, day, pine| {
+            if forest {
+                pine
+            } else if dark {
+                night
+            } else {
+                day
+            }
+        };
         Self {
-            foreground: 0xe6e4da,
-            background: 0x0d1110,
-            cursor: 0xd8b26a,
-            preedit: 0x8fb8de,
-            selection: 0x3a4f63,
-            search: 0x8a6d2b,
+            foreground: color(0xe3e4e9, 0x222632, 0xe6e4da),
+            background: color(0x101114, 0xffffff, 0x0d1110),
+            cursor,
+            preedit: color(0x94bdfe, 0x20559d, 0x8fb8de),
+            selection: color(0x364861, 0xc8defe, 0x3a4f63),
+            search: color(0x735425, 0xffdf91, 0x775823),
+            ansi: if dark { &ANSI } else { &LIGHT_ANSI },
         }
     }
 }
@@ -35,10 +52,15 @@ const ANSI: [u32; 16] = [
     0x5a6460, 0xff8a80, 0xb3e0a6, 0xf5d991, 0x93c2f2, 0xdcb3ea, 0x92dfd8, 0xf4f2e8,
 ];
 
-/// Resolves an xterm 256-color index to sRGB.
-pub fn indexed(index: u8) -> u32 {
+const LIGHT_ANSI: [u32; 16] = [
+    0x1a1d24, 0xb42a37, 0x18723e, 0x885800, 0x245cb0, 0x853ba0, 0x08727d, 0x616775, 0x686e7d,
+    0xc7343a, 0x278348, 0x986007, 0x2e66cf, 0x924bbd, 0x127888, 0x333a48,
+];
+
+/// Only the first 16 indexed colors depend on the theme.
+fn indexed(index: u8, ansi: &[u32; 16]) -> u32 {
     match index {
-        0..=15 => ANSI[index as usize],
+        0..=15 => ansi[index as usize],
         16..=231 => {
             let i = index - 16;
             let level = |v: u8| if v == 0 { 0 } else { 55 + u32::from(v) * 40 };
@@ -51,10 +73,10 @@ pub fn indexed(index: u8) -> u32 {
     }
 }
 
-fn resolve(color: vt100::Color) -> Option<u32> {
+fn resolve(color: vt100::Color, palette: &Palette) -> Option<u32> {
     match color {
         vt100::Color::Default => None,
-        vt100::Color::Idx(index) => Some(indexed(index)),
+        vt100::Color::Idx(index) => Some(indexed(index, palette.ansi)),
         vt100::Color::Rgb(r, g, b) => {
             Some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
         }
@@ -75,7 +97,7 @@ impl Style {
         *self == Style::default()
     }
 
-    fn span(&self, start: usize, end: usize) -> Span {
+    fn span(&self, start: usize, end: usize, palette: &Palette) -> Span {
         let mut span = Span::new(start, end);
         if let Some(fg) = self.fg {
             span = span.color(Color::srgb(fg));
@@ -90,9 +112,7 @@ impl Style {
             span = span.italic();
         }
         if self.underline {
-            span = span.underline(Color::srgb(
-                self.fg.unwrap_or(Palette::default().foreground),
-            ));
+            span = span.underline(Color::srgb(self.fg.unwrap_or(palette.foreground)));
         }
         span
     }
@@ -200,15 +220,15 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
             if cell.is_wide_continuation() {
                 continue;
             }
-            let mut fg = resolve(cell.fgcolor());
-            let mut bg = resolve(cell.bgcolor());
+            let mut fg = resolve(cell.fgcolor(), palette);
+            let mut bg = resolve(cell.bgcolor(), palette);
             if cell.bold()
                 && let vt100::Color::Idx(index @ 0..=7) = cell.fgcolor()
             {
-                fg = Some(indexed(index + 8));
+                fg = Some(indexed(index + 8, palette.ansi));
             }
             if cell.dim() && fg.is_none() {
-                fg = Some(ANSI[8]);
+                fg = Some(palette.ansi[8]);
             }
             if cell.inverse() {
                 let (f, b) = (
@@ -286,7 +306,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
                     if let Some((start, current)) = run.take()
                         && !current.is_plain()
                     {
-                        out.spans.push(current.span(start, out.text.len()));
+                        out.spans.push(current.span(start, out.text.len(), palette));
                     }
                     run = Some((out.text.len(), *style));
                 }
@@ -296,7 +316,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
         if let Some((start, current)) = run
             && !current.is_plain()
         {
-            out.spans.push(current.span(start, out.text.len()));
+            out.spans.push(current.span(start, out.text.len(), palette));
         }
     }
     out
@@ -436,8 +456,8 @@ mod tests {
 
     #[test]
     fn indexed_palette_covers_cube_and_grays() {
-        assert_eq!(indexed(16), 0x000000);
-        assert_eq!(indexed(231), 0xffffff);
-        assert_eq!(indexed(232), 0x080808);
+        assert_eq!(indexed(16, &ANSI), 0x000000);
+        assert_eq!(indexed(231, &ANSI), 0xffffff);
+        assert_eq!(indexed(232, &ANSI), 0x080808);
     }
 }

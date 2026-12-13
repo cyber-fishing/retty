@@ -40,10 +40,10 @@ impl Record {
             return String::new();
         };
         match disk::now().saturating_sub(t) {
-            0..60 => "刚刚".into(),
-            s @ 60..3600 => format!("{} 分钟前", s / 60),
-            s @ 3600..86400 => format!("{} 小时前", s / 3600),
-            s => format!("{} 天前", s / 86400),
+            0..60 => tr!("time.now").into(),
+            s @ 60..3600 => tr!("time.minutes", count = s / 60),
+            s @ 3600..86400 => plural!("time.hours", s / 3600),
+            s => plural!("time.days", s / 86400),
         }
     }
 }
@@ -80,7 +80,10 @@ impl Stop {
         if self.active() {
             Ok(())
         } else {
-            Err(io::Error::new(io::ErrorKind::Interrupted, "接收已暂停"))
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                tr!("inbox.paused"),
+            ))
         }
     }
 
@@ -190,9 +193,10 @@ impl Sender {
                 if e.kind() == io::ErrorKind::NotFound {
                     self.emit(Event::Missing(record.file.id));
                 } else {
-                    self.emit(Event::Notice(format!(
-                        "{} 校验失败，已保留服务器副本。{e}",
-                        record.file.name
+                    self.emit(Event::Notice(tr!(
+                        "inbox.verifyFailed",
+                        name = record.file.name,
+                        error = e
                     )));
                 }
                 return;
@@ -674,7 +678,7 @@ impl Inbox {
                 }
                 Err(mpsc::TryRecvError::Empty) => return false,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    *notice = Some("读取收件记录失败".into());
+                    *notice = Some(tr!("inbox.readFailed").into());
                 }
             }
             self.loading = None;
@@ -690,7 +694,7 @@ impl Inbox {
                 self.removing.remove(&id);
                 self.schedule = true;
                 if let Err(e) = result {
-                    *notice = Some(format!("移除失败：{e}"));
+                    *notice = Some(tr!("inbox.removeFailed", error = e));
                 } else if partial {
                     self.paused.remove(&id);
                     // If a new offer arrived during cleanup, leave it available.
@@ -725,7 +729,7 @@ impl Inbox {
             }
             if let Event::Exported(id, target) = event {
                 self.mark_read(id);
-                *notice = Some(format!("已另存到 {}", target.display()));
+                *notice = Some(tr!("inbox.saved", path = target.display()));
                 changed = true;
                 continue;
             }
@@ -767,7 +771,7 @@ impl Inbox {
                     // now retry a receipt whose ACK channel went away.
                     let source = self.sources.get_mut(&host).unwrap();
                     if source.confirming.remove(&id) && source.listed.contains(&id) {
-                        *notice = Some(format!("本机已收到文件，等待服务器确认：{error}"));
+                        *notice = Some(tr!("inbox.awaitingAck", error = error));
                     }
                 }
                 Event::Missing(id) => {
@@ -779,7 +783,7 @@ impl Inbox {
                         // A re-imported machine may have a new local ID.
                         e.record.host.clone_from(&host);
                         e.record.machine.clone_from(&source.machine);
-                        e.phase = Phase::Failed("本机副本已移走，可从服务器重新接收".into());
+                        e.phase = Phase::Failed(tr!("inbox.missingCopy").into());
                         e.unread = false;
                         if self.preview.as_ref().is_some_and(|view| view.id == id) {
                             self.preview = None;
@@ -829,7 +833,7 @@ impl Inbox {
                 }
                 Event::Offline(error) => {
                     let name = &self.sources[&host].machine;
-                    *notice = Some(format!("{name} 的收件箱已离线，重连后可续传。{error}"));
+                    *notice = Some(tr!("inbox.offline", name = name, error = error));
                     self.disconnect(&host);
                 }
                 Event::Notice(_)
@@ -893,7 +897,7 @@ impl Inbox {
         std::thread::spawn(move || {
             sender.emit(match disk::export(&source, &target) {
                 Ok(()) => Event::Exported(id, target),
-                Err(e) => Event::Notice(format!("另存失败：{e}")),
+                Err(e) => Event::Notice(tr!("inbox.exportFailed", error = e)),
             });
         });
     }

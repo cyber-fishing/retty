@@ -1,4 +1,7 @@
+#[macro_use]
+mod i18n;
 mod app;
+mod appearance;
 mod config;
 #[cfg(unix)]
 mod deploy;

@@ -66,6 +66,13 @@ class Desktop:
         self.x.XFlush(self.display)
         time.sleep(0.2)
 
+    def type_text(self, value):
+        for key in value:
+            self.keys("space" if key == " " else key)
+
+    def close(self):
+        self.x.XCloseDisplay(self.display)
+
     def capture(self, name):
         time.sleep(0.55)
         if directory := os.environ.get("RETTY_TEST_SCREENSHOTS"):
@@ -143,8 +150,7 @@ def remote_delivery(ui, home, config, env):
     def output():
         return "\n".join(request(path, "history", id=session, range=None)["lines"])
 
-    for key in "echo remote42":
-        ui.keys("space" if key == " " else key)
+    ui.type_text("echo remote42")
     ui.keys("Return")
     wait_for(lambda: any(s.strip() == "remote42" for s in output().splitlines()), "remote input")
 
@@ -249,8 +255,7 @@ def run(tmp):
         def output():
             return "\n".join(request(path, "history", id=first, range=None)["lines"])
 
-        for name in "echo native42":
-            ui.keys("space" if name == " " else name)
+        ui.type_text("echo native42")
         ui.keys("Return")
         wait_for(lambda: any(s.strip() == "native42" for s in output().splitlines()), "typed text")
         command = base64.b64encode(b"echo PASTE_$((7*7))\n").decode()
@@ -270,9 +275,64 @@ def run(tmp):
         ui.keys("Control_L", "Shift_L", "d")
         wait_for(lambda: len(sessions()) == 2, "split shell")
         ui.capture("split")
+        original_ids = {s["id"] for s in sessions()}
+
+        def preferences():
+            return json.loads((config / "config.json").read_text())
+
+        original = preferences()
         ui.keys("Control_L", "comma")
         ui.capture("settings")
+        ui.click(825, 136)  # 简体中文
+        ui.click(885, 187)  # Light
+        ui.click(716, 235)  # Teal
+        ui.capture("appearance-preview")
         ui.keys("Escape")
+        ui.capture("appearance-cancel")
+        assert preferences()["appearance"] == original["appearance"]
+
+        # Exercise actual text input, popup focus and Enter handling before changing
+        # language. Nothing typed into the picker may reach either remote PTY.
+        ui.keys("Control_L", "comma")
+        time.sleep(0.35)
+        ui.click(970, 136)  # English
+        ui.click(810, 295)
+        ui.type_text("system mono")
+        ui.keys("Return")
+        ui.click(635, 342)
+        ui.keys("Control_L", "a")
+        ui.type_text("18")
+        ui.click(825, 136)
+        ui.click(885, 187)
+        ui.click(716, 235)
+        ui.capture("appearance-edited")
+        ui.click(1021, 760)  # Save
+        wait_for(lambda: preferences()["font_size"] == 18, "save font size")
+        saved = preferences()["appearance"]
+        assert saved["language"] == "zh-CN" and saved["theme"] == "light", saved
+        assert saved["accent"] == "teal" and saved["fonts"]["terminal"] == "ui-monospace", saved
+        wait_for(lambda: all(s["size"]["rows"] < rows for s in sessions()), "resize with font")
+        assert {s["id"] for s in sessions()} == original_ids
+        for session_id in original_ids:
+            history = request(path, "history", id=session_id, range=None)["lines"]
+            assert all("system mono" not in line for line in history)
+        ui.close()
+        app.terminate()
+        app.wait(timeout=5)
+        app = subprocess.Popen([desktop], env=env, cwd=tmp)
+        ui = Desktop()
+        ui.capture("appearance-reopened")
+        assert {s["id"] for s in sessions()} == original_ids
+        assert all(s["size"]["rows"] < rows for s in sessions())
+        ui.keys("Control_L", "comma")
+        ui.capture("appearance-restored")
+        ui.click(505, 758)  # Reset only visual choices
+        ui.click(679, 136)  # Follow system language
+        ui.click(1021, 760)
+        wait_for(lambda: preferences()["appearance"] == original["appearance"], "reset appearance")
+        assert preferences()["font_size"] == original["font_size"]
+        wait_for(lambda: all(s["size"]["rows"] == rows for s in sessions()), "restore PTY rows")
+        print("PASS  native language, theme, accent, font picker, cancel, save, restart, reset")
         ui.keys("Control_L", "Shift_L", "t")
         wait_for(lambda: len(sessions()) == 3, "third tab")
         ui.capture("tabs")

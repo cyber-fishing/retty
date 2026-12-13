@@ -54,7 +54,7 @@ fn picture(mut bytes: Vec<u8>, file: impl Read) -> io::Result<Content> {
     file.take(IMAGE_BYTES + 1 - bytes.len() as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > IMAGE_BYTES {
-        return Ok(Content::Unsupported("图片超过 16 MiB，可用系统应用打开"));
+        return Ok(Content::Unsupported(tr!("preview.tooLarge")));
     }
     let limits = rune::ImageLimits::new()
         .with_first_frame_only(true)
@@ -67,7 +67,7 @@ fn picture(mut bytes: Vec<u8>, file: impl Read) -> io::Result<Content> {
         .with_max_pixels(1920 * 1920)
         .with_max_alloc(32 * 1024 * 1024);
     let Ok(info) = rune::probe_raster(&bytes, limits) else {
-        return Ok(Content::Unsupported("图片头无效或尺寸超过预览限制"));
+        return Ok(Content::Unsupported(tr!("preview.dimensions")));
     };
     let cache = rune::ImageCache::new(Arc::new(|| {}));
     let image = cache.load_scaled_with_limits(bytes, 1920.0, 1.0, limits);
@@ -76,14 +76,14 @@ fn picture(mut bytes: Vec<u8>, file: impl Read) -> io::Result<Content> {
             pixels: image.pixels().clone(),
             size: info.upright_size.unwrap_or(info.encoded_size),
         }),
-        Err(_) => Ok(Content::Unsupported("图片无法解码或尺寸超过预览限制")),
+        Err(_) => Ok(Content::Unsupported(tr!("preview.decode"))),
     }
 }
 
 fn plain_text(bytes: &[u8]) -> Content {
     let mut truncated = bytes.len() > TEXT_BYTES;
     let prefix = &bytes[..bytes.len().min(TEXT_BYTES)];
-    let unsupported = Content::Unsupported("此格式暂无预览，可用系统应用打开");
+    let unsupported = Content::Unsupported(tr!("preview.unsupported"));
     let text = match std::str::from_utf8(prefix) {
         Ok(s) => s,
         // A byte cap may split a multibyte character, including a CJK glyph.
@@ -130,7 +130,7 @@ pub(super) fn load(root: &Path, record: &Record) -> io::Result<Content> {
         || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
     {
         if file.metadata()?.len() > IMAGE_BYTES {
-            return Ok(Content::Unsupported("图片超过 16 MiB，可用系统应用打开"));
+            return Ok(Content::Unsupported(tr!("preview.tooLarge")));
         }
         return picture(bytes, file);
     }

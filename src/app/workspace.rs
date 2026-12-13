@@ -13,12 +13,12 @@ impl AppState {
         let page = self
             .config
             .page(page_id)
-            .ok_or_else(|| "工作页不存在".to_owned())?
+            .ok_or_else(|| tr!("workspace.missing").to_owned())?
             .clone();
         let machine = self
             .config
             .machine(&page.machine_id)
-            .ok_or_else(|| "Machine 不存在".to_owned())?
+            .ok_or_else(|| tr!("machine.missing").to_owned())?
             .clone();
         let target = machine.target();
         let parent = matches!(directory, StartDirectory::Current)
@@ -125,9 +125,7 @@ impl AppState {
                 view.active = Some(id);
                 self.focus_secondary = false;
                 self.focus_requested = true;
-                self.notice = Some(
-                    "普通 SSH 登录 · 此标签随窗口关闭。完成登录验证后可返回原标签重试。".into(),
-                );
+                self.notice = Some(tr!("ssh.loginTab").into());
             }
             Err(e) => self.notice = Some(e),
         }
@@ -345,7 +343,7 @@ impl AppState {
 
     pub fn remove_page(&mut self, page_id: &str) {
         if self.config.pages.len() <= 1 {
-            self.notice = Some("至少保留一个工作页".into());
+            self.notice = Some(tr!("workspace.required").into());
             return;
         }
         let ids = self.page_view(page_id).tabs;

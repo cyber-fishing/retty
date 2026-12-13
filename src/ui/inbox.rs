@@ -14,13 +14,13 @@ pub(super) fn size(bytes: u64) -> String {
     }
 }
 
-fn receive(id: TransferId, label: &'static str) -> El {
-    text_button(format!("receive-{id}"), label, true, move |s, _| {
+fn receive(ui: &Ui, id: TransferId, label: &'static str) -> El {
+    text_button(ui, format!("receive-{id}"), label, true, move |s, _| {
         s.inbox.accept(id);
     })
 }
 
-fn actions(state: &AppState, entry: &Entry) -> El {
+fn actions(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     let file = &entry.record.file;
     let id = file.id;
     let path = entry.record.path(&state.inbox.root);
@@ -34,111 +34,141 @@ fn actions(state: &AppState, entry: &Entry) -> El {
         .center_y()
         .flex_wrap();
     if state.inbox.removing(id) {
-        return buttons.child(text("正在移除…").color(muted()).font(type_::LABEL));
+        return buttons.child(
+            text(tr!(ui, "file.removing"))
+                .color(ui.muted)
+                .font(type_::LABEL),
+        );
     }
     match &entry.phase {
-        FilePhase::Waiting => buttons.child(receive(id, "接收")),
-        FilePhase::Paused(_) => buttons.child(receive(id, "继续")),
+        FilePhase::Waiting => buttons.child(receive(ui, id, tr!(ui, "file.receive"))),
+        FilePhase::Paused(_) => buttons.child(receive(ui, id, tr!(ui, "file.resume"))),
         FilePhase::Receiving(n) if *n > 0 && *n < file.bytes => buttons.child(text_button(
+            ui,
             format!("pause-{id}"),
-            "暂停",
+            tr!(ui, "file.pause"),
             false,
             move |s, _| {
                 s.inbox.pause(id);
             },
         )),
-        FilePhase::Failed(_) => buttons.child(receive(id, "重试")),
+        FilePhase::Failed(_) => buttons.child(receive(ui, id, tr!(ui, "file.retry"))),
         FilePhase::Offline => {
             let host = entry.record.host.clone();
             let buttons = if state.config.machine(&host).is_some_and(|m| m.remote_daemon) {
-                buttons.child(sync_button(state, host, format!("inbox-connect-{id}")))
+                buttons.child(sync_button(ui, state, host, format!("inbox-connect-{id}")))
             } else {
-                buttons.child(text("来源已断开").font(type_::LABEL).color(muted()))
+                buttons.child(
+                    text(tr!(ui, "file.offline"))
+                        .font(type_::LABEL)
+                        .color(ui.muted),
+                )
             };
             if entry.record.received_at.is_none() {
                 buttons.child(
                     text_button(
+                        ui,
                         format!("discard-{id}"),
                         if state.inbox.confirm_remove == Some(id) {
-                            "确认清除进度"
+                            tr!(ui, "file.confirmDiscard")
                         } else {
-                            "清除进度"
+                            tr!(ui, "file.discard")
                         },
                         false,
                         move |s, _| s.inbox.remove(id),
                     )
-                    .help("仅清除本机接收进度，服务器副本不受影响"),
+                    .help(tr!(ui, "file.discardHelp")),
                 )
             } else {
                 buttons
             }
         }
         FilePhase::Received => {
-            let buttons =
-                buttons
-                    .child(icon_button(
-                        format!("copy-file-{id}"),
-                        "复制本机文件路径",
-                        "copy",
-                        move |s, tx| {
-                            tx.copy(copy.to_string_lossy().into_owned());
-                            s.inbox.mark_read(id);
-                            s.notice = Some("已复制文件路径".into());
+            let buttons = buttons
+                .child(icon_button(
+                    ui,
+                    format!("copy-file-{id}"),
+                    tr!(ui, "file.copyPath"),
+                    "copy",
+                    move |s, tx| {
+                        tx.copy(copy.to_string_lossy().into_owned());
+                        s.inbox.mark_read(id);
+                        s.notice = Some(tr!("file.copiedPath").into());
+                    },
+                ))
+                .child(
+                    text_button(
+                        ui,
+                        format!("open-file-{id}"),
+                        tr!(ui, "file.open"),
+                        false,
+                        move |s, tx| match tx.open_path(&open) {
+                            Ok(()) => s.inbox.mark_read(id),
+                            Err(e) => {
+                                s.notice =
+                                    Some(tr!("file.openError", error = format_args!("{e:?}")))
+                            }
                         },
-                    ))
-                    .child(
-                        text_button(format!("open-file-{id}"), "打开", false, move |s, tx| {
-                            match tx.open_path(&open) {
-                                Ok(()) => s.inbox.mark_read(id),
-                                Err(e) => s.notice = Some(format!("无法打开文件：{e:?}")),
-                            }
-                        })
-                        .px(10.0),
                     )
-                    .child(
-                        text_button(
-                            format!("export-file-{id}"),
-                            "另存为",
-                            false,
-                            move |_, tx| {
-                                let source = path.clone();
-                                let options = rune::FileDialogOptions {
-                                    title: "另存文件".into(),
-                                    file_name: Some(name.clone()),
-                                    ..Default::default()
-                                };
-                                tx.save_file(options, move |s: &mut AppState, result, _| {
-                                    match result {
-                                        Ok(Some(target)) => s.inbox.export(id, source, target),
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            s.notice = Some(format!("无法打开保存对话框：{e:?}"))
-                                        }
+                    .px(10.0),
+                )
+                .child(
+                    text_button(
+                        ui,
+                        format!("export-file-{id}"),
+                        tr!(ui, "file.saveAs"),
+                        false,
+                        move |_, tx| {
+                            let source = path.clone();
+                            let options = rune::FileDialogOptions {
+                                title: tr!("file.saveDialog").into(),
+                                file_name: Some(name.clone()),
+                                ..Default::default()
+                            };
+                            tx.save_file(
+                                options,
+                                move |s: &mut AppState, result, _| match result {
+                                    Ok(Some(target)) => s.inbox.export(id, source, target),
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        s.notice = Some(tr!(
+                                            "file.dialogError",
+                                            error = format_args!("{e:?}")
+                                        ))
                                     }
-                                });
-                            },
-                        )
-                        .px(10.0),
+                                },
+                            );
+                        },
                     )
-                    .child(
-                        text_button(format!("show-file-{id}"), "定位", false, move |s, tx| {
-                            match tx.reveal_path(&reveal) {
-                                Ok(()) => s.inbox.mark_read(id),
-                                Err(e) => s.notice = Some(format!("无法定位文件：{e:?}")),
+                    .px(10.0),
+                )
+                .child(
+                    text_button(
+                        ui,
+                        format!("show-file-{id}"),
+                        tr!(ui, "file.reveal"),
+                        false,
+                        move |s, tx| match tx.reveal_path(&reveal) {
+                            Ok(()) => s.inbox.mark_read(id),
+                            Err(e) => {
+                                s.notice =
+                                    Some(tr!("file.revealError", error = format_args!("{e:?}")))
                             }
-                        })
-                        .px(10.0),
-                    );
+                        },
+                    )
+                    .px(10.0),
+                );
             if state.inbox.preview.is_some() {
                 return buttons;
             }
             buttons.child(
                 text_button(
+                    ui,
                     format!("remove-file-{id}"),
                     if state.inbox.confirm_remove == Some(id) {
-                        "确认删除副本"
+                        tr!(ui, "file.confirmRemove")
                     } else {
-                        "删除"
+                        tr!(ui, "form.delete")
                     },
                     false,
                     move |s, _| {
@@ -152,26 +182,31 @@ fn actions(state: &AppState, entry: &Entry) -> El {
     }
 }
 
-fn item(state: &AppState, entry: &Entry) -> El {
+fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     let file = &entry.record.file;
     let (label, ink) = match &entry.phase {
         FilePhase::Received => (
             entry.record.age(),
-            if entry.unread { online() } else { muted() },
+            if entry.unread { ui.online } else { ui.muted },
         ),
-        FilePhase::Waiting => ("等待接收".into(), accent()),
-        FilePhase::Queued => ("排队中".into(), muted()),
-        FilePhase::Offline => ("重连后可续传".into(), warning()),
-        FilePhase::Paused(n) => (format!("已暂停  {}%", 100 * n / file.bytes.max(1)), muted()),
-        FilePhase::Receiving(n) if *n == file.bytes => ("正在校验".into(), accent()),
+        FilePhase::Waiting => (tr!(ui, "file.waiting").into(), ui.accent),
+        FilePhase::Queued => (tr!(ui, "file.queued").into(), ui.muted),
+        FilePhase::Offline => (tr!(ui, "file.reconnect").into(), ui.warning),
+        FilePhase::Paused(n) => (
+            tr!(ui, "file.paused", percent = 100 * n / file.bytes.max(1)),
+            ui.muted,
+        ),
+        FilePhase::Receiving(n) if *n == file.bytes => {
+            (tr!(ui, "file.verifying").into(), ui.accent)
+        }
         FilePhase::Receiving(n) => {
-            let mut progress = format!("接收中  {}%", 100 * n / file.bytes.max(1));
+            let mut progress = tr!(ui, "file.receiving", percent = 100 * n / file.bytes.max(1));
             if let Some(rate) = state.inbox.speed(&entry.record) {
                 progress.push_str(&format!("   ·   {}/s", size(rate)));
             }
-            (progress, accent())
+            (progress, ui.accent)
         }
-        FilePhase::Failed(_) => ("接收失败".into(), warning()),
+        FilePhase::Failed(_) => (tr!(ui, "file.failed").into(), ui.warning),
     };
     let name = entry.record.machine.clone();
     let mut details = col()
@@ -182,11 +217,11 @@ fn item(state: &AppState, entry: &Entry) -> El {
         .child(
             text(file.name.clone())
                 .font(TextStyle::new(14.0, 500.0))
-                .color(foreground())
+                .color(ui.foreground)
                 .w_full()
                 .truncate_fade()
                 .help(if entry.phase == FilePhase::Received {
-                    format!("点击预览  {}", file.name)
+                    tr!(ui, "file.previewHint", name = file.name)
                 } else {
                     file.name.clone()
                 }),
@@ -203,25 +238,25 @@ fn item(state: &AppState, entry: &Entry) -> El {
         .size(35.0, 39.0)
         .radius(7.0)
         .center()
-        .fill(selected_bg())
+        .fill(ui.selected_bg)
         .child(symbol(
             &DOCUMENT,
             20.0,
-            if entry.unread { accent() } else { muted() },
+            if entry.unread { ui.accent } else { ui.muted },
         ));
     if entry.phase == FilePhase::Received && !state.inbox.removing(file.id) {
         let id = file.id;
         let path = entry.record.path(&state.inbox.root);
         document = document
             .cursor(rune::Cursor::Grab)
-            .help("拖出文件副本")
+            .help(tr!(ui, "file.drag"))
             .drag_out(move |_: &AppState| Some(rune::DragItem::new().file(&path)));
         details = details
             .role("button")
-            .label(format!("预览 {}", file.name))
+            .label(tr!(ui, "file.preview", name = file.name))
             .cursor(rune::Cursor::Pointer)
             .radius(5.0)
-            .hover(foreground().alpha(0.05))
+            .hover(ui.foreground.alpha(0.05))
             .on_press(move |s: &mut AppState| s.inbox.preview(id));
     }
     let mut header = row()
@@ -235,18 +270,18 @@ fn item(state: &AppState, entry: &Entry) -> El {
         .w_full()
         .py(14.0)
         .gap(9.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], border());
+        .border_sides([0.0, 0.0, 1.0, 0.0], ui.border);
     if state.main_width >= 650.0 {
-        header = header.child(actions(state, entry));
+        header = header.child(actions(ui, state, entry));
         card = card.child(header);
     } else {
-        card = card.child(header).child(actions(state, entry));
+        card = card.child(header).child(actions(ui, state, entry));
     }
     if let FilePhase::Failed(error) = &entry.phase {
         card = card.child(
             text(error.clone())
                 .font(type_::LABEL)
-                .color(warning())
+                .color(ui.warning)
                 .w_full()
                 .wrap_anywhere(),
         );
@@ -257,7 +292,7 @@ fn item(state: &AppState, entry: &Entry) -> El {
             row()
                 .h(3.0)
                 .w_full()
-                .fill(selected_bg())
+                .fill(ui.selected_bg)
                 .radius(1.5)
                 .child(el().flex_basis(0.0).grow(ratio).h_full().fill(ink))
                 .child(el().flex_basis(0.0).grow(1.0 - ratio)),
@@ -266,21 +301,23 @@ fn item(state: &AppState, entry: &Entry) -> El {
     card
 }
 
-const AGENT_INSTRUCTION: &str = r#"请把我指定的成果文件发到 Retty 桌面收件箱。在服务器执行 retty send --json -- "文件路径"，用实际路径替换占位内容。可同时传多个文件。如果找不到 retty，使用已设置的 "$RETTY_CLI"，或同一账号下的 ~/.retty/remote/daemon。请检查退出码和 JSON，告诉我已入队的文件名、传输 ID 和失败原因。入队不代表桌面已接收，请保留原文件。"#;
-
-fn sync_button(state: &AppState, host: String, key: String) -> El {
+fn sync_button(ui: &Ui, state: &AppState, host: String, key: String) -> El {
     if state.hosts.syncing(&host) {
-        text("连接中…").font(type_::LABEL).color(accent())
+        text(tr!(ui, "inbox.connecting"))
+            .font(type_::LABEL)
+            .color(ui.accent)
     } else {
-        text_button(key, "连接收取", false, move |s, _| s.sync_inbox(&host))
+        text_button(ui, key, tr!(ui, "inbox.connect"), false, move |s, _| {
+            s.sync_inbox(&host)
+        })
     }
 }
 
-fn servers(state: &AppState) -> El {
+fn servers(ui: &Ui, state: &AppState) -> El {
     let mut list = col().w_full().py(8.0).gap(10.0).child(
-        text("选择要收取文件的服务器，首次连接会自动安装 daemon。连接期间可持续收件。")
+        text(tr!(ui, "inbox.serversHint"))
             .font(field_font())
-            .color(muted())
+            .color(ui.muted)
             .wrap_anywhere(),
     );
     let mut empty = true;
@@ -299,8 +336,8 @@ fn servers(state: &AppState) -> El {
             .center_y()
             .gap(12.0)
             .py(12.0)
-            .border_sides([0.0, 0.0, 1.0, 0.0], border())
-            .child(dot(if connected { online() } else { faint() }))
+            .border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
+            .child(dot(if connected { ui.online } else { ui.faint }))
             .child(
                 col()
                     .grow(1.0)
@@ -308,23 +345,28 @@ fn servers(state: &AppState) -> El {
                     .gap(4.0)
                     .child(
                         text(machine.name.clone())
-                            .color(foreground())
+                            .color(ui.foreground)
                             .font(TextStyle::new(14.0, 500.0))
                             .truncate_fade(),
                     )
                     .child(
                         text(machine.target().display_name())
-                            .color(muted())
+                            .color(ui.muted)
                             .font(type_::LABEL)
                             .truncate_fade(),
                     ),
             );
         if connected {
-            server = server.child(text("已连接").color(online()).font(type_::LABEL));
+            server = server.child(
+                text(tr!(ui, "inbox.connected"))
+                    .color(ui.online)
+                    .font(type_::LABEL),
+            );
             if state.inbox_only(&host) {
                 server = server.child(text_button(
+                    ui,
                     format!("stop-inbox-{host}"),
-                    "断开",
+                    tr!(ui, "inbox.disconnect"),
                     false,
                     move |s, _| {
                         if s.inbox_only(&host) {
@@ -335,6 +377,7 @@ fn servers(state: &AppState) -> El {
             }
         } else {
             server = server.child(sync_button(
+                ui,
                 state,
                 host.clone(),
                 format!("sync-inbox-{host}"),
@@ -350,22 +393,24 @@ fn servers(state: &AppState) -> El {
                 .center()
                 .gap(14.0)
                 .child(
-                    text("还没有启用会话托管的服务器")
+                    text(tr!(ui, "inbox.noServers"))
                         .font(field_font())
-                        .color(foreground()),
+                        .color(ui.foreground),
                 )
                 .child(
                     row()
                         .gap(8.0)
                         .child(text_button(
+                            ui,
                             "inbox-add",
-                            "添加服务器",
+                            tr!(ui, "machine.add"),
                             false,
                             |s, _| s.open_machine_form(None),
                         ))
                         .child(text_button(
+                            ui,
                             "inbox-import",
-                            "导入服务器",
+                            tr!(ui, "import.title"),
                             false,
                             |s, _| s.open_import(),
                         )),
@@ -375,41 +420,45 @@ fn servers(state: &AppState) -> El {
     list
 }
 
-fn filter(state: &AppState, id: &'static str, label: String, choice: Filter) -> El {
-    text_button(id, label, state.inbox.filter == choice, move |s, _| {
+fn filter(ui: &Ui, state: &AppState, id: &'static str, label: String, choice: Filter) -> El {
+    text_button(ui, id, label, state.inbox.filter == choice, move |s, _| {
         s.inbox.select(choice);
     })
     .px(11.0)
 }
 
-fn header(state: &AppState) -> El {
-    let mut row = row()
-        .center_y()
-        .w_full()
+const INBOX_WIDTH: f32 = 780.0;
+
+fn header(ui: &Ui, state: &AppState) -> El {
+    let mut row = ui
+        .panel
+        .heading(INBOX_WIDTH)
         .gap(10.0)
         .child(
-            text("收件箱")
+            text(tr!(ui, "inbox.title"))
                 .font(TextStyle::new(21.0, 600.0))
-                .color(foreground()),
+                .color(ui.foreground),
         )
         .child(el().grow(1.0));
     if !state.inbox.entries.is_empty() && state.inbox.filter != Filter::Servers {
         row = row.child(
             text_input(&state.inbox.query, field_font())
                 .key("inbox-find")
-                .label("搜索收件箱")
+                .label(tr!(ui, "inbox.search"))
                 .single_line()
                 .w(215.0)
+                .min_w(94.0)
+                .shrink()
                 .h(30.0)
                 .px(10.0)
                 .py(5.0)
                 .radius(7.0)
-                .fill(field_bg())
-                .border(1.0, border())
-                .hover_border(faint())
-                .color(foreground())
-                .placeholder("文件名、服务器或传输 ID", faint())
-                .help("Enter 预览第一项已收到的文件")
+                .fill(ui.field_bg)
+                .border(1.0, ui.border)
+                .hover_border(ui.faint)
+                .color(ui.foreground)
+                .placeholder(tr!(ui, "inbox.searchHint"), ui.faint)
+                .help(tr!(ui, "inbox.searchEnter"))
                 .on_submit(|s: &mut AppState, _: &mut Tx| {
                     let id = s
                         .inbox
@@ -438,8 +487,9 @@ fn header(state: &AppState) -> El {
         );
         if !state.inbox.query.text.is_empty() {
             row = row.child(icon_button(
+                ui,
                 "clear-inbox-find".into(),
-                "清除搜索",
+                tr!(ui, "inbox.clearSearch"),
                 "×",
                 |s, tx| {
                     s.inbox.clear_search();
@@ -449,20 +499,22 @@ fn header(state: &AppState) -> El {
         }
     }
     row.child(icon_button(
+        ui,
         "inbox-settings".into(),
-        "接收设置",
+        tr!(ui, "inbox.settings"),
         "⚙",
         |s, _| s.open_settings(),
     ))
     .child(icon_button(
+        ui,
         "close-panel".into(),
-        "返回终端 (Esc)",
+        tr!(ui, "form.close"),
         "×",
         |s, _| s.close_panel(),
     ))
 }
 
-pub(super) fn view(state: &AppState) -> El {
+pub(super) fn view(ui: &Ui, state: &AppState) -> El {
     let inbox = &state.inbox;
     if let Some(view) = &inbox.preview
         && let Some(entry) = inbox
@@ -470,7 +522,7 @@ pub(super) fn view(state: &AppState) -> El {
             .iter()
             .find(|e| e.record.file.id == view.id && e.phase == FilePhase::Received)
     {
-        return preview::view(state, entry, &view.content);
+        return preview::view(ui, state, entry, &view.content);
     }
     let pending = inbox.pending();
     let count = inbox.entries.len();
@@ -486,32 +538,41 @@ pub(super) fn view(state: &AppState) -> El {
         .center_y()
         .gap(8.0)
         .child(filter(
+            ui,
             state,
             "inbox-all",
-            format!("全部  {count}"),
+            tr!(ui, "inbox.all", count = count),
             Filter::All,
         ))
         .child(filter(
+            ui,
             state,
             "inbox-pending",
-            format!("待接收  {pending}"),
+            tr!(ui, "inbox.pending", pending = pending),
             Filter::Pending,
         ))
         .child(filter(
+            ui,
             state,
             "inbox-servers",
             if online == 0 {
-                "服务器".into()
+                tr!(ui, "inbox.servers").into()
             } else {
-                format!("服务器  {online} 在线")
+                tr!(ui, "inbox.online", online = online)
             },
             Filter::Servers,
         ))
         .child(el().grow(1.0));
     if unread > 0 && inbox.filter == Filter::All && inbox.query.text.is_empty() {
-        filters = filters.child(text_button("inbox-read", "全部已读", false, |s, _| {
-            s.inbox.mark_all_read();
-        }));
+        filters = filters.child(text_button(
+            ui,
+            "inbox-read",
+            tr!(ui, "inbox.readAll"),
+            false,
+            |s, _| {
+                s.inbox.mark_all_read();
+            },
+        ));
     }
     let mut list = col()
         .key(match inbox.filter {
@@ -525,99 +586,104 @@ pub(super) fn view(state: &AppState) -> El {
         .scroll(rune::ScrollSpec::default());
     let mut matching = inbox.matching().peekable();
     if inbox.filter == Filter::Servers {
-        list = list.child(servers(state));
+        list = list.child(servers(ui, state));
     } else if matching.peek().is_none() {
         let (label, hint) = if inbox.loading() {
-            ("正在读取收件记录…", "")
+            (tr!(ui, "inbox.loading"), "")
         } else if !inbox.query.text.trim().is_empty() {
-            ("没有匹配的文件", "请检查文件名、服务器名称或传输 ID。")
+            (tr!(ui, "inbox.noMatches"), tr!(ui, "inbox.noMatchesHint"))
         } else if inbox.filter == Filter::Pending {
-            ("没有待接收的文件", "新文件到达后会在这里显示接收进度。")
+            (tr!(ui, "inbox.noPending"), tr!(ui, "inbox.noPendingHint"))
         } else {
-            (
-                "还没有收到文件",
-                "让云端 Agent 发送成果文件，或在「服务器」中连接收取。",
-            )
+            (tr!(ui, "inbox.empty"), tr!(ui, "inbox.emptyHint"))
         };
         list = list.child(
             col()
                 .w_full()
                 .gap(10.0)
                 .center()
-                .py(36.0)
-                .child(symbol(&INBOX, 32.0, muted()))
+                .py(if ui.panel.short { 8.0 } else { 36.0 })
+                .child(symbol(&INBOX, 32.0, ui.muted))
                 .child(
                     text(label)
                         .font(TextStyle::new(15.0, 500.0))
-                        .color(foreground()),
+                        .color(ui.foreground),
                 )
-                .child(text(hint).font(field_font()).color(muted()).wrap_anywhere()),
+                .child(
+                    text(hint)
+                        .font(field_font())
+                        .color(ui.muted)
+                        .wrap_anywhere(),
+                ),
         );
     } else {
         // A large archive should not build thousands of rows on each
         // progress event. Search still covers the complete collection.
         for entry in matching.by_ref().take(inbox.limit) {
-            list = list.child(item(state, entry));
+            list = list.child(item(ui, state, entry));
         }
         if matching.next().is_some() {
             list = list.child(col().w_full().py(14.0).center().child(text_button(
+                ui,
                 "inbox-more",
-                "显示更多",
+                tr!(ui, "list.more"),
                 false,
                 |s, _| s.inbox.limit += crate::inbox::PAGE_SIZE,
             )));
         }
     }
     let help = if state.config.auto_receive {
-        "128 MiB 以内自动接收。大文件或收件箱累计超过 1 GiB 时，请手动接收。"
+        tr!(ui, "inbox.autoHint")
     } else {
-        "已关闭自动接收。点击「接收」将文件保存到本机。"
+        tr!(ui, "inbox.manualHint")
     };
-    let content = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .max_w(780.0)
-        .px(24.0)
-        .py(22.0)
-        .gap(14.0)
-        .child(header(state))
+    let content = ui
+        .panel
+        .column(INBOX_WIDTH, 14.0)
+        .child(header(ui, state))
         .child(
             col()
                 .w_full()
                 .gap(8.0)
                 .px(14.0)
                 .py(11.0)
-                .fill(sidebar_bg())
+                .fill(ui.sidebar_bg)
                 .radius(8.0)
                 .child(
                     row()
                         .w_full()
                         .center_y()
                         .gap(10.0)
-                        .child(symbol(&PROMPT, 16.0, accent()))
+                        .child(symbol(&PROMPT, 16.0, ui.accent))
                         .child(
                             text("retty send ./report.pdf")
                                 .font(field_font().mono())
-                                .color(foreground())
+                                .color(ui.foreground)
                                 .truncate_fade()
                                 .shrink(),
                         )
                         .child(icon_button(
+                            ui,
                             "copy-send".into(),
-                            "复制示例命令",
+                            tr!(ui, "inbox.command"),
                             "copy",
                             |s, tx| {
                                 tx.copy("retty send ./report.pdf".to_owned());
-                                s.notice = Some("已复制示例命令，请替换文件名后使用".into());
+                                s.notice = Some(tr!("inbox.copiedCommand").into());
                             },
                         ))
                         .child(el().grow(1.0))
                         .child(
-                            text_button("copy-agent", "复制给 Agent", false, |s, tx| {
-                                tx.copy(AGENT_INSTRUCTION.to_owned());
-                                s.notice = Some("已复制发送说明，可以粘贴给云端 Agent".into());
-                            })
+                            text_button(
+                                ui,
+                                "copy-agent",
+                                tr!(ui, "inbox.agent"),
+                                false,
+                                |s, tx| {
+                                    tx.copy(tr!("inbox.agentInstruction").to_owned());
+                                    s.notice = Some(tr!("inbox.copiedAgent").into());
+                                },
+                            )
                             .h(28.0)
                             .px(10.0),
                         ),
@@ -625,7 +691,7 @@ pub(super) fn view(state: &AppState) -> El {
                 .child(
                     text(help)
                         .font(type_::LABEL)
-                        .color(muted())
+                        .color(ui.muted)
                         .w_full()
                         .wrap_anywhere(),
                 ),

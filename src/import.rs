@@ -51,11 +51,11 @@ impl ImportForm {
                 selected: true,
             })
             .collect();
-        self.summary = format!(
-            "可导入 {} 台   ·   重复 {} 台   ·   跳过 {} 项",
-            self.rows.len(),
-            total - self.rows.len(),
-            skipped
+        self.summary = tr!(
+            "import.summary",
+            ready = self.rows.len(),
+            duplicates = total - self.rows.len(),
+            skipped = skipped
         );
     }
 
@@ -65,14 +65,14 @@ impl ImportForm {
         self.rows.clear();
         self.input = TextEdit::default();
         self.previewed.clear();
-        self.summary = "正在读取 SSH 配置…".into();
+        self.summary = tr!("import.loading").into();
         std::thread::spawn(move || {
             let path = base.join("config");
             let mut source = Source::default();
             let result = source
                 .read(&base, &path, 0)
                 .map(|()| source)
-                .map_err(|e| format!("无法读取 {}（{e}），也可以粘贴地址。", path.display()));
+                .map_err(|e| tr!("import.readError", path = path.display(), error = e));
             if tx.send(result).is_ok() {
                 wake(&waker);
             }
@@ -86,13 +86,13 @@ impl ImportForm {
         if !self.input.text.is_empty() {
             // Pasted addresses take precedence even if discovery finishes late.
             self.pending = None;
-            self.summary = "点击「预览地址」检查粘贴的内容。".into();
+            self.summary = tr!("import.previewHint").into();
             return true;
         }
         let result = match job.0.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => Err("读取 SSH 配置中断，请重试".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(tr!("import.interrupted").into()),
         };
         self.pending = None;
         match result {
@@ -247,7 +247,7 @@ impl Source {
         }
         let meta = path.metadata()?;
         if !meta.is_file() || meta.len() > 1024 * 1024 {
-            return Err(std::io::Error::other("需要 1 MiB 以内的常规文件"));
+            return Err(std::io::Error::other(tr!("import.fileType")));
         }
         for line in std::fs::read_to_string(path)?.lines() {
             let Some((key, tail)) = line

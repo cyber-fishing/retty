@@ -9,7 +9,18 @@ description = "A fast, focused terminal multiplexer built with Rust and Rune"
 members = [".", "daemon", "net"]
 default-members = [".", "daemon"]
 
+[workspace.dependencies]
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+
+[build-dependencies]
+rune-i18n = { workspace = true, features = ["codegen"] }
+
+[dev-dependencies]
+ttf-parser = "0.25.1"
+
 [dependencies]
+rune-i18n.workspace = true
+rune-kit-core = { default-features = false, git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
 rune = { features = ["tooling"], git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
 portable-pty = "0.9.0"
 vt100 = "0.18.1"

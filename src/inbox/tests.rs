@@ -195,7 +195,7 @@ fn disconnected_receipt_never_acknowledges_a_changed_or_missing_file() {
         inbox.poll(true, &mut notice);
         notice.is_some()
     });
-    assert!(notice.unwrap().contains("校验失败"));
+    assert!(notice.unwrap().contains(&record.file.name));
     assert_eq!(f.outbox(), std::slice::from_ref(&record.file));
     drop(inbox);
     fs::remove_file(&path).unwrap();
@@ -342,7 +342,12 @@ fn export_marks_read_only_after_success() {
         inbox.poll(true, &mut notice);
         notice.is_some()
     });
-    assert!(notice.take().unwrap().contains("另存失败"));
+    assert!(
+        notice
+            .take()
+            .unwrap()
+            .starts_with(&tr!("inbox.exportFailed", error = ""))
+    );
     assert_eq!(inbox.unread(), 1);
     inbox.export(id, source.clone(), target.clone());
     until(|| {

@@ -1,10 +1,10 @@
 use super::*;
 
-pub(super) fn paste_prompt(state: &AppState, paste: &crate::app::PendingPaste) -> El {
+pub(super) fn paste_prompt(ui: &Ui, state: &AppState, paste: &crate::app::PendingPaste) -> El {
     let confirm = if cfg!(target_os = "macos") {
-        "粘贴 ⌘↵"
+        tr!(ui, "paste.confirmMac")
     } else {
-        "粘贴 Ctrl↵"
+        tr!(ui, "paste.confirm")
     };
     let body = col()
         .key("paste-prompt")
@@ -12,10 +12,10 @@ pub(super) fn paste_prompt(state: &AppState, paste: &crate::app::PendingPaste) -
         .px(14.0)
         .py(9.0)
         .gap(6.0)
-        .fill(selected_bg())
+        .fill(ui.selected_bg)
         .child(
-            text(format!("剪贴板有 {} 行，换行可能执行命令", paste.lines))
-                .color(warning())
+            text(tr!(ui, "paste.warning", count = paste.lines))
+                .color(ui.warning)
                 .font(type_::LABEL)
                 .w_full()
                 .wrap_anywhere(),
@@ -23,30 +23,34 @@ pub(super) fn paste_prompt(state: &AppState, paste: &crate::app::PendingPaste) -
         .child(
             text(paste.preview.clone())
                 .font(field_font().mono())
-                .color(muted())
+                .color(ui.muted)
                 .w_full()
                 .truncate_fade(),
         )
         .child(
             row()
                 .gap(8.0)
-                .child(text_button("paste-cancel", "取消 Esc", false, |s, _| {
-                    s.finish_paste(false)
-                }))
-                .child(text_button("paste-confirm", confirm, true, |s, _| {
+                .child(text_button(
+                    ui,
+                    "paste-cancel",
+                    tr!(ui, "paste.cancel"),
+                    false,
+                    |s, _| s.finish_paste(false),
+                ))
+                .child(text_button(ui, "paste-confirm", confirm, true, |s, _| {
                     s.finish_paste(true)
                 })),
         );
     present(state, body, 0.0, -4.0)
 }
 
-pub(super) fn search_bar(state: &AppState) -> Option<El> {
+pub(super) fn search_bar(ui: &Ui, state: &AppState) -> Option<El> {
     let search = state.search.as_ref()?;
     let counter = match (search.current, search.matches.len()) {
-        (_, 0) if search.indexed.is_some() => "无结果".to_owned(),
+        (_, 0) if search.indexed.is_some() => tr!(ui, "search.none").to_owned(),
         (Some(i), n) => format!("{}/{n}", i + 1),
-        (None, n) if n > 0 => format!("{n} 处"),
-        _ => "Enter 查找".to_owned(),
+        (None, n) if n > 0 => tr!(ui, "search.matches", n = n),
+        _ => tr!(ui, "search.enter").to_owned(),
     };
     Some(
         row()
@@ -55,13 +59,17 @@ pub(super) fn search_bar(state: &AppState) -> Option<El> {
             .px(12.0)
             .center_y()
             .gap(8.0)
-            .fill(sidebar_bg())
-            .border_sides([0.0, 0.0, 1.0, 0.0], border())
-            .child(text("查找").font(type_::LABEL).color(muted()))
+            .fill(ui.sidebar_bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
+            .child(
+                text(tr!(ui, "search.title"))
+                    .font(type_::LABEL)
+                    .color(ui.muted),
+            )
             .child(
                 text_input(&search.edit, field_font())
                     .key(SEARCH_FIELD)
-                    .label("在终端中查找")
+                    .label(tr!(ui, "search.label"))
                     .single_line()
                     .grow(1.0)
                     .min_w(0.0)
@@ -70,10 +78,10 @@ pub(super) fn search_bar(state: &AppState) -> Option<El> {
                     .px(8.0)
                     .py(3.0)
                     .radius(5.0)
-                    .fill(field_bg())
-                    .border(1.0, border())
-                    .color(foreground())
-                    .placeholder("在终端和历史中查找", faint())
+                    .fill(ui.field_bg)
+                    .border(1.0, ui.border)
+                    .color(ui.foreground)
+                    .placeholder(tr!(ui, "search.hint"), ui.faint)
                     .on_edit(|s: &mut AppState| -> &mut TextEdit {
                         match &mut s.search {
                             Some(search) => &mut search.edit,
@@ -83,23 +91,26 @@ pub(super) fn search_bar(state: &AppState) -> Option<El> {
                     .on_submit(|s: &mut AppState, _: &mut Tx| s.search_step(true))
                     .on_escape(|s: &mut AppState, _: &mut Tx| s.close_search()),
             )
-            .child(text(counter).font(type_::MONO_CAPTION).color(faint()))
+            .child(text(counter).font(type_::MONO_CAPTION).color(ui.faint))
             .child(icon_button(
+                ui,
                 "search-older".into(),
-                "上一个匹配项 (Enter)",
+                tr!(ui, "search.previous"),
                 "↑",
                 |s: &mut AppState, _: &mut Tx| s.search_step(true),
             ))
             .child(icon_button(
+                ui,
                 "search-newer".into(),
-                "下一个匹配项",
+                tr!(ui, "search.next"),
                 "↓",
                 |s: &mut AppState, _: &mut Tx| s.search_step(false),
             ))
             .child(el().grow(1.0))
             .child(icon_button(
+                ui,
                 "search-close".into(),
-                "关闭查找 (Esc)",
+                tr!(ui, "search.close"),
                 "×",
                 |s: &mut AppState, _: &mut Tx| s.close_search(),
             )),
@@ -108,7 +119,7 @@ pub(super) fn search_bar(state: &AppState) -> Option<El> {
 
 // ---- panes ---------------------------------------------------------------------------------
 
-pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El {
+pub(super) fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, split: bool) -> El {
     let key = if slot == 0 {
         PRIMARY_PANE
     } else {
@@ -124,7 +135,7 @@ pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El 
         selection: state.selection_in_view(id),
         search: state.search_query(id),
     };
-    let rendered = session.render(&palette(), overlay);
+    let rendered = session.render(&ui.terminal, overlay);
     let (cursor_row, cursor_col) = session.screen().cursor_position();
     let cell = state.cell_width;
     let line_height = state.line_height();
@@ -163,7 +174,7 @@ pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El 
         .h_full()
         .px(PANE_PAD_X)
         .py(PANE_PAD_Y)
-        .fill(c(palette().background))
+        .fill(c(ui.terminal.background))
         .focusable(true)
         .cursor(rune::Cursor::Text)
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| s.pane_drag(slot, drag, tx))
@@ -181,12 +192,12 @@ pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El 
                     .spans(rendered.spans)
                     .font(terminal_font(state))
                     .nowrap()
-                    .color(foreground()),
+                    .color(ui.foreground),
             ),
         );
     }
     if split && focused {
-        body = body.border_sides([2.0, 0.0, 0.0, 0.0], accent());
+        body = body.border_sides([2.0, 0.0, 0.0, 0.0], ui.accent);
     }
     if let Some(label) = AppState::status_label(session) {
         use crate::terminal::SessionStatus;
@@ -197,20 +208,23 @@ pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El 
             if !busy {
                 buttons = buttons
                     .child(text_button(
+                        ui,
                         format!("restart-{slot}"),
-                        "重新连接",
+                        tr!(ui, "terminal.reconnect"),
                         true,
                         move |s, _| s.restart_terminal(id),
                     ))
                     .child(text_button(
+                        ui,
                         format!("plain-{slot}"),
-                        "普通 SSH",
+                        tr!(ui, "terminal.ssh"),
                         false,
                         |s, _| s.plain_ssh(),
                     ))
                     .child(icon_button(
+                        ui,
                         format!("edit-host-{slot}"),
-                        "服务器设置",
+                        tr!(ui, "machine.settings"),
                         "⚙",
                         move |s, _| s.open_machine_form(Some(&host)),
                     ));
@@ -223,16 +237,16 @@ pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El 
                 .px(16.0)
                 .py(16.0)
                 .radius(10.0)
-                .fill(sidebar_bg())
+                .fill(ui.sidebar_bg)
                 .child(
                     row()
                         .center_y()
                         .gap(9.0)
-                        .child(dot(if busy { accent() } else { warning() }))
+                        .child(dot(if busy { ui.accent } else { ui.warning }))
                         .child(
                             text(session.shell_name.clone())
                                 .font(type_::TITLE)
-                                .color(foreground())
+                                .color(ui.foreground)
                                 .truncate_fade()
                                 .shrink(),
                         ),
@@ -240,7 +254,7 @@ pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El 
                 .child(
                     text(label)
                         .font(field_font())
-                        .color(muted())
+                        .color(ui.muted)
                         .w_full()
                         .wrap_anywhere(),
                 )
@@ -260,25 +274,27 @@ pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El 
                 .center_y()
                 .gap(8.0)
                 .radius(6.0)
-                .fill(selected_bg())
-                .child(dot(warning()))
+                .fill(ui.selected_bg)
+                .child(dot(ui.warning))
                 .child(
                     text(label)
                         .font(type_::LABEL)
-                        .color(foreground())
+                        .color(ui.foreground)
                         .truncate_fade()
                         .shrink(),
                 )
                 .child(el().grow(1.0))
                 .child(text_button(
+                    ui,
                     format!("restart-{slot}"),
-                    "R 重启",
+                    tr!(ui, "terminal.restart"),
                     false,
                     move |s: &mut AppState, _: &mut Tx| s.restart_terminal(id),
                 ))
                 .child(text_button(
+                    ui,
                     format!("close-exited-{slot}"),
-                    "关闭",
+                    tr!(ui, "terminal.dismiss"),
                     false,
                     move |s: &mut AppState, _: &mut Tx| s.close_terminal(id),
                 )),
@@ -291,36 +307,34 @@ pub(super) fn pane(state: &AppState, slot: usize, id: usize, split: bool) -> El 
                 .px(10.0)
                 .center_y()
                 .radius(6.0)
-                .fill(selected_bg())
+                .fill(ui.selected_bg)
                 .child(
-                    text(format!(
-                        "历史 ↑{} 行 · Shift+PageDown 或滚轮返回，输入任意键回到底部",
-                        session.scroll_offset()
-                    ))
-                    .font(type_::LABEL)
-                    .color(muted()),
+                    text(tr!(ui, "terminal.scroll", lines = session.scroll_offset()))
+                        .font(type_::LABEL)
+                        .color(ui.muted),
                 ),
         );
     }
     body
 }
 
-pub(super) fn empty_page() -> El {
+pub(super) fn empty_page(ui: &Ui) -> El {
     col()
         .key(PRIMARY_PANE)
         .grow(1.0)
         .center()
         .gap(12.0)
-        .fill(c(palette().background))
+        .fill(c(ui.terminal.background))
         .focusable(true)
         .child(
-            text("这个工作页还没有终端")
+            text(tr!(ui, "terminal.empty"))
                 .font(type_::LABEL)
-                .color(muted()),
+                .color(ui.muted),
         )
         .child(text_button(
+            ui,
             "empty-new-terminal",
-            "新建终端",
+            tr!(ui, "terminal.add"),
             true,
             |s: &mut AppState, _: &mut Tx| s.add_terminal(),
         ))

@@ -9,9 +9,19 @@ use crate::app::{AppState, Panel};
 use crate::config::{Machine, WorkPage, home_dir};
 use crate::import::{ImportForm, expand_home, valid_host, valid_user};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    General,
+    Shortcuts,
+}
+
 pub struct SettingsForm {
+    pub tab: SettingsTab,
     return_to_inbox: bool,
     pub fields: [TextEdit; 2],
+    pub appearance: crate::appearance::Appearance,
     pub persist: bool,
     pub reduce_motion: bool,
     pub allow_clipboard: bool,
@@ -31,17 +41,6 @@ fn edit(text: impl Into<String>) -> TextEdit {
     edit
 }
 
-/// Labels of the machine form's text fields, in order.
-pub const MACHINE_FIELDS: [&str; 7] = [
-    "名称",
-    "主机地址或 SSH 别名",
-    "用户名",
-    "端口",
-    "密钥文件路径",
-    "新工作页的默认目录",
-    "默认 Shell 路径",
-];
-
 /// Adding or editing an SSH machine.
 pub struct MachineForm {
     /// The machine being edited; `None` adds a new one.
@@ -51,14 +50,6 @@ pub struct MachineForm {
     pub share_network: bool,
     pub error: Option<String>,
 }
-
-/// Labels of the page form's text fields, in order.
-pub const PAGE_FIELDS: [&str; 4] = [
-    "名称",
-    "根目录",
-    "环境变量（每行 KEY=VALUE）",
-    "初始化命令（每行一条）",
-];
 
 /// Editing a work page's definition.
 pub struct PageForm {
@@ -90,10 +81,10 @@ fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
     {
         let (key, value) = line
             .split_once('=')
-            .ok_or_else(|| format!("“{line}”缺少 ="))?;
+            .ok_or_else(|| tr!("form.missingEquals", line = line))?;
         let key = key.trim().trim_start_matches("export ").trim();
         if !is_env_name(key) {
-            return Err(format!("“{key}”不是合法的变量名"));
+            return Err(tr!("form.invalidEnv", key = key));
         }
         env.insert(key.to_owned(), value.trim().to_owned());
     }
@@ -174,8 +165,18 @@ impl AppState {
 
     pub fn open_settings(&mut self) {
         self.begin_panel();
+        let return_to_inbox = matches!(self.panel, Panel::Inbox);
+        self.focus_form = !return_to_inbox && self.window_width >= 680.0;
+        self.font_pickers = Default::default();
+        self.font_catalog.load(self.wake.clone());
         self.panel = Panel::Settings(Box::new(SettingsForm {
-            return_to_inbox: matches!(self.panel, Panel::Inbox),
+            tab: if return_to_inbox {
+                SettingsTab::General
+            } else {
+                SettingsTab::Appearance
+            },
+            return_to_inbox,
+            appearance: self.config.appearance.clone(),
             fields: [
                 edit(self.config.font_size.to_string()),
                 edit(self.config.forward_idle_minutes.to_string()),
@@ -200,7 +201,9 @@ impl AppState {
             .ok()
             .filter(|v| (8.0..=32.0).contains(v))
         else {
-            form.error = Some("字号应在 8 到 32 之间".into());
+            form.tab = SettingsTab::Appearance;
+            form.error =
+                Some(tr!(@get form.appearance.language.messages(), "settings.invalidSize").into());
             return false;
         };
         let Some(lease) = form.fields[1]
@@ -210,10 +213,16 @@ impl AppState {
             .ok()
             .filter(|v| (1..=1440).contains(v))
         else {
-            form.error = Some("转发保留时间应为 1 到 1440 分钟的整数".into());
+            form.tab = SettingsTab::General;
+            form.error =
+                Some(tr!(@get form.appearance.language.messages(), "settings.invalidIdle").into());
             return false;
         };
         let restart = form.persist != self.config.persist_sessions;
+        if self.config.appearance.language != form.appearance.language {
+            form.appearance.language.apply();
+        }
+        self.config.appearance.clone_from(&form.appearance);
         self.config.font_size = size;
         self.config.forward_idle_minutes = lease;
         self.config.persist_sessions = form.persist;
@@ -226,7 +235,7 @@ impl AppState {
         self.dismiss_panel();
         self.save();
         if restart {
-            self.notice = Some("本机会话保留设置将在下次启动时生效，当前终端保持不变".into());
+            self.notice = Some(tr!("settings.restart").into());
         }
         true
     }
@@ -251,18 +260,18 @@ impl AppState {
         }
         let count = form.rows.iter().filter(|row| row.selected).count();
         if count == 0 {
-            form.summary = "请先选择要导入的服务器".into();
+            form.summary = tr!("import.none").into();
             return;
         }
         for row in form.rows.drain(..).filter(|row| row.selected) {
             let mut machine = row.machine;
             machine.remote_daemon = !form.direct;
-            self.config.pages.push(WorkPage::new("常用", &machine));
+            self.config.pages.push(WorkPage::default_for(&machine));
             self.config.upsert_machine(machine);
         }
         self.close_panel();
         self.sidebar_open = true;
-        self.notice = Some(format!("已导入 {count} 台服务器。点击工作页即可连接。"));
+        self.notice = Some(plural!("import.done", count));
         self.save();
     }
 
@@ -274,7 +283,7 @@ impl AppState {
             Some(m) => MachineForm {
                 id: Some(m.id.clone()),
                 fields: [
-                    edit(m.name.clone()),
+                    edit(m.display_name(&crate::i18n::APP).to_owned()),
                     edit(m.host.clone().unwrap_or_default()),
                     edit(m.user.clone().unwrap_or_default()),
                     edit(m.port.map(|port| port.to_string()).unwrap_or_default()),
@@ -328,15 +337,15 @@ impl AppState {
         let is_local = existing.as_ref().is_some_and(Machine::is_local);
         let host = value(1);
         if host.is_empty() && !is_local {
-            form.error = Some("请填写主机地址".into());
+            form.error = Some(tr!("form.hostRequired").into());
             return false;
         }
         if !is_local && (!valid_host(&host) || (!value(2).is_empty() && !valid_user(&value(2)))) {
-            form.error = Some("请分别填写主机和用户名。批量地址可通过导入服务器添加。".into());
+            form.error = Some(tr!("form.separate").into());
             return false;
         }
         if is_local && value(0).is_empty() {
-            form.error = Some("名称不能为空".into());
+            form.error = Some(tr!("form.nameRequired").into());
             return false;
         }
         let port = match value(3) {
@@ -344,7 +353,7 @@ impl AppState {
             text => match text.parse::<u16>() {
                 Ok(port) if port > 0 => Some(port),
                 _ => {
-                    form.error = Some("端口应为 1–65535 的数字".into());
+                    form.error = Some(tr!("form.portRange").into());
                     return false;
                 }
             },
@@ -355,7 +364,12 @@ impl AppState {
         };
         let optional = |text: String| (!text.is_empty()).then_some(text);
         let mut machine = existing.unwrap_or_else(|| Machine::ssh(&name, &host));
-        machine.name = name;
+        if machine.display_name(&crate::i18n::APP) != name {
+            machine.name = name;
+            if is_local {
+                machine.default_name = Some(false);
+            }
+        }
         if !is_local {
             machine.host = Some(host);
             machine.user = optional(value(2));
@@ -400,12 +414,11 @@ impl AppState {
                         || matches!(s.status(), crate::terminal::SessionStatus::Connecting(_)))
             })
         {
-            form.error =
-                Some("这台服务器仍有会话。请先关闭关联标签，或将新地址添加为另一台服务器。".into());
+            form.error = Some(tr!("form.inUse").into());
             return false;
         }
         if is_local && machine.cwd.as_ref().is_some_and(|p| !p.is_dir()) {
-            form.error = Some("本机默认目录不存在".into());
+            form.error = Some(tr!("form.defaultDirectory").into());
             return false;
         }
         if is_local
@@ -414,7 +427,7 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|s| !executable(std::path::Path::new(s)))
         {
-            form.error = Some("请输入存在且可执行的 Shell 绝对路径".into());
+            form.error = Some(tr!("form.executable").into());
             return false;
         }
         #[cfg(unix)]
@@ -490,9 +503,9 @@ impl AppState {
         self.config.upsert_machine(machine);
         self.save();
         self.notice = Some(if on {
-            format!("{name} 已开启本机网络共享，对之后新建的终端生效")
+            tr!("share.enabled", name = name)
         } else {
-            format!("{name} 已关闭本机网络共享，对之后新建的终端生效")
+            tr!("share.disabled", name = name)
         });
     }
 
@@ -507,7 +520,7 @@ impl AppState {
         self.panel = Panel::Page(Box::new(PageForm {
             page_id: page.id.clone(),
             fields: [
-                edit(page.name.clone()),
+                edit(page.display_name(&crate::i18n::APP).to_owned()),
                 edit(page.cwd.display().to_string()),
                 edit(env.join("\n")),
                 edit(page.init.join("\n")),
@@ -529,7 +542,7 @@ impl AppState {
         };
         let name = form.fields[0].text.trim().to_owned();
         if name.is_empty() {
-            form.error = Some("名称不能为空".into());
+            form.error = Some(tr!("form.nameRequired").into());
             return false;
         }
         let cwd = form.fields[1].text.trim().to_owned();
@@ -543,7 +556,7 @@ impl AppState {
         } else if machine.is_local() {
             let path = expand_home(std::path::Path::new(&cwd));
             if !path.is_dir() {
-                form.error = Some("本机目录不存在".into());
+                form.error = Some(tr!("form.directory").into());
                 return false;
             }
             path
@@ -559,7 +572,7 @@ impl AppState {
             .collect();
         let page_id = form.page_id.clone();
         if let Some(page) = self.config.pages.iter_mut().find(|page| page.id == page_id) {
-            page.name = name;
+            page.set_name(name);
             page.cwd = cwd;
             page.env = env;
             page.init = init;
@@ -580,9 +593,10 @@ impl AppState {
         let Some(page) = self.config.page(page_id) else {
             return;
         };
-        let mut field = TextEdit::new(page.name.clone());
+        let name = page.display_name(&crate::i18n::APP);
+        let mut field = TextEdit::new(name.to_owned());
         field.anchor = 0;
-        field.focus = page.name.len();
+        field.focus = name.len();
         self.focus_requested = false;
         self.renaming = Some((page_id.to_owned(), field));
         tx.focus(RENAME_FIELD, false);

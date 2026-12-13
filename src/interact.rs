@@ -345,7 +345,11 @@ impl AppState {
         match self.resolve_link(id, &link.url) {
             Ok(url) => {
                 if let Err(error) = tx.open_url(&url) {
-                    self.notice = Some(format!("无法打开 {url}：{error:?}"));
+                    self.notice = Some(tr!(
+                        "links.open",
+                        url = url,
+                        error = format_args!("{error:?}")
+                    ));
                 }
             }
             Err(error) => self.notice = Some(error),
@@ -355,7 +359,7 @@ impl AppState {
     /// The URL to open for a link printed in terminal `id`: remote loopback services get a
     /// local forward (reused when it exists) and the URL is rewritten to it.
     pub fn resolve_link(&mut self, id: usize, url: &str) -> Result<String, String> {
-        let session = self.session(id).ok_or("终端不存在")?;
+        let session = self.session(id).ok_or(tr!("terminal.missing"))?;
         let target = links::classify(url);
         let Target::Loopback { port, .. } = target else {
             return Ok(url.to_owned());
@@ -363,11 +367,14 @@ impl AppState {
         if !session.is_remote() {
             return Ok(url.to_owned());
         }
-        let page = self.config.page(&session.page_id).ok_or("工作页不存在")?;
+        let page = self
+            .config
+            .page(&session.page_id)
+            .ok_or(tr!("workspace.missing"))?;
         let machine = self
             .config
             .machine(&page.machine_id)
-            .ok_or("Machine 不存在")?
+            .ok_or(tr!("machine.missing"))?
             .clone();
         let control_path = machine.control_path();
         #[cfg(unix)]
@@ -385,12 +392,15 @@ impl AppState {
         let mapping = self
             .forwards
             .ensure(&machine.id, connector, &host, port)
-            .map_err(|error| format!("建立端口转发失败：{error}"))?;
-        let local = links::rewrite(&target, mapping.local_port).ok_or("无法改写链接")?;
+            .map_err(|error| tr!("links.forwardError", error = error))?;
+        let local = links::rewrite(&target, mapping.local_port).ok_or(tr!("links.rewrite"))?;
         self.forward_urls.insert(mapping.id, local.clone());
-        self.notice = Some(format!(
-            "{} 的 {host}:{port} 已转发到本机 {}，正在打开浏览器",
-            machine.name, mapping.local_port
+        self.notice = Some(tr!(
+            "links.forwarded",
+            name = machine.name,
+            host = host,
+            port = port,
+            local = mapping.local_port
         ));
         Ok(local)
     }

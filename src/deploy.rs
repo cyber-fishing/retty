@@ -24,7 +24,7 @@ struct Platform {
 
 impl Platform {
     fn parse(os: &str, arch: &str) -> Result<Self> {
-        let unsupported = || format!("暂不支持 {os} / {arch}，可使用普通 SSH");
+        let unsupported = || tr!("deploy.unsupported", os = os, arch = arch);
         Ok(Self {
             os: match os {
                 "Linux" => "linux",
@@ -41,7 +41,7 @@ impl Platform {
 
     fn binary(&self) -> Result<Option<PathBuf>> {
         let exe = std::env::current_exe().map_err(err)?;
-        let dir = exe.parent().ok_or("无法定位程序目录")?;
+        let dir = exe.parent().ok_or(tr!("deploy.binaryFolder"))?;
         let name = format!("retty-daemon-{}-{}", self.os, self.arch);
         let mut paths = Vec::new();
         if let Some(dir) = std::env::var_os("RETTY_DAEMON_DIR") {
@@ -110,7 +110,7 @@ fn run(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<String> {
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            Err("SSH 操作超时，请检查网络后重试".into())
+            Err(tr!("deploy.timeout").into())
         }
         Some(status) if !status.success() => {
             Err(format!("SSH {status} · {}", log_text(&mut errors)))
@@ -145,14 +145,14 @@ impl Master {
     fn start(machine: &Machine) -> Result<(Self, Platform, PathBuf)> {
         #[cfg(test)]
         if std::env::var_os("RETTY_TEST_SSH_CONFIG").is_none() {
-            return Err("未启用 SSH 测试服务器".into());
+            return Err(tr!("deploy.testDisabled").into());
         }
         if !machine.host.as_deref().is_some_and(valid_host)
             || machine.user.as_deref().is_some_and(|u| !valid_user(u))
         {
-            return Err("SSH 主机或用户名无效".into());
+            return Err(tr!("deploy.invalidHost").into());
         }
-        let destination = machine.destination().ok_or("没有 SSH 目标")?;
+        let destination = machine.destination().ok_or(tr!("deploy.destination"))?;
         let dir = tempfile::Builder::new()
             .prefix("retty-")
             .tempdir_in("/tmp")
@@ -168,7 +168,7 @@ impl Master {
             .stdout(probe.try_clone().map_err(err)?)
             .stderr(errors.try_clone().map_err(err)?)
             .spawn()
-            .map_err(|e| format!("启动 OpenSSH 失败：{e}"))?;
+            .map_err(|e| tr!("deploy.spawn", error = e))?;
         let mut master = Self {
             child,
             dir,
@@ -178,10 +178,7 @@ impl Master {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             if master.child.try_wait().map_err(err)?.is_some() {
-                return Err(format!(
-                    "SSH 登录失败，请先通过普通 SSH 验证主机和密钥。{}",
-                    log_text(&mut errors)
-                ));
+                return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
             }
             if probe.metadata().map_err(err)?.len() > 0 {
                 probe.rewind().map_err(err)?;
@@ -200,7 +197,7 @@ impl Master {
                 }
             }
             if Instant::now() >= deadline {
-                return Err("SSH 登录超时，无法检测服务器环境".into());
+                return Err(tr!("deploy.probeTimeout").into());
             }
             std::thread::sleep(Duration::from_millis(35));
         }
@@ -257,7 +254,7 @@ digest() {{
                 None,
             )?;
             if current.split_whitespace().next() != Some(&digest) {
-                progress("正在上传并校验 daemon");
+                progress(tr!("deploy.upload"));
                 let install = format!(
                     r#"{setup}
 tmp=$(mktemp ./upload.XXXXXXXX)
@@ -272,7 +269,7 @@ mv -f "$tmp" ./daemon
                     shell_quote(retty_daemon::build_id())
                 );
                 self.script(&install, Some(file))
-                    .map_err(|e| format!("安装失败，请检查架构、运行库及执行权限。{e}"))?;
+                    .map_err(|e| tr!("deploy.install", error = e))?;
             }
         } else {
             let installed = self.script(
@@ -280,13 +277,14 @@ mv -f "$tmp" ./daemon
                 None,
             )?;
             if installed != retty_daemon::build_id() {
-                return Err(format!(
-                    "缺少 retty-daemon-{}-{}，请安装对应服务端包或选择普通 SSH",
-                    platform.os, platform.arch
+                return Err(tr!(
+                    "deploy.payload",
+                    os = platform.os,
+                    arch = platform.arch
                 ));
             }
         }
-        progress("正在启动会话服务");
+        progress(tr!("deploy.start"));
         self.script(
             &format!(
                 r#"{setup}
@@ -324,12 +322,12 @@ pub struct Connection {
 
 impl Connection {
     pub fn connect(machine: &Machine, progress: impl Fn(&str)) -> Result<Self> {
-        progress("正在登录并检测服务器");
+        progress(tr!("deploy.probe"));
         let (master, platform, base) = Master::start(machine)?;
         let home = base
             .parent()
             .and_then(Path::parent)
-            .ok_or("无效的服务器主目录")?
+            .ok_or(tr!("deploy.home"))?
             .to_owned();
         #[cfg(test)]
         let base = test_install_dir(machine).unwrap_or(base);
@@ -337,8 +335,8 @@ impl Connection {
         let remote = socket
             .to_str()
             .filter(|p| p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() < 104)
-            .ok_or("服务器主目录不支持 Unix socket 路径")?;
-        progress("正在检查 daemon 版本");
+            .ok_or(tr!("deploy.socket"))?;
+        progress(tr!("deploy.version"));
         master.install(&base, &platform, &progress)?;
         let local = master.dir.path().join("daemon.sock");
         master.forward(&[
@@ -347,11 +345,13 @@ impl Connection {
             "-L".into(),
             format!("{}:{remote}", local.display()),
         ])?;
-        progress("正在验证 SSH 隧道");
+        progress(tr!("deploy.tunnel"));
         let link = DaemonLink::connect(local)?;
-        let info = link.info.as_ref().filter(|i| i.compatible()).ok_or(
-            "服务器未响应兼容协议，请检查 SSH 的 AllowStreamLocalForwarding 和 daemon 版本",
-        )?;
+        let info = link
+            .info
+            .as_ref()
+            .filter(|i| i.compatible())
+            .ok_or(tr!("deploy.handshake"))?;
         let description = format!(
             "{} · {} · daemon {}",
             platform.os, platform.arch, info.build
@@ -384,7 +384,7 @@ impl Connection {
         if let Some(share) = next {
             self.master
                 .forward(&share.control_args(true))
-                .map_err(|e| format!("无法共享网络，请检查服务器转发权限或端口占用。{e}"))?;
+                .map_err(|e| tr!("deploy.share", error = e))?;
             self.shared = next;
         }
         Ok(())

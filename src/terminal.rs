@@ -61,10 +61,7 @@ impl LaunchCommand {
         if let Some(dir) = self.cwd.as_deref()
             && !dir.is_dir()
         {
-            return Err(format!(
-                "工作目录不可用，请检查工作页设置。{}",
-                dir.display()
-            ));
+            return Err(tr!("terminal.cwd", path = dir.display()));
         }
         Ok(self.cwd.as_deref())
     }
@@ -177,7 +174,7 @@ impl TerminalTarget {
             if !crate::import::valid_host(host)
                 || user.is_some_and(|u| !crate::import::valid_user(u))
             {
-                return Err("主机或用户名不正确".into());
+                return Err(tr!("ssh.invalid").into());
             }
             #[cfg(unix)]
             {
@@ -186,13 +183,13 @@ impl TerminalTarget {
                     .recursive(true)
                     .mode(0o700)
                     .create(parent)
-                    .map_err(|e| format!("创建 SSH 复用目录失败：{e}"))?;
+                    .map_err(|e| tr!("ssh.controlDirectory", error = e))?;
                 let meta = parent.symlink_metadata().map_err(|e| e.to_string())?;
                 if !meta.is_dir()
                     || meta.uid() != nix::unistd::Uid::effective().as_raw()
                     || meta.mode() & 0o077 != 0
                 {
-                    return Err("SSH 复用目录必须是当前用户的私有目录".into());
+                    return Err(tr!("ssh.privateDirectory").into());
                 }
             }
         }
@@ -414,7 +411,7 @@ impl TerminalSession {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|error| format!("打开本地 PTY 失败：{error}"))?;
+            .map_err(|error| tr!("terminal.open", error = error))?;
 
         let mut command = CommandBuilder::new(&launch.program);
         command.args(&launch.args);
@@ -431,17 +428,17 @@ impl TerminalSession {
         let child = pair
             .slave
             .spawn_command(command)
-            .map_err(|error| format!("启动 {} 失败：{error}", launch.program))?;
+            .map_err(|error| tr!("terminal.launch", program = launch.program, error = error))?;
         drop(pair.slave);
 
         let mut reader = pair
             .master
             .try_clone_reader()
-            .map_err(|error| format!("读取 PTY 失败：{error}"))?;
+            .map_err(|error| tr!("terminal.read", error = error))?;
         let mut writer = pair
             .master
             .take_writer()
-            .map_err(|error| format!("写入 PTY 失败：{error}"))?;
+            .map_err(|error| tr!("terminal.write", error = error))?;
         let (event_tx, events) = mpsc::sync_channel::<Event>(EVENT_CHANNEL_CAP);
         let (input, input_rx) = mpsc::channel::<Vec<u8>>();
 
@@ -470,7 +467,7 @@ impl TerminalSession {
                 let _ = event_tx.send(Event::Ended(SessionStatus::Exited(None)));
                 wake(&output_wake);
             })
-            .map_err(|error| format!("创建 PTY 读取线程失败：{error}"))?;
+            .map_err(|error| tr!("terminal.readThread", error = error))?;
         std::thread::Builder::new()
             .name(format!("retty-pty-write-{id}"))
             .spawn(move || {
@@ -481,7 +478,7 @@ impl TerminalSession {
                     let _ = writer.flush();
                 }
             })
-            .map_err(|error| format!("创建 PTY 写入线程失败：{error}"))?;
+            .map_err(|error| tr!("terminal.writeThread", error = error))?;
 
         let pid = child.process_id();
         Ok(Self {
@@ -549,7 +546,7 @@ impl TerminalSession {
                     wake(&frame_wake);
                 }
             })
-            .map_err(|error| format!("创建 daemon 读取线程失败：{error}"))?;
+            .map_err(|error| tr!("terminal.daemonThread", error = error))?;
         drop(event_tx);
         Ok(Self {
             id,
@@ -919,7 +916,7 @@ impl TerminalSession {
     pub fn title(&self) -> String {
         self.program_title()
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("终端 {}", self.id))
+            .unwrap_or_else(|| tr!("terminal.number", id = self.id))
     }
 
     pub fn screen(&self) -> &vt100::Screen {

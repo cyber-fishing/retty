@@ -29,18 +29,18 @@ impl DaemonLink {
     /// Connects to an already running daemon.
     pub fn connect(socket: PathBuf) -> Result<Self, String> {
         let mut client =
-            Client::connect(&socket).map_err(|error| format!("无法连接 Retty daemon：{error}"))?;
+            Client::connect(&socket).map_err(|error| tr!("daemon.unreachable", error = error))?;
         let (info, mismatch) = match client.hello() {
             Ok(info) if info.build == retty_daemon::build_id() => (Some(info), None),
             Ok(info) => {
-                let message = format!(
-                    "后台 daemon 版本为 {}，当前程序为 {}",
-                    info.build,
-                    retty_daemon::build_id()
+                let message = tr!(
+                    "daemon.build",
+                    server = info.build,
+                    client = retty_daemon::build_id()
                 );
                 (Some(info), Some(message))
             }
-            Err(_) => (None, Some("后台 daemon 来自较旧的 Retty 版本".to_owned())),
+            Err(_) => (None, Some(tr!("daemon.old").to_owned())),
         };
         Ok(Self {
             socket,
@@ -92,7 +92,7 @@ impl DaemonLink {
     pub fn describe(&self) -> String {
         match (&self.info, &self.mismatch) {
             (_, Some(mismatch)) => {
-                format!("daemon（{mismatch}，关闭全部终端后重启 Retty 即可升级）")
+                tr!("daemon.upgrade", mismatch = mismatch)
             }
             (Some(info), None) => format!("daemon pid {}", info.pid),
             (None, None) => "daemon".to_owned(),
@@ -100,13 +100,13 @@ impl DaemonLink {
     }
 
     pub(crate) fn client(&self) -> Result<Client, String> {
-        Client::connect(&self.socket).map_err(|error| format!("连接 daemon 失败：{error}"))
+        Client::connect(&self.socket).map_err(|error| tr!("daemon.connect", error = error))
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionInfo>, String> {
         self.client()?
             .list()
-            .map_err(|error| format!("读取 daemon 会话失败：{error}"))
+            .map_err(|error| tr!("daemon.list", error = error))
     }
 
     pub fn create(&self, launch: &LaunchCommand, size: (u16, u16)) -> Result<SessionInfo, String> {
@@ -124,7 +124,7 @@ impl DaemonLink {
         };
         self.client()?
             .create(spec)
-            .map_err(|error| format!("daemon 创建终端失败：{error}"))
+            .map_err(|error| tr!("daemon.create", error = error))
     }
 
     pub fn close(&self, id: SessionId) {
@@ -154,7 +154,7 @@ impl DaemonLink {
     ) -> Result<DaemonSession, String> {
         let id = info.id;
         let mut attachment = Client::attach(&self.socket, id)
-            .map_err(|error| format!("挂接 daemon 会话失败：{error}"))?;
+            .map_err(|error| tr!("daemon.attach", error = error))?;
         let detach = attachment.shutdown_handle().ok();
         let abort = attachment.shutdown_handle().ok();
         let visibility = attachment.shutdown_handle().ok();
@@ -176,7 +176,7 @@ impl DaemonLink {
                 drop(frames);
                 let _ = ended.send(status);
             })
-            .map_err(|error| format!("创建挂接线程失败：{error}"))?;
+            .map_err(|error| tr!("daemon.attachThread", error = error))?;
 
         let (commands, command_rx) = mpsc::channel::<Command>();
         let mut client = self.client()?;
@@ -227,7 +227,7 @@ impl DaemonLink {
                     }
                 }
             })
-            .map_err(|error| format!("创建控制线程失败：{error}"))?;
+            .map_err(|error| tr!("daemon.controlThread", error = error))?;
 
         Ok(DaemonSession {
             id,
@@ -245,9 +245,9 @@ fn ended_status(last: &Status, error: &io::Error) -> SessionStatus {
         Status::Exited { code, .. } => SessionStatus::Exited(Some(*code)),
         Status::Failed(reason) => SessionStatus::Lost(reason.clone()),
         Status::Running if error.kind() == io::ErrorKind::NotFound => {
-            SessionStatus::Lost("daemon 中已找不到该会话".into())
+            SessionStatus::Lost(tr!("daemon.sessionMissing").into())
         }
-        Status::Running => SessionStatus::Lost(format!("与 daemon 的连接中断：{error}")),
+        Status::Running => SessionStatus::Lost(tr!("daemon.disconnected", error = error)),
     }
 }
 
@@ -322,8 +322,7 @@ fn start_daemon(socket: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let exe =
-        std::env::current_exe().map_err(|error| format!("找不到 Retty 可执行文件：{error}"))?;
+    let exe = std::env::current_exe().map_err(|error| tr!("daemon.executable", error = error))?;
     let log = socket.with_file_name("daemon.log");
     if let Some(parent) = socket.parent().filter(|dir| !dir.exists()) {
         use std::os::unix::fs::DirBuilderExt;
@@ -331,7 +330,7 @@ fn start_daemon(socket: &Path) -> Result<(), String> {
             .recursive(true)
             .mode(0o700)
             .create(parent)
-            .map_err(|error| format!("创建 daemon 目录失败：{error}"))?;
+            .map_err(|error| tr!("daemon.folder", error = error))?;
     }
     let stderr = std::fs::OpenOptions::new()
         .create(true)
@@ -349,7 +348,7 @@ fn start_daemon(socket: &Path) -> Result<(), String> {
         // Its own process group: Ctrl+C in the launching terminal must not reach it.
         .process_group(0)
         .spawn()
-        .map_err(|error| format!("启动 Retty daemon 失败：{error}"))?;
+        .map_err(|error| tr!("daemon.start", error = error))?;
     // Reap it if it exits while this window is still open.
     std::thread::spawn(move || {
         let _ = child.wait();

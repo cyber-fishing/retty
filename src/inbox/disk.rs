@@ -23,7 +23,7 @@ fn private(dir: &Path) -> io::Result<()> {
         .mode(0o700)
         .create(dir)?;
     if !dir.symlink_metadata()?.is_dir() {
-        return Err(io::Error::other("收件目录不是常规目录"));
+        return Err(io::Error::other(tr!("inbox.folderType")));
     }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
@@ -47,7 +47,7 @@ impl<'a> PartialLock<'a> {
                 Err(fs::TryLockError::WouldBlock) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
-                        "另一窗口正在接收此文件",
+                        tr!("inbox.otherWindow"),
                     ));
                 }
             }
@@ -64,7 +64,7 @@ impl Drop for PartialLock<'_> {
 fn load_record(path: &Path) -> io::Result<Record> {
     let metadata = path.symlink_metadata()?;
     if !metadata.is_file() || metadata.len() > 16384 {
-        return Err(io::Error::other("收件记录格式不正确"));
+        return Err(io::Error::other(tr!("inbox.invalidRecord")));
     }
     let record: Record = serde_json::from_slice(&fs::read(path)?)?;
     record.file.validate()?;
@@ -104,7 +104,7 @@ pub(super) fn open_receipt(root: &Path, record: &Record) -> io::Result<File> {
     let dir = record.dir(root);
     for component in [root, &dir, &dir.join("files")] {
         if !component.symlink_metadata()?.is_dir() {
-            return Err(io::Error::other("收件目录已更改"));
+            return Err(io::Error::other(tr!("inbox.folderChanged")));
         }
     }
     open_regular(&record.path(root))
@@ -119,7 +119,7 @@ pub fn verify(root: &Path, record: &Record) -> io::Result<()> {
         || io::copy(&mut data, &mut digest)? != record.file.bytes
         || format!("{:x}", digest.finalize()) != record.file.sha256
     {
-        return Err(io::Error::other("本机文件内容已更改"));
+        return Err(io::Error::other(tr!("inbox.copyChanged")));
     }
     Ok(())
 }
@@ -138,9 +138,7 @@ pub fn discard_partial(root: &Path, record: &Record) -> io::Result<()> {
         || !data.symlink_metadata()?.is_dir()
         || record.path(root).try_exists()?
     {
-        return Err(io::Error::other(
-            "收件目录已更改或文件已完成，已保留现有内容",
-        ));
+        return Err(io::Error::other(tr!("inbox.folderConflict")));
     }
     let part = dir.join("partial");
     let file = match open_regular(&part) {
@@ -155,7 +153,7 @@ pub fn discard_partial(root: &Path, record: &Record) -> io::Result<()> {
     let meta = dir.join("receipt.json");
     let old = load_record(&meta)?;
     if old.received_at.is_some() || old.file != record.file {
-        return Err(io::Error::other("收件记录已更改，已保留现有内容"));
+        return Err(io::Error::other(tr!("inbox.recordConflict")));
     }
     if file.is_some() {
         fs::remove_file(part)?;
@@ -248,7 +246,7 @@ pub(super) fn receive(
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(&tmp)?;
     if !partial.metadata()?.is_file() {
-        return Err(io::Error::other("临时文件类型不正确"));
+        return Err(io::Error::other(tr!("inbox.tempType")));
     }
     let _lock = PartialLock::acquire(&partial, stop)?;
     let mut part = &partial;
@@ -256,7 +254,7 @@ pub(super) fn receive(
     if meta.try_exists()? {
         let old = load_record(&meta)?;
         if old.file != *file {
-            return Err(io::Error::other("收件标识冲突，已保留现有文件"));
+            return Err(io::Error::other(tr!("inbox.idConflict")));
         }
         if old.received_at.is_some() {
             if target.try_exists()? {
@@ -285,7 +283,7 @@ pub(super) fn receive(
         && (stats.blocks_available() as u128) * (stats.fragment_size() as u128)
             < (file.bytes - offset) as u128 + 16 * 1024 * 1024
     {
-        return Err(io::Error::other("本机磁盘空间不足"));
+        return Err(io::Error::other(tr!("inbox.diskFull")));
     }
     let mut hash = Sha256::new();
     progress(offset)?;
@@ -313,7 +311,7 @@ pub(super) fn receive(
     })?;
     if offset != file.bytes || format!("{:x}", hash.finalize()) != file.sha256 {
         part.set_len(0)?;
-        return Err(io::Error::other("文件校验失败，请重试"));
+        return Err(io::Error::other(tr!("inbox.verifyError")));
     }
     part.sync_all()?;
     stop.check()?;
@@ -323,7 +321,7 @@ pub(super) fn receive(
         let previous = target.symlink_metadata()?;
         let new = part.metadata()?;
         if !previous.is_file() || previous.ino() != new.ino() || previous.dev() != new.dev() {
-            return Err(io::Error::other("目标文件已存在，未覆盖"));
+            return Err(io::Error::other(tr!("inbox.targetExists")));
         }
     } else {
         fs::hard_link(&tmp, &target)?;
@@ -344,7 +342,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("文件已被移走"));
+        return Err(io::Error::other(tr!("inbox.moved")));
     }
     Ok(file)
 }
@@ -359,7 +357,7 @@ pub fn export(source: &Path, target: &Path) -> io::Result<()> {
     let mut dst = tempfile::NamedTempFile::new_in(
         target
             .parent()
-            .ok_or_else(|| io::Error::other("保存目录无效"))?,
+            .ok_or_else(|| io::Error::other(tr!("inbox.invalidDestination")))?,
     )?;
     io::copy(&mut file, &mut dst)?;
     dst.as_file().sync_all()?;
@@ -371,7 +369,7 @@ pub fn remove(root: &Path, record: &Record) -> io::Result<()> {
     let data = dir.join("files");
     for path in [root, &dir, &data] {
         if !path.symlink_metadata()?.is_dir() {
-            return Err(io::Error::other("收件目录已更改"));
+            return Err(io::Error::other(tr!("inbox.folderChanged")));
         }
     }
     for path in [
