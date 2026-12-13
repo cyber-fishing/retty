@@ -251,7 +251,10 @@ def run(tmp):
         env.pop(name, None)
 
     home = prepare_ssh(tmp, env)
-    server = subprocess.Popen([build / "retty-daemon", "--socket", path], env=env, cwd=tmp)
+    server = subprocess.Popen([
+        os.environ.get("RETTY_TEST_LOCAL_DAEMON", build / "retty-daemon"),
+        "--socket", path,
+    ], env=env, cwd=tmp)
     app = None
     try:
         wait_for(path.is_socket, "daemon startup")

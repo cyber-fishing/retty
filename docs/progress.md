@@ -9,7 +9,7 @@
 | 本机启动 | `src/app.rs` 恢复活跃工作页，首次直接进入本机终端。`src/storage.rs` 在后台合并写入，配置和运行状态各自经同目录临时文件原子替换。损坏的配置会触发临时工作区。 |
 | 外观与行为 | `src/appearance.rs` 管理系统语言、主题和字体。`i18n/app/` 的中英文目录经 `build.rs` 编译。`src/ui/forms/settings.rs` 提供实时预览、取消还原、字体搜索、行为、快捷键和服务器管理。 |
 | 批量导入 | `src/import.rs` 读取具体 SSH 别名和有限深度的 Include，也能解析粘贴的地址，按主机、用户与端口去重。导入不联网。 |
-| 服务器托管 | `src/deploy.rs` 先经 SSH 转发读取 daemon 的真实状态，再按系统与架构选择载荷，完成哈希校验、上传安装、原子替换、安全升级和协议握手。`daemon/build.rs` 生成源码与锁文件指纹，同版本代码变化也能触发更新。`src/hosts.rs` 在工作线程中复用连接，处理取消、断线、挂回和重建。 |
+| 服务器托管 | `src/deploy.rs` 先经 SSH 转发读取 daemon 的真实状态，再按系统与架构选择载荷，完成哈希校验、上传安装、原子替换、安全升级和协议握手。根 `build.rs` 将已构建的 Linux x86_64、ARM64 载荷内嵌进桌面程序，单独复制主程序也能部署。`daemon/build.rs` 生成源码与锁文件指纹，同版本代码变化也能触发更新。`src/hosts.rs` 在工作线程中复用连接，处理取消、断线、挂回和重建。 |
 | 快捷操作 | `src/ui/`、`src/app/input.rs`、`src/interact.rs` 和 `src/terminal.rs` 实现快捷键、输入法、选择、鼠标、查找和软换行链接。Rune 弹簧用于侧栏、表单、开关与按钮。终端字符和分隔线立即跟随尺寸变化。 |
 | 分屏 | `src/split.rs` 以选择顺序和相对比例描述平铺、左右、上下布局。`src/app/groups.rs` 管理多组标签、键盘导航、拖动、放大和拆组。`src/app/restore.rs` 恢复分组并迁移旧的双栏状态。 |
 | 导航与状态栏 | `src/ui/sidebar.rs` 分开活动设备和未连接设备。活动设备展开工作页，未连接设备只显示单行入口；点击入口会选择当前或首个工作页并开始连接。`src/ui/switcher.rs` 搜索工作页、主机、用户名和操作。`src/tray.rs` 复用已有运行状态提供原生菜单，macOS 默认开启，Linux 需桌面支持。 |
@@ -23,7 +23,7 @@
 
 - 默认检查运行 `cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 与 `cargo fmt --all --check`。客户端测试使用真实 PTY、Rune 无窗口运行时和临时 daemon。网络测试使用回环服务。中文分词回归测试直接调用 Rune 的词典分词接口，要求「中文分词测试」按词而非逐个汉字断开，防止 ICU4X 缺少 Chinese/Japanese 模型时静默退化。
 - `scripts/test-ssh.sh` 启动隔离的密钥认证 SSH 服务，执行需主动启用的六项测试。包括普通 SSH 反向转发的端口冲突、重试、代理握手和关闭，以及托管连接的网络标记。覆盖带空格的安装目录、首次上传、相同文件免传、会话存活、分屏比例、目录与环境、初始化只执行一次、历史搜索、端口冲突、SSH 转发、取消标签、daemon 重启后恢复、独立 Agent 冷启动发送、离线收件和同名文件。另用 64 MiB 文件测试暂停、继续、传输期间的终端输入、断线与同一临时文件续传，并逐块对比内容。提供旧版 daemon 时，还验证活跃会话期间只替换磁盘程序，以及会话关闭后的下一次连接自动完成进程升级。
-- `scripts/bundle.sh` 构建静态 Linux x86_64 和 ARM64 服务端。设置 `RETTY_DAEMON_DIR="$PWD/target/release/daemons"` 后再运行 SSH 脚本可验证打包版本。可通过 `RETTY_LINUX_SYSROOT` 为 Linux 桌面端指定兼容旧版 glibc 的链接目录。模拟器测试说明见 [daemon 文档](../daemon/README.md)。
+- `scripts/bundle.sh` 先构建静态 Linux x86_64 和 ARM64 服务端，再将它们内嵌进桌面程序并保留独立副本。设置 `RETTY_DAEMON_DIR="$PWD/target/release/daemons"` 后再运行 SSH 脚本可验证显式载荷路径；把主程序单独复制到空目录，并用 `RETTY_TEST_LOCAL_DAEMON` 指定独立的本机测试 daemon，可验证没有外部载荷时仍从内嵌字节自动部署。可通过 `RETTY_LINUX_SYSROOT` 为 Linux 桌面端指定兼容旧版 glibc 的链接目录。模拟器测试说明见 [daemon 文档](../daemon/README.md)。
 - `scripts/test-desktop.py` 在 Linux x86_64 上通过 Xvfb 运行原生 X11 窗口，使用 XTest 操作输入、多行粘贴确认、分屏、设置、标签和收件箱，并比对接收文件与源文件。`RETTY_TEST_NATIVE_SSH=1 scripts/test-ssh.sh` 还会在真实窗口导入 SSH 别名、选择工作页，再启动独立的 SSH 会话发送文件，验证原生窗口中收件、查找、预览 CSV 和回到终端的全过程。设置 `RETTY_TEST_SCREENSHOTS` 后，测试还会将当前虚拟窗口的设置截图作为本机 PNG 预览用例。同时设置 `RETTY_TEST_SLOW_LINK=1` 会用原生指针在传输 16 MiB 文件期间暂停与继续。Rune 离屏预览使用临时状态，不连接用户的服务器。
 - `scripts/test-system.py` 在独立 Xvfb 和 D-Bus 会话中验证托盘注册、终端计数、菜单动作和隐藏再开启。文件管理器、应用选择器和门户由测试服务模拟，`gio launch` 使用临时查看器验证完整的中文路径。不会操作个人桌面或启动用户的应用。
 - 在真实 PTY 和无窗口 Rune 运行时测试数字键选择分屏、两轴拖动、多组修改、取消不启动进程、分屏恢复与输入焦点。收件测试覆盖文件被移走、替换为符号链接、取消选择应用、后台合并进度和完整接收后再展示操作。

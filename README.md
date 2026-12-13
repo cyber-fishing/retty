@@ -22,13 +22,9 @@ Retty 用 Rust 和 Rune 构建，把终端、SSH 会话、分屏、网络通道�
 
 ### 发布包
 
-解压发布包后，保留同目录下的 `retty`、`retty-daemon` 和 `daemons/`，然后运行：
+解压发布包后运行 `./retty`。建议完整保留包内文件，以便使用 `retty-daemon` 命令和检查随附载荷。
 
-```sh
-./retty
-```
-
-桌面端支持 Linux 和 macOS，需要可用的图形环境与系统 OpenSSH 客户端。发布包已经携带支持的服务端程序，正常使用不需要手动复制 daemon。
+Linux x86_64 与 ARM64 服务端程序也已直接内嵌到 `retty` 中：即使单独复制主程序，连接空服务器时仍能自动上传、安装和启动，不再依赖旁边是否存在 `daemons/` 目录。
 
 ### 从源码运行
 
@@ -39,7 +35,7 @@ cargo build --workspace --locked
 cargo run --locked -p retty
 ```
 
-项目固定了 Rune 及相关 Cargo 补丁的 Git 修订版本，请保留 `--locked` 构建。开发模式会在可执行文件附近的 `daemons/` 之外，继续查找 `target/release/daemons/`；因此先运行 `scripts/bundle.sh` 后，`cargo run` 也能自动上传两个 Linux 架构的服务端载荷。正式发行版不依赖源码目录，仍须完整保留发布包内的相邻 `daemons/`。
+项目固定了 Rune 及相关 Cargo 补丁的 Git 修订版本，请保留 `--locked` 构建。开发模式会在可执行文件附近的 `daemons/` 之外，继续查找 `target/release/daemons/`；构建脚本也会把已有的 Linux release 载荷内嵌进桌面程序。`scripts/bundle.sh` 会先构建两个 Linux 服务端，再构建桌面端，保证发行程序内嵌的是本次构建的载荷。
 
 ## 连接服务器
 
@@ -83,7 +79,7 @@ Retty 在每次建立托管连接时完成协调，而不是只在首次连接�
 | Linux | ARM64 / aarch64 | `retty-daemon-linux-aarch64`，静态 musl 构建 |
 | macOS | Intel / Apple Silicon | 对应平台的原生构建 |
 
-发布脚本默认生成两个 Linux 静态 daemon，并保留当前桌面平台的原生 daemon。其他 macOS 服务端载荷需要在相应平台构建后放入 `daemons/`。Retty 也会依次检查 `RETTY_DAEMON_DIR` 和配置目录下的 `daemons/`；请只使用可信构建。
+发布脚本默认生成并内嵌两个 Linux 静态 daemon，同时保留当前桌面平台的原生 daemon。其他 macOS 服务端载荷需要在相应平台构建后放入 `daemons/`。Retty 也会依次检查 `RETTY_DAEMON_DIR` 和配置目录下的 `daemons/`；请只使用可信构建。
 
 托管模式需要可免交互登录的 OpenSSH、Unix socket 转发，以及可写、可执行的用户主目录。服务器需提供 `sh`、`uname`、`mktemp` 和 `sha256sum` 或 `shasum`。首次主机确认、密码登录或环境不受支持时，可以使用「普通 SSH」完成交互登录后重试。Retty 不保存 SSH 密码。
 

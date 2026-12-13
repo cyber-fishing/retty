@@ -167,7 +167,7 @@ cargo clippy --manifest-path daemon/Cargo.toml --all-targets --locked -- -D warn
 
 ## 远程托管
 
-桌面端先通过 SSH Unix socket 转发读取远端 daemon 的构建与协议状态，再按服务器的系统和架构选择载荷。需要安装或更新时，通过同一 OpenSSH 主连接将程序上传到 `~/.retty/remote/daemon`，比较 SHA-256，校验上传内容的摘要与 `--version`，然后原子替换文件。远端客户端经转发访问同一套协议，服务端无需监听 TCP。每台设备共享一个 SSH 主连接，每个终端单独订阅画面并发送输入。
+桌面端先通过 SSH Unix socket 转发读取远端 daemon 的构建与协议状态，再按服务器的系统和架构选择载荷。`scripts/bundle.sh` 会把本次构建的 Linux x86_64 与 ARM64 静态程序直接内嵌进桌面端，因此单独复制 `retty` 也能部署；相邻目录和 `RETTY_DAEMON_DIR` 中的显式载荷仍可覆盖或补充内嵌版本。需要安装或更新时，通过同一 OpenSSH 主连接将程序上传到 `~/.retty/remote/daemon`，比较 SHA-256，校验上传内容的摘要与 `--version`，然后原子替换文件。远端客户端经转发访问同一套协议，服务端无需监听 TCP。每台设备共享一个 SSH 主连接，每个终端单独订阅画面并发送输入。
 
 `retty-daemon --ensure /absolute/path/daemon.sock` 会协调已有 daemon，或在独立进程组中启动新实例，等 `hello` 确认新构建后返回。构建标识包含版本、协议和源码指纹；同版本的代码变化也能触发升级。当前构建直接复用；旧构建空闲时安全停止并重启；兼容旧构建仍有活跃会话或文件传输时，保留旧进程并在后续连接继续协调。协议 1 不认识 `hello` 时，也允许在 `shutdown(false)` 确认安全后升级。不兼容且繁忙的服务会报错，不会强制结束正在运行的程序。关闭标签与关闭窗口的语义不同，前者发出 `close`，后者只结束订阅。
 

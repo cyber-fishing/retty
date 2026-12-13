@@ -18,13 +18,11 @@ esac
 if [ "$os" = linux ] && [ -n "${RETTY_LINUX_SYSROOT:-}" ]; then
     root=$(cd "$RETTY_LINUX_SYSROOT" && pwd -P)
     triple="$cpu-linux-gnu"
-    for bin in retty-daemon retty; do
-        cargo rustc --locked --release -p "$bin" --bin "$bin" -- \
-            -L "native=$root/usr/lib/$triple" -L "native=$root/lib/$triple" \
-            -C "link-arg=--sysroot=$root" -C "link-arg=-B$root/usr/lib/$triple/"
-    done
+    cargo rustc --locked --release -p retty-daemon --bin retty-daemon -- \
+        -L "native=$root/usr/lib/$triple" -L "native=$root/lib/$triple" \
+        -C "link-arg=--sysroot=$root" -C "link-arg=-B$root/usr/lib/$triple/"
 else
-    cargo build --locked --release --workspace
+    cargo build --locked --release -p retty-daemon
 fi
 mkdir -p "$out/release/daemons"
 for arch in x86_64 aarch64; do
@@ -33,6 +31,18 @@ for arch in x86_64 aarch64; do
         --config "target.$target.linker=\"rust-lld\""
     cp "$out/$target/release/retty-daemon" "$out/release/daemons/retty-daemon-linux-$arch"
 done
+
+# Embed the exact payloads just built. The desktop can then deploy even when
+# copied on its own; the package also retains them as inspectable binaries.
+RETTY_DAEMON_PAYLOAD_DIR=$(cd "$out/release/daemons" && pwd -P)
+export RETTY_DAEMON_PAYLOAD_DIR
+if [ "$os" = linux ] && [ -n "${RETTY_LINUX_SYSROOT:-}" ]; then
+    cargo rustc --locked --release -p retty --bin retty -- \
+        -L "native=$root/usr/lib/$triple" -L "native=$root/lib/$triple" \
+        -C "link-arg=--sysroot=$root" -C "link-arg=-B$root/usr/lib/$triple/"
+else
+    cargo build --locked --release --workspace
+fi
 
 # Only include binaries from this build, even when the caller keeps private
 # payloads for other hosts in the local development directory.

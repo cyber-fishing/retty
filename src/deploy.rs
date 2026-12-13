@@ -8,7 +8,7 @@ use retty_daemon::{DaemonInfo, PROTOCOL_VERSION};
 use retty_net::share::{NetworkShare, shell_quote};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -16,6 +16,31 @@ use wait_timeout::ChildExt;
 
 type Result<T> = std::result::Result<T, String>;
 const TIMEOUT: Duration = Duration::from_secs(25);
+
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/daemon_payloads.rs"));
+}
+
+/// A payload either stays on disk or is streamed from bytes linked into the
+/// desktop. Anonymous temporary files keep the SSH upload path identical.
+enum DaemonPayload {
+    File(PathBuf),
+    Embedded(&'static [u8]),
+}
+
+impl DaemonPayload {
+    fn open(&self) -> io::Result<File> {
+        match self {
+            Self::File(path) => File::open(path),
+            Self::Embedded(bytes) => {
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Ok(file)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DaemonState {
@@ -72,7 +97,7 @@ impl Platform {
         })
     }
 
-    fn binary(&self) -> Result<Option<PathBuf>> {
+    fn binary(&self) -> Result<Option<DaemonPayload>> {
         let exe = std::env::current_exe().map_err(err)?;
         let dir = exe.parent().ok_or(tr!("deploy.binaryFolder"))?;
         let name = format!("retty-daemon-{}-{}", self.os, self.arch);
@@ -91,7 +116,15 @@ impl Platform {
         if self.os == std::env::consts::OS && self.arch == std::env::consts::ARCH {
             paths.extend(dir.ancestors().take(5).map(|p| p.join("retty-daemon")));
         }
-        Ok(paths.into_iter().find(|path| path.is_file()))
+        if let Some(path) = paths.into_iter().find(|path| path.is_file()) {
+            return Ok(Some(DaemonPayload::File(path)));
+        }
+        let bytes = match (self.os, self.arch) {
+            ("linux", "x86_64") => embedded::LINUX_X86_64,
+            ("linux", "aarch64") => embedded::LINUX_AARCH64,
+            _ => &[],
+        };
+        Ok((!bytes.is_empty()).then_some(DaemonPayload::Embedded(bytes)))
     }
 }
 
@@ -299,11 +332,11 @@ digest() {{
             shell_quote(&base.to_string_lossy())
         );
         let mut ensure = true;
-        if let Some(path) = platform.binary()? {
+        if let Some(payload) = platform.binary()? {
             if state == DaemonState::Upgrade {
                 progress(tr!("deploy.upgrade"));
             }
-            let mut file = File::open(&path).map_err(err)?;
+            let mut file = payload.open().map_err(err)?;
             let mut sha = Sha256::new();
             io::copy(&mut file, &mut sha).map_err(err)?;
             file.rewind().map_err(err)?;
