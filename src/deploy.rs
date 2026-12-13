@@ -44,6 +44,17 @@ struct Platform {
     arch: &'static str,
 }
 
+/// `cargo run` places the desktop in `debug/` while release payloads live in
+/// `release/daemons/`. Keep development runs on the same automatic deployment
+/// path as the packaged application, including non-native Linux servers.
+#[cfg(debug_assertions)]
+fn development_payload(dir: &Path, name: &str) -> Option<PathBuf> {
+    dir.ancestors()
+        .take(3)
+        .map(|ancestor| ancestor.join("release/daemons").join(name))
+        .find(|path| path.is_file())
+}
+
 impl Platform {
     fn parse(os: &str, arch: &str) -> Result<Self> {
         let unsupported = || tr!("deploy.unsupported", os = os, arch = arch);
@@ -73,7 +84,11 @@ impl Platform {
         paths.push(crate::config::config_dir().join("daemons").join(&name));
         if self.os == std::env::consts::OS && self.arch == std::env::consts::ARCH {
             paths.push(dir.join("retty-daemon"));
-            #[cfg(test)]
+        }
+        #[cfg(debug_assertions)]
+        paths.extend(development_payload(dir, &name));
+        #[cfg(test)]
+        if self.os == std::env::consts::OS && self.arch == std::env::consts::ARCH {
             paths.extend(dir.ancestors().take(5).map(|p| p.join("retty-daemon")));
         }
         Ok(paths.into_iter().find(|path| path.is_file()))
@@ -466,6 +481,25 @@ mod tests {
         assert_eq!(Platform::parse("Linux", "amd64").unwrap().arch, "x86_64");
         assert!(Platform::parse("Linux", "armv7l").is_err());
         assert!(Platform::parse("FreeBSD", "x86_64").is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn development_runs_find_release_payloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let name = "retty-daemon-linux-x86_64";
+        let payload = temp.path().join("target/release/daemons").join(name);
+        std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        File::create(&payload).unwrap();
+
+        assert_eq!(
+            development_payload(&temp.path().join("target/debug"), name),
+            Some(payload.clone())
+        );
+        assert_eq!(
+            development_payload(&temp.path().join("target/debug/deps"), name),
+            Some(payload)
+        );
     }
 
     #[test]

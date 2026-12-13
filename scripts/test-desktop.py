@@ -143,6 +143,7 @@ def remote_delivery(ui, home, config, env):
     assert not path.exists(), "import must not trigger installation"
     ui.capture("imported")
     ui.keys("Escape")
+    ui.capture("inactive-server")
     ui.keys("Control_L", "Shift_L", "k")
     time.sleep(0.3)
     ui.type_text("retty test")

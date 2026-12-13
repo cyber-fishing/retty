@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="360" viewBox="0 0 1024 1024" role="img" aria-label="Retty monochromatic tray icon">
+  <defs>
+    <mask id="glyph" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="black"/>
+      <path fill="white" fill-rule="evenodd" d="
+        M224 828V196H534
+        C702 196 794 294 794 444
+        C794 570 728 650 622 690
+        H392V828Z
+        M392 350V538H526
+        C606 538 646 501 646 444
+        C646 387 606 350 526 350Z
+      "/>
+      <path d="M508 196H542V360H508Z" fill="black"/>
+      <path d="M530 548L804 828H600L416 674V616Z" fill="white"/>
+      <path d="M438 390L526 444L438 498" fill="none" stroke="black" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect width="1024" height="1024" fill="black" mask="url(#glyph)"/>
+</svg>

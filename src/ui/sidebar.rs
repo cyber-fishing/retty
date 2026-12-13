@@ -149,6 +149,69 @@ fn network_badge(ui: &Ui, state: &AppState, host: &str, mappings: &[Mapping]) ->
     Some(badge)
 }
 
+/// A disconnected host is a destination, not an expanded workspace tree.
+/// Enter its current (or first) page directly; connection state will move the
+/// host into the active groups above and reveal its pages there.
+fn inactive_machine(ui: &Ui, state: &AppState, machine: &Machine) -> El {
+    let id = machine.id.clone();
+    let name = machine.display_name(ui.messages).to_owned();
+    let active = state.config.active_page();
+    let page_id = if active.machine_id == id {
+        Some(active.id.clone())
+    } else {
+        state
+            .config
+            .pages_of(&id)
+            .next()
+            .map(|page| page.id.clone())
+    };
+    let selected = active.machine_id == id;
+    let open_id = id.clone();
+    let row = row()
+        .key(format!("machine-open-{id}"))
+        .w_full()
+        .h(34.)
+        .pl(10.)
+        .pr(8.)
+        .radius(8.)
+        .center_y()
+        .gap(8.)
+        .hover_group()
+        .hover(ui.foreground.alpha(0.045))
+        .role("button")
+        .label(name.clone())
+        .cursor(rune::Cursor::Pointer)
+        .fill(if selected {
+            ui.accent.alpha(0.09)
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut AppState| {
+            if let Some(page_id) = &page_id {
+                s.select_page(page_id);
+            } else {
+                s.new_page(&open_id);
+            }
+        })
+        .child(symbol(
+            if machine.is_local() { &LAPTOP } else { &SERVER },
+            16.,
+            ui.muted,
+        ))
+        .child(
+            text(name)
+                .ml(1.)
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade()
+                .font(label_font(13., 600.))
+                .color(if selected { ui.foreground } else { ui.body }),
+        )
+        .child(more(ui, id.clone(), true))
+        .child(symbol(&RIGHT, 13., ui.muted));
+    col().key(format!("machine-{id}")).w_full().child(row)
+}
+
 fn machine_group(
     ui: &Ui,
     state: &AppState,
@@ -250,7 +313,7 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
         let mut section = col()
             .key("inactive")
             .w_full()
-            .gap(5.)
+            .gap(2.)
             .pt(8.)
             .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.085))
             .child(
@@ -276,7 +339,7 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
             );
         if open {
             for m in inactive {
-                section = section.child(machine_group(ui, state, m, &mappings, false));
+                section = section.child(inactive_machine(ui, state, m));
             }
         }
         list = list.child(section);

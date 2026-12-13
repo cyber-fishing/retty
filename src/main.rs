@@ -162,6 +162,9 @@ fn main() {
             return;
         }
     }
+    if let Err(error) = rune::set_app_icon(include_bytes!("../assets/icon.png").to_vec()) {
+        eprintln!("Retty could not set its application icon: {error}");
+    }
     let application = app(spec());
     // Test runtimes and screenshot scenes must never register a system icon.
     if rune::tooling::headless_run().is_none()

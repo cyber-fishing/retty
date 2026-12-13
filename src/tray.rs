@@ -184,34 +184,15 @@ impl AppState {
     }
 }
 
-/// A small template glyph. The OS supplies contrast for the macOS menu bar.
-/// Build it once at 2× with antialiased round joins, with no separate image decoder.
+/// The app monogram, reduced to one ink for menu bars and system panels.
+/// Ship exact 1× and 2× representations; macOS supplies template contrast.
 fn status_icon() -> TrayIcon {
-    let mut rgba = Vec::with_capacity(36 * 36 * 4);
-    for y in 0..36 {
-        for x in 0..36 {
-            let x = (x as f32 + 0.5) * 0.5;
-            let y = (y as f32 + 0.5) * 0.5;
-            let d = |ax: f32, ay: f32, bx: f32, by: f32| {
-                let dx = bx - ax;
-                let dy = by - ay;
-                let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
-                (x - ax - t * dx).hypot(y - ay - t * dy)
-            };
-            let line = d(4.75, 6., 7.5, 8.75)
-                .min(d(7.5, 8.75, 4.75, 11.5))
-                .min(d(9., 11.75, 13., 11.75));
-            let edge = (((x - 9.).abs() - 5.3)
-                .max(0.)
-                .hypot(((y - 9.).abs() - 4.0).max(0.))
-                - 2.25)
-                .abs();
-            let coverage = ((1.0 - line.min(edge)) * 2.).clamp(0., 1.);
-            let ink = if cfg!(target_os = "macos") { 0 } else { 232 };
-            rgba.extend([ink, ink, ink, (coverage * 255.).round() as u8]);
-        }
-    }
-    TrayIcon::rgba(36, 36, rgba)
+    let standard = TrayIcon::from_png(include_bytes!("../assets/tray-18.png"))
+        .expect("the bundled Retty tray icon must be a valid PNG");
+    let retina = TrayIcon::from_png(include_bytes!("../assets/tray-36.png"))
+        .expect("the bundled Retty HiDPI tray icon must be a valid PNG");
+    standard
+        .with_representation(retina)
         .point_size(18., 18.)
         .template(cfg!(target_os = "macos"))
 }
@@ -219,6 +200,11 @@ fn status_icon() -> TrayIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bundled_tray_icons_decode_at_both_scales() {
+        drop(status_icon());
+    }
+
     #[test]
     fn menu_reports_live_state_and_preserves_unsaved_edits() {
         let mut state = AppState::with_config(Default::default());

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Retty</title>
+  <desc id="desc">A warm-white R monogram with a violet terminal prompt, a mint persistent-session leg, and a split-pane notch on a deep indigo tile.</desc>
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="#171925"/>
+  <rect x="51" y="51" width="922" height="922" rx="201" fill="none" stroke="#2D3045" stroke-width="4"/>
+
+  <!-- The open counter and cut-in top bar make the monogram read as two panes. -->
+  <path fill="#F4F2F8" fill-rule="evenodd" d="
+    M264 788V236H534
+    C682 236 764 318 764 444
+    C764 552 710 620 622 652
+    H392V788Z
+
+    M392 360V528H526
+    C596 528 636 496 636 444
+    C636 392 596 360 526 360Z
+  "/>
+  <path d="M510 236H540V370H510Z" fill="#171925"/>
+
+  <!-- The diagonal leg is a continuous session leaving the local pane. -->
+  <path d="M530 548L774 788H610L416 650V616Z" fill="#75DCCA"/>
+
+  <!-- A terminal prompt lives inside the R instead of decorating a window. -->
+  <path d="M438 392L522 444L438 496" fill="none" stroke="#B5A2FF" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

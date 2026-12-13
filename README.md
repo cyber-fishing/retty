@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.svg" alt="Retty 图标" width="128" />
+</p>
+
 # Retty
 
 > 面向本地与云服务器的原生终端工作区。
@@ -35,7 +39,7 @@ cargo build --workspace --locked
 cargo run --locked -p retty
 ```
 
-项目固定了 Rune 及相关 Cargo 补丁的 Git 修订版本，请保留 `--locked` 构建。
+项目固定了 Rune 及相关 Cargo 补丁的 Git 修订版本，请保留 `--locked` 构建。开发模式会在可执行文件附近的 `daemons/` 之外，继续查找 `target/release/daemons/`；因此先运行 `scripts/bundle.sh` 后，`cargo run` 也能自动上传两个 Linux 架构的服务端载荷。正式发行版不依赖源码目录，仍须完整保留发布包内的相邻 `daemons/`。
 
 ## 连接服务器
 
@@ -43,7 +47,7 @@ cargo run --locked -p retty
 
 - 导入 `~/.ssh/config` 及其 `Include` 中的具体 Host 别名。
 - 粘贴 `dev@host:2222`、`ssh -p 2222 dev@host`、`ssh://dev@host:22` 等地址。
-- 点击导入的工作页才开始连接；仅浏览或搜索服务器不会发起 SSH。
+- 未连接的服务器只显示一行，点击该行或其工作页才开始连接；仅展开列表或搜索服务器不会发起 SSH。连接后才会在设备下展开工作页。
 
 新服务器默认开启「保持会话并接收文件」。关闭此选项则使用普通 SSH，终端随本地窗口退出。
 

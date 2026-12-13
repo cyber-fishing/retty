@@ -1,5 +1,17 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn chinese_words_use_the_compiled_dictionary() {
+    let text = "中文分词测试";
+    let ends = rune::text::segmenter::word_ends(text);
+    assert_eq!(
+        ends,
+        vec![6, 12, 18],
+        "the Chinese/Japanese dictionary must recognize words, not fall back to single characters"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn split_is_a_group_that_returns_intact_after_switching_tabs() {
@@ -403,6 +415,8 @@ fn inactive_hosts_stay_searchable_and_quick_switch_never_sends_text_to_the_shell
     machine.user = Some("research".into());
     let remote = config::WorkPage::new("Model training", &machine);
     let machine_key = format!("machine-{}", machine.id);
+    let open_key = format!("machine-open-{}", machine.id);
+    let page_key = format!("page-{}", remote.id);
     config.upsert_machine(machine);
     config.pages.push(remote);
     let mut state = AppState::with_config(config);
@@ -418,6 +432,11 @@ fn inactive_hosts_stay_searchable_and_quick_switch_never_sends_text_to_the_shell
     press_button(&mut rt, "toggle-inactive");
     rt.frame(0.8);
     assert!(rt.find(&machine_key).is_some());
+    assert!(rt.find(&open_key).is_some());
+    assert!(
+        rt.find(&page_key).is_none(),
+        "disconnected hosts must not repeat their default workspace"
+    );
     press_button(&mut rt, "toggle-inactive");
     rt.frame(1.);
     rt.frame(1.3);
