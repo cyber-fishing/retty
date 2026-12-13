@@ -21,6 +21,19 @@ Linux 原生窗口示例　[轻提示与状态图标](docs/screenshots/toast.png
 
 ## 运行
 
+### 在 Mac 上构建
+
+准备稳定版 Rust 和 Xcode 命令行工具。在仓库根目录运行以下命令。
+
+```sh
+./scripts/build-macos.sh
+open target/release/Retty.app
+```
+
+需要拖放安装包时，直接运行 `./scripts/build-macos.sh --dmg`。这条命令会完成同一套构建，并生成 `target/release/Retty-<版本>-<架构>.dmg` 和校验文件。打开镜像，把 Retty 拖到「应用程序」。脚本按实际编译出的 `arm64` 或 `x86_64` 命名。
+
+首次构建会通过 rustup 补齐两个 Linux musl 目标，供 Retty 自动部署远端 daemon。缺少 macOS SDK 时，可先运行 `xcode-select --install`。默认使用本机临时签名，未做 Apple 公证。
+
 ### 发布包
 
 macOS 解压后打开 `Retty.app`，Linux 运行 `./retty`。主程序内嵌 Linux x86_64 和 ARM64 静态 daemon，可以单独复制。包内也保留原生 daemon 和独立的 Linux 载荷。

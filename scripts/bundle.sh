@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 out=${CARGO_TARGET_DIR:-target}
+export CARGO_TARGET_DIR="$out"
 case "$(uname -s)" in
     Linux) os=linux ;;
     Darwin) os=macos ;;
@@ -13,6 +14,21 @@ case "$(uname -m)" in
     amd64|x86_64) cpu=x86_64 ;;
     *) echo "Unsupported desktop architecture: $(uname -m)" >&2; exit 1 ;;
 esac
+for tool in cargo rustc; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. Install Rust with rustup first." >&2; exit 1; }
+done
+if [ "$os" = macos ]; then
+    for tool in xcrun lipo sips iconutil plutil codesign; do
+        command -v "$tool" >/dev/null || {
+            echo "Missing $tool. Install Xcode Command Line Tools with xcode-select --install." >&2
+            exit 1
+        }
+    done
+    if ! xcrun --sdk macosx --show-sdk-path >/dev/null; then
+        echo 'Cannot locate the macOS SDK. Check xcode-select -p or run xcode-select --install.' >&2
+        exit 1
+    fi
+fi
 # The Rust targets and bundled linker are explicit prerequisites on every host.
 # In particular, macOS must not rely on rust-lld being present in PATH.
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -64,6 +80,20 @@ if [ "$os" = linux ] && [ -n "${RETTY_LINUX_SYSROOT:-}" ]; then
         -C "link-arg=--sysroot=$root" -C "link-arg=-B$root/usr/lib/$triple/"
 else
     cargo build --locked --release --workspace
+fi
+
+if [ "$os" = macos ]; then
+    # LLVM lipo may append whitespace even for a single-architecture binary.
+    arch=$(lipo -archs "$out/release/retty" | sed 's/[[:space:]]*$//')
+    case "$arch" in
+        arm64) cpu=aarch64 ;;
+        x86_64) cpu=x86_64 ;;
+        *) echo "Unexpected macOS executable architecture: $arch" >&2; exit 1 ;;
+    esac
+    if ! lipo "$out/release/retty-daemon" -verify_arch "$arch"; then
+        echo "The bundled retty-daemon is missing the desktop architecture ($arch)." >&2
+        exit 1
+    fi
 fi
 
 # Only include binaries from this build, even when the caller keeps private
@@ -135,6 +165,14 @@ PLIST
     codesign --force --sign - "$app/Contents/MacOS/retty-daemon"
     codesign --force --sign - "$app"
     codesign --verify --deep --strict "$app"
+    # Exercise both signed entry points before replacing a working application.
+    client_version=$("$app/Contents/MacOS/retty" --version)
+    daemon_version=$("$app/Contents/MacOS/retty-daemon" --version)
+    expected=$(printf 'retty %s\ndaemon %s' "$version" "$daemon_version")
+    if [ -z "$daemon_version" ] || [ "$client_version" != "$expected" ]; then
+        echo 'The signed app and daemon do not match this build.' >&2
+        exit 1
+    fi
 fi
 (
     cd "$stage"
