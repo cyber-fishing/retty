@@ -128,9 +128,12 @@ def remote_delivery(ui, home, config, env):
         return json.loads((config / "config.json").read_text())
 
     assert not path.exists()
-    ui.click(83, 720)
+    ui.keys("Control_L", "comma")
+    time.sleep(0.35)
+    ui.click(708, 166)  # Servers
+    ui.click(507, 215)  # Import SSH config
     ui.capture("import")
-    ui.click(990, 762)
+    ui.click(836, 644)
     wait_for(lambda: len(workspace()["machines"]) == 2, "import selected SSH alias")
     settings = workspace()
     remote = next(m for m in settings["machines"] if m.get("host") == "retty-test")
@@ -138,7 +141,13 @@ def remote_delivery(ui, home, config, env):
     page = next(p for p in settings["pages"] if p["machine_id"] == remote["id"])
     assert settings["active_page_id"] != page["id"]
     assert not path.exists(), "import must not trigger installation"
-    ui.click(90, 188)
+    ui.capture("imported")
+    ui.keys("Escape")
+    ui.keys("Control_L", "Shift_L", "k")
+    time.sleep(0.3)
+    ui.type_text("retty test")
+    ui.capture("switch-server")
+    ui.keys("Return")
     wait_for(lambda: workspace()["active_page_id"] == page["id"], "select remote work page")
     wait_for(path.is_socket, "deploy packaged daemon")
     sessions = wait_for(lambda: request(path, "list")["sessions"], "remote shell")
@@ -187,7 +196,7 @@ def remote_delivery(ui, home, config, env):
     ui.capture("remote-preview")
     ui.keys("Escape")
     ui.capture("back-to-results")
-    ui.click(1112, 37)  # Close inbox, not the underlying session.
+    ui.click(1238, 41)  # Close inbox, not the underlying session.
     if os.environ.get("RETTY_TEST_SLOW_LINK") == "1":
         # Under a reproducible bandwidth cap there is enough time to
         # exercise the progress row using real pointer clicks.
@@ -204,9 +213,9 @@ def remote_delivery(ui, home, config, env):
         wait_for(lambda: part.exists() and part.stat().st_size > 524288, "partial download")
         ui.keys("Control_L", "Shift_L", "i")
         ui.capture("receiving")
-        ui.click(485, 170)  # Pending only
+        ui.click(1186, 89)  # Pending only
         ui.capture("pending")
-        ui.click(1095, 235)  # Pause
+        ui.click(1211, 157)  # Pause
         wait_for(marker.exists, "pause marker")
         ui.capture("paused")
         before = part.stat()
@@ -214,7 +223,7 @@ def remote_delivery(ui, home, config, env):
         assert request(path, "outbox", watch=False)["files"] == [queued]
         time.sleep(0.35)
         assert part.stat().st_size == before.st_size
-        ui.click(1095, 235)  # Continue
+        ui.click(1211, 157)  # Continue
         wait_for(local.is_file, "resume", seconds=24)
         assert local.stat().st_ino == before.st_ino and local.read_bytes() == payload
         wait_for(lambda: not request(path, "outbox", watch=False)["files"], "final ACK")
@@ -234,6 +243,7 @@ def run(tmp):
     config = tmp / "config"
     path = runtime / "retty" / "daemon.sock"
     env = dict(os.environ, HOME=str(tmp), SHELL="/bin/sh", XDG_RUNTIME_DIR=str(runtime),
+               LANGUAGE="en_US",
                RETTY_CONFIG_DIR=str(config), PATH=f"{build}:{os.environ['PATH']}")
     for name in ("RETTY_NO_DAEMON", "RETTY_SOCKET", "RETTY_CLI", "WAYLAND_DISPLAY",
                  "XDG_CONFIG_HOME", "DBUS_SESSION_BUS_ADDRESS"):
@@ -273,8 +283,15 @@ def run(tmp):
         wait_for(lambda: "PASTE_49" in output(), "confirmed paste")
         wait_for(lambda: sessions()[0]["size"]["rows"] == rows, "restored terminal height")
         ui.keys("Control_L", "Shift_L", "d")
+        ui.capture("split-picker")
+        assert len(sessions()) == 1, "opening the picker must not create a shell"
+        ui.click(465, 494)  # Stage one additional terminal
+        ui.capture("split-proposal")
+        assert len(sessions()) == 1
+        ui.keys("Return")
         wait_for(lambda: len(sessions()) == 2, "split shell")
         ui.capture("split")
+        split_rows = sessions()[0]["size"]["rows"]
         original_ids = {s["id"] for s in sessions()}
 
         def preferences():
@@ -283,9 +300,10 @@ def run(tmp):
         original = preferences()
         ui.keys("Control_L", "comma")
         ui.capture("settings")
-        ui.click(825, 136)  # 简体中文
-        ui.click(885, 187)  # Light
-        ui.click(716, 235)  # Teal
+        ui.click(883, 592)
+        ui.click(848, 655)  # 简体中文
+        ui.click(631, 280)  # Light
+        ui.click(811, 367)  # Teal
         ui.capture("appearance-preview")
         ui.keys("Escape")
         ui.capture("appearance-cancel")
@@ -295,23 +313,25 @@ def run(tmp):
         # language. Nothing typed into the picker may reach either remote PTY.
         ui.keys("Control_L", "comma")
         time.sleep(0.35)
-        ui.click(970, 136)  # English
-        ui.click(810, 295)
+        ui.click(883, 592)
+        ui.click(848, 685)  # English
+        ui.click(734, 418)
         ui.type_text("system mono")
         ui.keys("Return")
-        ui.click(635, 342)
+        ui.click(881, 418)
         ui.keys("Control_L", "a")
         ui.type_text("18")
-        ui.click(825, 136)
-        ui.click(885, 187)
-        ui.click(716, 235)
+        ui.click(883, 592)
+        ui.click(848, 655)
+        ui.click(635, 280)
+        ui.click(811, 367)
         ui.capture("appearance-edited")
-        ui.click(1021, 760)  # Save
+        ui.click(898, 683)  # Save
         wait_for(lambda: preferences()["font_size"] == 18, "save font size")
         saved = preferences()["appearance"]
         assert saved["language"] == "zh-CN" and saved["theme"] == "light", saved
         assert saved["accent"] == "teal" and saved["fonts"]["terminal"] == "ui-monospace", saved
-        wait_for(lambda: all(s["size"]["rows"] < rows for s in sessions()), "resize with font")
+        wait_for(lambda: all(s["size"]["rows"] < split_rows for s in sessions()), "resize with font")
         assert {s["id"] for s in sessions()} == original_ids
         for session_id in original_ids:
             history = request(path, "history", id=session_id, range=None)["lines"]
@@ -323,15 +343,16 @@ def run(tmp):
         ui = Desktop()
         ui.capture("appearance-reopened")
         assert {s["id"] for s in sessions()} == original_ids
-        assert all(s["size"]["rows"] < rows for s in sessions())
+        assert all(s["size"]["rows"] < split_rows for s in sessions())
         ui.keys("Control_L", "comma")
         ui.capture("appearance-restored")
-        ui.click(505, 758)  # Reset only visual choices
-        ui.click(679, 136)  # Follow system language
-        ui.click(1021, 760)
+        ui.click(393, 683)  # Reset only visual choices
+        ui.click(883, 592)
+        ui.click(848, 625)  # Follow system language
+        ui.click(898, 683)
         wait_for(lambda: preferences()["appearance"] == original["appearance"], "reset appearance")
         assert preferences()["font_size"] == original["font_size"]
-        wait_for(lambda: all(s["size"]["rows"] == rows for s in sessions()), "restore PTY rows")
+        wait_for(lambda: all(s["size"]["rows"] == split_rows for s in sessions()), "restore PTY rows")
         print("PASS  native language, theme, accent, font picker, cancel, save, restart, reset")
         ui.keys("Control_L", "Shift_L", "t")
         wait_for(lambda: len(sessions()) == 3, "third tab")
@@ -369,11 +390,11 @@ def run(tmp):
             for name in "settings":
                 ui.keys(name)
             ui.capture("image-find")
-            ui.click(511, 228)
+            ui.click(988, 231)
             wait_for((receipt / "read").exists, "PNG preview")
             ui.capture("image-preview")
             ui.keys("Escape")
-            ui.click(1112, 37)
+            ui.click(1238, 41)
         else:
             ui.keys("Escape")
         ui.keys("Control_L", "Shift_L", "w")
@@ -382,6 +403,10 @@ def run(tmp):
         print("PASS  native keyboard, clipboard, split, settings, tabs, CLI, inbox, close")
         if home:
             remote_delivery(ui, home, config, env)
+    except Exception:
+        if app is not None and app.poll() is None and "ui" in locals():
+            ui.capture("failure")
+        raise
     finally:
         if home:
             remote = home / ".retty" / "remote" / "daemon.sock"
