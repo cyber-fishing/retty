@@ -19,9 +19,16 @@ macro_rules! protocol_version {
 /// Message protocol version reported by `hello`. A GUI should restart a daemon that differs.
 pub const PROTOCOL_VERSION: u32 = protocol_version!();
 
-/// Crate version plus protocol version, e.g. `0.1.0+protocol.5`. Deterministic for a given build.
+/// Version, wire protocol and source fingerprint. The fingerprint distinguishes
+/// same-version builds and is identical for every target built from these sources.
 pub fn build_id() -> &'static str {
-    concat!(env!("CARGO_PKG_VERSION"), "+protocol.", protocol_version!())
+    concat!(
+        env!("CARGO_PKG_VERSION"),
+        "+protocol.",
+        protocol_version!(),
+        "+",
+        env!("RETTY_BUILD_FINGERPRINT")
+    )
 }
 
 /// Answer to `hello`.
@@ -398,9 +405,17 @@ mod tests {
     }
 
     #[test]
-    fn build_id_tracks_protocol_version() {
-        assert!(build_id().starts_with(env!("CARGO_PKG_VERSION")));
-        assert!(build_id().ends_with(&format!("+protocol.{PROTOCOL_VERSION}")));
+    fn build_id_tracks_protocol_and_source() {
+        let mut parts = build_id().split('+');
+        assert_eq!(parts.next(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            parts.next(),
+            Some(format!("protocol.{PROTOCOL_VERSION}").as_str())
+        );
+        let fingerprint = parts.next().unwrap();
+        assert_eq!(fingerprint.len(), 64);
+        assert!(fingerprint.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(parts.next(), None);
         const { assert!(PROTOCOL_VERSION >= 2) };
     }
 

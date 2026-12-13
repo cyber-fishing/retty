@@ -435,35 +435,41 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     let base = crate::deploy::test_install_dir(&machine).unwrap();
     let _guard = TestServer(base.clone());
     let host = machine.id.clone();
-    // Optional comparison against a running v4 daemon. Its live PTY must
-    // survive the automatic install of the current binary.
+    // Start a previous compatible build to verify that installing the current
+    // binary never displaces its live PTY. The script supplies a same-protocol
+    // previous build by default; RETTY_TEST_DAEMON_V4 can select an older wire
+    // protocol instead.
     let socket = base.join("daemon.sock");
-    let previous = std::env::var_os("RETTY_TEST_DAEMON_V4").map(|binary| {
-        let child = std::process::Command::new(binary)
-            .arg("--socket")
-            .arg(&socket)
-            .spawn()
-            .unwrap();
-        let start = std::time::Instant::now();
-        let mut old = loop {
-            if let Ok(c) = retty_daemon::Client::connect(&socket) {
-                break c;
-            }
-            assert!(start.elapsed() < Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!(old.hello().unwrap().protocol, 4);
-        let session = old
-            .create(retty_daemon::CreateSpec {
-                cwd: Some(base.clone()),
-                shell: Some("/bin/sh".into()),
-                size: retty_daemon::Size { rows: 24, cols: 80 },
-                args: Vec::new(),
-                env: Vec::new(),
-            })
-            .unwrap();
-        (child, session.id)
-    });
+    let previous = std::env::var_os("RETTY_TEST_DAEMON_PREVIOUS")
+        .or_else(|| std::env::var_os("RETTY_TEST_DAEMON_V4"))
+        .map(|binary| {
+            let child = std::process::Command::new(binary)
+                .arg("--socket")
+                .arg(&socket)
+                .spawn()
+                .unwrap();
+            let start = std::time::Instant::now();
+            let mut old = loop {
+                if let Ok(c) = retty_daemon::Client::connect(&socket) {
+                    break c;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(10));
+            };
+            let hello = old.hello().unwrap();
+            assert!(hello.compatible());
+            assert_ne!(hello.build, retty_daemon::build_id());
+            let session = old
+                .create(retty_daemon::CreateSpec {
+                    cwd: Some(base.clone()),
+                    shell: Some("/bin/sh".into()),
+                    size: retty_daemon::Size { rows: 24, cols: 80 },
+                    args: Vec::new(),
+                    env: Vec::new(),
+                })
+                .unwrap();
+            (child, session.id)
+        });
     let mut page = config::WorkPage::new("下载", &machine);
     page.cwd = base.clone();
     cfg.active_page_id = page.id.clone();
@@ -613,9 +619,22 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     assert_eq!(source.metadata().unwrap().len(), item.bytes);
     rt.state.close_focused();
     assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
-    client.shutdown(false).unwrap();
     if let Some((mut old, _)) = previous {
+        // The live v4 daemon survived the binary replacement above. Once its
+        // last shell is gone, the next connection must finish the upgrade itself.
+        let machine = rt.state.config.machine(&host).unwrap().clone();
+        let old_pid = client.hello().unwrap().pid;
+        drop(rt);
+        let upgraded = crate::deploy::Connection::connect(&machine, |_| {}).unwrap();
+        let mut current = upgraded.link.client().unwrap();
+        let hello = current.hello().unwrap();
+        assert_ne!(hello.pid, old_pid);
+        assert_eq!(hello.build, retty_daemon::build_id());
+        assert_eq!(hello.protocol, retty_daemon::PROTOCOL_VERSION);
+        current.shutdown(false).unwrap();
         assert!(old.wait().unwrap().success());
+    } else {
+        client.shutdown(false).unwrap();
     }
 }
 

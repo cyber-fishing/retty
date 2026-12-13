@@ -3,7 +3,8 @@ name = "retty"
 default-run = "retty"
 version = "0.1.0"
 edition = "2024"
-description = "A fast, focused terminal multiplexer built with Rust and Rune"
+description = "Native SSH terminal workspace with automatic daemon deployment, persistent sessions, split panes, and agent file delivery"
+repository = "https://github.com/cyber-fishing/retty"
 
 [workspace]
 members = [".", "daemon", "net"]
