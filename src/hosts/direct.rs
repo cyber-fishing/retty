@@ -1,0 +1,164 @@
+//! Plain, interactive SSH owns its own ControlMaster (including password prompts).
+//! Wait for that private socket, then request exactly one reverse forward per host.
+//! An SSH process being alive is not an acknowledgement of a specific listener.
+use super::*;
+use retty_net::share::NetworkShare;
+use std::{sync::mpsc::RecvTimeoutError, time::Duration};
+
+pub(super) struct DirectShare {
+    requested: ShareRequest,
+    pub(super) port: Option<u16>,
+    commands: mpsc::Sender<ShareRequest>,
+    results: mpsc::Receiver<(ShareRequest, Result<(), String>)>,
+}
+
+impl DirectShare {
+    fn start(machine: &Machine, waker: SharedWaker) -> Self {
+        let (commands, receive) = mpsc::channel::<ShareRequest>();
+        let (reply, results) = mpsc::channel();
+        let path = machine.control_path();
+        let share = NetworkShare::for_machine(&machine.id);
+        std::thread::spawn(move || {
+            let mut installed = false;
+            let mut waiting = None;
+            loop {
+                let request = if let Some(previous) = waiting.take() {
+                    match receive.recv_timeout(Duration::from_millis(150)) {
+                        Ok(value) => value,
+                        Err(RecvTimeoutError::Timeout) => previous,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    let Ok(value) = receive.recv() else { break };
+                    value
+                };
+                // There may be no socket for the entire duration of an interactive
+                // login. Never call a second SSH login or read from the terminal.
+                let enable = request.enabled;
+                if enable && !installed && !path.exists() {
+                    waiting = Some(request);
+                    continue;
+                }
+                let result = if enable == installed || (!enable && !path.exists()) {
+                    Ok(())
+                } else {
+                    crate::deploy::plain_forward(&path, share, enable)
+                };
+                if result.is_ok() {
+                    installed = enable;
+                }
+                if reply.send((request, result)).is_err() {
+                    break;
+                }
+                wake(&waker);
+            }
+        });
+        Self {
+            requested: ShareRequest::default(),
+            port: None,
+            commands,
+            results,
+        }
+    }
+
+    fn poll(&mut self, enabled: bool, port: u16) -> Option<Result<(), String>> {
+        if enabled != self.requested.enabled {
+            let _ = self.commands.send(self.requested.next(enabled));
+        }
+        while let Ok((request, result)) = self.results.try_recv() {
+            if request != self.requested {
+                continue;
+            }
+            // A rejected request leaves the listener in the opposite state.
+            self.requested.enabled = if result.is_ok() { enabled } else { !enabled };
+            self.port = self.requested.enabled.then_some(port);
+            return Some(result);
+        }
+        None
+    }
+}
+
+impl AppState {
+    /// Reconcile on the UI thread, including after daemon reattachment. The
+    /// worker sends one wake per acknowledgement and sleeps while forwarding.
+    pub(crate) fn poll_direct_shares(&mut self) -> bool {
+        let mut active = HashMap::new();
+        for session in &self.sessions {
+            if !session.is_remote() || session.hosted_remote || !session.alive() {
+                continue;
+            }
+            let Some(page) = self.config.page(&session.page_id) else {
+                continue;
+            };
+            let Some(machine) = self.config.machine(&page.machine_id) else {
+                continue;
+            };
+            if !machine.remote_daemon {
+                active.insert(machine.id.as_str(), machine.share_network);
+                if machine.share_network && !self.hosts.direct.contains_key(&machine.id) {
+                    self.hosts.direct.insert(
+                        machine.id.clone(),
+                        DirectShare::start(machine, self.wake.clone()),
+                    );
+                }
+            }
+        }
+        let mut changed = false;
+        let mut failed = Vec::new();
+        self.hosts.direct.retain(|host, share| {
+            let enabled = active.get(host.as_str()).copied().unwrap_or(false);
+            let Some(result) = share.poll(enabled, NetworkShare::for_machine(host).remote_port)
+            else {
+                return true;
+            };
+            changed = true;
+            if let Err(error) = result {
+                failed.push((host.clone(), enabled, error));
+            }
+            share.port.is_some() && active.contains_key(host.as_str())
+        });
+        drop(active);
+        for (host, requested, error) in failed {
+            self.share_failed(&host, requested, tr!("deploy.share", error = error));
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_latest_forward_reply_may_change_badge_or_reverse_a_request() {
+        let (commands, requests) = mpsc::channel();
+        let (reply, results) = mpsc::channel();
+        let mut share = DirectShare {
+            requested: ShareRequest::default(),
+            port: None,
+            commands,
+            results,
+        };
+        let port = 23001;
+        for enable in [true, false, true] {
+            assert!(share.poll(enable, port).is_none());
+        }
+        let first = requests.try_recv().unwrap();
+        let second = requests.try_recv().unwrap();
+        let third = requests.try_recv().unwrap();
+        reply.send((first, Err("busy".into()))).unwrap();
+        reply.send((second, Ok(()))).unwrap();
+        assert!(share.poll(true, port).is_none());
+        assert_eq!(share.port, None);
+        reply.send((third, Ok(()))).unwrap();
+        assert_eq!(share.poll(true, port), Some(Ok(())));
+        assert_eq!(share.port, Some(port));
+        assert!(share.poll(false, port).is_none());
+        let cancel = requests.try_recv().unwrap();
+        reply.send((cancel, Err("cancel failed".into()))).unwrap();
+        assert!(matches!(share.poll(false, port), Some(Err(_))));
+        assert_eq!(share.port, Some(port));
+        assert!(share.poll(true, port).is_none());
+        assert!(requests.try_recv().is_err());
+    }
+}

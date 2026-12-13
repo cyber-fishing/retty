@@ -123,7 +123,6 @@ impl AppState {
                 let view = self.pages.entry(page.id).or_default();
                 view.tabs.push(id);
                 view.active = Some(id);
-                self.focus_secondary = false;
                 self.focus_requested = true;
                 self.notice = Some(tr!("ssh.loginTab").into());
             }
@@ -139,109 +138,11 @@ impl AppState {
                 let view = self.pages.entry(page_id).or_default();
                 view.tabs.push(id);
                 view.active = Some(id);
-                if view.secondary == Some(id) {
-                    view.secondary = None;
-                }
-                self.focus_secondary = false;
                 self.focus_requested = true;
                 self.notice = None;
                 self.save();
             }
             Err(error) => self.notice = Some(error),
-        }
-    }
-
-    /// Opens a new terminal on the right, keeping the current one on the left.
-    pub fn open_right(&mut self) {
-        let page_id = self.active_page_id();
-        if self.active_view().active.is_none() {
-            self.add_terminal();
-            return;
-        }
-        match self.spawn_terminal(&page_id, self.grid[1], StartDirectory::Current) {
-            Ok(id) => {
-                let view = self.pages.entry(page_id).or_default();
-                view.tabs.push(id);
-                view.secondary = Some(id);
-                self.focus_secondary = true;
-                self.focus_requested = true;
-                self.save();
-            }
-            Err(error) => self.notice = Some(error),
-        }
-    }
-
-    /// Hides the right pane if shown, otherwise shows it (opening a terminal when needed).
-    pub fn toggle_right(&mut self) {
-        let page_id = self.active_page_id();
-        let view = self.active_view();
-        if view.secondary.is_some() {
-            if let Some(view) = self.pages.get_mut(&page_id) {
-                view.hidden_secondary = view.secondary.take();
-            }
-            self.focus_secondary = false;
-            self.focus_requested = true;
-            self.save();
-            return;
-        }
-        // Reuse the most recent other tab before opening a new terminal.
-        if let Some(other) = view
-            .hidden_secondary
-            .filter(|id| view.tabs.contains(id) && Some(*id) != view.active)
-            .or_else(|| {
-                view.tabs
-                    .iter()
-                    .rev()
-                    .find(|id| Some(**id) != view.active)
-                    .copied()
-            })
-        {
-            if let Some(view) = self.pages.get_mut(&page_id) {
-                view.secondary = Some(other);
-            }
-            self.focus_secondary = true;
-            self.focus_requested = true;
-            self.save();
-        } else {
-            self.open_right();
-        }
-    }
-
-    /// Selects a terminal tab. The right pane's terminal stays where it is.
-    pub fn activate_terminal(&mut self, id: usize) {
-        let page_id = self.active_page_id();
-        let Some(view) = self.pages.get_mut(&page_id) else {
-            return;
-        };
-        if !view.tabs.contains(&id) {
-            return;
-        }
-        if view.secondary == Some(id) {
-            self.focus_secondary = true;
-        } else {
-            view.active = Some(id);
-            self.focus_secondary = false;
-        }
-        self.focus_requested = true;
-        self.save();
-    }
-
-    pub fn cycle_terminal(&mut self, step: isize) {
-        let view = self.active_view();
-        if view.tabs.is_empty() {
-            return;
-        }
-        let current = self
-            .focused_id()
-            .and_then(|id| view.tabs.iter().position(|tab| *tab == id))
-            .unwrap_or(0);
-        let next = (current as isize + step).rem_euclid(view.tabs.len() as isize) as usize;
-        self.activate_terminal(view.tabs[next]);
-    }
-
-    pub fn activate_index(&mut self, index: usize) {
-        if let Some(id) = self.active_view().tabs.get(index).copied() {
-            self.activate_terminal(id);
         }
     }
 
@@ -259,31 +160,7 @@ impl AppState {
         let page_id = session.page_id.clone();
         drop(session);
         if let Some(view) = self.pages.get_mut(&page_id) {
-            let index = view.tabs.iter().position(|tab| *tab == id).unwrap_or(0);
-            view.tabs.retain(|tab| *tab != id);
-            if view.secondary == Some(id) {
-                view.secondary = None;
-                self.focus_secondary = false;
-            }
-            if view.active == Some(id) {
-                view.active = view
-                    .tabs
-                    .iter()
-                    .copied()
-                    .filter(|tab| Some(*tab) != view.secondary)
-                    .nth(index.saturating_sub(1))
-                    .or_else(|| {
-                        view.tabs
-                            .iter()
-                            .copied()
-                            .find(|tab| Some(*tab) != view.secondary)
-                    });
-                if view.active.is_none() {
-                    // Only the right-hand terminal is left: it becomes the main one.
-                    view.active = view.secondary.take();
-                    self.focus_secondary = false;
-                }
-            }
+            view.remove_terminal(id);
         }
         self.focus_requested = true;
         self.save();
@@ -299,7 +176,7 @@ impl AppState {
     pub fn ensure_terminal(&mut self) {
         #[cfg(unix)]
         self.resume_page();
-        if self.active_view().tabs.is_empty() {
+        if self.current_view().is_none_or(|v| v.tabs.is_empty()) {
             self.add_terminal();
         }
     }
@@ -313,20 +190,12 @@ impl AppState {
         self.close_panel();
         self.close_search();
         self.renaming = None;
-        let old = self.active_page_id();
-        if let Some(view) = self.pages.get_mut(&old) {
-            view.focus_secondary = self.focus_secondary;
-        }
         self.config.active_page_id = page_id.to_owned();
         self.mouse_report = None;
         self.wheel_accum = 0.0;
         if let Some(page) = self.config.page(page_id) {
             self.collapsed.remove(&page.machine_id);
         }
-        self.focus_secondary = self
-            .pages
-            .get(page_id)
-            .is_some_and(|v| v.focus_secondary && v.secondary.is_some());
         self.focus_requested = true;
         self.preedit.clear();
         self.ensure_terminal();

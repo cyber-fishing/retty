@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::i18n::Language;
 
 pub const NERD_FONT: &str = "JetBrainsMonoNL Nerd Font Mono";
+pub const UI_FONT: &str = "Manrope";
+pub const SYSTEM_UI: &str = "system-ui";
 pub const SYSTEM_MONO: &str = "ui-monospace";
 pub const FACES: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf"),
@@ -27,20 +29,20 @@ pub enum Theme {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Accent {
-    Violet,
+    Blue,
     Teal,
     Amber,
     Coral,
     Pink,
     #[default]
     #[serde(other)]
-    Blue,
+    Violet,
 }
 
 impl Accent {
     pub const ALL: [Self; 6] = [
-        Self::Blue,
         Self::Violet,
+        Self::Blue,
         Self::Teal,
         Self::Amber,
         Self::Coral,
@@ -50,12 +52,12 @@ impl Accent {
     /// Each pair stays readable on the corresponding window and button surfaces.
     pub fn color(self, dark: bool) -> u32 {
         let (night, day) = match self {
-            Self::Blue => (0x8cb5ff, 0x245dc1),
-            Self::Violet => (0xb5a0ff, 0x6d43bc),
-            Self::Teal => (0x65d4bc, 0x087361),
-            Self::Amber => (0xe6bb77, 0x945800),
-            Self::Coral => (0xff987c, 0xb03f24),
-            Self::Pink => (0xf19ac1, 0xa33067),
+            Self::Blue => (0x86baff, 0x3065b4),
+            Self::Violet => (0xb5a2ff, 0x7655c2),
+            Self::Teal => (0x75dcca, 0x147868),
+            Self::Amber => (0xf0c484, 0x975a0e),
+            Self::Coral => (0xff9f89, 0xad4432),
+            Self::Pink => (0xf1a4cf, 0xaa3a75),
         };
         if dark { night } else { day }
     }
@@ -73,7 +75,7 @@ pub struct Appearance {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Fonts {
-    /// None uses the system UI family with Rune's built-in sans as fallback.
+    /// None uses Manrope, with the system font covering CJK and other scripts.
     pub interface: Option<String>,
     /// None uses the embedded face. "ui-monospace" selects the platform monospace.
     pub terminal: Option<String>,
@@ -101,7 +103,10 @@ impl Fonts {
                 None => fallback.to_owned(),
             }
         }
-        let ui = with_fallback(self.interface.as_deref(), "system-ui, Inter");
+        let ui = match self.interface.as_deref() {
+            Some(SYSTEM_UI) => format!("system-ui, {UI_FONT}, Inter"),
+            other => with_fallback(other, &format!("{UI_FONT}, system-ui, Inter")),
+        };
         let mono = match self.terminal.as_deref() {
             Some(SYSTEM_MONO) => format!(r#"ui-monospace, "{NERD_FONT}""#),
             other => with_fallback(other, &format!(r#""{NERD_FONT}", ui-monospace"#)),
@@ -111,6 +116,7 @@ impl Fonts {
 
     pub fn apply(&self, tx: &mut Tx, first: bool) {
         if first {
+            tx.add_static_font(include_bytes!("../assets/fonts/Manrope.ttf"));
             for face in FACES {
                 tx.add_static_font(face);
             }

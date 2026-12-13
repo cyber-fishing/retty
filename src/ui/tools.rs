@@ -8,9 +8,28 @@ fn idle_label(ui: &Ui, seconds: u64) -> String {
     }
 }
 
+fn detail(ui: &Ui, label: &'static str, value: String) -> El {
+    row()
+        .w_full()
+        .gap(14.)
+        .center_y()
+        .child(text(label).font(label_font(12., 550.)).color(ui.muted))
+        .child(el().grow(1.))
+        .child(
+            text(value.clone())
+                .font(label_font(12., 500.).mono())
+                .help(value)
+                .shrink()
+                .min_w(0.)
+                .truncate_fade()
+                .color(ui.body),
+        )
+}
+
 pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
     let page = state.config.active_page();
-    let machine = state.config.machine(&page.machine_id);
+    let machine_id = state.tools_machine.as_deref().unwrap_or(&page.machine_id);
+    let machine = state.config.machine(machine_id);
     let running = state
         .sessions
         .iter()
@@ -19,55 +38,98 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                 && state
                     .config
                     .page(&s.page_id)
-                    .is_some_and(|p| p.machine_id == page.machine_id)
+                    .is_some_and(|p| p.machine_id == machine_id)
         })
         .count();
 
+    let current = machine_id == page.machine_id;
+    let online = state.machine_active(machine_id);
     let mut connection = col()
+        .key("connection-card")
         .w_full()
-        .gap(6.0)
-        .child(section_title(ui, tr!(ui, "tools.connection")));
+        .px(16.)
+        .py(13.)
+        .radius(12.)
+        .fill(ui.field_bg)
+        .gap(10.);
     if let Some(machine) = machine {
+        let id = machine.id.clone();
         connection = connection.child(
-            text(machine.display_name(ui.messages).to_owned())
-                .font(type_::LABEL)
-                .color(ui.foreground)
+            row()
                 .w_full()
-                .wrap_anywhere(),
+                .center_y()
+                .gap(9.)
+                .child(dot(if online || machine.is_local() {
+                    ui.online
+                } else {
+                    ui.faint
+                }))
+                .child(
+                    text(machine.display_name(ui.messages).to_owned())
+                        .font(label_font(14., 650.))
+                        .color(ui.foreground)
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate_fade(),
+                )
+                .child(
+                    glyph_button(
+                        ui,
+                        "tools-machine",
+                        tr!(ui, "machine.edit"),
+                        &SETTINGS,
+                        move |s, _| s.open_machine_form(Some(&id)),
+                    )
+                    .size(24., 24.),
+                ),
         );
-        if let Some(destination) = machine.destination() {
-            connection = connection.child(
-                text(tr!(ui, "tools.ssh", destination = destination))
-                    .font(type_::MONO_CAPTION)
-                    .color(ui.muted)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
+        if let Some(mut destination) = machine.destination() {
+            if let Some(port) = machine.port {
+                destination.push_str(&format!(":{port}"));
+            }
+            connection = connection.child(detail(ui, "SSH", destination));
         }
     }
-    connection = connection.child(
-        text(tr!(
+    let status = if current {
+        state.daemon_label()
+    } else if online {
+        #[cfg(unix)]
+        let info = state.hosts.label(machine_id);
+        #[cfg(not(unix))]
+        let info: Option<String> = None;
+        info.unwrap_or_else(|| tr!(ui, "session.connected").to_owned())
+    } else {
+        tr!(ui, "session.disconnected").to_owned()
+    };
+    connection = connection
+        .child(detail(ui, tr!(ui, "tools.connection"), status))
+        .child(detail(ui, tr!(ui, "tools.terminals"), running.to_string()));
+    if current && let Some(session) = state.focused_session() {
+        connection = connection.child(detail(
             ui,
-            "tools.running",
-            running = running,
-            status = state.daemon_label()
-        ))
-        .font(type_::LABEL)
-        .color(ui.muted)
-        .w_full()
-        .wrap_anywhere(),
-    );
+            tr!(ui, "tools.cwd"),
+            session.display_cwd().display().to_string(),
+        ));
+    }
 
     #[cfg(unix)]
     if let Some(machine) = machine
         && machine.remote_daemon
-        && state.focused_session().is_none_or(|s| s.hosted_remote)
+        && (machine_id != page.machine_id
+            || state.focused_session().is_none_or(|s| s.hosted_remote))
     {
         let host = machine.id.clone();
         let id = state.focused_id();
-        let connected = state.focused_session().is_some_and(|s| {
-            s.alive() || matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
-        });
+        let target = state
+            .config
+            .pages_of(machine_id)
+            .next()
+            .map(|p| p.id.clone());
+        let connected = state.hosts.connected(machine_id)
+            || current
+                && state.focused_session().is_some_and(|s| {
+                    s.alive() || matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
+                });
         connection = connection.child(row().child(text_button(
             ui,
             "host-connect",
@@ -80,6 +142,9 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
             move |s, _| {
                 if connected {
                     s.disconnect_host(&host);
+                } else if !current && let Some(page) = &target {
+                    s.toggle_tools();
+                    s.select_page(page);
                 } else if let Some(id) = id {
                     s.resume_page();
                     s.restart_terminal(id);
@@ -89,11 +154,18 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
             },
         )));
     }
-    let mut forwards = col()
-        .w_full()
-        .gap(8.0)
-        .child(section_title(ui, tr!(ui, "tools.forwards")));
-    let mappings = state.forwards.list();
+    let mut forwards = col().w_full().gap(8.0).child(
+        text(tr!(ui, "tools.forwards"))
+            .font(label_font(12., 650.))
+            .color(ui.muted),
+    );
+    let mappings: Vec<_> = state
+        .forwards
+        .list()
+        .into_iter()
+        .filter(|m| m.machine_id == machine_id)
+        .collect();
+    let show_forwards = !mappings.is_empty() || machine.is_some_and(|m| !m.is_local());
     if mappings.is_empty() {
         forwards = forwards.child(
             text(if cfg!(target_os = "macos") {
@@ -101,8 +173,8 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
             } else {
                 tr!(ui, "tools.forward")
             })
-            .font(type_::LABEL)
-            .color(ui.faint)
+            .font(label_font(12., 500.))
+            .color(ui.muted)
             .w_full()
             .wrap_anywhere(),
         );
@@ -118,10 +190,10 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
             .key(format!("forward-{id}"))
             .w_full()
             .gap(4.0)
-            .px(8.0)
-            .py(8.0)
-            .radius(6.0)
-            .fill(ui.selected_bg)
+            .px(12.)
+            .py(12.)
+            .radius(10.)
+            .fill(ui.field_bg)
             .child(
                 text(format!(
                     "{machine_name} {}:{} → localhost:{port}",
@@ -184,14 +256,14 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                     )
                     .px(8.0),
                 )
-                .child(icon_button(
+                .child(glyph_button(
                     ui,
                     format!("forward-copy-{id}"),
                     tr!(ui, "tools.copy"),
-                    "copy",
+                    &COPY,
                     move |s, tx| {
                         tx.copy(copy.clone());
-                        s.notice = Some(tr!("tools.copied").into());
+                        s.acknowledge(tr!("tools.copied"));
                     },
                 ))
                 .child(
@@ -227,92 +299,82 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
         forwards = forwards.child(item);
     }
 
-    let mut share = col()
-        .w_full()
-        .gap(6.0)
-        .child(section_title(ui, tr!(ui, "tools.share")));
-    match machine {
-        Some(machine) if !machine.is_local() => {
-            let id = machine.id.clone();
-            let port = machine
-                .network_share()
-                .map(|share| share.remote_port)
-                .unwrap_or_else(|| retty_net::share::default_share_port(&machine.id));
-            share = share
-                .child(
-                    text(if machine.share_network {
-                        tr!(ui, "tools.shared", port = port)
-                    } else {
-                        tr!(ui, "tools.unshared").to_owned()
-                    })
-                    .font(type_::LABEL)
-                    .color(ui.muted)
-                    .w_full()
-                    .wrap_anywhere(),
-                )
-                .child(text_button(
-                    ui,
-                    "toggle-share",
-                    if machine.share_network {
-                        tr!(ui, "tools.shareOff")
-                    } else {
-                        tr!(ui, "tools.shareOn")
-                    },
-                    !machine.share_network,
-                    move |s: &mut AppState, _: &mut Tx| s.toggle_share(&id),
-                ));
-        }
-        _ => {
-            share = share.child(
+    let sharing = if let Some(machine) = machine.filter(|m| !m.is_local()) {
+        let id = machine.id.clone();
+        let description = if let Some(port) = state.shared_port(machine_id) {
+            tr!(ui, "tools.shared", port = port)
+        } else if machine.share_network {
+            tr!(ui, "tools.requested").into()
+        } else {
+            tr!(ui, "tools.unshared").into()
+        };
+        forms::switch(
+            ui,
+            "toggle-share",
+            tr!(ui, "machine.share"),
+            &description,
+            machine.share_network,
+            move |s, _| s.toggle_share(&id),
+        )
+    } else {
+        row()
+            .gap(9.)
+            .center_y()
+            .w_full()
+            .px(14.)
+            .py(14.)
+            .radius(10.)
+            .fill(ui.field_bg)
+            .child(symbol(&INFO, 16., ui.accent))
+            .child(
                 text(tr!(ui, "tools.local"))
-                    .font(type_::LABEL)
-                    .color(ui.faint)
-                    .w_full()
+                    .font(label_font(12., 500.))
+                    .color(ui.muted)
+                    .min_w(0.)
+                    .grow(1.)
                     .wrap_anywhere(),
-            );
-        }
-    }
-
+            )
+    };
+    let header = row()
+        .w_full()
+        .h(34.)
+        .center_y()
+        .gap(10.)
+        .window_drag()
+        .preserve_focus_on_press(true)
+        .child(symbol(&TOOLS, 19., ui.accent))
+        .child(
+            text(tr!(ui, "tools.title"))
+                .font(label_font(17., 700.))
+                .color(ui.foreground),
+        )
+        .child(el().grow(1.))
+        .child(glyph_button(
+            ui,
+            "close-tools",
+            tr!(ui, "tools.close"),
+            &CLOSE,
+            |s, _| s.toggle_tools(),
+        ));
     col()
         .key("tools")
-        .w(TOOLS_WIDTH)
+        .w_full()
         .h_full()
-        .px(14.0)
-        .pt(16.0)
-        .gap(22.0)
-        .fill(ui.sidebar_bg)
-        .border_sides([0.0, 0.0, 0.0, 1.0], ui.border)
-        .child(
-            row()
-                .center_y()
-                .child(
-                    text(tr!(ui, "tools.title"))
-                        .font(type_::TITLE)
-                        .color(ui.foreground),
-                )
-                .child(el().grow(1.0))
-                .child(icon_button(
-                    ui,
-                    "close-tools".into(),
-                    tr!(ui, "tools.close"),
-                    "›",
-                    |s: &mut AppState, _: &mut Tx| {
-                        s.tools_open = false;
-                        s.save();
-                    },
-                )),
-        )
+        .px(20.)
+        .pt(16.)
+        .gap(14.)
+        .child(header)
         .child(
             col()
                 .key("tool-scroll")
                 .scroll(rune::ScrollSpec::default())
-                .min_h(0.0)
-                .grow(1.0)
+                .min_h(0.)
+                .grow(1.)
                 .w_full()
-                .pb(14.0)
-                .gap(20.0)
+                .pb(18.)
+                .gap(17.)
                 .child(connection)
-                .child(forwards)
-                .child(share),
+                .child(sharing)
+                .children(show_forwards.then_some(forwards)),
         )
 }

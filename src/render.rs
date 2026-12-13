@@ -19,7 +19,7 @@ pub struct Palette {
 
 impl Default for Palette {
     fn default() -> Self {
-        Self::theme(true, false, 0x8cb5ff)
+        Self::theme(true, false, 0xb5a2ff)
     }
 }
 
@@ -35,11 +35,11 @@ impl Palette {
             }
         };
         Self {
-            foreground: color(0xe3e4e9, 0x222632, 0xe6e4da),
-            background: color(0x101114, 0xffffff, 0x0d1110),
+            foreground: color(0xebeaf5, 0x222535, 0xebece3),
+            background: color(0x151620, 0xfcfcff, 0x111b1c),
             cursor,
             preedit: color(0x94bdfe, 0x20559d, 0x8fb8de),
-            selection: color(0x364861, 0xc8defe, 0x3a4f63),
+            selection: color(0x484363, 0xdad7f9, 0x355154),
             search: color(0x735425, 0xffdf91, 0x775823),
             ansi: if dark { &ANSI } else { &LIGHT_ANSI },
         }
@@ -48,8 +48,8 @@ impl Palette {
 
 /// The 16 ANSI colors, tuned to sit on Retty's dark background.
 const ANSI: [u32; 16] = [
-    0x1d2321, 0xe06c66, 0x8fc28b, 0xe2c27a, 0x6fa3d9, 0xc493d6, 0x6cc4bf, 0xc9c7bd, //
-    0x5a6460, 0xff8a80, 0xb3e0a6, 0xf5d991, 0x93c2f2, 0xdcb3ea, 0x92dfd8, 0xf4f2e8,
+    0x35364b, 0xf390a0, 0x95d6a4, 0xedd093, 0x85b9fa, 0xbca6ff, 0x88d6de, 0xe3e4ec, //
+    0x858aa7, 0xff9ca5, 0xa5eabf, 0xffdc9e, 0x8fc6ff, 0xcbadff, 0x99eee4, 0xfafaff,
 ];
 
 const LIGHT_ANSI: [u32; 16] = [

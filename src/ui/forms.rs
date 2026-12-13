@@ -50,7 +50,7 @@ fn field(
         .child(input)
 }
 
-fn switch(
+pub(super) fn switch(
     ui: &Ui,
     key: &'static str,
     label: &'static str,
@@ -60,6 +60,7 @@ fn switch(
 ) -> El {
     row()
         .key(key)
+        .checked(on)
         .role("switch")
         .label(format!(
             "{label} · {}",
@@ -80,12 +81,8 @@ fn switch(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(3.0)
-                .child(
-                    text(label)
-                        .font(TextStyle::new(14.0, 500.0))
-                        .color(ui.foreground),
-                )
-                .child(hint(ui, description)),
+                .child(text(label).font(label_font(13., 600.)).color(ui.foreground))
+                .child(hint(ui, description).font(label_font(12., 500.))),
         )
         .child(
             el().size(36.0, 21.0)
@@ -146,24 +143,101 @@ fn machine(ui: &Ui, form: &MachineForm, local: bool) -> El {
             form.share_network,
             |s, _| s.toggle_form_share(),
         );
-        body = body
-            .child(
+        if form.id.is_none() {
+            let label = tr!(ui, "machine.command");
+            let input = text_input(&form.fields[1], field_font().mono())
+                .key("form-field-1")
+                .label(label)
+                .single_line()
+                .min_w(0.)
+                .grow(1.)
+                .h(36.)
+                .py(8.)
+                .color(ui.foreground)
+                .placeholder("ssh dev@host.example", ui.faint)
+                .on_edit(|s: &mut AppState| s.form_field(1))
+                .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel())
+                .on_submit(|s: &mut AppState, _: &mut Tx| {
+                    s.save_machine_form();
+                });
+            body = body
+                .gap(10.)
+                .child(server_tabs(ui, false))
+                .child(
+                    col()
+                        .mt(4.)
+                        .w_full()
+                        .gap(7.)
+                        .child(text(label).font(label_font(13., 600.)).color(ui.foreground))
+                        .child(
+                            row()
+                                .h(42.)
+                                .w_full()
+                                .px(12.)
+                                .gap(10.)
+                                .center_y()
+                                .fill(ui.field_bg)
+                                .border(1., ui.border)
+                                .radius(8.)
+                                .child(symbol(&PROMPT, 15., ui.muted))
+                                .child(input),
+                        )
+                        .child(hint(ui, tr!(ui, "machine.quickHint")).font(label_font(12., 500.))),
+                )
+                .child(
+                    button(ui, row())
+                        .key("advanced-machine")
+                        .role("button")
+                        .label(tr!(ui, "machine.advanced"))
+                        .h(24.)
+                        .center_y()
+                        .gap(5.)
+                        .px(4.)
+                        .radius(5.)
+                        .on_press(|s: &mut AppState| {
+                            if let Panel::Machine(f) = &mut s.panel {
+                                f.advanced = !f.advanced
+                            }
+                        })
+                        .child(symbol(
+                            if form.advanced { &DOWN } else { &RIGHT },
+                            13.,
+                            ui.muted,
+                        ))
+                        .child(
+                            text(tr!(ui, "machine.advanced"))
+                                .font(label_font(12., 600.))
+                                .color(ui.body),
+                        ),
+                );
+            if form.advanced {
+                body = body.child(f(0, tr!(ui, "machine.nameHint")))
+            }
+        } else {
+            body = body.child(
                 row()
-                    .gap(14.0)
-                    .child(f(1, "dev.example.com"))
-                    .child(f(0, tr!(ui, "machine.nameHint"))),
-            )
-            .child(
-                row()
-                    .gap(14.0)
-                    .child(f(2, tr!(ui, "machine.sshHint")))
-                    .child(f(3, tr!(ui, "machine.sshHint"))),
-            )
-            .child(f(4, tr!(ui, "machine.keyHint")))
-            .child(f(5, "~"))
-            .child(divider(ui))
-            .child(daemon)
-            .child(share);
+                    .w_full()
+                    .gap(14.)
+                    .child(f(0, tr!(ui, "machine.nameHint")))
+                    .child(f(1, "dev.example.com")),
+            );
+        }
+        if form.advanced {
+            body = body
+                .child(
+                    row()
+                        .w_full()
+                        .gap(14.)
+                        .child(f(2, tr!(ui, "machine.sshHint")))
+                        .child(f(3, tr!(ui, "machine.sshHint"))),
+                )
+                .child(f(4, tr!(ui, "machine.keyHint")))
+                .child(f(5, "~"));
+        }
+        body = body.child(divider(ui)).child(daemon);
+        if form.advanced {
+            body = body.child(share);
+        }
     }
     body
 }
@@ -200,6 +274,54 @@ fn page(ui: &Ui, form: &PageForm) -> El {
     body
 }
 
+fn server_tabs(ui: &Ui, import: bool) -> El {
+    let mut bar = row()
+        .w_full()
+        .h(36.)
+        .px(3.)
+        .gap(2.)
+        .center_y()
+        .radius(9.)
+        .fill(ui.field_bg);
+    for (key, icon, label, selected) in [
+        ("quick-connect", &PROMPT, tr!(ui, "machine.quick"), !import),
+        (
+            "import-config",
+            &IMPORT_FOLDER,
+            tr!(ui, "machine.importSSH"),
+            import,
+        ),
+    ] {
+        let ink = if selected { ui.foreground } else { ui.muted };
+        bar = bar.child(
+            button(ui, row())
+                .key(key)
+                .role("button")
+                .label(label)
+                .checked(selected)
+                .h(30.)
+                .grow(1.)
+                .flex_basis(0.)
+                .gap(8.)
+                .center()
+                .radius(7.)
+                .fill(if selected { ui.raised } else { ui.field_bg })
+                .on_press(move |s: &mut AppState| {
+                    if !selected {
+                        s.switch_server_method()
+                    }
+                })
+                .child(symbol(icon, 15., ink))
+                .child(
+                    text(label)
+                        .font(label_font(12., if selected { 650. } else { 500. }))
+                        .color(ink),
+                ),
+        );
+    }
+    bar
+}
+
 fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
     let all = form.rows.iter().all(|r| r.selected);
     let mut list = col().key("import-hosts").gap(3.0).w_full();
@@ -221,10 +343,12 @@ fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
         list = list.child(
             row()
                 .key(format!("import-host-{index}"))
+                .checked(picked)
+                .fill(ui.field_bg)
                 .role("checkbox")
                 .label(name.clone())
                 .w_full()
-                .h(35.0)
+                .h(46.0)
                 .center_y()
                 .px(10.0)
                 .gap(10.0)
@@ -268,6 +392,7 @@ fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
         false,
         |s: &mut AppState, _: &mut Tx| {
             if let Panel::Import(f) = &mut s.panel {
+                f.pasting = false;
                 f.load(crate::config::home_dir().join(".ssh"), s.wake.clone());
             }
         },
@@ -286,20 +411,48 @@ fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
     );
     let mut body = col()
         .w_full()
-        .gap(14.0)
-        .child(hint(ui, tr!(ui, "import.configHelp")))
-        .child(field(
-            ui,
-            tr!(ui, "import.paste"),
-            0,
-            &form.input,
-            true,
-            "dev@host:2222\nssh -p 22 user@server",
-        ))
-        .child(row().gap(8.0).child(parse).child(reload))
-        .child(daemon)
-        .child(divider(ui))
-        .child(hint(ui, form.summary.clone()));
+        .gap(10.)
+        .child(server_tabs(ui, true))
+        .child(hint(ui, tr!(ui, "import.configHelp")).font(label_font(12., 500.)));
+    if form.pasting || (form.rows.is_empty() && form.pending.is_none()) {
+        body = body
+            .child(field(
+                ui,
+                tr!(ui, "import.paste"),
+                0,
+                &form.input,
+                true,
+                "dev@host:2222\nssh -p 22 user@server",
+            ))
+            .child(row().w_full().center_y().gap(8.).child(parse).child(reload));
+    } else {
+        body = body.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.)
+                .child(
+                    text_button(
+                        ui,
+                        "import-enter",
+                        tr!(ui, "import.enter"),
+                        false,
+                        |s, tx| {
+                            if let Panel::Import(f) = &mut s.panel {
+                                f.pasting = true;
+                                tx.focus("form-field-0", false);
+                            }
+                        },
+                    )
+                    .h(28.)
+                    .px(9.),
+                )
+                .child(reload.h(28.).px(9.)),
+        );
+    }
+    if !form.summary.is_empty() {
+        body = body.child(hint(ui, form.summary.clone()).font(label_font(11.5, 500.)));
+    }
     if !form.rows.is_empty() {
         let narrowed = !form.filter.text.trim().is_empty();
         let mut tools = row()
@@ -362,11 +515,11 @@ fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
             );
         }
         if !form.filter.text.is_empty() {
-            tools = tools.child(icon_button(
+            tools = tools.child(glyph_button(
                 ui,
-                "import-clear".into(),
+                "import-clear",
                 tr!(ui, "import.clear"),
-                "×",
+                &CLOSE,
                 |s, tx| {
                     if let Panel::Import(f) = &mut s.panel {
                         f.filter = TextEdit::default();
@@ -390,14 +543,17 @@ fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
             )));
         }
     }
-    body
+    body.child(divider(ui)).child(daemon)
 }
 
 pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option<El> {
     let (title, content, save, error, delete) = match &state.panel {
         Panel::None => return None,
+        Panel::Split(draft) => return Some(super::split::view(ui, state, draft)),
+        Panel::Switcher { .. } => return Some(super::switcher::view(ui, state)),
+        Panel::MachineMenu(_) | Panel::PageMenu(_) => return super::sidebar::menu(ui, state),
         #[cfg(unix)]
-        Panel::Inbox => return Some(super::inbox::view(ui, state)),
+        Panel::Inbox => return Some(drawer(ui, state, super::inbox::view(ui, state, overlays))),
         #[cfg(not(unix))]
         Panel::Inbox => return None,
         Panel::Machine(form) => {
@@ -436,12 +592,12 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         Panel::Settings(form) => (
             tr!(ui, "settings.title"),
             settings::view(ui, state, form, overlays),
-            tr!(ui, "form.save").into(),
+            tr!(ui, "settings.done").into(),
             form.error.as_ref(),
             false,
         ),
         Panel::Import(form) => (
-            tr!(ui, "import.title"),
+            tr!(ui, "machine.add"),
             import(ui, form),
             if form.previewed != form.input.text {
                 tr!(ui, "import.preview").into()
@@ -459,10 +615,13 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         ),
     };
     let mut actions = row().key("form-actions").w_full().gap(9.0).center_y();
-    if let Panel::Settings(form) = &state.panel
-        && form.tab == crate::manage::SettingsTab::Appearance
-    {
-        actions = actions.child(settings::reset(ui));
+    if let Panel::Settings(form) = &state.panel {
+        use crate::manage::SettingsTab;
+        actions = match form.tab {
+            SettingsTab::Appearance => actions.child(settings::reset(ui)),
+            SettingsTab::General => actions.child(settings::open_config(ui)),
+            _ => actions,
+        };
     }
     if delete {
         actions = actions.child(text_button(
@@ -511,24 +670,25 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             true,
             |s: &mut AppState, _: &mut Tx| s.submit_form(),
         ));
-    const FORM_WIDTH: f32 = 630.0;
-    let mut wrap = ui.panel.column(FORM_WIDTH, 18.0).key("panel").child(
-        ui.panel
-            .heading(FORM_WIDTH)
-            .child(
-                text(title)
-                    .font(TextStyle::new(21.0, 600.0))
-                    .color(ui.foreground),
-            )
-            .child(el().grow(1.0))
-            .child(icon_button(
-                ui,
-                "close-panel".into(),
-                tr!(ui, "form.close"),
-                "×",
-                |s, _| s.dismiss_panel(),
-            )),
-    );
+    let (icon, width, height) = match &state.panel {
+        Panel::Settings(_) => (&SETTINGS, 622., 630.),
+        Panel::Import(_) => (&SERVER, 530., 552.),
+        Panel::Machine(f) if f.id.is_none() && !f.advanced => {
+            (&SERVER, 530., if f.error.is_some() { 466. } else { 406. })
+        }
+        Panel::Page(_) => (&PAGE, 544., 596.),
+        _ => (&SERVER, 548., 592.),
+    };
+    let mut wrap = col()
+        .key("panel")
+        .pt(if ui.panel.short { 10. } else { 17. })
+        .px(24.)
+        .pb(10.)
+        .gap(if ui.panel.short { 8. } else { 14. })
+        .grow(1.)
+        .min_h(0.)
+        .w_full()
+        .child(panel_heading(ui, title, icon));
     let scroll_key = if let Panel::Settings(form) = &state.panel {
         wrap = wrap.child(settings::tabs(ui, form).key("settings-tabs"));
         format!("settings-scroll-{:?}", form.tab)
@@ -553,21 +713,23 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
     } else if let Some(error) = error {
         wrap = wrap.child(hint(ui, error.clone()).key("field-error").color(ui.warning));
     }
-    Some(present(
-        state,
-        col()
-            .key(if matches!(state.panel, Panel::Settings(_)) {
-                "section-settings".to_owned()
-            } else {
-                format!("section-{title}")
-            })
-            .grow(1.0)
-            .min_h(0.0)
-            .w_full()
-            .center()
-            .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel())
-            .child(wrap.child(divider(ui).key("form-separator")).child(actions)),
-        0.0,
-        8.0,
-    ))
+    let body = col()
+        .key(if matches!(state.panel, Panel::Settings(_)) {
+            "section-settings".to_owned()
+        } else {
+            format!("section-{title}")
+        })
+        .h_full()
+        .min_h(0.)
+        .w_full()
+        .center()
+        .child(wrap)
+        .child(
+            actions
+                .h(if ui.panel.short { 52. } else { 64. })
+                .px(23.)
+                .fill(ui.raised)
+                .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.08)),
+        );
+    Some(dialog(ui, state, body, width, height))
 }

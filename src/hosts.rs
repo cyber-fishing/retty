@@ -1,8 +1,10 @@
 //! Non-blocking machine connections. A shared lock serializes bootstrap and SSH
 //! changes per machine, never on the Rune thread. No input is queued during login.
+mod direct;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use crate::app::AppState;
@@ -11,12 +13,28 @@ use crate::deploy::Connection;
 use crate::terminal::{SessionStatus, SharedWaker, TerminalSession, wake};
 use retty_daemon::{CreateSpec, SessionId, Size};
 
+/// A boolean alone cannot distinguish two requests separated by a quick off/on.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct ShareRequest {
+    revision: u64,
+    enabled: bool,
+}
+
+impl ShareRequest {
+    fn next(&mut self, enabled: bool) -> Self {
+        self.revision = self.revision.wrapping_add(1);
+        self.enabled = enabled;
+        *self
+    }
+}
+
 // The UI reads published metadata only. Opening another tab must not hide
 // a live master or make a link fall back to a different SSH connection.
 struct Host {
     connection: Mutex<Option<Connection>>,
     published: Mutex<Option<(PathBuf, String)>>,
-    share: AtomicBool,
+    share: Mutex<ShareRequest>,
+    shared_port: AtomicU16,
     syncing: AtomicBool,
 }
 
@@ -27,7 +45,11 @@ impl Host {
         Arc::new(Self {
             connection: Mutex::new(None),
             published: Mutex::new(None),
-            share: AtomicBool::new(share),
+            share: Mutex::new(ShareRequest {
+                revision: 0,
+                enabled: share,
+            }),
+            shared_port: AtomicU16::new(0),
             syncing: AtomicBool::new(false),
         })
     }
@@ -55,8 +77,9 @@ impl Host {
                     .is_ok_and(|mut client| client.hello().is_ok_and(|hello| hello.compatible()))
         });
         let mut machine = machine.clone();
-        machine.share_network = terminal && self.share.load(Ordering::Acquire);
+        machine.share_network = terminal && self.share.lock().unwrap().enabled;
         if !ready {
+            self.shared_port.store(0, Ordering::Release);
             *self.published.lock().unwrap() = None;
             *slot = None;
             check()?;
@@ -67,7 +90,10 @@ impl Host {
         }
         let conn = slot.as_mut().unwrap();
         if terminal {
-            conn.share(machine.network_share())?;
+            let result = conn.share(machine.network_share());
+            self.shared_port
+                .store(conn.shared_port().unwrap_or(0), Ordering::Release);
+            result?;
         }
         let link = conn.link.clone();
         let home = conn.home.clone();
@@ -99,7 +125,10 @@ enum Event {
     Ready(Opened),
     Inbox(Result<PathBuf, String>),
     Failed(String),
-    Share { requested: bool, error: String },
+    Share {
+        requested: ShareRequest,
+        error: Option<String>,
+    },
 }
 
 struct Update {
@@ -110,6 +139,8 @@ struct Update {
 }
 
 pub struct Hosts {
+    direct: HashMap<String, direct::DirectShare>,
+    last_share_error: Option<(String, String)>,
     entries: HashMap<String, Shared>,
     pending: HashMap<usize, Arc<()>>,
     tx: mpsc::Sender<Update>,
@@ -120,6 +151,8 @@ impl Default for Hosts {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            direct: HashMap::new(),
+            last_share_error: None,
             entries: HashMap::new(),
             pending: HashMap::new(),
             tx,
@@ -129,6 +162,12 @@ impl Default for Hosts {
 }
 
 impl Hosts {
+    pub fn connected(&self, host: &str) -> bool {
+        self.entries
+            .get(host)
+            .is_some_and(|entry| entry.published.lock().is_ok_and(|info| info.is_some()))
+    }
+
     pub fn control(&self, host: &str) -> Option<PathBuf> {
         Some(
             self.entries
@@ -155,6 +194,36 @@ impl Hosts {
         )
     }
 
+    pub fn shared_port(&self, host: &str) -> Option<u16> {
+        if let Some(plain) = self.direct.get(host) {
+            return plain.port;
+        }
+        let port = self.entries.get(host)?.shared_port.load(Ordering::Acquire);
+        (port != 0).then_some(port)
+    }
+
+    pub fn has_connections(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.published.lock().is_ok_and(|s| s.is_some()))
+    }
+
+    // A control process can exit even with no visible terminal. Never wait on an SSH
+    // operation here, nor destroy the connection from the UI thread.
+    pub fn expire_disconnected(&self) -> bool {
+        let mut changed = false;
+        for source in self.entries.values() {
+            if let Ok(mut lock) = source.connection.try_lock()
+                && let Some(connection) = lock.as_mut()
+                && !connection.alive()
+            {
+                source.shared_port.store(0, Ordering::Release);
+                changed |= source.published.lock().unwrap().take().is_some();
+            }
+        }
+        changed
+    }
+
     pub fn syncing(&self, host: &str) -> bool {
         self.entries
             .get(host)
@@ -171,17 +240,18 @@ impl Hosts {
         };
         let tx = self.tx.clone();
         let host = machine.id.clone();
-        let requested = machine.share_network;
-        source.share.store(requested, Ordering::Release);
+        let requested = source.share.lock().unwrap().next(machine.share_network);
         let share = machine.network_share();
         std::thread::spawn(move || {
             let mut slot = source.connection.lock().unwrap();
-            if source.share.load(Ordering::Acquire) != requested {
+            if *source.share.lock().unwrap() != requested {
                 return;
             }
-            if let Some(connection) = slot.as_mut()
-                && let Err(error) = connection.share(share)
-            {
+            if let Some(connection) = slot.as_mut() {
+                let error = connection.share(share).err();
+                source
+                    .shared_port
+                    .store(connection.shared_port().unwrap_or(0), Ordering::Release);
                 drop(slot);
                 let _ = tx.send(Update {
                     host,
@@ -217,7 +287,7 @@ impl Request {
         };
         let (link, home) = source.prepare(&self.machine, true, &progress, check_pending)?;
         let mut machine = self.machine.clone();
-        machine.share_network = source.share.load(Ordering::Acquire);
+        machine.share_network = source.share.lock().unwrap().enabled;
         let mut client = link.client()?;
         let existing = if let Some(previous) = self.previous {
             progress(tr!("host.resume"));
@@ -430,6 +500,29 @@ impl AppState {
         }
     }
 
+    pub(crate) fn retry_share(&mut self, host: &str) {
+        if let Some((id, previous)) = &self.hosts.last_share_error
+            && id == host
+        {
+            if self.notice.as_ref() == Some(previous) {
+                self.notice = None;
+            }
+            self.hosts.last_share_error = None;
+        }
+    }
+
+    fn share_failed(&mut self, host: &str, requested: bool, error: String) {
+        if let Some(machine) = self.config.machines.iter_mut().find(|m| m.id == host)
+            && machine.share_network == requested
+        {
+            machine.share_network = !requested;
+            self.feedback = None;
+            self.hosts.last_share_error = Some((host.to_owned(), error.clone()));
+            self.notice = Some(error);
+            self.save();
+        }
+    }
+
     pub fn poll_hosts(&mut self) -> bool {
         let mut changed = false;
         while let Ok(Update {
@@ -462,13 +555,16 @@ impl AppState {
                 continue;
             }
             if let Event::Share { requested, error } = event {
-                if let Some(m) = self.config.machines.iter_mut().find(|m| m.id == host)
-                    && m.share_network == requested
+                let current = *source.share.lock().unwrap();
+                if let Some(error) = error
+                    && current == requested
+                    && self
+                        .config
+                        .machine(&host)
+                        .is_some_and(|m| m.share_network == requested.enabled)
                 {
-                    self.notice = Some(error);
-                    m.share_network = !requested;
-                    source.share.store(!requested, Ordering::Release);
-                    self.save();
+                    source.share.lock().unwrap().next(!requested.enabled);
+                    self.share_failed(&host, requested.enabled, error);
                 }
                 continue;
             }
@@ -517,5 +613,54 @@ impl AppState {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn late_share_failures_cannot_cancel_a_retry_or_dismiss_other_notices() {
+        let mut cfg = AppConfig::default();
+        let mut machine = Machine::ssh("Test", "example.invalid");
+        machine.share_network = true;
+        let host = machine.id.clone();
+        cfg.upsert_machine(machine);
+        let mut state = AppState::with_config(cfg);
+        let source = Host::new(false);
+        state.hosts.entries.insert(host.clone(), source.clone());
+        let mut desired = source.share.lock().unwrap();
+        let first = desired.next(true);
+        desired.next(false);
+        let retry = desired.next(true);
+        drop(desired);
+        let reject = |s: &mut AppState, requested| {
+            s.hosts
+                .tx
+                .send(Update {
+                    host: host.clone(),
+                    source: source.clone(),
+                    id: 0,
+                    event: Event::Share {
+                        requested,
+                        error: Some("refused".into()),
+                    },
+                })
+                .unwrap();
+            s.poll_hosts();
+        };
+        reject(&mut state, first);
+        assert!(state.config.machine(&host).unwrap().share_network);
+        assert!(state.notice.is_none());
+        reject(&mut state, retry);
+        assert!(!state.config.machine(&host).unwrap().share_network);
+        assert_eq!(state.notice.as_deref(), Some("refused"));
+        state.retry_share("another");
+        assert_eq!(state.notice.as_deref(), Some("refused"));
+        state.notice = Some("different failure".into());
+        state.retry_share(&host);
+        assert_eq!(state.notice.as_deref(), Some("different failure"));
     }
 }

@@ -22,30 +22,32 @@ fn message(label: &str, color: rune::Color) -> El {
 pub(super) fn view(ui: &Ui, state: &AppState, entry: &Entry, content: &Content) -> El {
     let item = &entry.record;
     let file = &item.file;
-    let back = button(ui, row())
-        .key("preview-back")
-        .role("button")
-        .label(tr!(ui, "preview.back"))
-        .help(tr!(ui, "preview.backHint"))
-        .h(34.0)
-        .px(6.0)
+    let header = row()
+        .w_full()
+        .h(34.)
+        .gap(7.)
+        .window_drag()
         .center_y()
-        .gap(5.0)
-        .radius(6.0)
-        .on_press(|s: &mut AppState| s.inbox.preview = None)
-        .child(symbol(&LEFT, 18.0, ui.accent))
+        .child(glyph_button(
+            ui,
+            "preview-back",
+            tr!(ui, "preview.back"),
+            &BACK,
+            |s, _| s.back(),
+        ))
         .child(
-            text(tr!(ui, "inbox.title"))
-                .font(type_::LABEL)
-                .color(ui.accent),
-        );
-    const PREVIEW_WIDTH: f32 = 1080.0;
-    let header = ui
-        .panel
-        .heading(PREVIEW_WIDTH)
-        .child(back)
-        .child(el().grow(1.0))
-        .child(actions(ui, state, entry));
+            text(tr!(ui, "preview.title"))
+                .font(label_font(17., 700.))
+                .color(ui.foreground),
+        )
+        .child(el().grow(1.))
+        .child(glyph_button(
+            ui,
+            "close-panel",
+            tr!(ui, "form.close"),
+            &CLOSE,
+            |s, _| s.close_panel(),
+        ));
     let mut meta = format!(
         "{}   ·   {}   ·   {}",
         item.machine,
@@ -62,28 +64,33 @@ pub(super) fn view(ui: &Ui, state: &AppState, entry: &Entry, content: &Content) 
         } => meta.push_str(&format!("   ·   {width} × {height}")),
         _ => {}
     }
-    let mut description = row().w_full().gap(12.0).center_y().child(
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(6.0)
-            .child(
-                text(file.name.clone())
-                    .font(TextStyle::new(20.0, 600.0))
-                    .color(ui.foreground)
-                    .w_full()
-                    .truncate_fade()
-                    .help(file.name.clone()),
-            )
-            .child(
-                text(meta.clone())
-                    .font(type_::LABEL)
-                    .color(ui.muted)
-                    .w_full()
-                    .truncate_fade()
-                    .help(meta),
-            ),
-    );
+    let mut description = row()
+        .w_full()
+        .gap(12.)
+        .center_y()
+        .child(file_glyph(ui, &file.name))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    text(file.name.clone())
+                        .font(label_font(15., 650.))
+                        .color(ui.foreground)
+                        .w_full()
+                        .truncate_fade()
+                        .help(file.name.clone()),
+                )
+                .child(
+                    text(meta.clone())
+                        .font(type_::LABEL)
+                        .color(ui.muted)
+                        .w_full()
+                        .truncate_fade()
+                        .help(meta),
+                ),
+        );
     let body = match content {
         Content::Loading => message(tr!(ui, "preview.loading"), ui.muted),
         Content::Unsupported(hint) => message(hint, ui.muted),
@@ -107,7 +114,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, entry: &Entry, content: &Content) 
                 false,
                 move |s, tx| {
                     tx.copy(copy.clone());
-                    s.notice = Some(tr!("preview.copied").into());
+                    s.acknowledge(tr!("preview.copied"));
                 },
             ));
             col()
@@ -154,14 +161,14 @@ pub(super) fn view(ui: &Ui, state: &AppState, entry: &Entry, content: &Content) 
                 .truncate_fade()
                 .help(hash.clone()),
         )
-        .child(icon_button(
+        .child(glyph_button(
             ui,
-            "preview-digest".into(),
+            "preview-digest",
             tr!(ui, "preview.copyHash"),
-            "copy",
+            &COPY,
             move |s, tx| {
                 tx.copy(hash.clone());
-                s.notice = Some(tr!("preview.copiedHash").into());
+                s.acknowledge(tr!("preview.copiedHash"));
             },
         ))
         .child(el().w(1.0).h(14.0).fill(ui.border))
@@ -184,22 +191,27 @@ pub(super) fn view(ui: &Ui, state: &AppState, entry: &Entry, content: &Content) 
                 .child(symbol(&COPY, 14.0, ui.muted))
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     tx.copy(id.clone());
-                    s.notice = Some(tr!("preview.copiedId").into());
+                    s.acknowledge(tr!("preview.copiedId"));
                 }),
         );
-    let page = ui
-        .panel
-        .column(PREVIEW_WIDTH, 16.0)
+    let page = col()
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .px(18.)
+        .pt(if ui.panel.short { 8. } else { 15. })
+        .pb(7.)
+        .gap(if ui.panel.short { 6. } else { 14. })
         .child(header)
         .child(description)
         .child(
             col()
                 .w_full()
-                .min_h(0.0)
-                .flex_basis(0.0)
-                .grow(1.0)
-                .radius(9.0)
-                .clip_rounded(9.0)
+                .min_h(0.)
+                .flex_basis(0.)
+                .grow(1.)
+                .radius(9.)
+                .clip_rounded(9.)
                 .fill(ui.field_bg)
                 .child(body),
         )
@@ -209,11 +221,10 @@ pub(super) fn view(ui: &Ui, state: &AppState, entry: &Entry, content: &Content) 
         col()
             .key("inbox-preview")
             .w_full()
-            .min_h(0.0)
-            .grow(1.0)
-            .center()
-            .child(page),
-        12.0,
-        0.0,
+            .h_full()
+            .child(page)
+            .child(actions::footer(ui, entry)),
+        9.,
+        0.,
     )
 }

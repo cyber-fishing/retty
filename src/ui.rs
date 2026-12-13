@@ -1,5 +1,5 @@
-//! The Rune view: machines and work pages on the left, terminal tabs and one or two panes in the
-//! middle, an optional tool sidebar on the right, and settings forms in place of the terminals.
+//! Desktop workspace. Dialogs and drawers are independent layers, so opening one never
+//! changes terminal geometry or interrupts a program.
 
 mod forms;
 mod icons;
@@ -7,13 +7,15 @@ mod icons;
 mod inbox;
 mod panes;
 mod sidebar;
+mod split;
+mod switcher;
 mod tabs;
 mod theme;
 mod tools;
 
 use forms::panel;
 use icons::*;
-use panes::{empty_page, pane, paste_prompt, search_bar};
+use panes::{paste_prompt, search_bar};
 use sidebar::sidebar;
 use tabs::{status_bar, tab_bar};
 use theme::Ui;
@@ -26,7 +28,7 @@ use rune::{
 };
 use rune::{Spring, SpringPair, Transition};
 
-use crate::app::{AppState, PANE_PAD_X, PANE_PAD_Y, PRIMARY_PANE, Panel, SECONDARY_PANE, TabDrag};
+use crate::app::{AppState, PRIMARY_PANE, Panel, TabDrag};
 use crate::interact::SEARCH_FIELD;
 use crate::manage::RENAME_FIELD;
 use crate::render::Overlay;
@@ -59,9 +61,18 @@ fn button(ui: &Ui, node: El) -> El {
     }
 }
 
-pub const SIDEBAR_WIDTH: f32 = 238.0;
-const TOOLS_WIDTH: f32 = 288.0;
-const TITLEBAR_HEIGHT: f32 = 46.0;
+pub const SIDEBAR_WIDTH: f32 = 226.0;
+const DRAWER_WIDTH: f32 = 408.;
+const TITLEBAR_HEIGHT: f32 = 52.0;
+pub fn sidebar_width(width: f32) -> f32 {
+    if width < 940. {
+        195.
+    } else if width < 1100. {
+        207.
+    } else {
+        SIDEBAR_WIDTH
+    }
+}
 const LIGHT_PADDING: f32 = (TITLEBAR_HEIGHT - rune::Chrome::TRAFFIC_LIGHT) / 2.0;
 /// AppKit keeps its native buttons. The tab row and sidebar share their centre line.
 pub const CHROME: rune::Chrome = rune::Chrome {
@@ -90,40 +101,31 @@ fn grid_font(size: f32) -> TextStyle {
         .lh(AppState::line_height_for(size))
 }
 
+fn label_font(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight).lh((size * 1.45).round())
+}
 fn field_font() -> TextStyle {
-    TextStyle::new(13.0, 400.0).lh(18.0)
+    label_font(13., 500.)
 }
 
-fn icon_button(
+fn glyph_button(
     ui: &Ui,
-    key: String,
-    label: &'static str,
-    glyph: &'static str,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    image: &'static rune::Icon,
     action: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let image = match glyph {
-        "+" => &PLUS,
-        "×" => &CLOSE,
-        "↑" => &UP,
-        "↓" => &DOWN,
-        "⚙" => &SETTINGS,
-        "☷" => &TOOLS,
-        "◫" | "▣" => &SPLIT,
-        "›" => &RIGHT,
-        "?" => &FIND,
-        "copy" => &COPY,
-        _ => &SIDE,
-    };
+    let label = label.into();
     button(ui, row())
-        .key(key)
+        .key(key.into())
         .role("button")
-        .label(label)
+        .label(label.clone())
         .help(label)
-        .size(24.0, 24.0)
+        .size(30., 30.)
         .center()
-        .radius(5.0)
+        .radius(7.)
         .on_press(action)
-        .child(symbol(image, 16.0, ui.muted))
+        .child(symbol(image, 17., ui.body))
 }
 
 fn text_button(
@@ -141,218 +143,236 @@ fn text_button(
         .h(34.0)
         .px(14.0)
         .center()
-        .radius(6.0)
-        .fill(if primary { ui.accent } else { ui.selected_bg })
+        .radius(8.0)
+        .fill(if primary { ui.accent } else { ui.raised })
         .on_press(action)
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if primary { ui.bg } else { ui.foreground }),
-        )
+        .child(text(label).font(label_font(13., 650.)).color(if primary {
+            ui.accent_text
+        } else {
+            ui.foreground
+        }))
 }
 
 fn dot(color: rune::Color) -> El {
     el().size(6.0, 6.0).radius(3.0).fill(color)
 }
 
-fn section_title(ui: &Ui, label: &str) -> El {
-    text(label.to_owned())
-        .font(TextStyle::new(13.0, 600.0))
-        .color(ui.accent)
-}
-
-/// A panel may share its heading with the window controls. Only pad the part of the
-/// heading that actually intersects them, accounting for the centered content column.
 #[derive(Clone, Copy)]
 struct PanelLayout {
     chrome: rune::ChromeInsets,
     width: f32,
+    height: f32,
     short: bool,
 }
 
-impl PanelLayout {
-    fn column(self, max_width: f32, gap: f32) -> El {
-        let integrated = self.chrome.leading > 0.0 || self.chrome.trailing > 0.0;
-        let padding = if self.short { 12.0 } else { 22.0 };
-        col()
-            .w_full()
-            .max_w(max_width)
-            .px(24.0)
-            .pt(if integrated { 0.0 } else { padding })
-            .pb(padding)
-            .min_h(0.0)
-            .grow(1.0)
-            .gap(if self.short { 10.0 } else { gap })
-    }
-
-    fn heading(self, max_width: f32) -> El {
-        let margin = 24.0 + (self.width - max_width).max(0.0) * 0.5;
-        let mut header = row()
-            .key("panel-heading")
-            .w_full()
-            .center_y()
-            .window_drag()
-            .preserve_focus_on_press(true);
-        if self.chrome.leading > 0.0 || self.chrome.trailing > 0.0 {
-            header = header
-                .min_h(TITLEBAR_HEIGHT)
-                .pl((self.chrome.leading + 14.0 - margin).max(0.0))
-                .pr((self.chrome.trailing + 14.0 - margin).max(0.0));
-        }
-        header
-    }
+fn floating(ui: &Ui, node: El, radius: f32) -> El {
+    node.fill(ui.panel_bg)
+        .radius(radius)
+        .clip_rounded(radius)
+        .border(1., ui.foreground.alpha(if ui.dark { 0.13 } else { 0.11 }))
+        .box_shadow(rune::Shadow {
+            y: 16.,
+            blur: 55.,
+            color: c(0x050615).alpha(if ui.dark { 0.38 } else { 0.16 }),
+            ..Default::default()
+        })
 }
 
-// ---- window --------------------------------------------------------------------------------
+fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: bool) -> El {
+    let panel = ui.panel;
+    let margin = if drawer { 9. } else { 18. };
+    let w = width.min(panel.width - 2. * margin);
+    let x = if drawer {
+        panel.width - margin - w
+    } else {
+        (panel.width - w) / 2.
+    };
+    let controls =
+        x < panel.chrome.leading + 5. || x + w > panel.width - panel.chrome.trailing - 5.;
+    let top = if controls && panel.chrome.leading + panel.chrome.trailing > 0. {
+        42.
+    } else {
+        margin
+    };
+    let h = height.min(panel.height - margin - top);
+    let y = if drawer {
+        top
+    } else {
+        ((panel.height - h) * 0.5).max(top)
+    };
+    let card = floating(
+        ui,
+        col()
+            .key(if drawer { "drawer" } else { "dialog" })
+            .absolute(x, y)
+            .size(w, h)
+            .modal(true, |s: &mut AppState| {
+                if s.tools_open {
+                    s.toggle_tools();
+                } else {
+                    s.back();
+                }
+            })
+            .child(body)
+            .children(notice(ui, state, w, h, true)),
+        if drawer { 13. } else { 17. },
+    );
+    let scrim = el()
+        .key("scrim")
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .fill(c(0x050615).alpha(if drawer {
+            0.27
+        } else if ui.dark {
+            0.44
+        } else {
+            0.23
+        }));
+    col()
+        .key("overlay")
+        .absolute(0., panel.chrome.top)
+        .size(panel.width, panel.height)
+        .child(present(state, scrim, 0., 0.))
+        .child(if drawer {
+            present(state, card, 24., 0.)
+        } else {
+            present(state, card, 0., 9.)
+        })
+}
+
+fn dialog(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
+    layer(ui, state, body, width, height, false)
+}
+fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
+    layer(ui, state, body, DRAWER_WIDTH, ui.panel.height, true)
+}
+
+fn notice(ui: &Ui, state: &AppState, width: f32, height: f32, modal: bool) -> Option<El> {
+    let dragging = state
+        .tab_drag
+        .as_ref()
+        .is_some_and(|d| d.dy > TAB_DROP_DISTANCE);
+    let value = if dragging {
+        tr!(ui, "split.drop").to_owned()
+    } else {
+        state.feedback.as_ref().or(state.notice.as_ref())?.clone()
+    };
+    let w = (value.chars().count() as f32 * 12. + 77.).clamp(200., (width - 22.).clamp(200., 590.));
+    let body = row()
+        .key("notice")
+        .absolute((width - w) * 0.5, height - if modal { 110. } else { 87. })
+        .size(w, 38.)
+        .pl(14.)
+        .pr(4.)
+        .center_y()
+        .gap(9.)
+        .child(dot(if dragging || state.feedback.is_some() {
+            ui.accent
+        } else {
+            ui.warning
+        }))
+        .child(
+            text(value.clone())
+                .font(field_font())
+                .color(ui.foreground)
+                .grow(1.)
+                .min_w(0.)
+                .truncate_fade()
+                .help(value),
+        )
+        .child(glyph_button(
+            ui,
+            "dismiss-notice",
+            tr!(ui, "notice.dismiss"),
+            &CLOSE,
+            |s, _| {
+                if s.feedback.take().is_none() {
+                    s.notice = None;
+                }
+            },
+        ));
+    Some(present(state, floating(ui, body, 10.), 0., 6.))
+}
 
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let (width, height) = cx.window_size();
     let mut chrome = cx.chrome_insets();
-    // Rune's cross-platform --chrome simulator exposes the macOS inset separately.
-    if chrome.leading == 0.0 && chrome.trailing == 0.0 {
-        chrome.leading = cx.titlebar_inset();
+    if chrome.leading == 0. && chrome.trailing == 0. {
+        chrome.leading = cx.titlebar_inset()
     }
-    let editing = !matches!(state.panel, Panel::None);
-    let tools_visible = state.tools_open && !editing;
-    let sidebar_visible =
-        state.sidebar_open && (!tools_visible || width > 890.0) && (!editing || width >= 790.0);
-    if sidebar_visible {
-        chrome.leading = 0.0;
-    }
-    let bar_width = width - if sidebar_visible { SIDEBAR_WIDTH } else { 0.0 };
     let panel_layout = PanelLayout {
         chrome,
-        width: bar_width,
-        short: height - chrome.top < 520.0,
+        width,
+        height: height - chrome.top,
+        short: height - chrome.top < 520.,
     };
-    let ui = &Ui::new(state, cx.system_dark(), panel_layout);
+    let mut theme = Ui::new(state, cx.system_dark(), panel_layout);
+    theme.reduce_motion |= cx.system_reduced_motion();
+    cx.reduced_motion(theme.reduce_motion);
+    let ui = &theme;
+    let sidebar_visible = state.sidebar_open;
+    let bar_width = width
+        - if sidebar_visible {
+            sidebar_width(width)
+        } else {
+            0.
+        };
+    if sidebar_visible {
+        chrome.leading = 0.
+    }
     let mut overlays = Vec::new();
-    let content = match panel(ui, state, &mut overlays) {
-        Some(panel) => panel,
-        None => {
-            let (primary, secondary) = state.visible();
-            let split = secondary.is_some();
-            // Size the PTY from the space remaining below the toolbar and
-            // transient rows, never from the previous screen's line count.
-            let mut panes = row()
-                .key("panes")
-                .motion(Spring::NONE)
-                .flex_basis(0.0)
-                .min_h(0.0)
-                .grow(1.0)
-                .w_full();
-            match primary {
-                Some(id) => panes = panes.child(pane(ui, state, 0, id, split)),
-                None => panes = panes.child(empty_page(ui)),
-            }
-            if let Some(id) = secondary {
-                panes = panes
-                    .child(
-                        el().key("divider")
-                            .motion(Spring::NONE)
-                            .w(7.0)
-                            .h_full()
-                            .center()
-                            .fill(c(ui.terminal.background))
-                            .hover(ui.accent.alpha(0.18))
-                            .cursor(rune::Cursor::ResizeColumn)
-                            .preserve_focus_on_press(true)
-                            .help(tr!(ui, "split.resize"))
-                            .on_drag(|s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
-                                s.resize_split(drag)
-                            })
-                            .child(el().w(1.0).h_full().fill(ui.border)),
-                    )
-                    .child(pane(ui, state, 1, id, split));
-            }
-            panes
-        }
+    let overlay = if state.tools_open && matches!(state.panel, Panel::None) {
+        Some(drawer(ui, state, tools(ui, state)))
+    } else {
+        panel(ui, state, &mut overlays)
     };
-
     let mut main = col()
         .key("main")
-        .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .on_layout(|s: &mut AppState, rect| s.main_width = rect[2]);
-    if let Some(bar) = search_bar(ui, state) {
-        main = main.child(bar);
-    }
+        .grow(1.)
+        .min_h(0.)
+        .min_w(0.)
+        .w_full()
+        .motion(Spring::NONE)
+        .fill(c(ui.terminal.background));
     if let Some(paste) = &state.pending_paste {
         main = main.child(paste_prompt(ui, state, paste));
     }
-    let dragging = state
-        .tab_drag
-        .as_ref()
-        .is_some_and(|drag| drag.dy > TAB_DROP_DISTANCE);
-    let notice = if dragging {
-        Some(tr!(ui, "split.drop").to_owned())
-    } else {
-        state.notice.clone()
-    };
-    let notice = notice.map(|notice| {
-        row()
-            .key("notice")
-            .h(32.0)
-            .px(14.0)
-            .center_y()
-            .gap(10.0)
-            .fill(ui.selected_bg)
-            .border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
-            .child(dot(if dragging { ui.accent } else { ui.warning }))
-            .child(
-                text(notice.clone())
-                    .font(type_::LABEL)
-                    .color(ui.foreground)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate_fade()
-                    .help(notice),
-            )
-            .child(icon_button(
-                ui,
-                "dismiss-notice".into(),
-                tr!(ui, "notice.dismiss"),
-                "×",
-                |s: &mut AppState, _: &mut Tx| s.notice = None,
-            ))
-    });
-    // A settings or inbox notification stays below the content, away from the
-    // traffic lights. Terminal notices still sit immediately below the tab bar.
-    main = if editing {
-        main.child(content).children(notice)
-    } else {
-        main.children(notice).child(content)
-    };
-
-    let mut layout = row().key("layout").min_h(0.0).flex_basis(0.0).grow(1.0);
-    if !editing {
-        main = main.child(status_bar(ui, state));
-    }
+    main = main
+        .child(panes::workspace(ui, state, bar_width))
+        .child(status_bar(ui, state))
+        .children(search_bar(ui, state));
+    let workspace = col()
+        .key("workspace")
+        .min_w(0.)
+        .grow(1.)
+        .h_full()
+        .motion(Spring::NONE)
+        .child(tab_bar(ui, state, sidebar_visible, chrome, bar_width))
+        .child(main)
+        .children(if overlay.is_none() {
+            notice(ui, state, bar_width, panel_layout.height, false)
+        } else {
+            None
+        });
+    let mut layout = row()
+        .key("layout")
+        .w_full()
+        .min_h(0.)
+        .flex_basis(0.)
+        .grow(1.);
     if sidebar_visible {
         layout = layout.child(sidebar(ui, state));
     }
-    // Keep the titlebar across the entire workspace. Opening tools must not
-    // squeeze the tab actions into the window controls at the minimum width.
-    let mut body = row()
-        .key("body")
-        .min_h(0.0)
-        .flex_basis(0.0)
-        .grow(1.0)
-        .child(main);
-    if tools_visible {
-        body = body.child(present(state, tools(ui, state), 20.0, 0.0));
-    }
-    let mut workspace = col().key("workspace").min_w(0.0).grow(1.0).h_full();
-    if !editing {
-        workspace = workspace.child(tab_bar(ui, state, sidebar_visible, chrome, bar_width));
-    }
-    layout = layout.child(workspace.child(body));
     col()
         .key("app")
-        // Rune delivers non-textbox clipboard data to the root handler.
         .on_paste(|s: &mut AppState, pasted: &str, _| {
-            if let Some(id) = s.focused_id() {
+            if matches!(s.panel, Panel::None)
+                && !s.tools_open
+                && s.search.is_none()
+                && s.renaming.is_none()
+                && let Some(id) = s.focused_id()
+            {
                 s.paste_for(id, pasted);
             }
         })
@@ -361,11 +381,36 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .pt(chrome.top)
         .fill(ui.bg)
         .on_layout(|s: &mut AppState, r| s.window_width = r[2])
-        .motion(if state.reduce_motion() {
+        .motion(if ui.reduce_motion {
             Spring::NONE
         } else {
-            Spring::snappy(0.26, 0.0)
+            Spring::snappy(0.26, 0.)
         })
-        .child(layout)
+        .child(layout.child(workspace))
+        .children(overlay)
         .children(overlays)
+}
+fn panel_heading(ui: &Ui, title: &str, icon: &'static rune::Icon) -> El {
+    row()
+        .key("panel-heading")
+        .w_full()
+        .h(32.)
+        .gap(10.)
+        .window_drag()
+        .preserve_focus_on_press(true)
+        .center_y()
+        .child(symbol(icon, 19., ui.accent))
+        .child(
+            text(title.to_owned())
+                .font(label_font(17., 700.))
+                .color(ui.foreground),
+        )
+        .child(el().grow(1.))
+        .child(glyph_button(
+            ui,
+            "close-panel",
+            tr!(ui, "form.close"),
+            &CLOSE,
+            |s, _| s.back(),
+        ))
 }

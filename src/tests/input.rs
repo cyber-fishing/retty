@@ -303,27 +303,34 @@ fn arrow_shortcuts_move_focus_and_resize_without_changing_the_tab_order() {
         mods,
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.focused_id(), view.active);
+    assert_eq!(rt.state.focused_id(), Some(view.tabs[0]));
     rt.key(KeyEvent {
         key: Key::Right,
         mods,
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.focused_id(), view.secondary);
+    assert_eq!(rt.state.focused_id(), Some(view.tabs[1]));
     mods.alt = true;
     rt.key(KeyEvent {
         key: Key::Left,
         mods,
     });
     rt.frame(0.1);
-    assert_eq!(rt.state.active_view().split_percent, Some(45));
+    assert_eq!(
+        rt.state
+            .active_group()
+            .unwrap()
+            .sizes
+            .weight(split::Axis::Columns, 0),
+        900
+    );
     assert_eq!(rt.state.active_view().tabs, view.tabs);
     type_text(&mut rt, "echo WHICH_$((6+4))");
     rt.key(KeyEvent::from(Key::Enter));
     assert!(wait(&mut rt, |s| has_result_line(&screen(s), "WHICH_10")));
     assert!(
         !rt.state
-            .session(view.active.unwrap())
+            .session(view.tabs[0])
             .unwrap()
             .contents()
             .contains("WHICH_10")

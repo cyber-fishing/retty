@@ -113,10 +113,9 @@ impl Machine {
                     port: self.port,
                     identity_file: self.identity_file.clone(),
                     control_path: self.control_path(),
-                    extra_args: share
-                        .as_ref()
-                        .map(NetworkShare::ssh_args)
-                        .unwrap_or_default(),
+                    // Plain SSH asks its authenticated ControlMaster separately.
+                    // Passing -R here would make a later acknowledgement ambiguous.
+                    extra_args: Vec::new(),
                     remote_env: share.as_ref().map(NetworkShare::env).unwrap_or_default(),
                 }
             }
@@ -213,12 +212,13 @@ pub struct AppConfig {
     /// Minutes an unused port forward is kept before it is closed.
     pub forward_idle_minutes: u64,
     pub reduce_motion: bool,
+    pub show_tray: bool,
     pub allow_clipboard: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
 }
 
-pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -234,6 +234,7 @@ impl Default for AppConfig {
             font_size: DEFAULT_FONT_SIZE,
             forward_idle_minutes: 15,
             reduce_motion: false,
+            show_tray: cfg!(target_os = "macos"),
             allow_clipboard: true,
             confirm_paste: true,
             auto_receive: true,
@@ -403,9 +404,16 @@ pub struct PageRuntime {
     /// Daemon session ids in tab order.
     pub sessions: Vec<String>,
     pub active: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::split::Group<String>>,
+    // Fields written by two-pane releases, kept for migration.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub focus_secondary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden_secondary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub split_percent: Option<u8>,
 }
 

@@ -14,6 +14,12 @@ fn until(mut f: impl FnMut() -> bool) {
     }
 }
 
+impl Inbox {
+    pub(crate) fn poll(&mut self, auto: bool, notice: &mut Option<String>) -> bool {
+        self.poll_window(auto, notice, &mut rune::Tx::default())
+    }
+}
+
 struct Fixture {
     temp: tempfile::TempDir,
     root: PathBuf,
@@ -537,4 +543,38 @@ fn a_reimported_server_can_replace_a_missing_receipt_after_startup() {
     });
     assert_eq!(inbox.entries.len(), 1);
     assert_eq!(fs::read(saved.path(&f.root)).unwrap(), b"report");
+}
+
+#[test]
+fn hidden_downloads_keep_one_latest_update_without_repainting() {
+    let f = Fixture::start();
+    let id = f.send(&[0u8; 4096]).file.id;
+    let mut inbox = f.watch();
+    until(|| {
+        inbox.poll(false, &mut None);
+        inbox
+            .entries
+            .first()
+            .is_some_and(|e| e.phase == Phase::Waiting)
+    });
+    inbox.entries[0].phase = Phase::Receiving(0);
+    let sender = inbox.sender("host", inbox.sources["host"].stop.clone());
+    let latest = LatestProgress::default();
+    inbox.set_visible(false);
+    for bytes in 1..=2000 {
+        sender.progress(id, &latest, bytes);
+    }
+    // Only the worker and one queued event hold references.
+    assert_eq!(Arc::strong_count(&latest), 2);
+    assert!(!inbox.poll(false, &mut None));
+    assert_eq!(inbox.entries[0].phase, Phase::Receiving(2000));
+    inbox.set_visible(true);
+    sender.progress(id, &latest, 3000);
+    assert!(inbox.poll(false, &mut None));
+    assert_eq!(inbox.entries[0].phase, Phase::Receiving(3000));
+    inbox.set_visible(false);
+    sender.emit(Event::Notice("finished".to_owned()));
+    let mut notice = None;
+    assert!(inbox.poll(false, &mut notice));
+    assert_eq!(notice.as_deref(), Some("finished"));
 }

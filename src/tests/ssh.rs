@@ -188,10 +188,24 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
     rt.set_viewport((520.0, 360.0), 1.0);
     rt.frame(0.5);
     rt.frame(0.5);
-    assert!(rt.find(&format!("export-file-{id}")).is_some());
+    press_button(&mut rt, &format!("more-file-{id}"));
+    rt.frame(0.7);
+    rt.frame(1.0);
+    let (_, export_y) = rt.find(&format!("export-file-{id}")).unwrap();
+    assert!(
+        (0.0..360.).contains(&export_y),
+        "off-screen export button at {export_y}"
+    );
+    rt.key(Key::Escape.into());
+    rt.frame(1.2);
+    assert!(rt.state.inbox.actions.is_none());
+    assert!(rt.find("inbox-panel").is_some());
     rt.set_viewport((1280.0, 800.0), 1.0);
     rt.frame(0.4);
     rt.frame(0.4);
+    press_button(&mut rt, &format!("more-file-{id}"));
+    rt.frame(1.3);
+    rt.frame(1.6);
     let button = format!("remove-file-{id}");
     press_button(&mut rt, &button);
     rt.frame(0.3);
@@ -264,8 +278,8 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     rt.frame(1.0);
     rt.frame(2.0);
     drag_divider(&mut rt, 110.0);
-    let ratio = rt.state.active_view().split_percent;
-    assert!(ratio.is_some());
+    let ratio = rt.state.active_group().unwrap().sizes.clone();
+    assert_ne!(ratio, split::Sizes::default());
     rt.state.focused_session().unwrap().send("export KEEP=41\r");
     rt.state.disconnect_host(&host);
     assert!(wait(&mut rt, |_| !control.exists()));
@@ -276,14 +290,14 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     rt.frame(0.0);
     assert!(wait(&mut rt, |s| s.sessions.iter().all(|t| t.alive())));
     assert_eq!(rt.state.sessions.len(), 2);
-    assert_eq!(rt.state.active_view().split_percent, ratio);
+    assert_eq!(rt.state.active_group().unwrap().sizes, ratio);
     assert_eq!(
         rt.state.focused_session().unwrap().daemon_id(),
         Some(secondary)
     );
     assert_eq!(
         rt.state
-            .session(rt.state.visible().0.unwrap())
+            .session(rt.state.visible_ids()[0])
             .unwrap()
             .daemon_id(),
         Some(primary)
@@ -321,6 +335,29 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
         && has_result_line(&screen(s), "REMOTE_hello_1_42")));
     rt.state.close_search();
     assert!(wait(&mut rt, |s| has_result_line(&screen(s), "OUTPUT_12")));
+    // A request alone does not light the badge. Wait for the SSH master to
+    // acknowledge both the reverse SOCKS listener and its cancellation.
+    let badge = format!("network-{host}");
+    assert!(rt.find(&badge).is_none());
+    rt.state.toggle_share(&host);
+    assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
+    rt.frame(2.0);
+    assert!(rt.find(&badge).is_some());
+    assert_eq!(
+        rt.state.shared_port(&host),
+        Some(retty_net::share::default_share_port(&host))
+    );
+    press_button(&mut rt, &badge);
+    rt.frame(2.2);
+    rt.frame(2.7);
+    assert!(rt.find("tools").is_some());
+    press_button(&mut rt, "toggle-share");
+    assert!(wait(&mut rt, |s| s.shared_port(&host).is_none()));
+    rt.frame(3.0);
+    assert!(rt.find(&badge).is_none());
+    rt.key(Key::Escape.into());
+    rt.frame(3.2);
+    assert!(!rt.state.tools_open);
     // A real ssh -W channel must reach the service through the same master
     // even though the remote port is already in use on this loopback host.
     use std::io::{Read, Write};
@@ -532,8 +569,14 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     let mut last_change = std::time::Instant::now();
     let mut previous_bytes = 0;
     while rt.state.inbox.unread() == 0 {
-        thread::sleep(Duration::from_millis(15));
-        rt.frame(0.015);
+        // A closed drawer needs no per-frame progress. Let this headless
+        // harness sleep between samples, as the native event loop would.
+        let interval = rt
+            .next_wake()
+            .unwrap_or(Duration::from_millis(250))
+            .clamp(Duration::from_millis(100), Duration::from_millis(250));
+        thread::sleep(interval);
+        rt.frame(interval.as_secs_f64());
         let phase = &rt.state.inbox.entries[0].phase;
         if let Phase::Receiving(n) = phase
             && *n > previous_bytes
@@ -574,4 +617,127 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     if let Some((mut old, _)) = previous {
         assert!(old.wait().unwrap().success());
     }
+}
+
+/// The direct branch must wait for an authenticated master, not merely the
+/// launch of an SSH process. A refused reverse listener must not kill the PTY.
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_plain_forward_refusal_retry_and_cancel_preserve_the_shell() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+    };
+    let ssh_config = std::env::var("RETTY_TEST_SSH_CONFIG").unwrap();
+    let mut machine = config::Machine::ssh("interactive", "retty-test");
+    machine.remote_daemon = false;
+    machine.share_network = true;
+    let id = machine.id.clone();
+    let port = machine.network_share().unwrap().remote_port;
+    let control = machine.control_path();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("ssh")
+                .args(["-F", "/dev/null", "-S"])
+                .arg(&self.0)
+                .args(["-O", "exit", "localhost"])
+                .output();
+        }
+    }
+    let _cleanup = Cleanup(control);
+    let busy = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let mut target = machine.target();
+    let terminal::TerminalTarget::Ssh { extra_args, .. } = &mut target else {
+        panic!()
+    };
+    assert!(extra_args.is_empty());
+    extra_args.extend(["-F".to_owned(), ssh_config, "-oBatchMode=yes".into()]);
+    let mut config = local_config();
+    let page = config::WorkPage::new("plain", &machine);
+    config.active_page_id = page.id.clone();
+    config.upsert_machine(machine);
+    config.pages.push(page.clone());
+    let mut state = AppState::with_config(config);
+    let session = terminal::TerminalSession::spawn(
+        1,
+        page.id.clone(),
+        page.cwd,
+        target,
+        &[],
+        &["printf 'RETTY_SSH_READY\\n'".into()],
+        state.wake.clone(),
+    )
+    .unwrap();
+    state.sessions.push(session);
+    let view = state.pages.entry(page.id).or_default();
+    view.tabs.push(1);
+    view.active = Some(1);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    assert!(rt.state.shared_port(&id).is_none());
+    assert!(
+        wait(&mut rt, |s| !s.config.machine(&id).unwrap().share_network),
+        "{:?} {:?}",
+        rt.state.notice,
+        screen(&rt.state)
+    );
+    assert!(rt.state.shared_port(&id).is_none());
+    assert!(rt.find(&format!("network-{id}")).is_none());
+    assert!(rt.state.focused_session().unwrap().alive());
+    assert!(rt.state.notice.is_some());
+    // The master can accept forwarding requests before sshd has handed the PTY to
+    // the login command. Wait for authenticated output before sending shell input.
+    assert!(
+        wait(&mut rt, |s| has_result_line(&screen(s), "RETTY_SSH_READY")),
+        "no login marker: {:?}",
+        screen(&rt.state)
+    );
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("RETTY_VERIFY=$((4*3)); echo BEFORE_$RETTY_VERIFY\r");
+    assert!(
+        wait(&mut rt, |s| has_result_line(&screen(s), "BEFORE_12")),
+        "no result before retry: {:?}",
+        screen(&rt.state)
+    );
+    drop(busy);
+    rt.state.toggle_share(&id);
+    assert!(
+        rt.state.notice.is_none(),
+        "the previous refusal is resolved by retry"
+    );
+    assert!(
+        wait(&mut rt, |s| s.shared_port(&id) == Some(port)),
+        "{:?}",
+        rt.state.notice
+    );
+    rt.frame(2.);
+    assert!(rt.find(&format!("network-{id}")).is_some());
+    // Negotiate SOCKS5 locally, without contacting any destination.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream.write_all(&[5, 1, 0]).unwrap();
+    let mut response = [0; 2];
+    stream.read_exact(&mut response).unwrap();
+    assert_eq!(response, [5, 0]);
+    drop(stream);
+    rt.state.toggle_share(&id);
+    assert!(wait(&mut rt, |s| s.shared_port(&id).is_none()));
+    assert!(wait(&mut rt, |_| TcpStream::connect(("127.0.0.1", port))
+        .is_err()));
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("echo STILL_$RETTY_VERIFY\r");
+    assert!(
+        wait(&mut rt, |s| has_result_line(&screen(s), "STILL_12")),
+        "shell after cancel: {:?}, {:?}",
+        rt.state.focused_session().unwrap().status(),
+        screen(&rt.state)
+    );
+    rt.state.close_focused();
 }

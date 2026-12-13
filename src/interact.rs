@@ -6,7 +6,7 @@ use retty_net::forward::{Connector, SshConnector, TcpConnector};
 use retty_net::links::{self, Target};
 use rune::{Drag, Phase, TextEdit, Tx, WheelEvent};
 
-use crate::app::{AppState, PANE_PAD_X, PANE_PAD_Y, Search, SelectUnit, Selection};
+use crate::app::{AppState, Search, SelectUnit, Selection};
 use crate::terminal::KeyModes;
 use crate::terminal::{CellText, MouseKind, cells_text, encode_key, encode_mouse, row_cells};
 
@@ -71,17 +71,16 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Lin
 
 impl AppState {
     fn pane_terminal(&self, slot: usize) -> Option<usize> {
-        let (primary, secondary) = self.visible();
-        if slot == 0 { primary } else { secondary }
+        self.visible_ids().get(slot).copied()
     }
 
     /// The cell under a point in a pane's own coordinates.
     fn cell_at(&self, slot: usize, x: f32, y: f32) -> (u16, u16) {
-        let (rows, cols) = self.grid[slot.min(1)];
-        let col = ((x - PANE_PAD_X) / self.cell_width)
+        let (rows, cols) = self.grid.get(slot).copied().unwrap_or(self.grid[0]);
+        let col = (x / self.cell_width)
             .floor()
             .clamp(0.0, f32::from(cols.saturating_sub(1)));
-        let row = ((y - PANE_PAD_Y) / self.line_height())
+        let row = (y / self.line_height())
             .floor()
             .clamp(0.0, f32::from(rows.saturating_sub(1)));
         (row as u16, col as u16)
@@ -97,14 +96,7 @@ impl AppState {
         match drag.phase {
             Phase::Down => {
                 self.focus_slot(slot);
-                tx.focus(
-                    if slot == 0 {
-                        crate::app::PRIMARY_PANE
-                    } else {
-                        crate::app::SECONDARY_PANE
-                    },
-                    false,
-                );
+                tx.focus(crate::app::pane_name(slot), false);
                 if mods.cmd {
                     self.open_link_at(id, row, col, tx);
                     return;

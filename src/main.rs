@@ -17,8 +17,10 @@ mod manage;
 #[cfg(unix)]
 mod remote;
 mod render;
+mod split;
 mod storage;
 mod terminal;
+mod tray;
 mod ui;
 
 use rune::{App, AppSpec, KeyEvent, Tx};
@@ -160,7 +162,17 @@ fn main() {
             return;
         }
     }
-    app(spec()).run();
+    let application = app(spec());
+    // Test runtimes and screenshot scenes must never register a system icon.
+    if rune::tooling::headless_run().is_none()
+        && !std::env::args_os().any(|a| a == "--scene" || a == "--snap")
+    {
+        let handle = application.handle();
+        application
+            .handle()
+            .update(move |s, _| s.tray.handle = Some(handle));
+    }
+    application.run();
 }
 
 #[cfg(test)]

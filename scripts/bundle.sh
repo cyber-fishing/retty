@@ -41,6 +41,7 @@ stage=$(mktemp -d "$out/release/.bundle.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/daemons" "$stage/$name/docs" "$stage/$name/daemon" "$stage/$name/net"
 mkdir -p "$stage/$name/licenses/JetBrainsMonoNLNerdFontMono"
+cp assets/fonts/Manrope-OFL.txt assets/Lucide-LICENSE.txt "$stage/$name/licenses/"
 cp assets/fonts/OFL.txt assets/fonts/README.md "$stage/$name/licenses/JetBrainsMonoNLNerdFontMono/"
 cp docs/design.md docs/progress.md "$stage/$name/docs/"
 cp daemon/README.md "$stage/$name/daemon/"

@@ -34,12 +34,14 @@ fn appearance_is_previewed_without_mutating_the_workspace_and_cancel_restores_it
     press_button(&mut rt, "settings");
     settle(&mut rt, 1.0);
     assert!(contains(&rt, "Settings"));
-    press_button(&mut rt, "lang-chinese");
+    press_button(&mut rt, "language-trigger");
+    settle(&mut rt, 1.55);
+    press_button(&mut rt, "language-option-zh-CN");
     settle(&mut rt, 2.0);
     assert!(contains(&rt, "终端字体") && contains(&rt, "笔记本"));
     press_button(&mut rt, "theme-light");
     settle(&mut rt, 3.0);
-    assert_eq!(fill(&rt, "font-preview"), rune::Color::srgb(0xffffff));
+    assert_eq!(fill(&rt, "font-preview"), rune::Color::srgb(0xfcfcff));
     press_button(&mut rt, "accent-teal");
     settle(&mut rt, 4.0);
     assert_eq!(
@@ -56,7 +58,7 @@ fn appearance_is_previewed_without_mutating_the_workspace_and_cancel_restores_it
     assert_eq!(rt.state.config, original);
     assert!(contains(&rt, "Inbox"));
     assert_eq!(rt.state.focused_id(), id);
-    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0x101114));
+    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0x151620));
 }
 
 #[test]
@@ -130,7 +132,7 @@ fn save_and_reload_apply_size_theme_and_both_font_slots() {
     assert_eq!(rt.state.config.appearance, saved);
     assert!(rt.font_families().0.contains("DejaVu Sans"));
     assert!(rt.font_families().1.contains("DejaVu Sans Mono"));
-    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xffffff));
+    assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0xfcfcff));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     rt.state.config.save(&path).unwrap();
@@ -141,7 +143,7 @@ fn save_and_reload_apply_size_theme_and_both_font_slots() {
     let mut reopened = runtime(state);
     settle(&mut reopened, 0.0);
     let (rect, _) = reopened.presented(app::PRIMARY_PANE).unwrap();
-    let expected = ((rect[2] - 2.0 * app::PANE_PAD_X) / reopened.state.cell_width).floor() as u16;
+    let expected = (rect[2] / reopened.state.cell_width).floor() as u16;
     assert_eq!(reopened.state.focused_session().unwrap().size().1, expected);
     assert!(reopened.state.cell_width > 9.0);
     assert!(reopened.font_families().1.contains("DejaVu Sans Mono"));
@@ -157,4 +159,20 @@ fn old_or_unrecognized_preferences_do_not_break_session_loading() {
     )
     .unwrap();
     assert_eq!(newer.appearance, Appearance::default());
+}
+
+#[test]
+fn adjusting_the_sample_never_moves_the_other_controls_or_resizes_a_live_pty() {
+    let mut state = state_with_terminal();
+    state.open_settings();
+    let mut rt = runtime(state);
+    settle(&mut rt, 0.);
+    let y = rt.find("language-trigger").unwrap().1;
+    let size = rt.state.focused_session().unwrap().size();
+    for (i, points) in [8, 18, 21, 32, 14].iter().enumerate() {
+        rt.update(|s, _| s.form_field(0).text = points.to_string());
+        settle(&mut rt, 1. + i as f64);
+        assert!((rt.find("language-trigger").unwrap().1 - y).abs() < 0.5);
+        assert_eq!(rt.state.focused_session().unwrap().size(), size);
+    }
 }

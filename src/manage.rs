@@ -15,6 +15,7 @@ pub enum SettingsTab {
     Appearance,
     General,
     Shortcuts,
+    Servers,
 }
 
 pub struct SettingsForm {
@@ -24,6 +25,7 @@ pub struct SettingsForm {
     pub appearance: crate::appearance::Appearance,
     pub persist: bool,
     pub reduce_motion: bool,
+    pub show_tray: bool,
     pub allow_clipboard: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
@@ -46,6 +48,7 @@ pub struct MachineForm {
     /// The machine being edited; `None` adds a new one.
     pub id: Option<String>,
     pub fields: [TextEdit; 7],
+    pub advanced: bool,
     pub remote_daemon: bool,
     pub share_network: bool,
     pub error: Option<String>,
@@ -97,6 +100,7 @@ impl AppState {
         match &mut self.panel {
             Panel::Settings(form) if index < form.fields.len() => &mut form.fields[index],
             Panel::Import(form) => &mut form.input,
+            Panel::Switcher { query, .. } => query,
             Panel::Machine(form) if index < form.fields.len() => &mut form.fields[index],
             Panel::Page(form) if index < form.fields.len() => &mut form.fields[index],
             _ => &mut self.scratch,
@@ -107,15 +111,78 @@ impl AppState {
         #[cfg(unix)]
         {
             self.inbox.preview = None;
+            self.inbox.actions = None;
+            self.inbox.confirm_remove = None;
         }
         self.panel = Panel::None;
+        self.settings_parent = None;
+        self.server_other_tab = None;
         self.focus_form = false;
         self.confirm_delete = false;
         self.focus_requested = true;
     }
 
+    /// Escape backs out of a nested preview or remove confirmation before closing its drawer.
+    pub fn back(&mut self) {
+        #[cfg(unix)]
+        if matches!(self.panel, Panel::Inbox) {
+            if self.inbox.actions.take().is_some() {
+                self.inbox.confirm_remove = None;
+                return;
+            }
+            if self.inbox.confirm_remove.take().is_some() || self.inbox.preview.take().is_some() {
+                return;
+            }
+            if self.inbox.filter == crate::inbox::Filter::Servers {
+                self.inbox.select(self.inbox.previous);
+                return;
+            }
+            if self.inbox.search_open {
+                self.inbox.search_open = false;
+                self.inbox.clear_search();
+                return;
+            }
+        }
+        self.dismiss_panel();
+    }
+
+    pub fn open_switcher(&mut self) {
+        self.begin_panel();
+        self.panel = Panel::Switcher {
+            query: Box::new(edit("")),
+            selected: 0,
+        };
+    }
+
+    pub fn machine_tools(&mut self, id: &str) {
+        self.begin_panel();
+        self.panel = Panel::None;
+        self.focus_form = false;
+        self.tools_open = true;
+        self.tools_machine = Some(id.to_owned());
+    }
+
+    pub fn toggle_tools(&mut self) {
+        if self.tools_open {
+            self.tools_open = false;
+            self.tools_machine = None;
+            self.focus_requested = true;
+        } else {
+            self.begin_panel();
+            self.focus_form = false;
+            self.panel = Panel::None;
+            self.tools_open = true;
+        }
+        self.save();
+    }
+
     pub fn dismiss_panel(&mut self) {
-        if matches!(&self.panel, Panel::Settings(form) if form.return_to_inbox) {
+        self.server_other_tab = None;
+        if let Some(parent) = self.settings_parent.take() {
+            self.panel = Panel::Settings(parent);
+            self.focus_form = false;
+            self.confirm_delete = false;
+        } else if matches!(&self.panel, Panel::Settings(form) if form.return_to_inbox) {
             self.panel = Panel::Inbox;
             self.focus_form = false;
         } else {
@@ -123,10 +190,14 @@ impl AppState {
         }
     }
 
-    fn begin_panel(&mut self) {
+    pub(crate) fn begin_panel(&mut self) {
+        self.tools_open = false;
+        self.tools_machine = None;
         #[cfg(unix)]
         {
             self.inbox.preview = None;
+            self.inbox.actions = None;
+            self.inbox.confirm_remove = None;
         }
         self.pending_paste = None;
         self.close_search();
@@ -148,8 +219,13 @@ impl AppState {
             Panel::Machine(_) => {
                 self.save_machine_form();
             }
+            Panel::Split(_) => self.apply_split(),
             Panel::Import(_) => self.import_selected(),
-            Panel::None | Panel::Inbox => {}
+            Panel::None
+            | Panel::Inbox
+            | Panel::Switcher { .. }
+            | Panel::MachineMenu(_)
+            | Panel::PageMenu(_) => {}
         }
     }
     pub fn open_inbox(&mut self) {
@@ -159,6 +235,7 @@ impl AppState {
         #[cfg(unix)]
         {
             self.inbox.select(crate::inbox::Filter::All);
+            self.inbox.search_open = false;
             self.inbox.clear_search();
         }
     }
@@ -168,6 +245,7 @@ impl AppState {
         let return_to_inbox = matches!(self.panel, Panel::Inbox);
         self.focus_form = !return_to_inbox && self.window_width >= 680.0;
         self.font_pickers = Default::default();
+        self.language_picker = Default::default();
         self.font_catalog.load(self.wake.clone());
         self.panel = Panel::Settings(Box::new(SettingsForm {
             tab: if return_to_inbox {
@@ -183,6 +261,7 @@ impl AppState {
             ],
             persist: self.config.persist_sessions,
             reduce_motion: self.config.reduce_motion,
+            show_tray: self.config.show_tray,
             allow_clipboard: self.config.allow_clipboard,
             confirm_paste: self.config.confirm_paste,
             auto_receive: self.config.auto_receive,
@@ -227,6 +306,7 @@ impl AppState {
         self.config.forward_idle_minutes = lease;
         self.config.persist_sessions = form.persist;
         self.config.reduce_motion = form.reduce_motion;
+        self.config.show_tray = form.show_tray;
         self.config.allow_clipboard = form.allow_clipboard;
         self.config.confirm_paste = form.confirm_paste;
         self.config.auto_receive = form.auto_receive;
@@ -240,8 +320,30 @@ impl AppState {
         true
     }
 
-    pub fn open_import(&mut self) {
+    fn begin_server_panel(&mut self) {
+        if matches!(self.panel, Panel::Settings(_))
+            && let Panel::Settings(form) = std::mem::replace(&mut self.panel, Panel::None)
+        {
+            self.settings_parent = Some(form);
+        }
         self.begin_panel();
+    }
+    pub fn switch_server_method(&mut self) {
+        let current = std::mem::replace(&mut self.panel, Panel::None);
+        if let Some(prev) = self.server_other_tab.take() {
+            self.focus_form = matches!(prev, Panel::Machine(_));
+            self.panel = prev;
+        } else if matches!(current, Panel::Machine(_)) {
+            self.open_import();
+        } else {
+            self.open_machine_form(None);
+        }
+        self.server_other_tab = Some(current);
+    }
+
+    pub fn open_import(&mut self) {
+        self.begin_server_panel();
+        self.focus_form = false;
         let mut form = ImportForm::default();
         form.load(home_dir().join(".ssh"), self.wake.clone());
         self.panel = Panel::Import(Box::new(form));
@@ -269,9 +371,10 @@ impl AppState {
             self.config.pages.push(WorkPage::default_for(&machine));
             self.config.upsert_machine(machine);
         }
-        self.close_panel();
+        self.dismiss_panel();
         self.sidebar_open = true;
-        self.notice = Some(plural!("import.done", count));
+        self.inactive_open = true;
+        self.acknowledge(plural!("import.done", count));
         self.save();
     }
 
@@ -301,6 +404,7 @@ impl AppState {
                     ),
                     edit(m.shell.clone().unwrap_or_default()),
                 ],
+                advanced: true,
                 remote_daemon: m.remote_daemon,
                 share_network: m.share_network,
                 error: None,
@@ -308,12 +412,13 @@ impl AppState {
             None => MachineForm {
                 id: None,
                 fields: std::array::from_fn(|_| edit("")),
+                advanced: false,
                 remote_daemon: true,
                 share_network: false,
                 error: None,
             },
         };
-        self.begin_panel();
+        self.begin_server_panel();
         self.panel = Panel::Machine(Box::new(form));
     }
 
@@ -340,6 +445,19 @@ impl AppState {
             form.error = Some(tr!("form.hostRequired").into());
             return false;
         }
+        let address = if !is_local && form.id.is_none() {
+            let Some(address) = crate::import::parse_address(&host) else {
+                form.error = Some(tr!("machine.badCommand").into());
+                return false;
+            };
+            Some(address)
+        } else {
+            None
+        };
+        let host = address
+            .as_ref()
+            .and_then(|m| m.host.clone())
+            .unwrap_or(host);
         if !is_local && (!valid_host(&host) || (!value(2).is_empty() && !valid_user(&value(2)))) {
             form.error = Some(tr!("form.separate").into());
             return false;
@@ -358,6 +476,17 @@ impl AppState {
                 }
             },
         };
+        if let Some(parsed) = &address
+            && (parsed
+                .user
+                .as_ref()
+                .is_some_and(|u| !value(2).is_empty() && *u != value(2))
+                || (port.is_some() && parsed.port.is_some() && parsed.port != port))
+        {
+            form.error = Some(tr!("machine.conflict").into());
+            form.advanced = true;
+            return false;
+        }
         let name = match value(0) {
             name if name.is_empty() => host.clone(),
             name => name,
@@ -372,8 +501,9 @@ impl AppState {
         }
         if !is_local {
             machine.host = Some(host);
-            machine.user = optional(value(2));
-            machine.port = port;
+            machine.user =
+                optional(value(2)).or_else(|| address.as_ref().and_then(|m| m.user.clone()));
+            machine.port = port.or_else(|| address.as_ref().and_then(|m| m.port));
             machine.identity_file = optional(value(4))
                 .map(PathBuf::from)
                 .map(|p| expand_home(&p));
@@ -431,13 +561,15 @@ impl AppState {
             return false;
         }
         #[cfg(unix)]
-        if machine.remote_daemon
-            && self
-                .config
-                .machine(&id)
-                .is_some_and(|m| m.share_network != machine.share_network)
+        if self
+            .config
+            .machine(&id)
+            .is_some_and(|m| m.share_network != machine.share_network)
         {
-            self.hosts.share(&machine, self.wake.clone());
+            self.retry_share(&id);
+            if machine.remote_daemon {
+                self.hosts.share(&machine, self.wake.clone());
+            }
         }
         self.config.upsert_machine(machine);
         if changed_endpoint {
@@ -450,13 +582,28 @@ impl AppState {
                 self.ensure_terminal();
             }
         }
-        self.panel = Panel::None;
         if created {
+            // Selecting the new page opens it immediately. Preserve any unrelated settings draft.
+            let parent = self.settings_parent.take().filter(|f| {
+                f.appearance != self.config.appearance
+                    || f.persist != self.config.persist_sessions
+                    || f.reduce_motion != self.config.reduce_motion
+                    || f.show_tray != self.config.show_tray
+                    || f.allow_clipboard != self.config.allow_clipboard
+                    || f.confirm_paste != self.config.confirm_paste
+                    || f.auto_receive != self.config.auto_receive
+                    || f.fields[0].text != self.config.font_size.to_string()
+                    || f.fields[1].text != self.config.forward_idle_minutes.to_string()
+            });
             self.new_page(&id);
+            if let Some(parent) = parent {
+                self.panel = Panel::Settings(parent);
+                self.focus_requested = false;
+            }
         } else {
+            self.dismiss_panel();
             self.save();
         }
-        self.focus_requested = true;
         true
     }
 
@@ -496,13 +643,16 @@ impl AppState {
         machine.share_network = !machine.share_network;
         let on = machine.share_network;
         #[cfg(unix)]
-        if machine.remote_daemon {
-            self.hosts.share(&machine, self.wake.clone());
+        {
+            self.retry_share(machine_id);
+            if machine.remote_daemon {
+                self.hosts.share(&machine, self.wake.clone());
+            }
         }
         let name = machine.name.clone();
         self.config.upsert_machine(machine);
         self.save();
-        self.notice = Some(if on {
+        self.acknowledge(if on {
             tr!("share.enabled", name = name)
         } else {
             tr!("share.disabled", name = name)
@@ -653,8 +803,13 @@ impl AppState {
             if view.active == Some(id) {
                 view.active = Some(new_id);
             }
-            if view.secondary == Some(id) {
-                view.secondary = Some(new_id);
+            for group in &mut view.groups {
+                if let Some(slot) = group.members.iter_mut().find(|member| **member == id) {
+                    *slot = new_id;
+                    if group.focus == id {
+                        group.focus = new_id;
+                    }
+                }
             }
         }
         self.selections.remove(&id);
@@ -662,47 +817,6 @@ impl AppState {
         if let Some(position) = self.sessions.iter().position(|session| session.id == id) {
             let mut old = self.sessions.remove(position);
             old.terminate();
-        }
-        self.focus_requested = true;
-        self.save();
-    }
-
-    /// A tab dropped onto the terminal area: the right half makes it the right-hand terminal,
-    /// the left half the main one.
-    pub fn drop_tab(&mut self, id: usize, window_x: f32) {
-        let page_id = self.active_page_id();
-        let sidebar = if self.sidebar_open {
-            crate::ui::SIDEBAR_WIDTH
-        } else {
-            0.0
-        };
-        let right = window_x > sidebar + self.main_width / 2.0;
-        let Some(view) = self.pages.get_mut(&page_id) else {
-            return;
-        };
-        if !view.tabs.contains(&id) {
-            return;
-        }
-        if right {
-            if view.active == Some(id) {
-                // Moving the main terminal right: the previous right one (or another tab) takes
-                // its place.
-                view.active = view
-                    .secondary
-                    .or_else(|| view.tabs.iter().copied().find(|tab| *tab != id));
-                if view.active.is_none() {
-                    view.active = Some(id);
-                    return;
-                }
-            }
-            view.secondary = Some(id);
-            self.focus_secondary = true;
-        } else {
-            if view.secondary == Some(id) {
-                view.secondary = view.active.filter(|active| *active != id);
-            }
-            view.active = Some(id);
-            self.focus_secondary = false;
         }
         self.focus_requested = true;
         self.save();
@@ -788,5 +902,31 @@ mod tests {
             Some("hello")
         );
         assert_eq!(page.init, vec!["echo INIT_$((1+1))".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    #[test]
+    fn quick_connect_limits_input_to_an_ssh_destination() {
+        let mut state = AppState::with_config(Default::default());
+        state.open_machine_form(None);
+        for value in [
+            "ssh user@host uptime",
+            "ssh -o ProxyCommand test",
+            "user@host:0",
+            "host; echo test",
+            "-N",
+        ] {
+            state.form_field(1).text = value.into();
+            assert!(!state.save_machine_form(), "{value}");
+        }
+        assert_eq!(state.config.machines.len(), 1);
+        state.form_field(1).text = "ssh -p 2222 ops@build.example".into();
+        state.form_field(3).text = "2022".into();
+        assert!(!state.save_machine_form());
+        assert!(matches!(state.panel,Panel::Machine(ref f) if f.advanced));
+        assert!(state.sessions.is_empty());
     }
 }

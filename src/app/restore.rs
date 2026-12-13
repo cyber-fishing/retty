@@ -20,7 +20,8 @@ impl AppState {
             .collect();
         state.collapsed.sort();
         state.sidebar_open = Some(self.sidebar_open);
-        state.tools_open = self.tools_open;
+        // Drawers and popovers are transient. Never steal focus on launch.
+        state.tools_open = false;
         state.pages.retain(|id, _| self.config.page(id).is_some());
         let daemon_id = |id: Option<usize>| {
             id.and_then(|id| self.session(id)).and_then(|s| {
@@ -52,14 +53,12 @@ impl AppState {
                         .filter_map(|id| daemon_id(Some(*id)))
                         .collect(),
                     active: daemon_id(view.active),
-                    secondary: daemon_id(view.secondary),
-                    hidden_secondary: daemon_id(view.hidden_secondary),
-                    split_percent: view.split_percent,
-                    focus_secondary: if page_id == &self.config.active_page_id {
-                        self.focus_secondary
-                    } else {
-                        view.focus_secondary
-                    },
+                    groups: view
+                        .groups
+                        .iter()
+                        .filter_map(|g| g.translate(|id| daemon_id(Some(*id))))
+                        .collect(),
+                    ..Default::default()
                 },
             );
         }
@@ -75,7 +74,6 @@ impl AppState {
         };
         let saved = persistence.initial.clone();
         self.sidebar_open = saved.sidebar_open.unwrap_or(true);
-        self.tools_open = saved.tools_open;
         self.collapsed.extend(saved.collapsed);
         let infos = match link.as_ref().map(DaemonLink::sessions) {
             Some(Ok(infos)) => infos,
@@ -94,7 +92,6 @@ impl AppState {
             .iter()
             .map(|page| page.id.clone())
             .collect();
-        let active_page = self.active_page_id();
 
         let attach =
             |state: &mut Self, page_id: &str, info: &retty_daemon::SessionInfo| -> Option<usize> {
@@ -184,6 +181,9 @@ impl AppState {
                         }
                     }
                     None => {
+                        if !claimed.insert(daemon_id.clone()) {
+                            continue;
+                        }
                         // The daemon restarted (or the machine rebooted): rebuild the terminal
                         // from the page definition in the same place.
                         lost += 1;
@@ -200,12 +200,29 @@ impl AppState {
             let lookup =
                 |key: &Option<String>| key.as_ref().and_then(|key| by_daemon_id.get(key)).copied();
             view.active = lookup(&runtime.active).or_else(|| view.tabs.first().copied());
-            view.secondary = lookup(&runtime.secondary).filter(|id| Some(*id) != view.active);
-            view.hidden_secondary = lookup(&runtime.hidden_secondary);
-            view.split_percent = runtime.split_percent.map(|v| v.clamp(30, 70));
-            view.focus_secondary = runtime.focus_secondary && view.secondary.is_some();
-            if *page_id == active_page {
-                self.focus_secondary = view.focus_secondary;
+            for saved in &runtime.groups {
+                if let Some(group) = saved.translate(|key| {
+                    by_daemon_id
+                        .get(key)
+                        .copied()
+                        .filter(|id| view.group_of(*id).is_none())
+                }) {
+                    view.groups.push(group);
+                }
+            }
+            if runtime.groups.is_empty()
+                && let (Some(left), Some(right)) = (view.active, lookup(&runtime.secondary))
+                && left != right
+            {
+                let focus = if runtime.focus_secondary { right } else { left };
+                let mut pair =
+                    crate::split::Group::new(vec![left, right], focus, Default::default());
+                pair.restore_pair(runtime.split_percent.unwrap_or(50));
+                view.groups.push(pair);
+                view.active = Some(focus);
+            }
+            if let Some(id) = view.active {
+                view.focus(id);
             }
         }
 

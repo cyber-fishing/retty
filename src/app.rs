@@ -1,5 +1,6 @@
 //! Application state: machines, work pages, their terminals and the actions the UI triggers.
 
+mod groups;
 mod input;
 mod restore;
 mod workspace;
@@ -20,23 +21,22 @@ use crate::terminal::{
     INITIAL_COLS, INITIAL_ROWS, KeyModes, SessionStatus, SharedWaker, TerminalSession, encode_key,
 };
 
-pub const PANE_PAD_X: f32 = 14.0;
-pub const PANE_PAD_Y: f32 = 10.0;
-/// Below this main-area width only the focused terminal of a split is shown.
-pub const SPLIT_MIN_WIDTH: f32 = 760.0;
-
 pub const PRIMARY_PANE: &str = "pane-primary";
 pub const SECONDARY_PANE: &str = "pane-secondary";
+pub fn pane_name(slot: usize) -> String {
+    match slot {
+        0 => PRIMARY_PANE.into(),
+        1 => SECONDARY_PANE.into(),
+        _ => format!("pane-{slot}"),
+    }
+}
 
 /// Terminals of one work page, in tab order, and which are visible.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageView {
     pub tabs: Vec<usize>,
     pub active: Option<usize>,
-    pub secondary: Option<usize>,
-    pub hidden_secondary: Option<usize>,
-    pub split_percent: Option<u8>,
-    pub focus_secondary: bool,
+    pub groups: Vec<crate::split::Group<usize>>,
 }
 
 use crate::storage::Storage;
@@ -49,9 +49,11 @@ pub type Link = ();
 
 pub struct AppState {
     pub config: AppConfig,
+    pub tray: crate::tray::StatusMenu,
     applied_fonts: Option<crate::appearance::Fonts>,
     applied_scheme: Option<rune::ColorScheme>,
     pub font_catalog: crate::appearance::FontCatalog,
+    pub language_picker: rune_kit_core::SelectState,
     pub font_pickers: [rune_kit_core::ComboboxState; 2],
     persistence: Option<Storage>,
     pub sessions: Vec<TerminalSession>,
@@ -67,11 +69,12 @@ pub struct AppState {
     #[cfg(unix)]
     pub inbox: crate::inbox::Inbox,
     pub notice: Option<String>,
-    /// Whether keyboard input goes to the right-hand terminal.
-    pub focus_secondary: bool,
-    /// Rows and columns available to the primary and secondary panes.
-    pub grid: [(u16, u16); 2],
-    pane_rects: [Option<[f32; 4]>; 2],
+    /// Noncritical acknowledgments expire. Errors remain available until dismissed.
+    pub feedback: Option<String>,
+    feedback_until: Option<f64>,
+    /// Geometry belongs to the visible slots, never to an individual session.
+    pub grid: Vec<(u16, u16)>,
+    pane_rects: Vec<Option<[f32; 4]>>,
     /// Measured advance of one monospace cell.
     pub cell_width: f32,
     /// Input-method composition in progress.
@@ -82,7 +85,8 @@ pub struct AppState {
     pub window_width: f32,
     pub confirm_delete: bool,
     pub main_width: f32,
-    divider_start: Option<u8>,
+    pub main_height: f32,
+    divider_start: Option<crate::split::DragStart>,
     /// Ask the UI to move keyboard focus to the focused pane on the next frame.
     pub focus_requested: bool,
     /// Each tab owns its selection, including while another tab has keyboard focus.
@@ -93,11 +97,16 @@ pub struct AppState {
     pub search: Option<Search>,
     /// A work page being renamed in the sidebar.
     pub renaming: Option<(String, TextEdit)>,
-    /// A settings form shown in place of the terminals.
+    /// Transient layer above the workspace.
     pub panel: Panel,
+    /// Preserve uncommitted preferences while a server subform is open.
+    pub(crate) server_other_tab: Option<Panel>,
+    pub(crate) settings_parent: Option<Box<crate::manage::SettingsForm>>,
     pub(crate) focus_form: bool,
     /// The right-hand tool sidebar (connection, forwards, network sharing).
     pub tools_open: bool,
+    pub tools_machine: Option<String>,
+    pub inactive_open: bool,
     pub forwards: ForwardManager,
     /// Last URL per active mapping. Query strings may contain tokens. Never save these to disk.
     pub forward_urls: HashMap<u64, String>,
@@ -169,9 +178,16 @@ pub struct TabDrag {
     pub dy: f32,
 }
 
-/// Settings forms that replace the terminal area while open.
+/// Mutually exclusive forms and popovers.
 pub enum Panel {
     None,
+    Split(Box<crate::split::Draft>),
+    Switcher {
+        query: Box<TextEdit>,
+        selected: usize,
+    },
+    MachineMenu(String),
+    PageMenu(String),
     Inbox,
     Machine(Box<crate::manage::MachineForm>),
     Page(Box<crate::manage::PageForm>),
@@ -260,8 +276,10 @@ impl AppState {
         Self {
             config,
             applied_fonts: None,
+            tray: Default::default(),
             applied_scheme: None,
             font_catalog: Default::default(),
+            language_picker: Default::default(),
             font_pickers: Default::default(),
             persistence: None,
             sessions: Vec::new(),
@@ -277,9 +295,10 @@ impl AppState {
             #[cfg(unix)]
             inbox: crate::inbox::Inbox::new(PathBuf::new(), Default::default()),
             notice: None,
-            focus_secondary: false,
-            grid: [(INITIAL_ROWS, INITIAL_COLS); 2],
-            pane_rects: [None; 2],
+            feedback: None,
+            feedback_until: None,
+            grid: vec![(INITIAL_ROWS, INITIAL_COLS); 2],
+            pane_rects: vec![None; 2],
             cell_width: 7.8,
             preedit: String::new(),
             pending_paste: None,
@@ -288,6 +307,7 @@ impl AppState {
             window_width: 1280.0,
             confirm_delete: false,
             main_width: 1000.0,
+            main_height: 716.0,
             divider_start: None,
             focus_requested: true,
             selections: HashMap::new(),
@@ -296,8 +316,12 @@ impl AppState {
             search: None,
             renaming: None,
             panel: Panel::None,
+            settings_parent: None,
+            server_other_tab: None,
             focus_form: false,
             tools_open: false,
+            tools_machine: None,
+            inactive_open: false,
             forwards: ForwardManager::new(Duration::from_secs(forward_idle * 60)),
             forward_urls: HashMap::new(),
             tab_drag: None,
@@ -310,14 +334,20 @@ impl AppState {
     pub fn appearance(&self) -> &crate::appearance::Appearance {
         match &self.panel {
             Panel::Settings(form) => &form.appearance,
-            _ => &self.config.appearance,
+            _ => self
+                .settings_parent
+                .as_ref()
+                .map_or(&self.config.appearance, |f| &f.appearance),
         }
     }
 
     pub fn reduce_motion(&self) -> bool {
         match &self.panel {
             Panel::Settings(form) => form.reduce_motion,
-            _ => self.config.reduce_motion,
+            _ => self
+                .settings_parent
+                .as_ref()
+                .map_or(self.config.reduce_motion, |f| f.reduce_motion),
         }
     }
 
@@ -332,7 +362,7 @@ impl AppState {
     }
 
     pub fn line_height_for(size: f32) -> f32 {
-        (size * 1.38).round()
+        size * 1.56
     }
 
     /// Changes the font size by `delta` points (0 resets it) and keeps it in the config.
@@ -344,14 +374,39 @@ impl AppState {
         };
         if size != self.config.font_size {
             self.config.font_size = size;
-            self.update_grid(0);
-            self.update_grid(1);
+            for slot in 0..self.grid.len() {
+                self.update_grid(slot);
+            }
             self.fit_visible();
             self.save();
         }
     }
 
     /// How terminals are hosted, for the tool sidebar.
+    pub fn shared_port(&self, host: &str) -> Option<u16> {
+        #[cfg(unix)]
+        return self.hosts.shared_port(host);
+        #[cfg(not(unix))]
+        {
+            let _ = host;
+            None
+        }
+    }
+
+    pub fn machine_active(&self, host: &str) -> bool {
+        #[cfg(unix)]
+        if self.hosts.connected(host) || self.hosts.syncing(host) {
+            return true;
+        }
+        self.sessions.iter().any(|s| {
+            (s.alive() || matches!(s.status(), SessionStatus::Connecting(_)))
+                && self
+                    .config
+                    .page(&s.page_id)
+                    .is_some_and(|p| p.machine_id == host)
+        })
+    }
+
     pub fn daemon_label(&self) -> String {
         #[cfg(unix)]
         if let Some(machine) = self.config.machine(&self.config.active_page().machine_id)
@@ -412,58 +467,12 @@ impl AppState {
         self.sessions.iter_mut().find(|session| session.id == id)
     }
 
-    /// Whether the right-hand pane is shown for the active page.
-    pub fn split_visible(&self) -> bool {
-        let view = self.active_view();
-        view.secondary.is_some()
-            && view.secondary != view.active
-            && self.main_width >= SPLIT_MIN_WIDTH
+    pub fn current_view(&self) -> Option<&PageView> {
+        self.pages.get(&self.config.active_page_id)
     }
 
-    pub fn resize_split(&mut self, drag: &rune::Drag) {
-        let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {
-            return;
-        };
-        match drag.phase {
-            rune::Phase::Down => self.divider_start = Some(view.split_percent.unwrap_or(50)),
-            rune::Phase::Move => {
-                if let Some(start) = self.divider_start {
-                    let next = f32::from(start) + drag.dx * 100.0 / self.main_width.max(1.0);
-                    view.split_percent = Some(next.round().clamp(30.0, 70.0) as u8);
-                }
-            }
-            rune::Phase::Up => {
-                if drag.cancelled() {
-                    view.split_percent = self.divider_start;
-                } else if drag.clicks >= 2 && drag.dx.abs() < 4.0 {
-                    view.split_percent = None;
-                }
-                self.divider_start = None;
-                self.save();
-            }
-        }
-    }
-
-    /// The terminal ids drawn in the primary and secondary panes.
-    pub fn visible(&self) -> (Option<usize>, Option<usize>) {
-        let view = self.active_view();
-        if self.split_visible() {
-            (view.active, view.secondary)
-        } else if self.focus_secondary && view.secondary.is_some() {
-            (view.secondary, None)
-        } else {
-            (view.active, None)
-        }
-    }
-
-    /// The terminal that receives keyboard input.
     pub fn focused_id(&self) -> Option<usize> {
-        let view = self.active_view();
-        if self.focus_secondary && view.secondary.is_some() {
-            view.secondary
-        } else {
-            view.active
-        }
+        self.current_view()?.active
     }
 
     pub fn focused_session(&self) -> Option<&TerminalSession> {
@@ -476,18 +485,27 @@ impl AppState {
 
     /// A pane was laid out at `rect`; size its terminal to fit.
     pub fn pane_layout(&mut self, slot: usize, rect: [f32; 4]) {
-        let slot = slot.min(1);
+        if slot >= self.grid.len() {
+            self.grid.resize(slot + 1, (INITIAL_ROWS, INITIAL_COLS));
+            self.pane_rects.resize(slot + 1, None);
+        }
         self.pane_rects[slot] = Some(rect);
         self.update_grid(slot);
-        self.fit_visible();
+        if let Some(&id) = self.visible_ids().get(slot) {
+            let (rows, cols) = self.grid[slot];
+            if let Some(session) = self.session_mut(id) {
+                session.resize(rows, cols);
+            }
+        }
     }
 
     /// The font's measured cell advance changed: every grid needs recomputing.
     pub fn set_cell_width(&mut self, width: f32) {
         if width > 2.0 && (width - self.cell_width).abs() > 0.01 {
             self.cell_width = width;
-            self.update_grid(0);
-            self.update_grid(1);
+            for slot in 0..self.grid.len() {
+                self.update_grid(slot);
+            }
             self.fit_visible();
         }
     }
@@ -496,36 +514,35 @@ impl AppState {
         let Some(rect) = self.pane_rects[slot] else {
             return;
         };
-        let cols = ((rect[2] - 2.0 * PANE_PAD_X) / self.cell_width)
-            .floor()
-            .max(10.0) as u16;
-        let rows = ((rect[3] - 2.0 * PANE_PAD_Y) / self.line_height())
-            .floor()
-            .max(2.0) as u16;
+        let cols = (rect[2] / self.cell_width).floor().max(10.0) as u16;
+        let rows = (rect[3] / self.line_height()).floor().max(2.0) as u16;
         self.grid[slot] = (rows, cols);
     }
 
     /// Sizes the visible terminals to their panes (a no-op when they already fit) and lets
     /// hidden ones sync at a lower rate.
     pub(crate) fn fit_visible(&mut self) {
-        let (primary, secondary) = self.visible();
+        let visible = self
+            .pages
+            .get(&self.config.active_page_id)
+            .map_or(&[][..], |v| {
+                v.visible_ids(self.main_width, self.main_height)
+            });
         for session in &mut self.sessions {
-            session.set_visible(
-                matches!(self.panel, Panel::None)
-                    && (Some(session.id) == primary || Some(session.id) == secondary),
-            );
-        }
-        for (slot, id) in [(0, primary), (1, secondary)] {
-            let (rows, cols) = self.grid[slot];
-            if let Some(id) = id
-                && let Some(session) = self.session_mut(id)
-            {
+            let slot = visible.iter().position(|id| *id == session.id);
+            session.set_visible(slot.is_some());
+            if let Some(&(rows, cols)) = slot.and_then(|i| self.grid.get(i)) {
                 session.resize(rows, cols);
             }
         }
     }
 
     // ---- frame loop ----------------------------------------------------------------------
+
+    pub fn acknowledge(&mut self, message: impl Into<String>) {
+        self.feedback = Some(message.into());
+        self.feedback_until = None;
+    }
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = self.font_catalog.poll();
@@ -552,7 +569,10 @@ impl AppState {
         {
             changed |= self.poll_hosts();
             changed |= self.poll_history(tx);
-            changed |= self.inbox.poll(self.config.auto_receive, &mut self.notice);
+            self.inbox.set_visible(matches!(self.panel, Panel::Inbox));
+            changed |= self
+                .inbox
+                .poll_window(self.config.auto_receive, &mut self.notice, tx);
         }
         let focused = self.focused_id();
         if self
@@ -575,6 +595,11 @@ impl AppState {
                 tx.copy(text);
             }
         }
+        // An SSH exit can be the last event before the window sleeps.
+        #[cfg(unix)]
+        {
+            changed |= self.poll_direct_shares();
+        }
         if self
             .pending_paste
             .as_ref()
@@ -591,15 +616,34 @@ impl AppState {
         {
             self.bells_seen.insert(id, bells);
         }
-        // Keep the tool sidebar's forward list fresh while it's open.
-        if self.tools_open || !self.forward_urls.is_empty() {
-            tx.wake_after(Duration::from_secs(if self.tools_open { 1 } else { 15 }));
+        #[cfg(unix)]
+        let connected = self.hosts.has_connections();
+        #[cfg(not(unix))]
+        let connected = false;
+        // Refresh the tiny connection badges even when the drawer is closed.
+        if self.tools_open || connected || !self.forward_urls.is_empty() {
+            tx.wake_after(Duration::from_secs(if self.tools_open { 1 } else { 4 }));
             if clock - self.last_tools_tick >= 1.0 {
                 self.last_tools_tick = clock;
+                #[cfg(unix)]
+                {
+                    changed |= self.hosts.expire_disconnected();
+                }
+                let before = self.forward_urls.len();
                 let mappings = self.forwards.list();
                 self.forward_urls
                     .retain(|id, _| mappings.iter().any(|m| m.id == *id));
-                changed |= self.tools_open;
+                changed |= self.tools_open || self.forward_urls.len() != before;
+            }
+        }
+        changed |= self.update_tray(clock, tx);
+        if self.feedback.is_some() {
+            let until = *self.feedback_until.get_or_insert(clock + 2.6);
+            if clock >= until {
+                self.feedback = None;
+                changed = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64((until - clock).min(2.6)));
             }
         }
         // Tabs switched or panes swapped without a layout change still need the right size.
@@ -612,19 +656,21 @@ impl AppState {
             let field = self.form_field(index);
             field.anchor = 0;
             field.focus = field.text.len();
-            tx.focus(format!("form-field-{index}"), false);
+            if matches!(self.panel, Panel::Switcher { .. }) {
+                tx.focus("quick-query", false);
+            } else {
+                tx.focus(format!("form-field-{index}"), false);
+            }
             changed = true;
         }
         if self.focus_requested {
             self.focus_requested = false;
-            if self.renaming.is_none() && matches!(self.panel, Panel::None) && self.search.is_none()
+            if self.renaming.is_none()
+                && matches!(self.panel, Panel::None)
+                && self.search.is_none()
+                && !self.tools_open
             {
-                let key = if self.focus_secondary && self.split_visible() {
-                    SECONDARY_PANE
-                } else {
-                    PRIMARY_PANE
-                };
-                tx.focus(key, false);
+                tx.focus(pane_name(self.focused_slot()), false);
                 if let Some(id) = self.focused_id() {
                     tx.scroll_into_view(format!("terminal-tab-{id}"));
                 }

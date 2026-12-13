@@ -1,8 +1,10 @@
 //! Files sent by agents go here. The list belongs to the desktop, independent
 //! of the selected device. No receipt opens an application on its own.
 use super::*;
+mod actions;
 mod preview;
 use crate::inbox::{Entry, Filter, Phase as FilePhase};
+use chrono::{DateTime, Local, NaiveDate};
 use retty_daemon::TransferId;
 
 pub(super) fn size(bytes: u64) -> String {
@@ -20,14 +22,9 @@ fn receive(ui: &Ui, id: TransferId, label: &'static str) -> El {
     })
 }
 
-fn actions(ui: &Ui, state: &AppState, entry: &Entry) -> El {
+fn transfer_actions(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     let file = &entry.record.file;
     let id = file.id;
-    let path = entry.record.path(&state.inbox.root);
-    let copy = path.clone();
-    let open = path.clone();
-    let reveal = path.clone();
-    let name = file.name.clone();
     let buttons = row()
         .key(format!("actions-{id}"))
         .gap(6.0)
@@ -83,107 +80,37 @@ fn actions(ui: &Ui, state: &AppState, entry: &Entry) -> El {
                 buttons
             }
         }
-        FilePhase::Received => {
-            let buttons = buttons
-                .child(icon_button(
-                    ui,
-                    format!("copy-file-{id}"),
-                    tr!(ui, "file.copyPath"),
-                    "copy",
-                    move |s, tx| {
-                        tx.copy(copy.to_string_lossy().into_owned());
-                        s.inbox.mark_read(id);
-                        s.notice = Some(tr!("file.copiedPath").into());
-                    },
-                ))
-                .child(
-                    text_button(
-                        ui,
-                        format!("open-file-{id}"),
-                        tr!(ui, "file.open"),
-                        false,
-                        move |s, tx| match tx.open_path(&open) {
-                            Ok(()) => s.inbox.mark_read(id),
-                            Err(e) => {
-                                s.notice =
-                                    Some(tr!("file.openError", error = format_args!("{e:?}")))
-                            }
-                        },
-                    )
-                    .px(10.0),
-                )
-                .child(
-                    text_button(
-                        ui,
-                        format!("export-file-{id}"),
-                        tr!(ui, "file.saveAs"),
-                        false,
-                        move |_, tx| {
-                            let source = path.clone();
-                            let options = rune::FileDialogOptions {
-                                title: tr!("file.saveDialog").into(),
-                                file_name: Some(name.clone()),
-                                ..Default::default()
-                            };
-                            tx.save_file(
-                                options,
-                                move |s: &mut AppState, result, _| match result {
-                                    Ok(Some(target)) => s.inbox.export(id, source, target),
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        s.notice = Some(tr!(
-                                            "file.dialogError",
-                                            error = format_args!("{e:?}")
-                                        ))
-                                    }
-                                },
-                            );
-                        },
-                    )
-                    .px(10.0),
-                )
-                .child(
-                    text_button(
-                        ui,
-                        format!("show-file-{id}"),
-                        tr!(ui, "file.reveal"),
-                        false,
-                        move |s, tx| match tx.reveal_path(&reveal) {
-                            Ok(()) => s.inbox.mark_read(id),
-                            Err(e) => {
-                                s.notice =
-                                    Some(tr!("file.revealError", error = format_args!("{e:?}")))
-                            }
-                        },
-                    )
-                    .px(10.0),
-                );
-            if state.inbox.preview.is_some() {
-                return buttons;
-            }
-            buttons.child(
-                text_button(
-                    ui,
-                    format!("remove-file-{id}"),
-                    if state.inbox.confirm_remove == Some(id) {
-                        tr!(ui, "file.confirmRemove")
-                    } else {
-                        tr!(ui, "form.delete")
-                    },
-                    false,
-                    move |s, _| {
-                        s.inbox.remove(id);
-                    },
-                )
-                .px(10.0),
-            )
-        }
         _ => buttons,
     }
 }
 
+fn file_glyph(ui: &Ui, name: &str) -> El {
+    use crate::appearance::Accent;
+    let suffix = name
+        .rsplit_once('.')
+        .map_or(String::new(), |(_, s)| s.to_lowercase());
+    let (icon, ink) = match suffix.as_str() {
+        "png" | "jpeg" | "jpg" | "webp" | "gif" | "bmp" | "tiff" | "avif" | "heic" => {
+            (&PHOTO, ui.accent)
+        }
+        "xlsx" | "xls" | "csv" | "tsv" => (&SHEET, ui.online),
+        "gz" | "zip" | "tar" | "zst" | "xz" | "rar" | "7z" => (&ARCHIVE, ui.warning),
+        "py" | "sh" | "js" | "ts" | "toml" | "json" | "rs" | "go" | "cpp" | "c" | "html"
+        | "css" => (&FILE_CODE, c(Accent::Teal.color(ui.dark))),
+        _ => (&DOCUMENT, c(Accent::Blue.color(ui.dark))),
+    };
+    symbol(icon, 29., ink)
+}
+
+fn receipt_time(entry: &Entry) -> Option<DateTime<Local>> {
+    let time = i64::try_from(entry.record.received_at?).ok()?;
+    DateTime::from_timestamp_secs(time).map(|stamp| stamp.with_timezone(&Local))
+}
+
 fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     let file = &entry.record.file;
+    let id = file.id;
+    let ready = entry.phase == FilePhase::Received && !state.inbox.removing(id);
     let (label, ink) = match &entry.phase {
         FilePhase::Received => (
             entry.record.age(),
@@ -208,44 +135,53 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
         }
         FilePhase::Failed(_) => (tr!(ui, "file.failed").into(), ui.warning),
     };
-    let name = entry.record.machine.clone();
+    let mut document = row()
+        .key(format!("drag-file-{id}"))
+        .size(34., 40.)
+        .center()
+        .child(file_glyph(ui, &file.name));
     let mut details = col()
-        .key(format!("preview-file-{}", file.id))
-        .min_w(0.0)
-        .grow(1.0)
-        .gap(4.0)
-        .child(
-            text(file.name.clone())
-                .font(TextStyle::new(14.0, 500.0))
-                .color(ui.foreground)
+        .key(format!("preview-file-{id}"))
+        .grow(1.)
+        .min_w(0.)
+        .gap(3.);
+    let mut title = row().w_full().center_y().gap(7.).child(
+        text(file.name.clone())
+            .shrink()
+            .min_w(0.)
+            .truncate_fade()
+            .font(label_font(13., 650.))
+            .color(ui.foreground)
+            .help(if ready {
+                tr!(ui, "file.previewHint", name = file.name)
+            } else {
+                file.name.clone()
+            }),
+    );
+    if entry.unread {
+        title = title.child(dot(ui.accent))
+    }
+    let meta = format!("{} · {}", entry.record.machine, size(file.bytes));
+    details = details.child(title).child(
+        text(meta.clone())
+            .w_full()
+            .truncate_fade()
+            .help(meta)
+            .font(label_font(11.5, 500.))
+            .color(ui.muted),
+    );
+    if !ready {
+        details = details.child(
+            text(label.clone())
+                .key(format!("transfer-state-{id}"))
                 .w_full()
                 .truncate_fade()
-                .help(if entry.phase == FilePhase::Received {
-                    tr!(ui, "file.previewHint", name = file.name)
-                } else {
-                    file.name.clone()
-                }),
-        )
-        .child(
-            text(format!("{name}   ·   {}   ·   {label}", size(file.bytes)))
-                .font(type_::LABEL)
-                .color(ink)
-                .w_full()
-                .truncate_fade(),
+                .help(label.clone())
+                .font(label_font(11.5, 600.))
+                .color(ink),
         );
-    let mut document = el()
-        .key(format!("drag-file-{}", file.id))
-        .size(35.0, 39.0)
-        .radius(7.0)
-        .center()
-        .fill(ui.selected_bg)
-        .child(symbol(
-            &DOCUMENT,
-            20.0,
-            if entry.unread { ui.accent } else { ui.muted },
-        ));
-    if entry.phase == FilePhase::Received && !state.inbox.removing(file.id) {
-        let id = file.id;
+    }
+    if ready {
         let path = entry.record.path(&state.inbox.root);
         document = document
             .cursor(rune::Cursor::Grab)
@@ -255,31 +191,49 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
             .role("button")
             .label(tr!(ui, "file.preview", name = file.name))
             .cursor(rune::Cursor::Pointer)
-            .radius(5.0)
-            .hover(ui.foreground.alpha(0.05))
             .on_press(move |s: &mut AppState| s.inbox.preview(id));
     }
-    let mut header = row()
+    let mut line = row()
+        .key(format!("file-row-{id}"))
         .w_full()
-        .gap(12.0)
+        .h(if ready { 62. } else { 74. })
+        .px(5.)
+        .gap(11.)
         .center_y()
+        .radius(8.)
+        .hover_group()
+        .hover(ui.foreground.alpha(0.05))
         .child(document)
         .child(details);
-    let mut card = col()
-        .key(format!("file-{}", file.id))
-        .w_full()
-        .py(14.0)
-        .gap(9.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], ui.border);
-    if state.main_width >= 650.0 {
-        header = header.child(actions(ui, state, entry));
-        card = card.child(header);
+    if ready {
+        // Keep the menu anchored to an identifiable row even when the pointer
+        // moves into the popover and the usual hover group loses its hover.
+        let selected = state.inbox.actions == Some(id);
+        if selected {
+            line = line.fill(ui.foreground.alpha(0.05));
+        }
+        let stamp = receipt_time(entry).map_or(label, |t| t.format("%H:%M").to_string());
+        line = line.child(
+            row()
+                .w(62.)
+                .h(32.)
+                .child(
+                    text(stamp)
+                        .absolute(24., 0.)
+                        .font(label_font(11., 500.))
+                        .color(ui.muted)
+                        .group_opacity(if selected { 0. } else { 1. }, 0.),
+                )
+                .child(actions::hover(ui, entry, selected)),
+        );
     } else {
-        card = card.child(header).child(actions(ui, state, entry));
+        line = line.child(transfer_actions(ui, state, entry))
     }
+    let mut card = col().key(format!("file-{id}")).w_full().gap(3.).child(line);
     if let FilePhase::Failed(error) = &entry.phase {
         card = card.child(
             text(error.clone())
+                .key(format!("file-error-{id}"))
                 .font(type_::LABEL)
                 .color(ui.warning)
                 .w_full()
@@ -290,6 +244,7 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
         let ratio = (n as f32 / file.bytes.max(1) as f32).clamp(0.0, 1.0);
         card = card.child(
             row()
+                .key(format!("file-progress-{id}"))
                 .h(3.0)
                 .w_full()
                 .fill(ui.selected_bg)
@@ -397,65 +352,45 @@ fn servers(ui: &Ui, state: &AppState) -> El {
                         .font(field_font())
                         .color(ui.foreground),
                 )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(text_button(
-                            ui,
-                            "inbox-add",
-                            tr!(ui, "machine.add"),
-                            false,
-                            |s, _| s.open_machine_form(None),
-                        ))
-                        .child(text_button(
-                            ui,
-                            "inbox-import",
-                            tr!(ui, "import.title"),
-                            false,
-                            |s, _| s.open_import(),
-                        )),
-                ),
+                .child(text_button(
+                    ui,
+                    "inbox-manage",
+                    tr!(ui, "inbox.manage"),
+                    false,
+                    |s, _| {
+                        s.open_settings();
+                        if let Panel::Settings(f) = &mut s.panel {
+                            f.tab = crate::manage::SettingsTab::Servers;
+                        }
+                    },
+                )),
         );
     }
     list
 }
 
-fn filter(ui: &Ui, state: &AppState, id: &'static str, label: String, choice: Filter) -> El {
-    text_button(ui, id, label, state.inbox.filter == choice, move |s, _| {
-        s.inbox.select(choice);
-    })
-    .px(11.0)
-}
-
-const INBOX_WIDTH: f32 = 780.0;
-
-fn header(ui: &Ui, state: &AppState) -> El {
-    let mut row = ui
-        .panel
-        .heading(INBOX_WIDTH)
-        .gap(10.0)
+fn search(ui: &Ui, state: &AppState) -> El {
+    row()
+        .key("inbox-search")
+        .w_full()
+        .h(34.)
+        .gap(7.)
+        .center_y()
+        .pl(10.)
+        .pr(3.)
+        .fill(ui.field_bg)
+        .radius(8.)
+        .border(1., ui.accent.alpha(0.6))
+        .child(symbol(&FIND, 15., ui.muted))
         .child(
-            text(tr!(ui, "inbox.title"))
-                .font(TextStyle::new(21.0, 600.0))
-                .color(ui.foreground),
-        )
-        .child(el().grow(1.0));
-    if !state.inbox.entries.is_empty() && state.inbox.filter != Filter::Servers {
-        row = row.child(
             text_input(&state.inbox.query, field_font())
                 .key("inbox-find")
                 .label(tr!(ui, "inbox.search"))
                 .single_line()
-                .w(215.0)
-                .min_w(94.0)
-                .shrink()
-                .h(30.0)
-                .px(10.0)
-                .py(5.0)
-                .radius(7.0)
-                .fill(ui.field_bg)
-                .border(1.0, ui.border)
-                .hover_border(ui.faint)
+                .grow(1.)
+                .min_w(0.)
+                .h(30.)
+                .py(5.)
                 .color(ui.foreground)
                 .placeholder(tr!(ui, "inbox.searchHint"), ui.faint)
                 .help(tr!(ui, "inbox.searchEnter"))
@@ -466,7 +401,7 @@ fn header(ui: &Ui, state: &AppState) -> El {
                         .find(|e| e.phase == FilePhase::Received)
                         .map(|e| e.record.file.id);
                     if let Some(id) = id {
-                        s.inbox.preview(id);
+                        s.inbox.preview(id)
                     }
                 })
                 .on_edit(|s: &mut AppState| {
@@ -475,239 +410,388 @@ fn header(ui: &Ui, state: &AppState) -> El {
                     &mut s.inbox.query
                 })
                 .on_escape(|s: &mut AppState, tx: &mut Tx| {
-                    if s.inbox.confirm_remove.take().is_some() {
-                        tx.focus("inbox-find", false);
-                    } else if s.inbox.query.text.is_empty() {
-                        s.close_panel();
+                    if s.inbox.query.text.is_empty() {
+                        s.inbox.search_open = false;
                     } else {
                         s.inbox.clear_search();
                         tx.focus("inbox-find", false);
                     }
                 }),
-        );
-        if !state.inbox.query.text.is_empty() {
-            row = row.child(icon_button(
+        )
+        .child(
+            glyph_button(
                 ui,
-                "clear-inbox-find".into(),
+                "clear-inbox-find",
                 tr!(ui, "inbox.clearSearch"),
-                "×",
+                &CLOSE,
                 |s, tx| {
-                    s.inbox.clear_search();
-                    tx.focus("inbox-find", false);
+                    if s.inbox.query.text.is_empty() {
+                        s.inbox.search_open = false;
+                    } else {
+                        s.inbox.clear_search();
+                        tx.focus("inbox-find", false);
+                    }
+                },
+            )
+            .size(25., 25.),
+        )
+}
+
+fn filters(ui: &Ui, state: &AppState) -> El {
+    let inbox = &state.inbox;
+    let mut group = row()
+        .w_full()
+        .h(36.)
+        .center_y()
+        .gap(2.)
+        .px(3.)
+        .fill(ui.field_bg)
+        .radius(9.);
+    for (id, label, choice) in [
+        (
+            "inbox-all",
+            tr!(ui, "inbox.everything").to_owned(),
+            Filter::All,
+        ),
+        (
+            "inbox-unread",
+            tr!(ui, "inbox.unread", count = inbox.unread()),
+            Filter::Unread,
+        ),
+        (
+            "inbox-pending",
+            tr!(ui, "inbox.transfers", count = inbox.pending()),
+            Filter::Pending,
+        ),
+    ] {
+        let selected = inbox.filter == choice;
+        group = group.child(
+            button(ui, row())
+                .key(id)
+                .role("button")
+                .label(label.clone())
+                .checked(selected)
+                .h(30.)
+                .flex_basis(0.)
+                .grow(1.)
+                .min_w(0.)
+                .center()
+                .radius(7.)
+                .fill(if selected { ui.raised } else { ui.field_bg })
+                .on_press(move |s: &mut AppState| s.inbox.select(choice))
+                .child(
+                    text(label)
+                        .font(label_font(12., if selected { 650. } else { 500. }))
+                        .color(if selected { ui.foreground } else { ui.muted })
+                        .truncate_fade(),
+                ),
+        );
+    }
+    group
+}
+
+fn header(ui: &Ui, state: &AppState) -> El {
+    let sending = state.inbox.filter == Filter::Servers;
+    let mut bar = row()
+        .key("panel-heading")
+        .h(34.)
+        .w_full()
+        .gap(7.)
+        .center_y()
+        .window_drag()
+        .preserve_focus_on_press(true);
+    if sending {
+        bar = bar
+            .child(glyph_button(
+                ui,
+                "send-back",
+                tr!(ui, "preview.back"),
+                &BACK,
+                |s, _| s.back(),
+            ))
+            .child(
+                text(tr!(ui, "inbox.send"))
+                    .font(label_font(17., 700.))
+                    .color(ui.foreground),
+            )
+            .child(el().grow(1.));
+    } else {
+        bar = bar
+            .child(symbol(&INBOX, 19., ui.accent).mr(4.))
+            .child(
+                text(tr!(ui, "inbox.title"))
+                    .font(label_font(17., 700.))
+                    .color(ui.foreground),
+            )
+            .child(el().grow(1.))
+            .child(glyph_button(
+                ui,
+                "inbox-search-toggle",
+                tr!(ui, "inbox.search"),
+                &FIND,
+                |s, tx| {
+                    s.inbox.search_open = !s.inbox.search_open;
+                    if s.inbox.search_open {
+                        tx.focus("inbox-find", false)
+                    } else {
+                        s.inbox.clear_search()
+                    }
                 },
             ));
-        }
     }
-    row.child(icon_button(
+    bar.child(glyph_button(
         ui,
-        "inbox-settings".into(),
+        "inbox-settings",
         tr!(ui, "inbox.settings"),
-        "⚙",
+        &SETTINGS,
         |s, _| s.open_settings(),
     ))
-    .child(icon_button(
+    .child(glyph_button(
         ui,
-        "close-panel".into(),
+        "close-panel",
         tr!(ui, "form.close"),
-        "×",
+        &CLOSE,
         |s, _| s.close_panel(),
     ))
 }
 
-pub(super) fn view(ui: &Ui, state: &AppState) -> El {
-    let inbox = &state.inbox;
-    if let Some(view) = &inbox.preview
-        && let Some(entry) = inbox
-            .entries
-            .iter()
-            .find(|e| e.record.file.id == view.id && e.phase == FilePhase::Received)
-    {
-        return preview::view(ui, state, entry, &view.content);
-    }
-    let pending = inbox.pending();
-    let count = inbox.entries.len();
-    let unread = inbox.unread();
-    let online = state
-        .config
-        .machines
-        .iter()
-        .filter(|m| !m.is_local() && m.remote_daemon && inbox.watching(&m.id))
-        .count();
-    let mut filters = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(filter(
-            ui,
-            state,
-            "inbox-all",
-            tr!(ui, "inbox.all", count = count),
-            Filter::All,
-        ))
-        .child(filter(
-            ui,
-            state,
-            "inbox-pending",
-            tr!(ui, "inbox.pending", pending = pending),
-            Filter::Pending,
-        ))
-        .child(filter(
-            ui,
-            state,
-            "inbox-servers",
-            if online == 0 {
-                tr!(ui, "inbox.servers").into()
-            } else {
-                tr!(ui, "inbox.online", online = online)
-            },
-            Filter::Servers,
-        ))
-        .child(el().grow(1.0));
-    if unread > 0 && inbox.filter == Filter::All && inbox.query.text.is_empty() {
-        filters = filters.child(text_button(
-            ui,
-            "inbox-read",
-            tr!(ui, "inbox.readAll"),
-            false,
-            |s, _| {
-                s.inbox.mark_all_read();
-            },
-        ));
-    }
-    let mut list = col()
-        .key(match inbox.filter {
-            Filter::All => "inbox-list",
-            Filter::Pending => "pending-list",
-            Filter::Servers => "server-list",
-        })
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(rune::ScrollSpec::default());
-    let mut matching = inbox.matching().peekable();
-    if inbox.filter == Filter::Servers {
-        list = list.child(servers(ui, state));
-    } else if matching.peek().is_none() {
-        let (label, hint) = if inbox.loading() {
-            (tr!(ui, "inbox.loading"), "")
-        } else if !inbox.query.text.trim().is_empty() {
-            (tr!(ui, "inbox.noMatches"), tr!(ui, "inbox.noMatchesHint"))
-        } else if inbox.filter == Filter::Pending {
-            (tr!(ui, "inbox.noPending"), tr!(ui, "inbox.noPendingHint"))
-        } else {
-            (tr!(ui, "inbox.empty"), tr!(ui, "inbox.emptyHint"))
-        };
-        list = list.child(
-            col()
-                .w_full()
-                .gap(10.0)
-                .center()
-                .py(if ui.panel.short { 8.0 } else { 36.0 })
-                .child(symbol(&INBOX, 32.0, ui.muted))
-                .child(
-                    text(label)
-                        .font(TextStyle::new(15.0, 500.0))
-                        .color(ui.foreground),
-                )
-                .child(
-                    text(hint)
-                        .font(field_font())
-                        .color(ui.muted)
-                        .wrap_anywhere(),
-                ),
-        );
-    } else {
-        // A large archive should not build thousands of rows on each
-        // progress event. Search still covers the complete collection.
-        for entry in matching.by_ref().take(inbox.limit) {
-            list = list.child(item(ui, state, entry));
-        }
-        if matching.next().is_some() {
-            list = list.child(col().w_full().py(14.0).center().child(text_button(
-                ui,
-                "inbox-more",
-                tr!(ui, "list.more"),
-                false,
-                |s, _| s.inbox.limit += crate::inbox::PAGE_SIZE,
-            )));
-        }
-    }
+fn send_help(ui: &Ui, state: &AppState) -> El {
     let help = if state.config.auto_receive {
         tr!(ui, "inbox.autoHint")
     } else {
         tr!(ui, "inbox.manualHint")
     };
-    let content = ui
-        .panel
-        .column(INBOX_WIDTH, 14.0)
-        .child(header(ui, state))
+    col()
+        .w_full()
+        .gap(13.)
         .child(
+            row()
+                .w_full()
+                .h(44.)
+                .center_y()
+                .px(10.)
+                .gap(8.)
+                .radius(8.)
+                .fill(ui.field_bg)
+                .child(symbol(&PROMPT, 16., ui.accent))
+                .child(
+                    text("retty send ./report.pdf")
+                        .font(field_font().mono())
+                        .color(ui.foreground)
+                        .truncate_fade()
+                        .min_w(0.)
+                        .grow(1.),
+                )
+                .child(glyph_button(
+                    ui,
+                    "copy-send",
+                    tr!(ui, "inbox.command"),
+                    &COPY,
+                    |s, tx| {
+                        tx.copy("retty send ./report.pdf".to_owned());
+                        s.acknowledge(tr!("inbox.copiedCommand"));
+                    },
+                )),
+        )
+        .child(
+            text(help)
+                .font(field_font())
+                .color(ui.muted)
+                .w_full()
+                .wrap_anywhere(),
+        )
+        .child(row().child(text_button(
+            ui,
+            "copy-agent",
+            tr!(ui, "inbox.agent"),
+            false,
+            |s, tx| {
+                tx.copy(tr!("inbox.agentInstruction").to_owned());
+                s.acknowledge(tr!("inbox.copiedAgent"));
+            },
+        )))
+        .child(el().w_full().h(1.).fill(ui.border))
+        .child(servers(ui, state))
+}
+
+fn day_title(ui: &Ui, day: Option<NaiveDate>, today: NaiveDate) -> El {
+    let name = match day {
+        Some(t) if t == today => tr!(ui, "inbox.today").to_owned(),
+        Some(t) if today.pred_opt() == Some(t) => tr!(ui, "inbox.yesterday").to_owned(),
+        Some(t) => t.format("%Y-%m-%d").to_string(),
+        None => tr!(ui, "inbox.servers").to_owned(),
+    };
+    row()
+        .w_full()
+        .h(32.)
+        .pt(10.)
+        .pl(4.)
+        .child(text(name).font(label_font(11., 650.)).color(ui.muted))
+}
+
+fn list(ui: &Ui, state: &AppState) -> El {
+    let inbox = &state.inbox;
+    let mut list = col()
+        .key(match inbox.filter {
+            Filter::All => "inbox-list",
+            Filter::Unread => "unread-list",
+            Filter::Pending => "pending-list",
+            Filter::Servers => "server-list",
+        })
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .pb(9.)
+        .gap(3.)
+        .scroll(rune::ScrollSpec::default());
+    let mut matches = inbox.matching().peekable();
+    if inbox.filter == Filter::Servers {
+        return list.child(send_help(ui, state));
+    }
+    if matches.peek().is_none() {
+        let (title, help) = if inbox.loading() {
+            (tr!(ui, "inbox.loading"), "")
+        } else if !inbox.query.text.trim().is_empty() {
+            (tr!(ui, "inbox.noMatches"), tr!(ui, "inbox.noMatchesHint"))
+        } else if inbox.filter == Filter::Pending {
+            (tr!(ui, "inbox.noPending"), tr!(ui, "inbox.noPendingHint"))
+        } else if inbox.filter == Filter::Unread {
+            (tr!(ui, "inbox.noUnread"), tr!(ui, "inbox.noUnreadHint"))
+        } else {
+            (tr!(ui, "inbox.empty"), tr!(ui, "inbox.emptyHint"))
+        };
+        return list.child(
             col()
                 .w_full()
-                .gap(8.0)
-                .px(14.0)
-                .py(11.0)
-                .fill(ui.sidebar_bg)
-                .radius(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(10.0)
-                        .child(symbol(&PROMPT, 16.0, ui.accent))
-                        .child(
-                            text("retty send ./report.pdf")
-                                .font(field_font().mono())
-                                .color(ui.foreground)
-                                .truncate_fade()
-                                .shrink(),
-                        )
-                        .child(icon_button(
-                            ui,
-                            "copy-send".into(),
-                            tr!(ui, "inbox.command"),
-                            "copy",
-                            |s, tx| {
-                                tx.copy("retty send ./report.pdf".to_owned());
-                                s.notice = Some(tr!("inbox.copiedCommand").into());
-                            },
-                        ))
-                        .child(el().grow(1.0))
-                        .child(
-                            text_button(
-                                ui,
-                                "copy-agent",
-                                tr!(ui, "inbox.agent"),
-                                false,
-                                |s, tx| {
-                                    tx.copy(tr!("inbox.agentInstruction").to_owned());
-                                    s.notice = Some(tr!("inbox.copiedAgent").into());
-                                },
-                            )
-                            .h(28.0)
-                            .px(10.0),
-                        ),
-                )
+                .gap(13.)
+                .px(12.)
+                .center()
+                .pt(if ui.panel.short { 8. } else { 86. })
+                .child(symbol(
+                    if inbox.filter == Filter::Unread {
+                        &CHECK_CIRCLE
+                    } else {
+                        &TRAY
+                    },
+                    36.,
+                    ui.accent,
+                ))
+                .child(text(title).font(label_font(15., 650.)).color(ui.foreground))
                 .child(
                     text(help)
-                        .font(type_::LABEL)
+                        .font(field_font())
                         .color(ui.muted)
-                        .w_full()
-                        .wrap_anywhere(),
+                        .wrap_anywhere()
+                        .w_full(),
                 ),
-        )
-        .child(filters)
-        .child(list);
-    present(
-        state,
-        col()
-            .key("inbox-panel")
-            .grow(1.0)
+        );
+    }
+    let today = Local::now().date_naive();
+    let mut last = None;
+    for entry in matches.by_ref().take(inbox.limit) {
+        let day = receipt_time(entry).map(|t| t.date_naive());
+        if day != last && day.is_some() {
+            list = list.child(day_title(ui, day, today));
+        }
+        last = day;
+        list = list.child(item(ui, state, entry));
+    }
+    if matches.next().is_some() {
+        list = list.child(row().w_full().center().child(text_button(
+            ui,
+            "inbox-more",
+            tr!(ui, "list.more"),
+            false,
+            |s, _| s.inbox.limit += crate::inbox::PAGE_SIZE,
+        )));
+    }
+    list
+}
+
+pub(super) fn view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
+    let inbox = &state.inbox;
+    if let Some(menu) = actions::menu(ui, state) {
+        overlays.push(menu);
+    }
+    if let Some(p) = &inbox.preview
+        && let Some(e) = inbox
+            .entries
+            .iter()
+            .find(|e| e.record.file.id == p.id && e.phase == FilePhase::Received)
+    {
+        return preview::view(ui, state, e, &p.content);
+    }
+    let sending = inbox.filter == Filter::Servers;
+    let mut page = col()
+        .key("inbox-body")
+        .w_full()
+        .min_h(0.)
+        .grow(1.)
+        .px(18.)
+        .pt(if ui.panel.short { 8. } else { 15. })
+        .gap(if ui.panel.short { 9. } else { 13. })
+        .child(header(ui, state));
+    if !sending {
+        if inbox.search_open {
+            page = page.child(search(ui, state))
+        }
+        page = page.child(filters(ui, state));
+    }
+    let mut body = col()
+        .key("inbox-panel")
+        .w_full()
+        .h_full()
+        .child(page.child(list(ui, state)));
+    if !sending {
+        let mut footer = row()
+            .h(if ui.panel.short { 48. } else { 58. })
             .w_full()
-            .min_h(0.0)
-            .center()
-            .child(content),
-        0.0,
-        8.0,
-    )
+            .px(14.)
+            .center_y()
+            .gap(8.)
+            .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.075))
+            .fill(ui.raised)
+            .child(
+                button(ui, row())
+                    .key("inbox-servers")
+                    .role("button")
+                    .label(tr!(ui, "inbox.send"))
+                    .px(8.)
+                    .h(34.)
+                    .gap(7.)
+                    .center_y()
+                    .radius(7.)
+                    .on_press(|s: &mut AppState| s.inbox.select(Filter::Servers))
+                    .child(symbol(&SEND, 15., ui.muted))
+                    .child(
+                        text(tr!(ui, "inbox.send"))
+                            .color(ui.body)
+                            .font(label_font(12., 600.)),
+                    ),
+            )
+            .child(el().grow(1.));
+        if inbox.unread() > 0 {
+            footer = footer.child(
+                button(ui, row())
+                    .key("inbox-read")
+                    .role("button")
+                    .label(tr!(ui, "inbox.readAll"))
+                    .h(34.)
+                    .px(10.)
+                    .gap(7.)
+                    .center_y()
+                    .radius(8.)
+                    .fill(ui.accent.alpha(0.14))
+                    .on_press(|s: &mut AppState| s.inbox.mark_all_read())
+                    .child(symbol(&READ_ALL, 16., ui.accent))
+                    .child(
+                        text(tr!(ui, "inbox.readAll"))
+                            .font(label_font(12., 650.))
+                            .color(ui.accent),
+                    ),
+            );
+        }
+        body = body.child(footer);
+    }
+    body
 }

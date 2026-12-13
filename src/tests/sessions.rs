@@ -64,10 +64,31 @@ fn closing_the_window_keeps_daemon_terminals_and_reopening_reattaches_them() {
     assert_ne!(main_daemon_id, right_daemon_id);
     drop(window); // The window closes; the shells stay in the daemon.
 
+    // A two-pane state written by the previous release must upgrade in place.
+    let state_file = dir.join("state.json");
+    let mut saved = config::RuntimeState::load_from(&state_file).unwrap();
+    let layout = saved.pages.get_mut(&config.active_page_id).unwrap();
+    assert_eq!(layout.groups.len(), 1);
+    layout.groups.clear();
+    layout.active = Some(main_daemon_id.to_string());
+    layout.secondary = Some(right_daemon_id.to_string());
+    layout.focus_secondary = true;
+    layout.split_percent = Some(61);
+    saved.save(&state_file).unwrap();
+
     // Second window: the same shells come back in the same places.
     let state = AppState::open(dir.clone(), connect);
     assert_eq!(state.sessions.len(), 2, "{:?}", state.notice);
-    let (primary, secondary) = state.visible();
+    assert_eq!(state.visible_ids().len(), 2);
+    assert_eq!(
+        state
+            .active_group()
+            .unwrap()
+            .sizes
+            .weight(split::Axis::Columns, 0),
+        1220
+    );
+    let (primary, secondary) = (Some(state.visible_ids()[0]), Some(state.visible_ids()[1]));
     let daemon_id = |id: Option<usize>| state.session(id.unwrap()).unwrap().daemon_id().unwrap();
     assert_eq!(daemon_id(primary), main_daemon_id);
     assert_eq!(daemon_id(secondary), right_daemon_id);
@@ -97,6 +118,47 @@ fn closing_the_window_keeps_daemon_terminals_and_reopening_reattaches_them() {
         "the reattached shell lost its variable:\n{}",
         screen(&window.state)
     );
+
+    // Editing the old pair does not recreate a PTY. A third member's
+    // identity, both proportions and zoom must round-trip through disk.
+    window.state.open_right();
+    window.frame(2.0);
+    window.frame(2.4);
+    let third = window.state.focused_id().unwrap();
+    let third_daemon_id = window.state.focused_session().unwrap().daemon_id().unwrap();
+    drag_divider(&mut window, 100.);
+    let (x, y) = window.find("divider-1-row-0").unwrap();
+    window.pointer_down(x, y);
+    window.pointer_move(x, y - 55.);
+    window.pointer_up(x, y - 55.);
+    window.frame(2.9);
+    let proportions = window.state.active_group().unwrap().sizes.clone();
+    assert!(proportions.weight(split::Axis::Columns, 0) > 1000);
+    assert!(proportions.weight(split::Axis::Rows(1), 0) < 1000);
+    window.state.toggle_zoom(third);
+    drop(window);
+    let upgraded = config::RuntimeState::load_from(&state_file).unwrap();
+    let saved_page = &upgraded.pages[&config.active_page_id];
+    assert!(saved_page.secondary.is_none());
+    assert_eq!(saved_page.groups[0].sizes, proportions);
+    let mut window = runtime(AppState::open(dir.clone(), connect));
+    window.frame(3.0);
+    assert_eq!(window.state.visible_ids().len(), 1);
+    assert_eq!(
+        window.state.focused_session().unwrap().daemon_id(),
+        Some(third_daemon_id)
+    );
+    let focused = window.state.focused_id().unwrap();
+    window.state.toggle_zoom(focused);
+    window.frame(3.5);
+    let ids: Vec<_> = window
+        .state
+        .visible_ids()
+        .iter()
+        .map(|&id| window.state.session(id).unwrap().daemon_id().unwrap())
+        .collect();
+    assert_eq!(ids, [main_daemon_id, right_daemon_id, third_daemon_id]);
+    assert_eq!(window.state.active_group().unwrap().sizes, proportions);
 
     // Closing tabs ends the daemon sessions.
     for id in window.state.active_view().tabs {
@@ -289,9 +351,20 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
     drop(client);
     let _ = server.join();
 
-    state.tools_open = true;
+    let local_page = state.config.pages[0].id.clone();
+    state.select_page(&local_page);
     let mut window = runtime(state);
     window.frame(0.0);
+    let badge = format!("network-{machine_id}");
+    assert!(window.find(&badge).is_some());
+    press_button(&mut window, &badge);
+    window.frame(0.4);
+    window.frame(0.9);
+    assert_eq!(window.state.active_page_id(), local_page);
+    assert_eq!(
+        window.state.tools_machine.as_deref(),
+        Some(machine_id.as_str())
+    );
     assert!(window.find("tools").is_some());
     assert!(window.find(&format!("forward-{}", mapping.id)).is_some());
     assert!(
@@ -306,6 +379,13 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
     );
     assert!(window.find("toggle-share").is_some());
 
+    let mappings = window.state.forwards.list();
+    for (index, mapping) in mappings.iter().enumerate() {
+        press_button(&mut window, &format!("forward-close-{}", mapping.id));
+        window.frame(1.5 + index as f64);
+        assert_eq!(window.find(&badge).is_some(), index + 1 < mappings.len());
+    }
+    assert!(window.state.forwards.list().is_empty());
     window.state.close_terminal(remote_id);
     window.state.forwards.shutdown();
 }

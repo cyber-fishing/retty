@@ -36,7 +36,7 @@ pub enum TerminalTarget {
         port: Option<u16>,
         identity_file: Option<PathBuf>,
         control_path: PathBuf,
-        /// More `ssh` options, such as a reverse SOCKS forward for network sharing.
+        /// Extra OpenSSH options. Network shares use the authenticated master separately.
         extra_args: Vec<String>,
         /// Variables exported in the remote shell.
         remote_env: Vec<(String, String)>,
@@ -913,10 +913,20 @@ impl TerminalSession {
         self.parser.callbacks().title.as_deref()
     }
 
-    pub fn title(&self) -> String {
-        self.program_title()
-            .map(str::to_owned)
-            .unwrap_or_else(|| tr!("terminal.number", id = self.id))
+    /// Prefer the program title or project directory. The home directory is
+    /// deliberately quiet, so opening a fresh shell just shows its name.
+    pub fn short_title(&self, home: &Path) -> &str {
+        if let Some(title) = self.program_title().filter(|t| !t.trim().is_empty()) {
+            return title;
+        }
+        let cwd = self.display_cwd();
+        if cwd == home {
+            return &self.shell_name;
+        }
+        cwd.file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "~")
+            .unwrap_or(&self.shell_name)
     }
 
     pub fn screen(&self) -> &vt100::Screen {

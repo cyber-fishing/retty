@@ -3,6 +3,7 @@
 mod appearance;
 mod chrome;
 mod files;
+mod groups;
 mod input;
 mod sessions;
 #[cfg(unix)]
@@ -87,8 +88,8 @@ fn cell_point(runtime: &Runtime<AppState>, row: u16, col: u16) -> (f32, f32) {
     let (rect, _) = runtime.presented(app::PRIMARY_PANE).expect("pane is drawn");
     let state = &runtime.state;
     (
-        rect[0] + app::PANE_PAD_X + (f32::from(col) + 0.5) * state.cell_width,
-        rect[1] + app::PANE_PAD_Y + (f32::from(row) + 0.5) * state.line_height(),
+        rect[0] + (f32::from(col) + 0.5) * state.cell_width,
+        rect[1] + (f32::from(row) + 0.5) * state.line_height(),
     )
 }
 

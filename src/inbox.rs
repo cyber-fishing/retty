@@ -2,6 +2,7 @@
 //! input and the current work page. A host streams at most one file at a time.
 mod changes;
 mod disk;
+mod launch;
 pub mod preview;
 
 use changes::{Change, Changes};
@@ -149,10 +150,13 @@ impl Drop for Source {
     }
 }
 
+// One queued update per download even if the window has been asleep for hours.
+type LatestProgress = Arc<Mutex<Option<u64>>>;
+
 enum Event {
     Offers(Vec<Transfer>),
     Offline(String),
-    Progress(TransferId, u64),
+    Progress(TransferId, LatestProgress),
     Complete(TransferId, io::Result<Record>),
     Missing(TransferId),
     Unconfirmed(TransferId, String),
@@ -163,6 +167,8 @@ enum Event {
     },
     Previewed(std::sync::Weak<()>, preview::Content),
     Exported(TransferId, PathBuf),
+    PathReady(TransferId, rune::PathAction),
+    Opened(TransferId),
     Notice(String),
 }
 
@@ -172,6 +178,7 @@ struct Sender {
     host: String,
     stop: Arc<Stop>,
     waker: SharedWaker,
+    progress_visible: Arc<AtomicBool>,
 }
 
 impl Sender {
@@ -212,11 +219,19 @@ impl Sender {
         }
     }
 
+    fn progress(&self, id: TransferId, latest: &LatestProgress, bytes: u64) {
+        if latest.lock().unwrap().replace(bytes).is_none() {
+            self.emit(Event::Progress(id, latest.clone()));
+        }
+    }
+
     fn emit(&self, event: Event) {
+        let progress = matches!(event, Event::Progress(..));
         if self
             .tx
             .send((self.host.clone(), self.stop.clone(), event))
             .is_ok()
+            && (!progress || self.progress_visible.load(Ordering::Relaxed))
         {
             wake(&self.waker);
         }
@@ -226,6 +241,7 @@ impl Sender {
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Filter {
     All,
+    Unread,
     Pending,
     Servers,
 }
@@ -271,6 +287,9 @@ pub struct Inbox {
     paused: HashMap<TransferId, u64>,
     changes: Option<Changes>,
     pub filter: Filter,
+    pub previous: Filter,
+    pub search_open: bool,
+    pub actions: Option<TransferId>,
     pub query: rune::TextEdit,
     pub limit: usize,
     sources: HashMap<String, Source>,
@@ -279,6 +298,7 @@ pub struct Inbox {
     tx: mpsc::Sender<(String, Arc<Stop>, Event)>,
     rx: mpsc::Receiver<(String, Arc<Stop>, Event)>,
     waker: SharedWaker,
+    progress_visible: Arc<AtomicBool>,
 }
 
 impl Inbox {
@@ -298,6 +318,7 @@ impl Inbox {
         Self {
             root,
             waker,
+            progress_visible: Arc::default(),
             entries: Vec::new(),
             loading,
             tx,
@@ -311,9 +332,21 @@ impl Inbox {
             removing: HashSet::new(),
             changes: None,
             filter: Filter::All,
+            previous: Filter::All,
+            search_open: false,
+            actions: None,
             query: rune::TextEdit::new(""),
             limit: PAGE_SIZE,
         }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.progress_visible.store(
+            visible
+                && self.preview.is_none()
+                && matches!(self.filter, Filter::All | Filter::Pending),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn loading(&self) -> bool {
@@ -322,7 +355,11 @@ impl Inbox {
 
     pub fn select(&mut self, filter: Filter) {
         self.preview = None;
+        if filter == Filter::Servers && self.filter != Filter::Servers {
+            self.previous = self.filter;
+        }
         self.filter = filter;
+        self.actions = None;
         self.confirm_remove = None;
         self.limit = PAGE_SIZE;
     }
@@ -340,11 +377,15 @@ impl Inbox {
         let check_id = (4..=36).contains(&query.len())
             && query.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
         self.entries.iter().filter(move |entry| {
-            (self.filter == Filter::All || entry.phase != Phase::Received)
-                && (query.is_empty()
-                    || entry.record.file.name.to_lowercase().contains(&query)
-                    || entry.record.machine.to_lowercase().contains(&query)
-                    || (check_id && entry.record.file.id.to_string().starts_with(&query)))
+            (match self.filter {
+                Filter::All => true,
+                Filter::Unread => entry.unread,
+                Filter::Pending => entry.phase != Phase::Received,
+                Filter::Servers => false,
+            }) && (query.is_empty()
+                || entry.record.file.name.to_lowercase().contains(&query)
+                || entry.record.machine.to_lowercase().contains(&query)
+                || (check_id && entry.record.file.id.to_string().starts_with(&query)))
         })
     }
 
@@ -365,6 +406,7 @@ impl Inbox {
             host: host.to_owned(),
             stop,
             waker: self.waker.clone(),
+            progress_visible: self.progress_visible.clone(),
         }
     }
 
@@ -641,6 +683,7 @@ impl Inbox {
         std::thread::spawn(move || {
             let mut last = Instant::now();
             let mut initial = true;
+            let latest = LatestProgress::default();
             let result = disk::receive(&stop, &socket, &root, record.clone(), |bytes| {
                 stop.check()?;
                 let resumed = bytes > 0 && std::mem::take(&mut initial);
@@ -649,13 +692,13 @@ impl Inbox {
                     || last.elapsed() >= Duration::from_millis(100)
                 {
                     last = Instant::now();
-                    sender.emit(Event::Progress(id, bytes));
+                    sender.progress(id, &latest, bytes);
                 }
                 Ok(())
             });
             if !stop.active() && result.is_err() {
                 // The on-screen byte count can trail the partial by one progress interval.
-                sender.emit(Event::Progress(id, disk::partial_size(&root, &record)));
+                sender.progress(id, &latest, disk::partial_size(&root, &record));
             }
             let received = result.is_ok();
             sender.emit(Event::Complete(id, result));
@@ -666,7 +709,12 @@ impl Inbox {
         true
     }
 
-    pub fn poll(&mut self, auto: bool, notice: &mut Option<String>) -> bool {
+    pub fn poll_window(
+        &mut self,
+        auto: bool,
+        notice: &mut Option<String>,
+        tx: &mut rune::Tx,
+    ) -> bool {
         let mut changed = false;
         // Apply the existing receipts and pause markers first. While the disk
         // scan runs, the initial snapshot and new offers wait in the channel.
@@ -727,6 +775,18 @@ impl Inbox {
                 }
                 continue;
             }
+            if let Event::PathReady(id, action) = event {
+                if let Err(error) = self.dispatch_path(id, action, tx) {
+                    *notice = Some(error);
+                }
+                changed = true;
+                continue;
+            }
+            if let Event::Opened(id) = event {
+                self.mark_read(id);
+                changed = true;
+                continue;
+            }
             if let Event::Exported(id, target) = event {
                 self.mark_read(id);
                 *notice = Some(tr!("inbox.saved", path = target.display()));
@@ -745,10 +805,14 @@ impl Inbox {
             if !current && !matches!(event, Event::Complete(_, Ok(_))) {
                 continue;
             }
-            changed = true;
+            changed |= !matches!(event, Event::Progress(..))
+                || self.progress_visible.load(Ordering::Relaxed);
             match event {
                 Event::Offers(items) => self.offers(&host, items),
-                Event::Progress(id, bytes) => {
+                Event::Progress(id, latest) => {
+                    let Some(bytes) = latest.lock().unwrap().take() else {
+                        continue;
+                    };
                     if let Some(download) =
                         self.sources.get_mut(&host).and_then(|s| s.active.as_mut())
                         && download.id == id
@@ -837,6 +901,8 @@ impl Inbox {
                     self.disconnect(&host);
                 }
                 Event::Notice(_)
+                | Event::PathReady(..)
+                | Event::Opened(_)
                 | Event::Exported(_, _)
                 | Event::Removed { .. }
                 | Event::Previewed(..) => unreachable!(),

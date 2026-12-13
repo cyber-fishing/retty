@@ -3,12 +3,17 @@ use super::*;
 
 impl AppState {
     /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
-    pub fn pane_key(&mut self, slot: usize, event: &KeyEvent) -> bool {
+    pub fn pane_key(&mut self, event: &KeyEvent) -> bool {
         if self.paste_key(event) {
             return true;
         }
-        let (primary, secondary) = self.visible();
-        let Some(id) = (if slot == 0 { primary } else { secondary }) else {
+        if self.tools_open || !matches!(self.panel, Panel::None) {
+            return false;
+        }
+        // Focus can move several times before the next layout/focus transaction.
+        // Key events must follow the selected session, including during a zoom.
+        let slot = self.focused_slot();
+        let Some(id) = self.focused_id() else {
             return false;
         };
         let mods = event.mods;
@@ -24,7 +29,14 @@ impl AppState {
         }
         // History scrolling stays in the app.
         if mods.shift && !mods.cmd && !mods.ctrl {
-            let page = i32::from(self.grid[slot.min(1)].0.saturating_sub(1).max(1));
+            let page = i32::from(
+                self.grid
+                    .get(slot)
+                    .unwrap_or(&self.grid[0])
+                    .0
+                    .saturating_sub(1)
+                    .max(1),
+            );
             let delta = match event.key {
                 Key::PageUp => Some(page),
                 Key::PageDown => Some(-page),
@@ -151,7 +163,11 @@ impl AppState {
         if self.pending_paste.is_some() {
             return true;
         }
-        if !matches!(self.panel, Panel::None) || self.search.is_some() || self.renaming.is_some() {
+        if self.tools_open
+            || !matches!(self.panel, Panel::None)
+            || self.search.is_some()
+            || self.renaming.is_some()
+        {
             return false;
         }
         match event {
@@ -178,62 +194,26 @@ impl AppState {
         }
     }
 
-    /// The pane clicked or focused by the user.
-    pub fn focus_slot(&mut self, slot: usize) {
-        // When narrow the right-hand terminal occupies slot zero; clicking it keeps focus.
-        let secondary = if self.split_visible() {
-            slot == 1
-        } else {
-            self.focus_secondary && self.active_view().secondary.is_some()
-        };
-        if self.focus_secondary != secondary {
-            self.focus_secondary = secondary;
-            self.preedit.clear();
-            self.save();
-        }
-    }
-
-    /// Shift + the platform command modifier + an arrow moves between panes.
-    /// Plain arrows and Ctrl+arrows are reserved for line editing and TUIs.
-    fn pane_navigation(&mut self, event: &KeyEvent) -> bool {
-        let right = match event.key {
-            Key::Left => false,
-            Key::Right => true,
-            _ => return false,
-        };
-        if !event.mods.cmd || !event.mods.shift || self.active_view().secondary.is_none() {
-            return false;
-        }
-        if event.mods.alt {
-            let view = self.pages.get_mut(&self.config.active_page_id).unwrap();
-            let ratio = view.split_percent.unwrap_or(50);
-            view.split_percent = Some(if right {
-                (ratio + 5).min(70)
-            } else {
-                ratio.saturating_sub(5).max(30)
-            });
-        } else {
-            self.focus_secondary = right;
-            self.preedit.clear();
-            self.focus_requested = true;
-        }
-        self.save();
-        true
-    }
-
     /// Application shortcuts, reached when the terminal didn't consume the key.
     pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.paste_key(event) {
             return true;
         }
-        #[cfg(unix)]
-        if matches!(self.panel, Panel::Inbox) {
-            if (event.key == Key::Escape || event.is_command('w'))
-                && self.inbox.preview.take().is_some()
-            {
+        if self.tools_open {
+            if event.key == Key::Escape || event.is_command('b') || event.is_command('w') {
+                self.toggle_tools();
                 return true;
             }
-            if event.key == Key::Escape && self.inbox.confirm_remove.take().is_some() {
+            if event.is_command(',') {
+                self.open_settings();
+                return true;
+            }
+            return false;
+        }
+        #[cfg(unix)]
+        if matches!(self.panel, Panel::Inbox) {
+            if event.key == Key::Escape || event.is_command('w') {
+                self.back();
                 return true;
             }
             if event.is_command('f') && !self.inbox.entries.is_empty() {
@@ -241,6 +221,7 @@ impl AppState {
                 if self.inbox.filter == crate::inbox::Filter::Servers {
                     self.inbox.select(crate::inbox::Filter::All);
                 }
+                self.inbox.search_open = true;
                 tx.focus("inbox-find", false);
                 return true;
             }
@@ -251,6 +232,22 @@ impl AppState {
         {
             tx.focus("import-filter", false);
             return true;
+        }
+        if let Panel::Split(draft) = &mut self.panel {
+            if event.key == Key::Enter {
+                self.apply_split();
+                return true;
+            }
+            if let Key::Text(text) = &event.key
+                && event.mods == rune::Mods::NONE
+                && let [digit @ b'1'..=b'9'] = text.as_bytes()
+            {
+                if let Some(&choice) = draft.options.get(usize::from(*digit - b'1')) {
+                    draft.toggle(choice);
+                    tx.scroll_into_view(choice.picker_key());
+                }
+                return true;
+            }
         }
         if !matches!(self.panel, Panel::None) {
             if event.key == Key::Escape || event.is_command(',') || event.is_command('w') {
@@ -290,17 +287,14 @@ impl AppState {
         } else if event.is_command('w') {
             self.close_focused();
         } else if event.is_command('d') {
-            if shift {
-                self.toggle_right();
-            } else {
-                self.open_right();
-            }
+            self.open_split();
         } else if event.is_command('n') {
             let machine = self.config.active_page().machine_id.clone();
             self.new_page(&machine);
         } else if event.is_command('b') {
             if shift {
-                self.tools_open = !self.tools_open;
+                self.toggle_tools();
+                return true;
             } else {
                 self.sidebar_open = !self.sidebar_open;
             }
@@ -316,7 +310,11 @@ impl AppState {
         } else if event.is_command('0') {
             self.zoom(0.0);
         } else if event.is_command('k') {
-            self.clear_history();
+            if shift {
+                self.clear_history();
+            } else {
+                self.open_switcher();
+            }
         } else if event.is_command(',') {
             self.open_settings();
         } else if event.is_command('i') && event.mods.shift {

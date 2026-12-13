@@ -2,7 +2,7 @@ use super::*;
 
 #[cfg(unix)]
 #[test]
-fn split_keeps_the_right_terminal_while_switching_tabs() {
+fn split_is_a_group_that_returns_intact_after_switching_tabs() {
     let mut runtime = runtime(state_with_terminal());
     runtime.frame(0.0);
     let first = runtime.state.focused_id().unwrap();
@@ -19,16 +19,16 @@ fn split_keeps_the_right_terminal_while_switching_tabs() {
             .session(right)
             .is_some_and(|s| has_result_line(&s.contents(), "RIGHT_9"))
     }));
-    // A new main terminal leaves the right one in place.
+    // A new tab is independent. Returning to the group brings both shells back.
     runtime.state.add_terminal();
     let third = runtime.state.focused_id().unwrap();
     runtime.frame(0.2);
-    assert_eq!(runtime.state.visible(), (Some(third), Some(right)));
+    assert_eq!(runtime.state.visible_ids(), &[third]);
     runtime.state.activate_terminal(first);
-    assert_eq!(runtime.state.visible(), (Some(first), Some(right)));
+    assert_eq!(runtime.state.visible_ids(), &[first, right]);
     // Closing the right terminal collapses the split.
     runtime.state.close_terminal(right);
-    assert_eq!(runtime.state.visible(), (Some(first), None));
+    assert_eq!(runtime.state.visible_ids(), &[first]);
     assert_eq!(runtime.state.active_view().tabs, vec![first, third]);
 }
 
@@ -57,7 +57,8 @@ fn first_frame_contains_the_core_workspace_shell() {
     assert!(runtime.find("sidebar").is_some());
     assert!(runtime.find("machine-local").is_some());
     assert!(runtime.find("page-page-1").is_some());
-    assert!(runtime.find("new-page-local").is_some());
+    assert!(runtime.find("menu-machine-local").is_some());
+    assert!(runtime.find("add-machine").is_none());
     assert!(runtime.find("terminal-tabs").is_some());
     assert!(runtime.find("empty-new-terminal").is_some());
 }
@@ -73,7 +74,7 @@ fn cell_width_is_measured_from_the_monospace_font() {
     let (rows, cols) = runtime.state.grid[0];
     assert!(rows > 20 && cols > 80, "grid {rows}x{cols}");
     // The grid follows the measured advance: the columns fill the pane without overflowing.
-    let available = 1280.0 - ui::SIDEBAR_WIDTH - 2.0 * app::PANE_PAD_X;
+    let available = runtime.presented(app::PRIMARY_PANE).unwrap().0[2];
     let used = f32::from(cols) * width;
     assert!(
         used <= available && used + width > available,
@@ -95,7 +96,7 @@ fn zoom_changes_font_and_grid() {
     runtime.key(KeyEvent::from(Key::Command('=')));
     runtime.frame(0.2);
     runtime.frame(0.3);
-    assert_eq!(runtime.state.font_size(), 15.0);
+    assert_eq!(runtime.state.font_size(), config::DEFAULT_FONT_SIZE + 2.0);
     let (zoomed_rows, zoomed_cols) = runtime.state.grid[0];
     assert!(
         zoomed_rows < rows && zoomed_cols < cols,
@@ -151,13 +152,17 @@ fn pages_rename_inline_and_tabs_drop_onto_the_right_pane() {
     );
     runtime.pointer_up(1200.0, 400.0);
     runtime.frame(0.6);
-    assert_eq!(runtime.state.visible(), (Some(first), Some(second)));
+    assert_eq!(runtime.state.visible_ids(), &[first, second]);
 }
 
 #[test]
 fn settings_focus_stays_in_the_form_then_returns_to_the_shell() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
+    press_button(&mut rt, "settings");
+    rt.frame(0.4);
+    press_button(&mut rt, "servers-tab");
+    rt.frame(0.9);
     press_button(&mut rt, "add-machine");
     rt.frame(0.2);
     rt.frame(0.2);
@@ -165,7 +170,12 @@ fn settings_focus_stays_in_the_form_then_returns_to_the_shell() {
     rt.frame(0.2);
     assert_eq!(rt.state.form_field(1).text, "build.example");
     rt.key(KeyEvent::from(Key::Escape));
-    rt.frame(0.2);
+    rt.frame(1.4);
+    assert!(
+        matches!(&rt.state.panel,app::Panel::Settings(f) if f.tab==manage::SettingsTab::Servers)
+    );
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(1.9);
     assert!(matches!(rt.state.panel, app::Panel::None));
     press_button(&mut rt, "settings");
     rt.frame(0.2);
@@ -173,6 +183,8 @@ fn settings_focus_stays_in_the_form_then_returns_to_the_shell() {
     type_text(&mut rt, "16");
     rt.frame(0.2);
     assert_eq!(rt.state.form_field(0).text, "16");
+    press_button(&mut rt, "general-tab");
+    rt.frame(0.8);
     press_button(&mut rt, "setting-motion");
     rt.frame(0.2);
     press_button(&mut rt, "form-save");
@@ -196,8 +208,8 @@ fn narrow_settings_and_import_are_reachable_and_isolated() {
     rt.frame(0.0);
     press_button(&mut rt, "settings");
     rt.frame(0.7);
-    assert!(rt.find("setting-motion").is_some());
-    assert!(rt.find(app::PRIMARY_PANE).is_none());
+    assert!(rt.find("general-tab").is_some());
+    assert!(rt.find(app::PRIMARY_PANE).is_some());
     let n = rt.state.sessions.len();
     rt.key(KeyEvent {
         key: Key::Command('t'),
@@ -255,19 +267,35 @@ fn divider_resizes_both_grids_and_stays_usable_at_extremes() {
     drag_divider(&mut rt, 110.0);
     rt.frame(1.5);
     rt.frame(2.0);
-    let split = rt.state.active_view().split_percent.unwrap();
+    let split = rt
+        .state
+        .active_group()
+        .unwrap()
+        .sizes
+        .weight(split::Axis::Columns, 0)
+        / 20;
     assert!((59..=62).contains(&split));
     assert!(rt.state.grid[0].1 > cols + 8, "{:?}", rt.state.grid);
     assert!(rt.state.grid[1].1 < cols - 8);
     drag_divider(&mut rt, -720.0);
     rt.frame(2.5);
-    assert_eq!(rt.state.active_view().split_percent, Some(30));
+    assert_eq!(
+        rt.state
+            .active_group()
+            .unwrap()
+            .sizes
+            .weight(split::Axis::Columns, 0),
+        600
+    );
     rt.frame(3.0);
     press_button(&mut rt, "divider");
     press_button(&mut rt, "divider");
     rt.frame(3.5);
     rt.frame(4.0);
-    assert_eq!(rt.state.active_view().split_percent, None);
+    assert_eq!(
+        rt.state.active_group().unwrap().sizes,
+        split::Sizes::default()
+    );
     assert!(rt.state.grid[0].1.abs_diff(rt.state.grid[1].1) <= 1);
 }
 
@@ -278,20 +306,19 @@ fn narrow_split_keeps_keyboard_focus_and_restores_hidden_tab() {
     rt.state.open_right();
     let right = rt.state.focused_id().unwrap();
     rt.frame(0.5);
-    rt.set_viewport((660.0, 500.0), 1.0);
+    rt.set_viewport((580.0, 500.0), 1.0);
     rt.frame(1.0);
     rt.frame(1.6);
-    assert_eq!(rt.state.visible(), (Some(right), None));
+    assert_eq!(rt.state.visible_ids(), &[right]);
     rt.state.focus_slot(0);
     assert_eq!(rt.state.focused_id(), Some(right));
-    rt.state.toggle_right();
     rt.state.add_terminal();
-    rt.state.toggle_right();
+    rt.state.activate_index(0);
     assert_eq!(rt.state.focused_id(), Some(right));
     rt.set_viewport((1300.0, 700.0), 1.0);
     rt.frame(2.5);
     rt.frame(3.1);
-    assert_eq!(rt.state.visible().1, Some(right));
+    assert_eq!(rt.state.visible_ids().get(1), Some(&right));
 }
 
 #[test]
@@ -363,4 +390,97 @@ fn a_single_tab_stays_compact_and_new_tabs_scroll_into_view() {
         0.0 < close && close < center && center < plus && plus < 620.0,
         "newest tab {center} close {close} plus {plus}"
     );
+}
+
+#[test]
+fn inactive_hosts_stay_searchable_and_quick_switch_never_sends_text_to_the_shell() {
+    let mut config = local_config();
+    let mut local = config.pages[0].clone();
+    local.name = "Build reports".into();
+    local.id = "reports".into();
+    config.pages.push(local);
+    let mut machine = config::Machine::ssh("Studio GPU", "studio.invalid");
+    machine.user = Some("research".into());
+    let remote = config::WorkPage::new("Model training", &machine);
+    let machine_key = format!("machine-{}", machine.id);
+    config.upsert_machine(machine);
+    config.pages.push(remote);
+    let mut state = AppState::with_config(config);
+    state.add_terminal();
+    let first = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.frame(0.5);
+    assert!(rt.find("toggle-inactive").is_some());
+    assert!(rt.find(&machine_key).is_none());
+    assert!(rt.find("add-machine").is_none());
+    assert!(rt.find("import-machines").is_none());
+    press_button(&mut rt, "toggle-inactive");
+    rt.frame(0.8);
+    assert!(rt.find(&machine_key).is_some());
+    press_button(&mut rt, "toggle-inactive");
+    rt.frame(1.);
+    rt.frame(1.3);
+    assert!(rt.find(&machine_key).is_none());
+
+    press_button(&mut rt, "quick-switch");
+    rt.frame(1.4);
+    rt.frame(2.);
+    type_text(&mut rt, "gpu model research@studio.invalid");
+    rt.frame(2.4);
+    assert!(rt.find("switch-item-0").is_some());
+    assert!(rt.find("switch-item-1").is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some("Model training"))
+    );
+    rt.key(Key::Escape.into());
+    rt.frame(2.8);
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert_eq!(rt.state.focused_id(), Some(first));
+    assert!(!screen(&rt.state).contains("gpu model research@studio.invalid"));
+
+    rt.key(Key::Command('k').into());
+    rt.frame(3.);
+    rt.frame(3.5);
+    type_text(&mut rt, "reports");
+    rt.key(Key::Enter.into());
+    rt.frame(4.);
+    rt.frame(4.3);
+    assert_eq!(rt.state.active_page_id(), "reports");
+    assert_eq!(rt.state.sessions.len(), 2);
+    assert!(
+        !rt.state
+            .session(first)
+            .unwrap()
+            .contents()
+            .contains("reports")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn clipboard_feedback_in_a_drawer_expires_without_moving_the_grid() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    rt.frame(0.2);
+    let size = rt.state.focused_session().unwrap().size();
+    press_button(&mut rt, "inbox");
+    rt.frame(0.7);
+    press_button(&mut rt, "inbox-servers");
+    rt.frame(1.);
+    rt.frame(1.4);
+    press_button(&mut rt, "copy-send");
+    rt.frame(1.5);
+    rt.frame(1.9);
+    let (dx, _) = rt.find("drawer").unwrap();
+    let (x, y) = rt.find("notice").unwrap();
+    assert!((dx - x).abs() < 5. && y < 770.);
+    assert_eq!(rt.state.focused_session().unwrap().size(), size);
+    rt.frame(6.);
+    rt.frame(6.4);
+    assert!(rt.find("notice").is_none());
+    assert!(rt.find("copy-send").is_some());
+    assert_eq!(rt.state.focused_session().unwrap().size(), size);
 }

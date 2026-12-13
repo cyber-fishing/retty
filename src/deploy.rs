@@ -119,6 +119,17 @@ fn run(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<String> {
     }
 }
 
+/// An explicit -O operation only talks to this existing master. Read no other
+/// SSH config and never start an additional connection or login prompt.
+pub(crate) fn plain_forward(control: &Path, share: NetworkShare, enable: bool) -> Result<()> {
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-F", "/dev/null", "-S"])
+        .arg(control)
+        .args(share.control_args(enable))
+        .args(["--", "localhost"]);
+    run(cmd, Stdio::null(), TIMEOUT).map(|_| ())
+}
+
 struct Master {
     child: Child,
     dir: tempfile::TempDir,
@@ -372,6 +383,10 @@ impl Connection {
     }
     pub fn control(&self) -> PathBuf {
         self.master.control()
+    }
+    /// A setting is only a request. Report a port once OpenSSH has acknowledged the forward.
+    pub fn shared_port(&self) -> Option<u16> {
+        self.shared.map(|s| s.remote_port)
     }
     pub fn share(&mut self, next: Option<NetworkShare>) -> Result<()> {
         if next == self.shared {

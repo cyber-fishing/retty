@@ -21,6 +21,7 @@ pub struct Candidate {
 #[derive(Default)]
 pub struct ImportForm {
     pub input: TextEdit,
+    pub pasting: bool,
     pub rows: Vec<Candidate>,
     pub summary: String,
     pub direct: bool,
@@ -166,7 +167,7 @@ pub fn expand_home(path: &Path) -> PathBuf {
 }
 
 /// Accept only destinations, never arbitrary ssh flags or remote commands.
-fn parse_address(line: &str) -> Option<Machine> {
+pub(crate) fn parse_address(line: &str) -> Option<Machine> {
     let mut parts = line.split_whitespace();
     let mut addr = parts.next()?;
     let mut port = None;
