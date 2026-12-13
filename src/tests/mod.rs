@@ -1,5 +1,6 @@
 //! Window integration tests and their shared headless Rune harness.
 
+mod chrome;
 mod files;
 mod input;
 mod sessions;

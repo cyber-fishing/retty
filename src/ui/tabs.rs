@@ -29,10 +29,10 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
             .max_w(196.0)
             .hover(foreground().alpha(0.05))
             .cursor(rune::Cursor::Pointer)
-            .pl(10.0)
-            .pr(4.0)
+            .pl(4.0)
+            .pr(10.0)
             .center_y()
-            .gap(7.0)
+            .gap(5.0)
             .radius(6.0)
             .opacity(if dragging { 0.5 } else { 1.0 })
             .fill(if is_focused {
@@ -72,7 +72,12 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
                     }
                 }
             })
-            .child(dot(indicator))
+            .child(icon_button(
+                format!("close-tab-{id}"),
+                "关闭终端",
+                "×",
+                move |s: &mut AppState, _: &mut Tx| s.close_terminal(id),
+            ))
             .child(
                 text(label.clone())
                     .help(label)
@@ -83,26 +88,28 @@ fn tab(state: &AppState, id: usize) -> Option<El> {
                     .truncate_fade(),
             )
             .child(if on_right {
-                symbol(&SPLIT, 13.0, muted())
+                symbol(&SPLIT, 13.0, indicator)
             } else {
-                el()
-            })
-            .child(icon_button(
-                format!("close-tab-{id}"),
-                "关闭终端",
-                "×",
-                move |s: &mut AppState, _: &mut Tx| s.close_terminal(id),
-            )),
+                dot(indicator)
+            }),
     )
 }
 
-pub(super) fn tab_bar(state: &AppState, sidebar_visible: bool) -> El {
+pub(super) fn tab_bar(
+    state: &AppState,
+    sidebar_visible: bool,
+    chrome: rune::ChromeInsets,
+    width: f32,
+) -> El {
     let view = state.active_view();
     let mut bar = row()
         .key("terminal-tabs")
         .w_full()
-        .h(46.0)
-        .px(10.0)
+        .h(TITLEBAR_HEIGHT)
+        .window_drag()
+        .preserve_focus_on_press(true)
+        .pl(10.0 + chrome.leading)
+        .pr(10.0 + chrome.trailing)
         .center_y()
         .gap(5.0)
         .fill(bg())
@@ -170,7 +177,7 @@ pub(super) fn tab_bar(state: &AppState, sidebar_visible: bool) -> El {
     });
     // Keep the new-tab action reachable when the strip scrolls horizontally.
     bar = bar.child(strip).child(add);
-    if state.main_width > 420.0 {
+    if width - chrome.leading - chrome.trailing > 420.0 {
         bar = bar.child(icon_button("find".into(), "查找", "?", |s, tx| {
             s.open_search(tx)
         }));

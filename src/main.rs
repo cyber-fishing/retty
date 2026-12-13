@@ -41,7 +41,7 @@ fn on_ime(state: &mut AppState, event: &rune::Ime, _: &mut Tx) -> bool {
 }
 
 fn app(spec: AppSpec<AppState>) -> App<AppState> {
-    App::new(spec).on_ime(on_ime)
+    App::new(spec).chrome(ui::CHROME).on_ime(on_ime)
 }
 
 fn init() -> AppState {

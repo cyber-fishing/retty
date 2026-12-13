@@ -54,6 +54,14 @@ fn button(node: El) -> El {
 
 pub const SIDEBAR_WIDTH: f32 = 238.0;
 const TOOLS_WIDTH: f32 = 288.0;
+const TITLEBAR_HEIGHT: f32 = 46.0;
+const LIGHT_PADDING: f32 = (TITLEBAR_HEIGHT - rune::Chrome::TRAFFIC_LIGHT) / 2.0;
+/// AppKit keeps its native buttons. The tab row and sidebar share their centre line.
+pub const CHROME: rune::Chrome = rune::Chrome {
+    traffic_lights: Some((LIGHT_PADDING, LIGHT_PADDING)),
+    drag_regions: true,
+    ..rune::Chrome::DEFAULT
+};
 /// Pointer travel that turns a tab press into a drag onto the panes.
 const TAB_DROP_DISTANCE: f32 = 36.0;
 
@@ -180,8 +188,13 @@ fn section_title(label: &str) -> El {
 
 // ---- window --------------------------------------------------------------------------------
 
-pub fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
-    let width = _cx.window_size().0;
+pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    let width = cx.window_size().0;
+    let mut chrome = cx.chrome_insets();
+    // Rune's cross-platform --chrome simulator exposes the macOS inset separately.
+    if chrome.leading == 0.0 && chrome.trailing == 0.0 {
+        chrome.leading = cx.titlebar_inset();
+    }
     let editing = !matches!(state.panel, Panel::None);
     let tools_visible = state.tools_open && !editing;
     let sidebar_visible =
@@ -234,8 +247,18 @@ pub fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         .h_full()
         .min_w(0.0)
         .on_layout(|s: &mut AppState, rect| s.main_width = rect[2]);
-    if !editing {
-        main = main.child(tab_bar(state, sidebar_visible));
+    if sidebar_visible {
+        chrome.leading = 0.0;
+    }
+    if editing && (chrome.leading > 0.0 || chrome.trailing > 0.0) {
+        // Cover the whole panel, including notices and the inbox preview toolbar.
+        main = main.child(
+            el().key("panel-drag")
+                .w_full()
+                .h(TITLEBAR_HEIGHT)
+                .window_drag()
+                .preserve_focus_on_press(true),
+        );
     }
     if let Some(bar) = search_bar(state) {
         main = main.child(bar);
@@ -289,10 +312,23 @@ pub fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
     if sidebar_visible {
         layout = layout.child(sidebar(state));
     }
-    layout = layout.child(main);
+    // Keep the titlebar across the entire workspace. Opening tools must not
+    // squeeze the tab actions into the window controls at the minimum width.
+    let mut body = row()
+        .key("body")
+        .min_h(0.0)
+        .flex_basis(0.0)
+        .grow(1.0)
+        .child(main);
     if tools_visible {
-        layout = layout.child(present(state, tools(state), 20.0, 0.0));
+        body = body.child(present(state, tools(state), 20.0, 0.0));
     }
+    let mut workspace = col().key("workspace").min_w(0.0).grow(1.0).h_full();
+    if !editing {
+        let bar_width = width - if sidebar_visible { SIDEBAR_WIDTH } else { 0.0 };
+        workspace = workspace.child(tab_bar(state, sidebar_visible, chrome, bar_width));
+    }
+    layout = layout.child(workspace.child(body));
     col()
         .key("app")
         // Rune delivers non-textbox clipboard data to the root handler.
@@ -303,6 +339,7 @@ pub fn view(state: &AppState, _cx: &mut Cx<AppState>) -> El {
         })
         .w_full()
         .h_full()
+        .pt(chrome.top)
         .fill(bg())
         .on_layout(|s: &mut AppState, r| s.window_width = r[2])
         .motion(if state.config.reduce_motion {

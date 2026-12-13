@@ -238,29 +238,18 @@ pub(super) fn sidebar(state: &AppState) -> El {
         .w(SIDEBAR_WIDTH)
         .h_full()
         .px(11.0)
-        .py(12.0)
-        .gap(13.0)
+        .pb(12.0)
+        .gap(10.0)
         .fill(sidebar_bg())
         .border_sides([0.0, 1.0, 0.0, 0.0], border())
         .child(
             row()
-                .key("brand")
-                .h(32.0)
-                .px(6.0)
+                .key("sidebar-titlebar")
+                .h(TITLEBAR_HEIGHT)
+                .pr(4.0)
                 .center_y()
-                .gap(10.0)
-                .child(
-                    el().size(25.0, 25.0)
-                        .center()
-                        .radius(7.0)
-                        .fill(accent())
-                        .child(symbol(&PROMPT, 19.0, bg())),
-                )
-                .child(
-                    text("Retty")
-                        .font(TextStyle::new(16.0, 600.0))
-                        .color(foreground()),
-                )
+                .window_drag()
+                .preserve_focus_on_press(true)
                 .child(el().grow(1.0))
                 .child(icon_button(
                     "collapse-sidebar".into(),

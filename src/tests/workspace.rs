@@ -356,11 +356,11 @@ fn a_single_tab_stays_compact_and_new_tabs_scroll_into_view() {
     rt.frame(0.5);
     rt.frame(0.5);
     let last = rt.state.focused_id().unwrap();
-    let (left, _) = rt.find(&format!("terminal-tab-{last}")).unwrap();
-    let (right, _) = rt.find(&format!("close-tab-{last}")).unwrap();
+    let (center, _) = rt.find(&format!("terminal-tab-{last}")).unwrap();
+    let (close, _) = rt.find(&format!("close-tab-{last}")).unwrap();
     let (plus, _) = rt.find("add-terminal").unwrap();
     assert!(
-        0.0 < left && left < right && right < plus && plus < 620.0,
-        "newest tab {left} close {right} plus {plus}"
+        0.0 < close && close < center && center < plus && plus < 620.0,
+        "newest tab {center} close {close} plus {plus}"
     );
 }
