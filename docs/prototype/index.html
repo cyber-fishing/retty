@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="night">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Retty 终端交互稿</title>
+  <link rel="stylesheet" href="window.css">
+  <link rel="stylesheet" href="panels.css">
+</head>
+<body>
+  <canvas id="horizon" aria-hidden="true"></canvas>
+  <div id="stage">
+    <main id="window" aria-label="Retty">
+      <div id="lights" class="flex"></div>
+      <div id="workbench">
+        <aside id="sidebar"></aside>
+        <section id="desk">
+          <header id="tabbar"></header>
+          <div id="surface">
+            <div id="panes"></div>
+            <div id="find"></div>
+          </div>
+          <footer id="status"></footer>
+        </section>
+      </div>
+      <div id="veil"></div>
+      <section id="layer"></section>
+      <div id="notices" role="status" aria-live="polite"></div>
+      <div id="menu"></div>
+    </main>
+    <div id="restore"></div>
+    <footer id="guide"></footer>
+  </div>
+  <div id="hint" role="tooltip" hidden></div>
+  <script src="icons.js"></script>
+  <script src="landscape.js"></script>
+  <script src="terminal.js"></script>
+  <script src="panels.js"></script>
+  <script src="workbench.js"></script>
+</body>
+</html>
