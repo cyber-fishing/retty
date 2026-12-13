@@ -4,6 +4,7 @@
 use crate::config::Machine;
 use crate::import::{valid_host, valid_user};
 use crate::remote::DaemonLink;
+use retty_daemon::{DaemonInfo, PROTOCOL_VERSION};
 use retty_net::share::{NetworkShare, shell_quote};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -15,6 +16,27 @@ use wait_timeout::ChildExt;
 
 type Result<T> = std::result::Result<T, String>;
 const TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DaemonState {
+    Current,
+    Upgrade,
+    Install,
+}
+
+/// Observe the process behind the forwarded socket, not just the file on disk.
+/// A missing payload must not make an already compatible service unusable.
+fn daemon_state(info: Option<&DaemonInfo>) -> DaemonState {
+    match info {
+        Some(info)
+            if info.build == retty_daemon::build_id() && info.protocol == PROTOCOL_VERSION =>
+        {
+            DaemonState::Current
+        }
+        Some(info) if info.compatible() => DaemonState::Upgrade,
+        _ => DaemonState::Install,
+    }
+}
 
 #[derive(Debug, PartialEq)]
 struct Platform {
@@ -236,8 +258,15 @@ impl Master {
         run(cmd, Stdio::null(), TIMEOUT).map(|_| ())
     }
 
-    /// The binary stays private. Verify the bytes and executable before atomic replacement.
-    fn install(&self, base: &Path, platform: &Platform, progress: &impl Fn(&str)) -> Result<()> {
+    /// Reconcile the selected payload with the observed process. Verify uploaded
+    /// bytes and the executable before atomic replacement, never a live PTY.
+    fn install(
+        &self,
+        base: &Path,
+        platform: &Platform,
+        state: DaemonState,
+        progress: &impl Fn(&str),
+    ) -> Result<()> {
         let setup = format!(
             r#"set -eu
 umask 077
@@ -254,7 +283,11 @@ digest() {{
 "#,
             shell_quote(&base.to_string_lossy())
         );
+        let mut ensure = true;
         if let Some(path) = platform.binary()? {
+            if state == DaemonState::Upgrade {
+                progress(tr!("deploy.upgrade"));
+            }
             let mut file = File::open(&path).map_err(err)?;
             let mut sha = Sha256::new();
             io::copy(&mut file, &mut sha).map_err(err)?;
@@ -282,7 +315,9 @@ mv -f "$tmp" ./daemon
                 self.script(&install, Some(file))
                     .map_err(|e| tr!("deploy.install", error = e))?;
             }
-        } else {
+        } else if state == DaemonState::Install {
+            // With no running compatible service, an existing current binary is
+            // still sufficient to recover without a locally bundled payload.
             let installed = self.script(
                 &format!("{setup}if test -x ./daemon; then ./daemon --version; fi"),
                 None,
@@ -294,8 +329,20 @@ mv -f "$tmp" ./daemon
                     arch = platform.arch
                 ));
             }
+        } else {
+            // A healthy or compatible live daemon is authoritative. Do not
+            // reject it merely because this desktop lacks a matching payload.
+            progress(tr!("deploy.reuse"));
+            ensure = false;
         }
-        progress(tr!("deploy.start"));
+        if ensure {
+            progress(tr!("deploy.start"));
+        }
+        let start = if ensure {
+            r#"exec ./daemon --ensure "$d/daemon.sock""#
+        } else {
+            ":"
+        };
         self.script(
             &format!(
                 r#"{setup}
@@ -307,7 +354,7 @@ for name in retty retty-daemon; do
         ln -s ../daemon "bin/$name"
     fi
 done
-exec ./daemon --ensure "$d/daemon.sock""#
+{start}"#
             ),
             None,
         )?;
@@ -348,14 +395,18 @@ impl Connection {
             .filter(|p| p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() < 104)
             .ok_or(tr!("deploy.socket"))?;
         progress(tr!("deploy.version"));
-        master.install(&base, &platform, &progress)?;
         let local = master.dir.path().join("daemon.sock");
+        // Open the channel first so deployment decisions use the real remote
+        // process state rather than assuming that a file means a healthy daemon.
         master.forward(&[
             "-O".into(),
             "forward".into(),
             "-L".into(),
             format!("{}:{remote}", local.display()),
         ])?;
+        let running = DaemonLink::connect(local.clone()).ok();
+        let state = daemon_state(running.as_ref().and_then(|link| link.info.as_ref()));
+        master.install(&base, &platform, state, &progress)?;
         progress(tr!("deploy.tunnel"));
         let link = DaemonLink::connect(local)?;
         let info = link
@@ -415,6 +466,31 @@ mod tests {
         assert_eq!(Platform::parse("Linux", "amd64").unwrap().arch, "x86_64");
         assert!(Platform::parse("Linux", "armv7l").is_err());
         assert!(Platform::parse("FreeBSD", "x86_64").is_err());
+    }
+
+    #[test]
+    fn deployment_follows_live_daemon_state() {
+        let current = DaemonInfo {
+            protocol: PROTOCOL_VERSION,
+            build: retty_daemon::build_id().into(),
+            pid: 10,
+            sessions: 0,
+        };
+        assert_eq!(daemon_state(Some(&current)), DaemonState::Current);
+
+        let previous = DaemonInfo {
+            protocol: PROTOCOL_VERSION,
+            build: "0.1.0+protocol.5+previous".into(),
+            ..current
+        };
+        assert_eq!(daemon_state(Some(&previous)), DaemonState::Upgrade);
+
+        let legacy = DaemonInfo {
+            protocol: 1,
+            ..previous
+        };
+        assert_eq!(daemon_state(Some(&legacy)), DaemonState::Install);
+        assert_eq!(daemon_state(None), DaemonState::Install);
     }
 }
 

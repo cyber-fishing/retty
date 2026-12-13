@@ -60,4 +60,26 @@ if test "${RETTY_TEST_NATIVE_SSH:-0}" = 1; then
     RETTY_TEST_SSH_HOME=$tmp/home scripts/test-desktop.py
 fi
 cargo build -p retty-daemon --locked
+# Simulate a previous build without maintaining a second source tree. Only the
+# embedded, fixed-length build fingerprint changes; the daemon stays compatible.
+# An explicit older binary still takes precedence for cross-protocol testing.
+if test -z "${RETTY_TEST_DAEMON_PREVIOUS:-}" && test -z "${RETTY_TEST_DAEMON_V4:-}"; then
+    daemon_bin=${CARGO_TARGET_DIR:-target}/debug/retty-daemon
+    build=$("$daemon_bin" --version)
+    cp "$daemon_bin" "$tmp/previous-daemon"
+    python3 - "$tmp/previous-daemon" "$build" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+build = sys.argv[2].encode()
+previous = build[:-1] + (b"0" if build[-1:] != b"0" else b"1")
+data = path.read_bytes()
+if data.count(build) < 1:
+    raise SystemExit("could not locate the daemon build fingerprint")
+path.write_bytes(data.replace(build, previous))
+PY
+    test "$("$tmp/previous-daemon" --version)" != "$build"
+    export RETTY_TEST_DAEMON_PREVIOUS="$tmp/previous-daemon"
+fi
 cargo test --locked -p retty "$filter" -- --ignored --nocapture --test-threads=1 || { cat "$tmp/log";exit 1; }

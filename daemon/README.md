@@ -7,6 +7,7 @@
 | 文件 | 内容 |
 | --- | --- |
 | `src/lib.rs` | 公开接口、默认 socket 路径、`run_blocking`（供 `retty --daemon` 使用）。默认路径优先用 `$XDG_RUNTIME_DIR/retty/daemon.sock`，其次用 `$HOME/.retty/daemon.sock`。 |
+| `build.rs` | 对 daemon 源码、清单和 workspace 锁文件生成跨架构一致的构建指纹，让同版本代码变化也能触发升级。 |
 | `src/main.rs` | 独立进程入口，支持 `--socket`、`--ensure`、`--version` 和文件命令。 |
 | `src/flow_control.rs` | 根据链路时延和接收速度为数据通道分配发送额度，限制 SSH 中等待发送的文件数据。 |
 | `src/cli.rs` | 两个可执行文件共用的 `send`、`outbox`、`cancel` 命令和 JSON 输出。 |
@@ -27,7 +28,7 @@ pub use protocol::{DaemonInfo, Frame, SessionId, SessionInfo, Size, Status, Text
 pub use server::serve;          // async fn serve(path: &Path) -> io::Result<()>
 pub use session::CreateSpec;    // { cwd, size, shell, args, env }，实现 Default/Clone/Debug
 pub const PROTOCOL_VERSION: u32; // 当前为 5
-pub fn build_id() -> &'static str; // 例如 "0.1.0+protocol.5"
+pub fn build_id() -> &'static str; // "0.1.0+protocol.5+<64 个十六进制字符>"
 pub fn process_cwd(pid: u32) -> Option<PathBuf>;
 pub fn socket_path() -> io::Result<PathBuf>;
 pub fn run_blocking(path: &Path) -> io::Result<()>;
@@ -166,8 +167,8 @@ cargo clippy --manifest-path daemon/Cargo.toml --all-targets --locked -- -D warn
 
 ## 远程托管
 
-桌面端通过 OpenSSH 将 `retty-daemon` 上传到 `~/.retty/remote/daemon`，校验 SHA-256 和 `--version` 后才替换文件。远程客户端经 SSH 的 Unix socket 转发访问同一套协议，服务端无需监听 TCP。每台设备共享一个 SSH 主连接，每个终端单独订阅画面并发送输入。
+桌面端先通过 SSH Unix socket 转发读取远端 daemon 的构建与协议状态，再按服务器的系统和架构选择载荷。需要安装或更新时，通过同一 OpenSSH 主连接将程序上传到 `~/.retty/remote/daemon`，比较 SHA-256，校验上传内容的摘要与 `--version`，然后原子替换文件。远端客户端经转发访问同一套协议，服务端无需监听 TCP。每台设备共享一个 SSH 主连接，每个终端单独订阅画面并发送输入。
 
-`retty-daemon --ensure /absolute/path/daemon.sock` 会检查已有 daemon，或在独立进程组中启动新实例，等 `hello` 成功后返回。遇到不同构建时只请求非强制退出。若仍有活跃会话或文件传输，可以继续使用兼容协议 4 或 5 的旧构建。遇到不兼容协议会报错，不会结束正在运行的程序。关闭标签与关闭窗口的语义不同，前者发出 `close`，后者只结束订阅。
+`retty-daemon --ensure /absolute/path/daemon.sock` 会协调已有 daemon，或在独立进程组中启动新实例，等 `hello` 确认新构建后返回。构建标识包含版本、协议和源码指纹；同版本的代码变化也能触发升级。当前构建直接复用；旧构建空闲时安全停止并重启；兼容旧构建仍有活跃会话或文件传输时，保留旧进程并在后续连接继续协调。协议 1 不认识 `hello` 时，也允许在 `shutdown(false)` 确认安全后升级。不兼容且繁忙的服务会报错，不会强制结束正在运行的程序。关闭标签与关闭窗口的语义不同，前者发出 `close`，后者只结束订阅。
 
-`scripts/test-ssh.sh` 在回环地址启动临时 OpenSSH 服务，实际验证上传、版本探测、双向转发、会话恢复和进程重建。要验收打包后的 daemon，可以将 `RETTY_TEST_DAEMON_BIN` 设为服务端可执行文件的绝对路径，跨架构时另设 `RETTY_TEST_RUNNER` 为模拟器路径，再运行 `cargo test --locked -p retty-daemon --test acceptance -- --test-threads=1`。这些变量仅用于测试代码。
+`scripts/test-ssh.sh` 在回环地址启动临时 OpenSSH 服务，实际验证状态探测、上传、版本与摘要校验、双向转发、会话恢复和进程重建。默认用仅修改构建指纹的副本模拟旧 daemon，验证活跃会话保留与空闲后的自动升级；也可用 `RETTY_TEST_DAEMON_PREVIOUS` 指定旧构建，或用 `RETTY_TEST_DAEMON_V4` 覆盖协议 4。要验收打包后的 daemon，可以将 `RETTY_TEST_DAEMON_BIN` 设为服务端可执行文件的绝对路径，跨架构时另设 `RETTY_TEST_RUNNER` 为模拟器路径，再运行 `cargo test --locked -p retty-daemon --test acceptance -- --test-threads=1`。这些变量仅用于测试代码。

@@ -42,17 +42,34 @@ fn ensure(socket: &std::path::Path) -> std::io::Result<()> {
     let pause = || std::thread::sleep(Duration::from_millis(40));
     match Client::connect(socket) {
         Ok(mut client) => {
-            let info = client.hello()?;
-            if info.build == build_id() && info.protocol == PROTOCOL_VERSION {
+            // Protocol 1 predates hello but still understands list/shutdown.
+            // A failed handshake alone must not prevent a safe idle upgrade.
+            let info = match client.hello() {
+                Ok(info) => Some(info),
+                Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::InvalidData) => {
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            if info
+                .as_ref()
+                .is_some_and(|info| info.build == build_id() && info.protocol == PROTOCOL_VERSION)
+            {
                 return Ok(());
             }
             if let Err(e) = client.shutdown(false) {
-                if info.compatible() {
+                if e.kind() == ErrorKind::ResourceBusy
+                    && info.as_ref().is_some_and(|info| info.compatible())
+                {
+                    // The new binary is already on disk. Keep this compatible
+                    // process and its sessions; a later connection can upgrade it.
                     return Ok(());
                 }
+                let build = info
+                    .map(|info| info.build)
+                    .unwrap_or_else(|| "legacy".into());
                 return Err(Error::other(format!(
-                    "daemon {} has active sessions or cannot stop: {e}",
-                    info.build
+                    "daemon {build} has active sessions or cannot stop: {e}"
                 )));
             }
             while socket.exists() && Instant::now() < deadline {
@@ -76,10 +93,13 @@ fn ensure(socket: &std::path::Path) -> std::io::Result<()> {
     loop {
         if let Ok(mut client) = Client::connect(socket) {
             let hello = client.hello()?;
-            if hello.compatible() {
+            if hello.build == build_id() && hello.protocol == PROTOCOL_VERSION {
                 return Ok(());
             }
-            return Err(Error::other("incompatible daemon protocol"));
+            return Err(Error::other(format!(
+                "unexpected daemon build after startup: {}",
+                hello.build
+            )));
         }
         if let Some(status) = child.try_wait()? {
             return Err(Error::other(format!("daemon startup failed ({status})")));
