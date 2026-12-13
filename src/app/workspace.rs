@@ -124,9 +124,9 @@ impl AppState {
                 view.tabs.push(id);
                 view.active = Some(id);
                 self.focus_requested = true;
-                self.notice = Some(tr!("ssh.loginTab").into());
+                self.acknowledge(tr!("ssh.loginTab"));
             }
-            Err(e) => self.notice = Some(e),
+            Err(e) => self.warn(e),
         }
     }
 
@@ -142,7 +142,7 @@ impl AppState {
                 self.notice = None;
                 self.save();
             }
-            Err(error) => self.notice = Some(error),
+            Err(error) => self.warn(error),
         }
     }
 
@@ -155,6 +155,8 @@ impl AppState {
         self.hosts.cancel(id);
         self.selections.remove(&id);
         self.bells_seen.remove(&id);
+        #[cfg(unix)]
+        self.signals_seen.remove(&id);
         let mut session = self.sessions.remove(position);
         session.terminate();
         let page_id = session.page_id.clone();
@@ -210,9 +212,42 @@ impl AppState {
         }
     }
 
+    /// Ungrouped tabs live on the machine row. Saving/importing a destination
+    /// never allocates a page or connects to a host.
+    pub fn connect_machine(&mut self, machine_id: &str) {
+        let Some(machine) = self.config.machine(machine_id) else {
+            return;
+        };
+        let reconnect = !machine.is_local() && !self.machine_active(machine_id);
+        let existing = self
+            .config
+            .pages_of(machine_id)
+            .find(|page| page.is_root())
+            .map(|page| page.id.clone());
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let root = crate::config::WorkPage::default_for(machine);
+                let id = root.id.clone();
+                self.config.pages.push(root);
+                id
+            }
+        };
+        self.select_page(&id);
+        if reconnect
+            && let Some(session) = self.focused_session()
+            && matches!(
+                session.status(),
+                SessionStatus::Lost(_) | SessionStatus::Exited(_)
+            )
+        {
+            self.restart_terminal(session.id);
+        }
+    }
+
     pub fn remove_page(&mut self, page_id: &str) {
         if self.config.pages.len() <= 1 {
-            self.notice = Some(tr!("workspace.required").into());
+            self.warn(tr!("workspace.required"));
             return;
         }
         let ids = self.page_view(page_id).tabs;

@@ -213,8 +213,7 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
                     s.back();
                 }
             })
-            .child(body)
-            .children(notice(ui, state, w, h, true)),
+            .child(body),
         if drawer { 13. } else { 17. },
     );
     let scrim = el()
@@ -248,51 +247,61 @@ fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
     layer(ui, state, body, DRAWER_WIDTH, ui.panel.height, true)
 }
 
-fn notice(ui: &Ui, state: &AppState, width: f32, height: f32, modal: bool) -> Option<El> {
+// Transient messages never participate in layout, hit testing or focus.
+fn notice(ui: &Ui, state: &AppState, modal: bool) -> Option<El> {
     let dragging = state
         .tab_drag
         .as_ref()
         .is_some_and(|d| d.dy > TAB_DROP_DISTANCE);
-    let value = if dragging {
-        tr!(ui, "split.drop").to_owned()
+    let (value, icon, ink) = if dragging {
+        (tr!(ui, "split.drop"), &SPLIT, ui.accent)
     } else {
-        state.feedback.as_ref().or(state.notice.as_ref())?.clone()
+        let toast = state.notice.as_ref()?;
+        if toast.warning {
+            (toast.message.as_str(), &ALERT, ui.warning)
+        } else {
+            (toast.message.as_str(), &CHECK, ui.accent)
+        }
     };
-    let w = (value.chars().count() as f32 * 12. + 77.).clamp(200., (width - 22.).clamp(200., 590.));
+    let label = value.lines().next().unwrap_or_default();
+    let width = label
+        .chars()
+        .take(64)
+        .map(|c| if c.is_ascii() { 7. } else { 12.5 })
+        .sum::<f32>();
+    let w = (width + 40.)
+        .clamp(88., 348.)
+        .min((ui.panel.width - 32.).max(1.));
+    let bottom = ui.panel.height + ui.panel.chrome.top - if modal { 104. } else { 74. };
     let body = row()
         .key("notice")
-        .absolute((width - w) * 0.5, height - if modal { 110. } else { 87. })
-        .size(w, 38.)
-        .pl(14.)
-        .pr(4.)
+        .role("status")
+        .label(value.to_owned())
+        .inert()
+        .absolute(ui.panel.width - w - 18., bottom)
+        .size(w, 30.)
+        .px(10.)
         .center_y()
-        .gap(9.)
-        .child(dot(if dragging || state.feedback.is_some() {
-            ui.accent
-        } else {
-            ui.warning
-        }))
+        .gap(6.)
+        .radius(9.)
+        .fill(ui.raised)
+        .border(1., ui.foreground.alpha(0.1))
+        .box_shadow(rune::Shadow {
+            y: 3.,
+            blur: 12.,
+            color: c(0x050615).alpha(0.18),
+            ..Default::default()
+        })
+        .child(symbol(icon, 14., ink))
         .child(
-            text(value.clone())
-                .font(field_font())
+            text(label.to_owned())
+                .font(label_font(12., 550.))
                 .color(ui.foreground)
-                .grow(1.)
                 .min_w(0.)
-                .truncate_fade()
-                .help(value),
-        )
-        .child(glyph_button(
-            ui,
-            "dismiss-notice",
-            tr!(ui, "notice.dismiss"),
-            &CLOSE,
-            |s, _| {
-                if s.feedback.take().is_none() {
-                    s.notice = None;
-                }
-            },
-        ));
-    Some(present(state, floating(ui, body, 10.), 0., 6.))
+                .grow(1.)
+                .truncate_fade(),
+        );
+    Some(present(state, body, 0., 4.))
 }
 
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -327,19 +336,22 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     } else {
         panel(ui, state, &mut overlays)
     };
-    let mut main = col()
+    let toast_over_panel = overlay.is_some();
+    let main = col()
         .key("main")
         .grow(1.)
         .min_h(0.)
         .min_w(0.)
         .w_full()
         .motion(Spring::NONE)
-        .fill(c(ui.terminal.background));
-    if let Some(paste) = &state.pending_paste {
-        main = main.child(paste_prompt(ui, state, paste));
-    }
-    main = main
-        .child(panes::workspace(ui, state, bar_width))
+        .fill(c(ui.terminal.background))
+        .child(panes::workspace(ui, state))
+        .children(
+            state
+                .pending_paste
+                .as_ref()
+                .map(|paste| paste_prompt(ui, state, paste)),
+        )
         .child(status_bar(ui, state))
         .children(search_bar(ui, state));
     let workspace = col()
@@ -349,12 +361,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .motion(Spring::NONE)
         .child(tab_bar(ui, state, sidebar_visible, chrome, bar_width))
-        .child(main)
-        .children(if overlay.is_none() {
-            notice(ui, state, bar_width, panel_layout.height, false)
-        } else {
-            None
-        });
+        .child(main);
     let mut layout = row()
         .key("layout")
         .w_full()
@@ -366,14 +373,9 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     col()
         .key("app")
-        .on_paste(|s: &mut AppState, pasted: &str, _| {
-            if matches!(s.panel, Panel::None)
-                && !s.tools_open
-                && s.search.is_none()
-                && s.renaming.is_none()
-                && let Some(id) = s.focused_id()
-            {
-                s.paste_for(id, pasted);
+        .on_paste_content(|s: &mut AppState, content, _| {
+            if let Some(id) = s.focused_id() {
+                s.paste_clipboard(id, content)
             }
         })
         .w_full()
@@ -389,6 +391,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(layout.child(workspace))
         .children(overlay)
         .children(overlays)
+        .children(notice(ui, state, toast_over_panel))
 }
 fn panel_heading(ui: &Ui, title: &str, icon: &'static rune::Icon) -> El {
     row()

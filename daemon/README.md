@@ -10,7 +10,9 @@
 | `build.rs` | 对 daemon 源码、清单和 workspace 锁文件生成跨架构一致的构建指纹，让同版本代码变化也能触发升级。 |
 | `src/main.rs` | 独立进程入口，支持 `--socket`、`--ensure`、`--version` 和文件命令。 |
 | `src/flow_control.rs` | 根据链路时延和接收速度为数据通道分配发送额度，限制 SSH 中等待发送的文件数据。 |
-| `src/cli.rs` | 两个可执行文件共用的 `send`、`outbox`、`cancel` 命令和 JSON 输出。 |
+| `src/program.rs` | 接收程序主动报告的 OSC 7501 状态，合并子任务信号。 |
+| `src/cache.rs` | 管理临时粘贴、桌面发来的文件、入站暂存和路径校验。 |
+| `src/cli.rs` | 两个可执行文件共用的 `send`、`inbox`、`outbox`、`cancel`、`cache put` 命令和 JSON 输出。 |
 | `src/transfer.rs` | 私有磁盘发件队列、限额、摘要、变化通知和可续传的二进制流。 |
 | `src/protocol.rs` | 消息类型、编解码、长度限制、协议版本和画面快照解析。含协议单元测试。 |
 | `src/session.rs` | 用 `portable-pty` 启动 shell，用 `vt100` 解析输出，回滚历史上限 4000 行；`process_cwd` 读取进程当前目录。含进程内测试。 |
@@ -27,8 +29,8 @@ pub use transfer::{Transfer, TransferId, MAX_FILE_SIZE};
 pub use protocol::{DaemonInfo, Frame, SessionId, SessionInfo, Size, Status, TextRange};
 pub use server::serve;          // async fn serve(path: &Path) -> io::Result<()>
 pub use session::CreateSpec;    // { cwd, size, shell, args, env }，实现 Default/Clone/Debug
-pub const PROTOCOL_VERSION: u32; // 当前为 5
-pub fn build_id() -> &'static str; // "0.1.0+protocol.5+<64 个十六进制字符>"
+pub const PROTOCOL_VERSION: u32; // 当前为 6
+pub fn build_id() -> &'static str; // "0.1.0+protocol.6+<64 个十六进制字符>"
 pub fn process_cwd(pid: u32) -> Option<PathBuf>;
 pub fn socket_path() -> io::Result<PathBuf>;
 pub fn run_blocking(path: &Path) -> io::Result<()>;
@@ -87,16 +89,17 @@ impl ShutdownHandle {
 - 会话只存在于 daemon 进程内。daemon 重启（包括 `shutdown`、SIGTERM 或崩溃）后 `list` 为空，旧 ID 的 `attach`、`snapshot` 和 `close` 返回 `NotFound`。
 - 服务端错误映射为 `io::ErrorKind`：未知会话为 `NotFound`，尺寸越界或输入块过大为 `InvalidInput`，消息无法解析为 `InvalidData`，向已退出会话输入为 `BrokenPipe`，`shutdown` 被运行中的会话拒绝为 `ResourceBusy`，其余为 `Other`。
 
-`Frame` 包含会话信息、`offset`、`history_rows`、`alternate_screen`、窗口标题 `title`（OSC 0/2）、`application_cursor`、`bracketed_paste`、`vt`、`cwd`、`clipboard` 和 `bell`。`vt` 是 `vt100` 的 `state_formatted()` 输出，送入一个 `session.size` 大小的新 `vt100::Parser` 即可还原可见画面，包括颜色、属性、光标位置与可见性和输入模式。`Frame::screen()` 直接返回还原后的 `vt100::Screen`。
+`Frame` 包含会话信息、`offset`、`history_rows`、`alternate_screen`、窗口标题 `title`（OSC 0/2）、`application_cursor`、`bracketed_paste`、`vt`、`cwd`、`clipboard`、`bell` 和可选的 `program`。`vt` 是 `vt100` 的 `state_formatted()` 输出，送入一个 `session.size` 大小的新 `vt100::Parser` 即可还原可见画面，包括颜色、属性、光标位置与可见性和输入模式。`Frame::screen()` 直接返回还原后的 `vt100::Screen`。
 
 - `Frame.cwd`：最近一次 OSC 7（`ESC ] 7 ; file://host/path BEL`）报告的目录，路径经过百分号解码，主机名忽略。
 - `Frame.clipboard`：最近一次 OSC 52 剪贴板写入，形如 `(序号, 文本)`。序号从 1 开始逐次递增，GUI 每个序号只复制一次。base64 解码后超过 1 MiB 的写入被忽略，因为每帧都会重复携带最近一次的内容。读取剪贴板（`?`）不处理。
+- 协议 6 增加可选的 `Frame.program`，包含序号和当前优先级最高的程序状态。协议 4、5 的帧缺少该字段时客户端仍可挂接。每个终端最多维护 64 条状态，识别 `working`、`done`、`blocked`、`error`、`idle` 和 `clear`。支持 OSC 7501 查询。应用只接收状态，忽略程序给出的标题和消息。OSC 133 的新提示符清除工作和阻塞状态。
 - `Frame.bell`：会话启动以来的响铃（转义序列之外的 BEL）次数，GUI 比较前后两帧即可得知是否新响铃。
 - `SessionInfo.cwd`：收到过 OSC 7 时为该目录，否则为 shell 进程的当前目录（Linux 读 `/proc/<pid>/cwd`，macOS 运行 `lsof -a -p <pid> -d cwd -Fn`）。进程目录只在 `create`（即启动目录）、`list`、`snapshot` 和挂接首帧时刷新，后续流式帧沿用上次的值，因为 `lsof` 较慢。shell 已退出时保留最后的值，无法获取时为 `None`。
 
 ## 协议
 
-每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 5）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
+每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 6）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
 
 | 请求（`op` 字段） | 响应 |
 | --- | --- |
@@ -128,6 +131,14 @@ impl ShutdownHandle {
 队列位于 socket 路径追加 `.outbox` 的目录，文件目录使用 `0700` 权限，文件使用 `0600`。在支持查询卷空间的文件系统上，接收前会按进行中的上传预留容量，并保留 16 MiB 可用空间。服务器默认在持久化的用户主目录，重启后 daemon 可读取队列。本机若使用 `XDG_RUNTIME_DIR`，系统清理运行目录时也会清掉本机待发队列。删除桌面收件副本不影响原始文件。对同一账号拥有完整访问权的进程也可以操作该账号的 daemon。
 
 托管 PTY 继承 `RETTY_SOCKET` 和 `RETTY_CLI`。远程部署只为托管会话把 `~/.retty/remote/bin` 放到 PATH 前面。独立进程可以执行 `~/.retty/remote/daemon send --json -- FILE`，未指定 socket 时按需启动已部署的服务。命令行示例和自动接收策略见[使用说明](../README.md)。
+
+### 桌面发送与临时粘贴
+
+`retty inbox --json` 列出本账号 `~/.retty/inbox/<id>/` 下已发布的文件，包括 `path`、`id`、`bytes` 和 `received_at`。它与等待桌面接收的 `retty outbox` 方向相反。收件人自行移走或删除持久副本。
+
+`retty cache put --json --name clipboard.png < FILE` 从标准输入缓存一份文件，返回绝对路径的 JSON 字符串。`~/.retty/cache/` 限制为 8 GiB。新缓存写入时清理超过 24 小时的条目。每个文件最多 4 GiB，文件名沿用 `send` 的校验。目录权限为 `0700`，文件为 `0600`。
+
+桌面发件使用同一可执行文件的暂存与提交操作。rsync 和 scp 只写入新建的 UUID 目录，原始文件名在校验后恢复。远端核对 SHA-256，再将文件发布到目标目录。SSH 标准输入备用通道也执行完整校验。缓存写入和收件列表由已部署的 CLI 在对应账号下完成，无需为它们重启旧会话进程或新增监听端口。
 
 ## 运行时行为
 

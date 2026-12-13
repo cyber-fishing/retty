@@ -6,42 +6,61 @@ pub(super) fn paste_prompt(ui: &Ui, state: &AppState, paste: &crate::app::Pendin
     } else {
         tr!(ui, "paste.confirm")
     };
+    let width = (state.main_width - 24.).clamp(220., 420.);
     let body = col()
         .key("paste-prompt")
-        .w_full()
-        .px(14.0)
-        .py(9.0)
-        .gap(6.0)
-        .fill(ui.selected_bg)
+        .absolute((state.main_width - width - 12.).max(0.), 10.)
+        .w(width)
+        .px(12.)
+        .py(10.)
+        .gap(6.)
         .child(
-            text(tr!(ui, "paste.warning", count = paste.lines))
-                .color(ui.warning)
-                .font(type_::LABEL)
+            row()
                 .w_full()
-                .wrap_anywhere(),
+                .gap(7.)
+                .center_y()
+                .child(symbol(&ALERT, 14., ui.warning))
+                .child(
+                    text(tr!(ui, "paste.warning", count = paste.lines))
+                        .color(ui.foreground)
+                        .font(label_font(12., 600.))
+                        .min_w(0.)
+                        .grow(1.)
+                        .wrap_anywhere(),
+                ),
         )
         .child(
             text(paste.preview.clone())
-                .font(field_font().mono())
+                .font(label_font(11.5, 400.).mono())
                 .color(ui.muted)
                 .w_full()
                 .truncate_fade(),
         )
         .child(
             row()
-                .gap(8.0)
-                .child(text_button(
-                    ui,
-                    "paste-cancel",
-                    tr!(ui, "paste.cancel"),
-                    false,
-                    |s, _| s.finish_paste(false),
-                ))
-                .child(text_button(ui, "paste-confirm", confirm, true, |s, _| {
-                    s.finish_paste(true)
-                })),
+                .w_full()
+                .gap(8.)
+                .child(el().grow(1.))
+                .child(
+                    text_button(
+                        ui,
+                        "paste-cancel",
+                        tr!(ui, "paste.cancel"),
+                        false,
+                        |s, _| s.finish_paste(false),
+                    )
+                    .h(27.)
+                    .px(9.),
+                )
+                .child(
+                    text_button(ui, "paste-confirm", confirm, true, |s, _| {
+                        s.finish_paste(true)
+                    })
+                    .h(27.)
+                    .px(9.),
+                ),
         );
-    present(state, body, 0.0, -4.0)
+    present(state, floating(ui, body, 10.), 0., -4.)
 }
 
 pub(super) fn search_bar(ui: &Ui, state: &AppState) -> Option<El> {
@@ -201,119 +220,122 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .fill(ui.accent.alpha(0.14));
         body = body.child(glow.sequence(rune::Sequence::new(LOCATE)));
     }
+    let (w, h) = state.pane_size(slot);
     if let Some(label) = AppState::status_label(session) {
         use crate::terminal::SessionStatus;
-        if session.hosted_remote && !matches!(session.status(), SessionStatus::Exited(_)) {
-            let busy = matches!(session.status(), SessionStatus::Connecting(_));
-            let host = state.config.active_page().machine_id.clone();
-            let mut buttons = row().gap(8.0).flex_wrap();
-            if !busy {
-                buttons = buttons
-                    .child(text_button(
-                        ui,
-                        format!("restart-{slot}"),
-                        tr!(ui, "terminal.reconnect"),
-                        true,
-                        move |s, _| s.restart_terminal(id),
-                    ))
-                    .child(text_button(
-                        ui,
-                        format!("plain-{slot}"),
-                        tr!(ui, "terminal.ssh"),
-                        false,
-                        |s, _| s.plain_ssh(),
-                    ))
-                    .child(glyph_button(
-                        ui,
-                        format!("edit-host-{slot}"),
-                        tr!(ui, "machine.settings"),
-                        &SETTINGS,
-                        move |s, _| s.open_machine_form(Some(&host)),
-                    ));
-            }
-            let details = col()
-                .key(format!("connection-{slot}"))
-                .w_full()
-                .max_w(460.0)
-                .gap(11.0)
-                .px(16.0)
-                .py(16.0)
-                .radius(10.0)
-                .fill(ui.sidebar_bg)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(9.0)
-                        .child(dot(if busy { ui.accent } else { ui.warning }))
-                        .child(
-                            text(session.shell_name.clone())
-                                .font(type_::TITLE)
-                                .color(ui.foreground)
-                                .truncate_fade()
-                                .shrink(),
-                        ),
-                )
-                .child(
-                    text(label)
-                        .font(field_font())
-                        .color(ui.muted)
-                        .w_full()
-                        .wrap_anywhere(),
-                )
-                .child(buttons);
-            let wrap = if blank {
-                col().grow(1.0).center()
+        let connecting = matches!(session.status(), SessionStatus::Connecting(_));
+        let remote = session.hosted_remote && !matches!(session.status(), SessionStatus::Exited(_));
+        let host = state.config.active_page().machine_id.clone();
+        let short = if remote && !connecting {
+            tr!(ui, "session.disconnected")
+        } else {
+            &label
+        };
+        let mut status = row()
+            .key(format!("session-status-{slot}"))
+            .absolute(6., (h - 40.).max(0.))
+            .h(34.)
+            .max_w((w - 12.).max(80.))
+            .px(7.)
+            .gap(5.)
+            .center_y()
+            .radius(8.)
+            .fill(ui.raised)
+            .help(label.clone())
+            .child(symbol(
+                if connecting { &ACTIVITY } else { &INFO },
+                14.,
+                if connecting { ui.accent } else { ui.warning },
+            ))
+            .child(
+                text(short.to_owned())
+                    .font(label_font(12., 550.))
+                    .color(ui.body)
+                    .max_w(260.)
+                    .min_w(0.)
+                    .shrink()
+                    .truncate_fade(),
+            );
+        if !connecting {
+            let restart = if remote {
+                tr!(ui, "terminal.reconnect")
             } else {
-                col()
+                tr!(ui, "terminal.restart")
             };
-            return body.child(wrap.w_full().child(details));
-        }
-        body = body.child(el().grow(1.0)).child(
-            row()
-                .key(format!("exit-banner-{slot}"))
-                .h(32.0)
-                .px(10.0)
-                .center_y()
-                .gap(8.0)
-                .radius(6.0)
-                .fill(ui.selected_bg)
-                .child(dot(ui.warning))
-                .child(
-                    text(label)
-                        .font(type_::LABEL)
-                        .color(ui.foreground)
-                        .truncate_fade()
-                        .shrink(),
-                )
-                .child(el().grow(1.0))
-                .child(text_button(
+            status = status.child(
+                text_button(
                     ui,
                     format!("restart-{slot}"),
-                    tr!(ui, "terminal.restart"),
+                    restart,
                     false,
-                    move |s: &mut AppState, _: &mut Tx| s.restart_terminal(id),
-                ))
-                .child(text_button(
-                    ui,
-                    format!("close-exited-{slot}"),
-                    tr!(ui, "terminal.dismiss"),
-                    false,
-                    move |s: &mut AppState, _: &mut Tx| s.close_terminal(id),
-                )),
-        );
+                    move |s, _| s.restart_terminal(id),
+                )
+                .px(6.)
+                .h(25.),
+            );
+            if remote {
+                status = status
+                    .child(
+                        glyph_button(
+                            ui,
+                            format!("plain-{slot}"),
+                            tr!(ui, "terminal.ssh"),
+                            &PROMPT,
+                            |s, _| s.plain_ssh(),
+                        )
+                        .size(24., 24.),
+                    )
+                    .child(
+                        glyph_button(
+                            ui,
+                            format!("edit-host-{slot}"),
+                            tr!(ui, "machine.settings"),
+                            &SETTINGS,
+                            move |s, _| s.open_machine_form(Some(&host)),
+                        )
+                        .size(24., 24.),
+                    );
+            } else {
+                status = status.child(
+                    glyph_button(
+                        ui,
+                        format!("close-exited-{slot}"),
+                        tr!(ui, "terminal.dismiss"),
+                        &CLOSE,
+                        move |s, _| s.close_terminal(id),
+                    )
+                    .size(24., 24.),
+                );
+            }
+        }
+        body = body.child(present(state, status, 0., 3.));
     } else if session.scroll_offset() > 0 && state.search.is_none() {
-        body = body.child(el().grow(1.0)).child(
-            row()
-                .key(format!("scroll-banner-{slot}"))
-                .h(26.0)
-                .px(10.0)
-                .center_y()
-                .radius(6.0)
-                .fill(ui.selected_bg)
+        let offset = session.scroll_offset();
+        let hint = tr!(ui, "terminal.scroll", lines = offset);
+        let width = 33. + 7. * offset.to_string().len() as f32;
+        body = body.child(
+            button(ui, row())
+                .key(format!("scroll-bottom-{slot}"))
+                .absolute((w - width - 7.).max(0.), 7.)
+                .size(width, 24.)
+                .gap(4.)
+                .radius(7.)
+                .fill(ui.raised)
+                .center()
+                .role("button")
+                .label(hint.clone())
+                .help(hint)
+                .on_press(move |s: &mut AppState| {
+                    if let Some(session) = s.session_mut(id) {
+                        session.scroll_to(0);
+                    }
+                    s.activate_terminal(id);
+                })
+                .child(symbol(&DOWN, 13., ui.accent))
                 .child(
-                    text(tr!(ui, "terminal.scroll", lines = session.scroll_offset()))
-                        .font(type_::LABEL)
-                        .color(ui.muted),
+                    text(offset.to_string())
+                        .color(ui.muted)
+                        .font(label_font(11., 550.)),
                 ),
         );
     }
@@ -354,7 +376,7 @@ const FOCUS: &[rune::Beat] = &[
     rune::Beat::new(0.21),
 ];
 
-fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, width: f32) -> El {
+fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let mut wrap = col()
         .key(format!("surface-{id}"))
         .min_h(0.)
@@ -458,24 +480,16 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize, width: f32) -> El {
         }
         wrap = wrap.child(header);
     }
-    let (x, y, bottom) = if group.is_some() {
-        (17., 16., 12.)
-    } else {
-        (
-            (width * 0.035).clamp(17., 40.),
-            (width * 0.032).clamp(18., 36.),
-            24.,
-        )
-    };
+    // A fixed gutter keeps the first cell and caret clear of the divider.
+    // The VT grid consumes all remaining space, including on wide screens.
     wrap.child(
         col()
             .key(format!("pane-margin-{slot}"))
             .w_full()
             .min_h(0.)
             .grow(1.)
-            .px(x)
-            .pt(y)
-            .pb(bottom)
+            .px(6.)
+            .py(4.)
             .motion(Spring::NONE)
             .on_press(move |s: &mut AppState| s.focus_slot(slot))
             .child(grid(ui, state, slot, id)),
@@ -512,7 +526,7 @@ fn divider(ui: &Ui, divider: Divider) -> El {
         .child(rule.fill(ui.border))
 }
 
-pub(super) fn workspace(ui: &Ui, state: &AppState, width: f32) -> El {
+pub(super) fn workspace(ui: &Ui, state: &AppState) -> El {
     let mut panes = row()
         .key("panes")
         .motion(Spring::NONE)
@@ -567,7 +581,7 @@ pub(super) fn workspace(ui: &Ui, state: &AppState, width: f32) -> El {
                     ))
                 }
                 column = column.child(
-                    pane(ui, state, slot, visible[slot], width)
+                    pane(ui, state, slot, visible[slot])
                         .min_h(min_height)
                         .grow(g.sizes.weight(Axis::Rows(i), j) as f32),
                 );
@@ -576,7 +590,7 @@ pub(super) fn workspace(ui: &Ui, state: &AppState, width: f32) -> El {
         }
         panes
     } else if let Some(&id) = visible.first() {
-        panes.child(pane(ui, state, 0, id, width))
+        panes.child(pane(ui, state, 0, id))
     } else {
         panes.child(empty_page(ui))
     }

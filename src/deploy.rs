@@ -167,7 +167,7 @@ fn log_text(file: &mut File) -> String {
         .replace(['\r', '\n'], " ")
 }
 
-fn run(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<String> {
+pub(crate) fn run(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<String> {
     let mut output = tempfile::tempfile().map_err(err)?;
     let mut errors = tempfile::tempfile().map_err(err)?;
     let mut child = cmd

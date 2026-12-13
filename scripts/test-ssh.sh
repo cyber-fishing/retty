@@ -40,6 +40,7 @@ UsePAM no
 PermitRootLogin no
 AllowTcpForwarding yes
 AllowStreamLocalForwarding yes
+Subsystem sftp internal-sftp
 PidFile $tmp/sshd.pid
 EOF
 /usr/sbin/sshd -D -e -f "$tmp/sshd" > "$tmp/log" 2>&1 &
@@ -60,6 +61,13 @@ if test "${RETTY_TEST_NATIVE_SSH:-0}" = 1; then
     RETTY_TEST_SSH_HOME=$tmp/home scripts/test-desktop.py
 fi
 cargo build -p retty-daemon --locked
+# A release from an older checkout can be present in target/release. Default
+# the isolated fixture to the just-built native server unless testing a package.
+if test -z "${RETTY_DAEMON_DIR:-}"; then
+    mkdir "$tmp/current"
+    cp "${CARGO_TARGET_DIR:-target}/debug/retty-daemon" "$tmp/current/retty-daemon-linux-$(uname -m)"
+    export RETTY_DAEMON_DIR="$tmp/current"
+fi
 # Simulate a previous build without maintaining a second source tree. Only the
 # embedded, fixed-length build fingerprint changes; the daemon stays compatible.
 # An explicit older binary still takes precedence for cross-protocol testing.

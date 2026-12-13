@@ -3,7 +3,8 @@
 mod changes;
 mod disk;
 mod launch;
-pub mod preview;
+mod outgoing;
+pub use outgoing::{Delivery, Dispatch};
 
 use changes::{Change, Changes};
 
@@ -154,6 +155,10 @@ impl Drop for Source {
 type LatestProgress = Arc<Mutex<Option<u64>>>;
 
 enum Event {
+    Sent(TransferId, Result<String, String>),
+    SentBatch {
+        failed: usize,
+    },
     Offers(Vec<Transfer>),
     Offline(String),
     Progress(TransferId, LatestProgress),
@@ -165,10 +170,8 @@ enum Event {
         partial: bool,
         result: io::Result<()>,
     },
-    Previewed(std::sync::Weak<()>, preview::Content),
     Exported(TransferId, PathBuf),
     PathReady(TransferId, rune::PathAction),
-    Opened(TransferId),
     Notice(String),
 }
 
@@ -243,10 +246,12 @@ pub enum Filter {
     All,
     Unread,
     Pending,
+    Sent,
     Servers,
 }
 
 struct Catalog {
+    sent: Vec<Dispatch>,
     entries: Vec<Entry>,
     paused: HashMap<TransferId, u64>,
 }
@@ -273,7 +278,11 @@ impl Catalog {
                 }
             })
             .collect();
-        Self { entries, paused }
+        Self {
+            entries,
+            paused,
+            sent: outgoing::load(root),
+        }
     }
 }
 
@@ -281,7 +290,8 @@ pub struct Inbox {
     loading: Option<mpsc::Receiver<Catalog>>,
     pub root: PathBuf,
     pub entries: Vec<Entry>,
-    pub preview: Option<preview::Preview>,
+    pub sent: Vec<Dispatch>,
+    pub confirmation: Option<String>,
     pub confirm_remove: Option<TransferId>,
     removing: HashSet<TransferId>,
     paused: HashMap<TransferId, u64>,
@@ -320,13 +330,14 @@ impl Inbox {
             waker,
             progress_visible: Arc::default(),
             entries: Vec::new(),
+            sent: Vec::new(),
+            confirmation: None,
             loading,
             tx,
             rx,
             sources: HashMap::new(),
             schedule: false,
             auto: false,
-            preview: None,
             confirm_remove: None,
             paused: HashMap::new(),
             removing: HashSet::new(),
@@ -342,9 +353,7 @@ impl Inbox {
 
     pub fn set_visible(&self, visible: bool) {
         self.progress_visible.store(
-            visible
-                && self.preview.is_none()
-                && matches!(self.filter, Filter::All | Filter::Pending),
+            visible && matches!(self.filter, Filter::All | Filter::Pending),
             Ordering::Relaxed,
         );
     }
@@ -354,7 +363,6 @@ impl Inbox {
     }
 
     pub fn select(&mut self, filter: Filter) {
-        self.preview = None;
         if filter == Filter::Servers && self.filter != Filter::Servers {
             self.previous = self.filter;
         }
@@ -381,7 +389,7 @@ impl Inbox {
                 Filter::All => true,
                 Filter::Unread => entry.unread,
                 Filter::Pending => entry.phase != Phase::Received,
-                Filter::Servers => false,
+                Filter::Sent | Filter::Servers => false,
             }) && (query.is_empty()
                 || entry.record.file.name.to_lowercase().contains(&query)
                 || entry.record.machine.to_lowercase().contains(&query)
@@ -394,10 +402,15 @@ impl Inbox {
     }
 
     pub fn pending(&self) -> usize {
-        self.entries
+        self.sent
             .iter()
-            .filter(|e| e.phase != Phase::Received)
+            .filter(|e| matches!(e.status, Delivery::Sending))
             .count()
+            + self
+                .entries
+                .iter()
+                .filter(|e| e.phase != Phase::Received)
+                .count()
     }
 
     fn sender(&self, host: &str, stop: Arc<Stop>) -> Sender {
@@ -721,6 +734,7 @@ impl Inbox {
         if let Some(loading) = &self.loading {
             match loading.try_recv() {
                 Ok(catalog) => {
+                    self.sent.extend(catalog.sent);
                     self.entries = catalog.entries;
                     self.paused = catalog.paused;
                 }
@@ -732,7 +746,23 @@ impl Inbox {
             self.loading = None;
             changed = true;
         }
+        let mut sent_changed = false;
         while let Ok((host, stop, event)) = self.rx.try_recv() {
+            if let Event::Sent(id, result) = event {
+                self.complete_dispatch(id, result);
+                sent_changed = true;
+                changed = true;
+                continue;
+            }
+            if let Event::SentBatch { failed } = event {
+                if failed == 0 {
+                    self.confirmation = Some(tr!("upload.sent").into());
+                } else {
+                    *notice = Some(plural!("upload.failed", failed));
+                }
+                changed = true;
+                continue;
+            }
             if let Event::Removed {
                 id,
                 partial,
@@ -761,20 +791,6 @@ impl Inbox {
                 changed = true;
                 continue;
             }
-            if let Event::Previewed(ticket, content) = event {
-                if let Some(view) = &mut self.preview
-                    && std::sync::Weak::ptr_eq(&ticket, &Arc::downgrade(&view.ticket))
-                {
-                    let id = view.id;
-                    let readable = !matches!(content, preview::Content::Error(_));
-                    view.content = content;
-                    if readable {
-                        self.mark_read(id);
-                    }
-                    changed = true;
-                }
-                continue;
-            }
             if let Event::PathReady(id, action) = event {
                 if let Err(error) = self.dispatch_path(id, action, tx) {
                     *notice = Some(error);
@@ -782,14 +798,9 @@ impl Inbox {
                 changed = true;
                 continue;
             }
-            if let Event::Opened(id) = event {
-                self.mark_read(id);
-                changed = true;
-                continue;
-            }
             if let Event::Exported(id, target) = event {
                 self.mark_read(id);
-                *notice = Some(tr!("inbox.saved", path = target.display()));
+                self.confirmation = Some(tr!("inbox.saved", path = target.display()));
                 changed = true;
                 continue;
             }
@@ -849,9 +860,6 @@ impl Inbox {
                         e.record.machine.clone_from(&source.machine);
                         e.phase = Phase::Failed(tr!("inbox.missingCopy").into());
                         e.unread = false;
-                        if self.preview.as_ref().is_some_and(|view| view.id == id) {
-                            self.preview = None;
-                        }
                     }
                 }
                 Event::Complete(id, result) => {
@@ -901,12 +909,15 @@ impl Inbox {
                     self.disconnect(&host);
                 }
                 Event::Notice(_)
+                | Event::Sent(..)
+                | Event::SentBatch { .. }
                 | Event::PathReady(..)
-                | Event::Opened(_)
                 | Event::Exported(_, _)
-                | Event::Removed { .. }
-                | Event::Previewed(..) => unreachable!(),
+                | Event::Removed { .. } => unreachable!(),
             }
+        }
+        if sent_changed {
+            self.save_dispatches();
         }
         if std::mem::take(&mut self.schedule) || auto != self.auto {
             self.auto = auto;

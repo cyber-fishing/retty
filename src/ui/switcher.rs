@@ -1,31 +1,40 @@
-//! Search across machines, workspaces and commands without sending text to a PTY.
-
+//! Page overview and saved-machine picker. Browsing either one is side-effect free.
 use super::*;
+use crate::app::SwitchMode;
 use rune::Key;
 
 #[derive(Clone)]
 enum Target {
-    Workspace(String),
-    Command(fn(&mut AppState)),
+    Page(String),
+    Machine(String),
+    Action(fn(&mut AppState)),
 }
+
 impl Target {
     fn open(&self, state: &mut AppState) {
-        state.close_panel();
         match self {
-            Self::Workspace(id) => state.select_page(id),
-            Self::Command(run) => run(state),
+            Self::Page(id) if state.config.page(id).is_some() => {
+                state.sidebar_open = true;
+                state.select_page(id);
+            }
+            Self::Machine(id) => state.connect_machine(id),
+            Self::Action(run) => {
+                state.close_panel();
+                run(state)
+            }
+            _ => {}
         }
     }
 }
 
 struct Choice {
-    icon: &'static rune::Icon,
     title: String,
-    secondary: String,
+    detail: String,
+    icon: &'static rune::Icon,
     target: Target,
 }
 
-fn choices(ui: &Ui, state: &AppState, query: &str) -> Vec<Choice> {
+fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice> {
     let terms = query.to_lowercase();
     let matches = |label: &str, hint: &str| {
         let searchable = format!("{label} {hint}").to_lowercase();
@@ -36,30 +45,59 @@ fn choices(ui: &Ui, state: &AppState, query: &str) -> Vec<Choice> {
     let mut list = Vec::new();
     for machine in &state.config.machines {
         let name = machine.display_name(ui.messages);
-        let keywords = machine.destination().map_or_else(
-            || name.to_owned(),
-            |destination| format!("{name} {destination}"),
-        );
+        let address = machine.destination().unwrap_or_default();
+        let keywords = format!("{name} {address}");
+        if connect {
+            if !machine.is_local() && !state.machine_active(&machine.id) && matches(name, &address)
+            {
+                list.push(Choice {
+                    title: name.into(),
+                    detail: if name == address {
+                        String::new()
+                    } else {
+                        address
+                    },
+                    icon: &LINK,
+                    target: Target::Machine(machine.id.clone()),
+                });
+            }
+            continue;
+        }
         for page in state.config.pages_of(&machine.id) {
-            let title = page.display_name(ui.messages);
+            // The machine row represents its ungrouped tabs. Never show empty placeholders.
+            if page.is_root() && state.terminal_count(&page.id) == 0 {
+                continue;
+            }
+            let title = if page.is_root() {
+                name
+            } else {
+                page.display_name(ui.messages)
+            };
             if matches(title, &keywords) {
                 list.push(Choice {
-                    icon: &PAGE,
-                    title: title.to_owned(),
-                    secondary: name.to_owned(),
-                    target: Target::Workspace(page.id.clone()),
+                    title: title.into(),
+                    detail: if page.is_root() {
+                        String::new()
+                    } else {
+                        name.into()
+                    },
+                    icon: if page.is_root() { &PROMPT } else { &PAGE },
+                    target: Target::Page(page.id.clone()),
                 });
             }
         }
     }
-    type Command = (
+    if connect || query.is_empty() {
+        return list;
+    }
+    type Action = (
         &'static rune::Icon,
         &'static str,
         &'static str,
         &'static str,
         fn(&mut AppState),
     );
-    let commands: &[Command] = &[
+    let actions: &[Action] = &[
         (
             &PLUS,
             tr!(ui, "terminal.add"),
@@ -81,15 +119,12 @@ fn choices(ui: &Ui, state: &AppState, query: &str) -> Vec<Choice> {
             "Ctrl Shift I",
             AppState::open_inbox,
         ),
-        (&SERVER, tr!(ui, "machine.add"), "SSH", "SSH", |s| {
-            s.open_machine_form(None)
-        }),
         (
-            &IMPORT_FOLDER,
-            tr!(ui, "import.title"),
+            &LINK,
+            tr!(ui, "sidebar.connectMachine"),
             "SSH",
             "SSH",
-            AppState::open_import,
+            AppState::open_connection_picker,
         ),
         (
             &SETTINGS,
@@ -105,15 +140,8 @@ fn choices(ui: &Ui, state: &AppState, query: &str) -> Vec<Choice> {
             "Ctrl Shift Alt B",
             AppState::toggle_tools,
         ),
-        (
-            &PROMPT,
-            tr!(ui, "terminal.clear"),
-            "⇧ ⌘ K",
-            "Ctrl Shift Alt K",
-            AppState::clear_history,
-        ),
     ];
-    for &(icon, title, mac, other, run) in commands {
+    for &(icon, title, mac, other, run) in actions {
         let hint = if cfg!(target_os = "macos") {
             mac
         } else {
@@ -123,129 +151,298 @@ fn choices(ui: &Ui, state: &AppState, query: &str) -> Vec<Choice> {
             list.push(Choice {
                 icon,
                 title: title.into(),
-                secondary: hint.into(),
-                target: Target::Command(run),
+                detail: hint.into(),
+                target: Target::Action(run),
             });
         }
     }
     list
 }
 
-pub(super) fn view(ui: &Ui, state: &AppState) -> El {
-    let Panel::Switcher { query, selected } = &state.panel else {
+fn option(ui: &Ui, item: &Choice, index: usize, selected: bool) -> El {
+    let target = item.target.clone();
+    button(ui, row())
+        .key(format!("switch-item-{index}"))
+        .role("button")
+        .label(format!("{} {}", item.title, item.detail))
+        .w_full()
+        .h(42.)
+        .px(11.)
+        .radius(8.)
+        .center_y()
+        .gap(10.)
+        .fill(if selected {
+            ui.accent.alpha(0.12)
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut AppState| target.open(s))
+        .child(symbol(
+            item.icon,
+            16.,
+            if selected { ui.accent } else { ui.muted },
+        ))
+        .child(
+            text(item.title.clone())
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade()
+                .color(ui.foreground)
+                .font(field_font()),
+        )
+        .child(
+            text(item.detail.clone())
+                .max_w(210.)
+                .truncate_fade()
+                .color(ui.muted)
+                .font(label_font(12., 500.)),
+        )
+}
+
+fn card(
+    ui: &Ui,
+    state: &AppState,
+    item: &Choice,
+    index: usize,
+    selected: bool,
+    lines: &[String],
+) -> El {
+    let Target::Page(id) = &item.target else {
         unreachable!()
     };
-    let results = choices(ui, state, &query.text);
-    let count = results.len();
-    let active = (*selected).min(count.saturating_sub(1));
-    let choice = results.get(active).map(|c| c.target.clone());
-    let mut items = col()
+    let current = *id == state.config.active_page_id;
+    let count = state.terminal_count(id);
+    let target = item.target.clone();
+    let mut preview = col()
         .w_full()
-        .gap(1.0)
-        .px(10.0)
-        .pb(10.0)
-        .min_h(0.0)
-        .grow(1.0)
-        .scroll(rune::ScrollSpec::default())
-        .key("quick-list");
-    let mut prior_group = None;
-    for (index, item) in results.into_iter().enumerate() {
-        let group = matches!(item.target, Target::Workspace(_));
-        if prior_group != Some(group) {
-            prior_group = Some(group);
-            items = items.child(
-                row()
-                    .key(format!("switch-section-{group}"))
-                    .h(34.0)
-                    .px(10.0)
-                    .center_y()
-                    .child(
-                        text(if group {
-                            tr!(ui, "switch.pages")
-                        } else {
-                            tr!(ui, "switch.actions")
-                        })
-                        .font(label_font(11.5, 600.))
-                        .color(ui.muted),
-                    ),
+        .grow(1.)
+        .min_h(0.)
+        .clip_rounded(6.)
+        .px(10.)
+        .py(7.)
+        .gap(1.)
+        .fill(c(ui.terminal.background));
+    if lines.is_empty() {
+        preview = preview.center().child(
+            text(tr!(ui, "switch.noPreview"))
+                .font(label_font(11., 500.))
+                .color(ui.faint),
+        );
+    } else {
+        for line in lines {
+            preview = preview.child(
+                text(line.clone())
+                    .w_full()
+                    .truncate_fade()
+                    .font(label_font(10., 400.).mono())
+                    .color(ui.body),
             );
         }
-        let selected = index == active;
-        items = items.child(
-            button(ui, row())
-                .key(format!("switch-item-{index}"))
-                .role("button")
-                .label(item.title.clone())
-                .w_full()
-                .h(41.)
-                .px(11.)
-                .radius(7.)
-                .center_y()
-                .gap(11.)
-                .fill(if selected {
-                    ui.accent.alpha(0.15)
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut AppState| item.target.open(s))
-                .child(symbol(
-                    item.icon,
-                    16.,
-                    if selected { ui.accent } else { ui.muted },
-                ))
-                .child(
-                    text(item.title)
-                        .min_w(0.)
-                        .grow(1.)
-                        .truncate_fade()
-                        .color(ui.foreground)
-                        .font(field_font()),
-                )
-                .child(
-                    text(item.secondary)
-                        .max_w(200.)
-                        .truncate_fade()
-                        .color(ui.muted)
-                        .font(label_font(12., 500.)),
-                ),
+    }
+    let mut title = row().w_full().h(22.).gap(6.).center_y();
+    if current {
+        title = title.child(dot(ui.accent).help(tr!(ui, "switch.current")));
+    }
+    title = title.child(
+        text(item.title.clone())
+            .min_w(0.)
+            .grow(1.)
+            .truncate_fade()
+            .font(label_font(13., 650.))
+            .color(ui.foreground),
+    );
+    if let Some(view) = state.pages.get(id) {
+        title = title.children(tabs::signal(
+            ui,
+            state,
+            view.tabs.iter().copied(),
+            format!("overview-signal-{id}"),
+        ));
+    }
+    if count > 1 {
+        title = title.child(symbol(&PROMPT, 13., ui.muted)).child(
+            text(count.to_string())
+                .font(label_font(11., 550.))
+                .color(ui.muted),
         );
+    }
+    if !item.detail.is_empty() {
+        title = title.child(
+            text(item.detail.clone())
+                .max_w(102.)
+                .truncate_fade()
+                .font(label_font(11., 500.))
+                .color(ui.muted),
+        );
+    }
+    let card = button(ui, col())
+        .key(format!("switch-item-{index}"))
+        .role("button")
+        .label(format!("{} {}", item.title, item.detail))
+        .checked(current)
+        .flex_basis(0.)
+        .min_w(0.)
+        .grow(1.)
+        .h(148.)
+        .px(9.)
+        .py(9.)
+        .gap(7.)
+        .radius(12.)
+        .fill(if selected {
+            ui.accent.alpha(0.105)
+        } else {
+            ui.raised
+        })
+        .border(
+            1.,
+            if selected {
+                ui.accent.alpha(0.72)
+            } else {
+                ui.border
+            },
+        )
+        .hover_border(ui.accent.alpha(0.65))
+        .on_press(move |s: &mut AppState| target.open(s))
+        .child(preview)
+        .child(title);
+    present(state, card, 0., 5.)
+}
+
+pub(super) fn view(ui: &Ui, state: &AppState) -> El {
+    let Panel::Switcher {
+        query,
+        selected,
+        selected_for,
+        mode,
+    } = &state.panel
+    else {
+        unreachable!()
+    };
+    let connect = matches!(mode, SwitchMode::Connect);
+    let overview = !connect && query.text.trim().is_empty();
+    let results = choices(ui, state, connect, query.text.trim());
+    let count = results.len();
+    let active = if selected_for == &query.text {
+        (*selected).min(count.saturating_sub(1))
+    } else {
+        0
+    };
+    let choice = results.get(active).map(|c| c.target.clone());
+    let available = ui.panel.width - 48.;
+    let columns = if overview {
+        (((available - 16.) / 244.).floor().clamp(1., 4.) as usize).min(count.max(1))
+    } else {
+        1
+    };
+    let width = f32::min(
+        if connect {
+            490.
+        } else if !overview {
+            560.
+        } else {
+            match columns {
+                1 => 492.,
+                2 => 684.,
+                3 => 944.,
+                _ => 1136.,
+            }
+        },
+        available,
+    );
+    let mut items = col()
+        .w_full()
+        .gap(if overview { 12. } else { 2. })
+        .px(14.)
+        .py(10.)
+        .min_h(0.)
+        .grow(1.)
+        .scroll(rune::ScrollSpec::default())
+        .key("quick-list");
+    if let SwitchMode::Pages(snapshots) = mode
+        && overview
+    {
+        for (r, group) in results.chunks(columns).enumerate() {
+            let mut cards = row()
+                .key(format!("page-overview-row-{r}"))
+                .w_full()
+                .gap(12.);
+            for (i, item) in group.iter().enumerate() {
+                let index = r * columns + i;
+                let Target::Page(id) = &item.target else {
+                    continue;
+                };
+                let lines = snapshots.get(id).map_or(&[][..], Vec::as_slice);
+                cards = cards.child(card(ui, state, item, index, index == active, lines));
+            }
+            for _ in group.len()..columns {
+                cards = cards.child(el().flex_basis(0.).grow(1.));
+            }
+            items = items.child(cards);
+        }
+    } else {
+        for (i, item) in results.iter().enumerate() {
+            items = items.child(option(ui, item, i, active == i));
+        }
     }
     if count == 0 {
+        let label = if connect && query.text.is_empty() {
+            tr!(ui, "switch.noMachines")
+        } else if overview {
+            tr!(ui, "switch.noPages")
+        } else {
+            tr!(ui, "switch.none")
+        };
         items = items.child(
-            row().h(80.).w_full().center().child(
-                text(tr!(ui, "switch.none"))
-                    .font(field_font())
-                    .color(ui.muted),
-            ),
+            row()
+                .key("switch-empty")
+                .w_full()
+                .h(68.)
+                .center()
+                .child(text(label).font(field_font()).color(ui.muted)),
         );
     }
-    let field = text_input(query, label_font(15., 500.))
+    let title = if connect {
+        tr!(ui, "sidebar.connectMachine")
+    } else {
+        tr!(ui, "switch.title")
+    };
+    let hint = if connect {
+        tr!(ui, "switch.machines")
+    } else {
+        tr!(ui, "switch.hint")
+    };
+    let field = text_input(query, label_font(14., 500.))
         .key("quick-query")
-        .label(tr!(ui, "switch.title"))
-        .placeholder(tr!(ui, "switch.hint"), ui.faint)
+        .label(title)
+        .placeholder(hint, ui.faint)
         .single_line()
         .min_w(0.)
         .grow(1.)
         .h(35.)
         .py(6.)
         .color(ui.foreground)
-        .on_edit(|s: &mut AppState| {
-            if let Panel::Switcher { selected, .. } = &mut s.panel {
-                *selected = 0
-            }
-            s.form_field(0)
-        })
+        .on_edit(|s: &mut AppState| s.form_field(0))
         .on_input_key(move |s: &mut AppState, e: &KeyEvent, tx: &mut Tx| {
-            let direction = match e.key {
-                Key::Down => 1,
-                Key::Up => -1,
+            if count == 0 {
+                return false;
+            }
+            let next = match e.key {
+                Key::Down => (active + columns).min(count - 1),
+                Key::Up => active.saturating_sub(columns),
+                Key::Left if overview => active.saturating_sub(1),
+                Key::Right if overview => (active + 1).min(count - 1),
                 _ => return false,
             };
-            if let Panel::Switcher { selected, .. } = &mut s.panel
-                && count > 0
+            if let Panel::Switcher {
+                selected,
+                selected_for,
+                query,
+                ..
+            } = &mut s.panel
             {
-                *selected = (active as isize + direction).rem_euclid(count as isize) as usize;
-                tx.scroll_into_view(format!("switch-item-{selected}"));
+                selected_for.clone_from(&query.text);
+                *selected = next;
+                tx.scroll_into_view(format!("switch-item-{next}"));
             }
             true
         })
@@ -255,50 +452,54 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
             }
         })
         .on_escape(|s: &mut AppState, _: &mut Tx| s.close_panel());
-    let body = col()
+    let mut body = col()
         .key("quick-switcher")
-        .label(tr!(ui, "switch.title"))
+        .label(title)
         .w_full()
         .h_full()
         .child(
             row()
                 .w_full()
-                .h(64.)
-                .px(18.)
-                .gap(12.)
+                .h(55.)
+                .px(17.)
+                .gap(11.)
                 .center_y()
-                .border_sides([0., 0., 1., 0.], ui.border)
-                .child(symbol(&FIND, 19., ui.muted))
+                .border_sides([0., 0., 1., 0.], ui.hairline)
+                .child(symbol(if connect { &LINK } else { &GRID }, 17., ui.accent))
                 .child(field)
-                .child(
-                    button(ui, row())
-                        .key("close-panel")
-                        .px(8.)
-                        .h(30.)
-                        .radius(7.)
-                        .on_press(|s: &mut AppState| s.close_panel())
-                        .child(text("Esc").color(ui.muted).font(label_font(12., 600.))),
-                ),
+                .child(glyph_button(
+                    ui,
+                    "close-panel",
+                    tr!(ui, "form.close"),
+                    &CLOSE,
+                    |s, _| s.close_panel(),
+                )),
         )
-        .child(items)
-        .child(
+        .child(items);
+    if connect {
+        body = body.child(
             row()
-                .w_full()
-                .h(40.)
-                .px(18.)
+                .h(50.)
+                .px(12.)
                 .center_y()
-                .gap(17.)
-                .border_sides([1., 0., 0., 0.], ui.border)
-                .child(
-                    text(format!("↑ ↓  {}", tr!(ui, "switch.select")))
-                        .font(label_font(11., 500.))
-                        .color(ui.muted),
-                )
-                .child(
-                    text(format!("↵  {}", tr!(ui, "switch.open")))
-                        .font(label_font(11., 500.))
-                        .color(ui.muted),
-                ),
+                .w_full()
+                .border_sides([1., 0., 0., 0.], ui.hairline)
+                .child(text_button(
+                    ui,
+                    "manage-servers",
+                    tr!(ui, "switch.manage"),
+                    false,
+                    |s, _| s.open_servers_settings(),
+                )),
         );
-    dialog(ui, state, body, 560., (ui.panel.height * 0.84).min(474.))
+    }
+    let height = if connect {
+        (126. + 44. * count as f32).clamp(192., 475.)
+    } else if overview {
+        64. + 160. * count.max(1).div_ceil(columns) as f32
+    } else {
+        (75. + 44. * count as f32).clamp(150., 472.)
+    }
+    .min(ui.panel.height - 52.);
+    dialog(ui, state, body, width, height)
 }

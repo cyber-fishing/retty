@@ -1,0 +1,206 @@
+//! Read on the desktop. The remote shell receives only the final, quoted paths.
+use crate::upload::Target;
+use rune::{ClipboardContent, ClipboardImage};
+use std::path::{Path, PathBuf};
+
+/// Simple paths are also usable by agents that don't understand shell quotes.
+pub fn path_argument(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .filter(|s| path.is_absolute() && !s.chars().any(char::is_control))
+        .ok_or(tr!("upload.invalidFile"))?;
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+    {
+        Ok(text.to_owned())
+    } else {
+        Ok(retty_net::share::shell_quote(text))
+    }
+}
+
+pub enum Payload {
+    Image(ClipboardImage),
+    Files(Vec<PathBuf>),
+    #[cfg(target_os = "linux")]
+    NativeFallback,
+}
+
+impl Payload {
+    pub fn from_clipboard(content: &ClipboardContent) -> Option<Self> {
+        // A file manager can also advertise a thumbnail. Preserve the source files.
+        if !content.files().is_empty() {
+            Some(Self::Files(content.files().to_vec()))
+        } else if let Some(image) = content.image() {
+            Some(Self::Image(image.clone()))
+        } else {
+            #[cfg(target_os = "linux")]
+            if content.is_empty() {
+                return Some(Self::NativeFallback);
+            }
+            None
+        }
+    }
+
+    pub fn prepare(self, target: Option<Target>) -> Result<String, String> {
+        match self {
+            Self::Image(image) => {
+                let path = match target {
+                    Some(target) => PathBuf::from(target.paste_image(image.png())?),
+                    None => retty_daemon::cache::put("clipboard.png", image.png())
+                        .map_err(|e| e.to_string())?,
+                };
+                path_argument(&path)
+            }
+            Self::Files(files) => {
+                if files.len() > 256 {
+                    return Err(tr!("upload.tooMany").into());
+                }
+                let mut paths = Vec::with_capacity(files.len());
+                for file in files {
+                    let path = match &target {
+                        Some(target) => PathBuf::from(target.send_file(&file, false)?.0),
+                        None => file,
+                    };
+                    paths.push(path_argument(&path)?);
+                }
+                Ok(paths.join(" "))
+            }
+            #[cfg(target_os = "linux")]
+            Self::NativeFallback => linux::read(target),
+        }
+    }
+}
+
+// Some Linux session bridges only implement a subset of clipboard MIME types.
+// This fallback runs only on an empty Rune read, never on an ordinary text paste.
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::io::{Read, Seek};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use wait_timeout::ChildExt;
+
+    fn read_type(wayland: bool, mime: &str, limit: u64) -> Option<Vec<u8>> {
+        let mut command = if wayland {
+            let mut cmd = Command::new("wl-paste");
+            cmd.args(["--no-newline", "--type", mime]);
+            cmd
+        } else {
+            let mut cmd = Command::new("xclip");
+            cmd.args(["-selection", "clipboard", "-t", mime, "-o"]);
+            cmd
+        };
+        let mut file = tempfile::tempfile().ok()?;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().ok()?)
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        match child.wait_timeout(Duration::from_secs(2)) {
+            Ok(Some(status)) if status.success() => {}
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        let size = file.metadata().ok()?.len();
+        if size == 0 || size > limit {
+            return None;
+        }
+        file.rewind().ok()?;
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(limit).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    fn local_uri(line: &str) -> Option<PathBuf> {
+        let path = line.strip_prefix("file://")?;
+        let path = path.strip_prefix("localhost").unwrap_or(path);
+        if !path.starts_with('/') {
+            return None;
+        }
+        let mut bytes = path.bytes();
+        let mut decoded = Vec::new();
+        while let Some(byte) = bytes.next() {
+            decoded.push(if byte == b'%' {
+                let hi = (bytes.next()? as char).to_digit(16)?;
+                let lo = (bytes.next()? as char).to_digit(16)?;
+                (hi * 16 + lo) as u8
+            } else {
+                byte
+            });
+        }
+        let path = String::from_utf8(decoded).ok()?;
+        (!path.chars().any(char::is_control)).then(|| path.into())
+    }
+
+    pub(super) fn read(target: Option<Target>) -> Result<String, String> {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if !wayland && std::env::var_os("DISPLAY").is_none() {
+            return Err(tr!("paste.unavailable").into());
+        }
+        let read = |mime, limit| read_type(wayland, mime, limit);
+        if let Some(list) = read("text/uri-list", 1024 * 1024)
+            && let Ok(text) = std::str::from_utf8(&list)
+        {
+            let files: Vec<_> = text.lines().filter_map(local_uri).collect();
+            if !files.is_empty() {
+                return Payload::Files(files).prepare(target);
+            }
+        }
+        if let Some(image) = read("image/png", 64 * 1024 * 1024).and_then(ClipboardImage::from_png)
+        {
+            return Payload::Image(image).prepare(target);
+        }
+        read(
+            if wayland { "text/plain" } else { "UTF8_STRING" },
+            16 * 1024 * 1024,
+        )
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| tr!("paste.unavailable").to_owned())
+    }
+
+    #[test]
+    fn only_absolute_local_uris_are_accepted() {
+        assert_eq!(
+            local_uri("file://localhost/tmp/a%20b"),
+            Some("/tmp/a b".into())
+        );
+        assert_eq!(local_uri("file:///tmp/test"), Some("/tmp/test".into()));
+        for bad in [
+            "https://a/path",
+            "file://remote/x",
+            "file:///tmp/x%0Acommand",
+            "file:///tmp/%zz",
+        ] {
+            assert!(local_uri(bad).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn files_win_over_thumbnail_and_paths_are_safe_for_a_shell() {
+        let image =
+            ClipboardImage::from_png(include_bytes!("../assets/tray-18.png").to_vec()).unwrap();
+        let content = ClipboardContent::new("ignored")
+            .with_image(image)
+            .with_files([
+                PathBuf::from("/tmp/a"),
+                PathBuf::from("/tmp/b '$(test).png"),
+            ]);
+        let paths = Payload::from_clipboard(&content)
+            .unwrap()
+            .prepare(None)
+            .unwrap();
+        assert_eq!(paths, r#"/tmp/a '/tmp/b '\''$(test).png'"#);
+        assert!(path_argument(Path::new("/tmp/x\rtest")).is_err());
+        assert!(path_argument(Path::new("relative")).is_err());
+    }
+}

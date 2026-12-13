@@ -760,3 +760,121 @@ fn loopback_ssh_plain_forward_refusal_retry_and_cancel_preserve_the_shell() {
     );
     rt.state.close_focused();
 }
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
+    use crate::inbox::Delivery;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    let machine = config::Machine::ssh("Build", "retty-test");
+    let host = machine.id.clone();
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base);
+    cfg.upsert_machine(machine);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
+    rt.frame(0.0);
+    let local_id = rt.state.focused_id().unwrap();
+    press_button(&mut rt, "connect-machine");
+    rt.frame(0.45);
+    rt.frame(0.85);
+    press_button(&mut rt, "switch-item-0");
+    assert!(wait(&mut rt, |s| s
+        .focused_session()
+        .is_some_and(|t| t.hosted_remote && t.alive())));
+    let id = rt.state.focused_id().unwrap();
+    rt.frame(2.);
+    assert!(rt.find(&format!("machine-{host}")).is_some());
+    assert!(rt.state.config.active_page().is_root());
+    assert!(
+        rt.find(&format!("page-{}", rt.state.active_page_id()))
+            .is_none()
+    );
+
+    let png = include_bytes!("../../assets/tray-18.png");
+    let image = rune::ClipboardImage::from_png(png.to_vec()).unwrap();
+    rt.paste_content(rune::ClipboardContent::new("wrong").with_image(image));
+    assert!(
+        wait(&mut rt, |s| screen(s).contains("clipboard.png")),
+        "{:?} {:?}",
+        rt.state.notice,
+        screen(&rt.state)
+    );
+    assert!(!screen(&rt.state).contains("wrong"));
+    let screen_text = screen(&rt.state);
+    let path = screen_text
+        .split_whitespace()
+        .find(|s| s.ends_with("clipboard.png"))
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), png);
+    rt.key(KeyEvent {
+        key: Key::Text("c".into()),
+        mods: rune::Mods::CTRL,
+    });
+
+    let source = dir.path().join("模型 1 'quoted'.txt");
+    std::fs::write(&source, b"verified bytes").unwrap();
+    rt.paste_content(rune::ClipboardContent::new("").with_files([source.clone()]));
+    rt.frame(2.3); // Dispatch the queued Rune clipboard event before switching.
+    assert!(rt.state.uploading.contains(&id));
+    rt.state.connect_machine("local");
+    assert_eq!(rt.state.focused_id(), Some(local_id));
+    assert!(wait(&mut rt, |s| s.uploading.is_empty()));
+    assert!(!screen(&rt.state).contains(".retty/cache"));
+    assert!(!rt.state.session(id).unwrap().contents().contains("quoted"));
+
+    rt.state.open_inbox();
+    rt.frame(3.);
+    rt.frame(3.5);
+    press_button(&mut rt, "inbox-servers");
+    rt.frame(4.);
+    rt.frame(4.5);
+    let send = format!("send-to-{host}");
+    press_button(&mut rt, &send);
+    rt.frame(4.7);
+    rt.resolve_file_dialog_files(None).unwrap();
+    rt.frame(5.);
+    assert!(rt.state.inbox.sent.is_empty());
+    press_button(&mut rt, &send);
+    rt.frame(5.3);
+    rt.resolve_file_dialog_files(Some(vec![source.clone()]))
+        .unwrap();
+    assert!(
+        wait(&mut rt, |s| s
+            .inbox
+            .sent
+            .iter()
+            .any(|r| matches!(r.status, Delivery::Sent(_)))),
+        "{:?}",
+        rt.state.notice
+    );
+    let receipt = &rt.state.inbox.sent[0];
+    let Delivery::Sent(remote) = &receipt.status else {
+        panic!()
+    };
+    assert_eq!(std::fs::read(remote).unwrap(), b"verified bytes");
+    assert_eq!(rt.state.focused_id(), Some(local_id));
+    let file = dir.path().join("inbox/sent.json");
+    assert!(wait(&mut rt, |_| file.is_file()));
+    assert!(
+        !std::fs::read_to_string(file)
+            .unwrap()
+            .contains(source.to_str().unwrap())
+    );
+    press_button(&mut rt, "inbox-servers");
+    rt.frame(6.);
+    rt.frame(6.5);
+    press_button(&mut rt, &send);
+    rt.frame(6.7);
+    assert!(rt.file_dialog_multiple());
+    rt.state.disconnect_host(&host);
+    rt.resolve_file_dialog_files(Some(vec![source])).unwrap();
+    rt.frame(7.);
+    assert_eq!(rt.state.inbox.sent.len(), 1);
+    assert!(rt.state.notice.as_ref().is_some_and(|t| t.warning));
+    drop(rt);
+    let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
+    assert!(wait(&mut rt, |s| !s.inbox.loading()));
+    assert_eq!(rt.state.inbox.sent.len(), 1);
+}

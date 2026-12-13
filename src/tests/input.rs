@@ -116,7 +116,7 @@ fn mouse_selection_copies_and_wheel_scrolls_history() {
     runtime.frame(10.2);
     let offset = runtime.state.focused_session().unwrap().scroll_offset();
     assert!(offset >= 5, "wheel did not scroll: {offset}");
-    assert!(runtime.find("scroll-banner-0").is_some());
+    assert!(runtime.find("scroll-bottom-0").is_some());
     // A selection made in history copies history text.
     runtime.state.select_all();
     let text = runtime.state.selected_text().unwrap();
@@ -242,9 +242,9 @@ fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
     rt.frame(0.1);
     rt.frame(0.1);
     assert!(rt.find("paste-confirm").is_some());
-    assert!(
-        rt.state.grid[0].0 < original.0,
-        "a prompt must leave the last terminal row visible"
+    assert_eq!(
+        rt.state.grid[0], original,
+        "a paste prompt cannot resize the PTY"
     );
     let (status, _) = rt.presented("status-bar").unwrap();
     assert!(

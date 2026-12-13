@@ -78,7 +78,7 @@ impl AppState {
         let infos = match link.as_ref().map(DaemonLink::sessions) {
             Some(Ok(infos)) => infos,
             Some(Err(error)) => {
-                self.notice = Some(error);
+                self.warn(error);
                 self.daemon = None;
                 Vec::new()
             }
@@ -130,7 +130,7 @@ impl AppState {
                         Some(id)
                     }
                     Err(error) => {
-                        state.notice = Some(error);
+                        state.warn(error);
                         None
                     }
                 }
@@ -254,7 +254,7 @@ impl AppState {
             }
         }
         if lost > 0 {
-            self.notice = Some(plural!("restore.recreated", lost));
+            self.acknowledge(plural!("restore.recreated", lost));
         }
     }
 }

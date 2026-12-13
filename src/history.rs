@@ -90,7 +90,7 @@ impl AppState {
         let mut lines = match job.result.try_recv() {
             Ok(Ok(lines)) => lines,
             Ok(Err(e)) => {
-                self.notice = Some(tr!("history.read", error = e));
+                self.warn(tr!("history.read", error = e));
                 return true;
             }
             Err(mpsc::TryRecvError::Empty) => {

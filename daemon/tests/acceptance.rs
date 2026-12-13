@@ -733,3 +733,46 @@ fn vim_alternate_screen_resize_paste_and_shell_restore() {
     wait_frame(&rx, "input after Vim", |f| text(f).contains("RETURN_8"));
     client.close(id).unwrap();
 }
+
+#[test]
+fn clipboard_cache_and_agent_inbox_have_separate_lifetimes() {
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("原始.txt");
+    std::fs::write(&file, b"rich clipboard\0test").unwrap();
+    let run = |args: &[&str]| {
+        daemon_command()
+            .env("HOME", tmp.path())
+            .args(args)
+            .stdin(Stdio::from(std::fs::File::open(&file).unwrap()))
+            .output()
+            .unwrap()
+    };
+    let bad = run(&["cache", "put", "--name", "../escape"]);
+    assert!(!bad.status.success());
+    assert!(!tmp.path().join("escape").exists());
+    let mut paths = Vec::<PathBuf>::new();
+    for _ in 0..2 {
+        let out = run(&["cache", "put", "--json", "--name", "clipboard.png"]);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let path: PathBuf = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(path.starts_with(tmp.path().join(".retty/cache")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"rich clipboard\0test");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        paths.push(path);
+    }
+    assert_ne!(paths[0], paths[1]);
+    let empty = run(&["inbox", "--json"]);
+    assert!(empty.status.success());
+    assert_eq!(String::from_utf8_lossy(&empty.stdout).trim(), "[]");
+    let received = run(&["cache", "put", "--json", "--inbox", "--name", "桌面 1.txt"]);
+    assert!(received.status.success());
+    let target: PathBuf = serde_json::from_slice(&received.stdout).unwrap();
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&run(&["inbox", "--json"]).stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["path"], target.to_str().unwrap());
+    assert!(target.starts_with(tmp.path().join(".retty/inbox")));
+    assert_eq!(std::fs::read(target).unwrap(), b"rich clipboard\0test");
+    assert!(!run(&["inbox", "--invalid"]).status.success());
+}

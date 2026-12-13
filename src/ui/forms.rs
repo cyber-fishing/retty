@@ -572,12 +572,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             (
                 title,
                 machine(ui, form, local),
-                if form.id.is_none() {
-                    tr!(ui, "form.connect")
-                } else {
-                    tr!(ui, "form.save")
-                }
-                .to_owned(),
+                tr!(ui, "form.save").to_owned(),
                 form.error.as_ref(),
                 !local && form.id.is_some(),
             )

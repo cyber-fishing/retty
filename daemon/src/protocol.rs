@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        5
+        6
     };
 }
 
@@ -135,6 +135,9 @@ pub struct Frame {
     /// Number of bells (BEL outside escape sequences) since the session started.
     #[serde(default)]
     pub bell: u64,
+    /// The highest-priority OSC 7501 signal, if the foreground program sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<crate::program::Signal>,
 }
 
 impl Frame {

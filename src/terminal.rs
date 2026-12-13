@@ -223,6 +223,10 @@ pub struct Tracker {
     /// Most recent OSC 52 clipboard write and its sequence number.
     clipboard: Option<(u64, String)>,
     bell: u64,
+    #[cfg(unix)]
+    reports: retty_daemon::program::Reports,
+    #[cfg(unix)]
+    program: Option<retty_daemon::program::Signal>,
 }
 
 impl vt100::Callbacks for Tracker {
@@ -232,6 +236,11 @@ impl vt100::Callbacks for Tracker {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        #[cfg(unix)]
+        {
+            self.reports.osc(params);
+            self.program = self.reports.current();
+        }
         if let [b"7", url, ..] = params
             && let Some(path) = osc7_path(&String::from_utf8_lossy(url))
         {
@@ -702,6 +711,10 @@ impl TerminalSession {
                 Event::Output(bytes) => {
                     bytes_processed += bytes.len();
                     self.parser.process(&bytes);
+                    #[cfg(unix)]
+                    if self.parser.callbacks_mut().reports.take_query() {
+                        self.send(retty_daemon::program::REPLY);
+                    }
                     if bytes_processed >= DRAIN_BYTE_BUDGET {
                         more = true;
                         break;
@@ -729,6 +742,7 @@ impl TerminalSession {
                 // Do not jump back to the live viewport while reading history.
                 self.history = frame.history_rows;
                 self.parser.callbacks_mut().bell = frame.bell;
+                self.parser.callbacks_mut().program = frame.program;
                 self.parser.callbacks_mut().clipboard = frame.clipboard;
             }
         }
@@ -779,6 +793,7 @@ impl TerminalSession {
         };
         tracker.clipboard = frame.clipboard.clone();
         tracker.bell = frame.bell;
+        tracker.program = frame.program;
         self.parser = next;
         self.history = frame.history_rows;
         if let retty_daemon::Status::Exited { code, .. } = &frame.session.status {
@@ -826,6 +841,11 @@ impl TerminalSession {
         }
         self.clipboard_seen = *seq;
         Some(text.clone())
+    }
+
+    #[cfg(unix)]
+    pub fn program_signal(&self) -> Option<retty_daemon::program::Signal> {
+        self.parser.callbacks().program.filter(|_| self.alive())
     }
 
     pub fn bell_count(&self) -> u64 {
@@ -1291,6 +1311,7 @@ mod tests {
             cwd: None,
             clipboard: Some((2, "recent".into())),
             bell: 2,
+            program: None,
         };
         term.apply_frame(&frame);
         assert_eq!(term.take_clipboard().as_deref(), Some("recent"));

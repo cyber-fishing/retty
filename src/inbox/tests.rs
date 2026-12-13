@@ -358,8 +358,9 @@ fn export_marks_read_only_after_success() {
     inbox.export(id, source.clone(), target.clone());
     until(|| {
         inbox.poll(true, &mut notice);
-        notice.is_some()
+        inbox.confirmation.is_some()
     });
+    assert!(notice.is_none());
     assert_eq!(inbox.unread(), 0);
     assert_eq!(fs::read(target).unwrap(), b"complete");
     assert_eq!(fs::read(source).unwrap(), b"complete");
@@ -444,42 +445,25 @@ fn clearing_offline_progress_is_confirmed_and_keeps_both_originals() {
 }
 
 #[test]
-fn only_an_active_preview_can_mark_a_local_file_read() {
-    use super::preview::Content;
+fn a_missing_or_substituted_receipt_stays_unread() {
     let f = Fixture::start();
-    let record = f.send("报告🦀\r\nscore,42".as_bytes());
+    let record = f.send("报告".as_bytes());
     let id = record.file.id;
     let mut inbox = f.watch();
-    inbox.preview(id);
-    assert!(inbox.preview.is_none());
     until(|| {
         inbox.poll(true, &mut None);
         inbox.unread() == 1 && f.outbox().is_empty()
     });
-    inbox.preview(id);
-    inbox.preview = None;
     let path = record.path(&f.root);
     fs::remove_file(&path).unwrap();
     symlink(f.temp.path().join("source"), &path).unwrap();
-    inbox.preview(id);
+    inbox.request_path(id, rune::PathAction::Open);
+    let mut notice = None;
     until(|| {
-        inbox.poll(true, &mut None);
-        matches!(inbox.preview.as_ref().unwrap().content, Content::Error(_))
+        inbox.poll(true, &mut notice);
+        notice.is_some()
     });
     assert_eq!(inbox.unread(), 1);
-    fs::remove_file(&path).unwrap();
-    fs::copy(f.temp.path().join("source"), &path).unwrap();
-    inbox.preview(id);
-    until(|| {
-        inbox.poll(true, &mut None);
-        inbox.unread() == 0
-    });
-    let Content::Text { text, truncated } = inbox.preview.take().unwrap().content else {
-        panic!()
-    };
-    assert!(!truncated);
-    assert_eq!(text, "报告🦀\nscore,42");
-    assert!(fs::read_to_string(path).unwrap().contains("\r\n"));
 }
 
 #[test]

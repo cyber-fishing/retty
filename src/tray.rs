@@ -176,7 +176,7 @@ impl AppState {
             Ok(native) => self.tray.native = Some(native),
             Err(error) => {
                 self.tray.failed = true;
-                self.notice = Some(tr!("tray.failed", error = format_args!("{error:?}")));
+                self.warn(tr!("tray.failed", error = format_args!("{error:?}")));
                 return true;
             }
         }

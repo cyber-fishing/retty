@@ -17,7 +17,7 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
-fn private(dir: &Path) -> io::Result<()> {
+pub(super) fn private(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -336,7 +336,7 @@ pub(super) fn receive(
     Ok(record)
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)

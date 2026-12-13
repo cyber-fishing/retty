@@ -47,6 +47,22 @@ pub type Link = DaemonLink;
 #[cfg(not(unix))]
 pub type Link = ();
 
+/// A single replaceable message. The deadline belongs to this message, so a
+/// late failure never inherits a previous acknowledgement's expiry.
+#[derive(Debug)]
+pub struct Toast {
+    pub message: String,
+    pub warning: bool,
+    until: Option<f64>,
+}
+
+impl std::ops::Deref for Toast {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
 pub struct AppState {
     pub config: AppConfig,
     pub tray: crate::tray::StatusMenu,
@@ -68,10 +84,13 @@ pub struct AppState {
     pub history_job: Option<crate::history::Task>,
     #[cfg(unix)]
     pub inbox: crate::inbox::Inbox,
-    pub notice: Option<String>,
-    /// Noncritical acknowledgments expire. Errors remain available until dismissed.
-    pub feedback: Option<String>,
-    feedback_until: Option<f64>,
+    #[cfg(unix)]
+    pub(crate) paste_tx: std::sync::mpsc::Sender<(usize, Result<String, String>)>,
+    #[cfg(unix)]
+    paste_rx: std::sync::mpsc::Receiver<(usize, Result<String, String>)>,
+    #[cfg(unix)]
+    pub(crate) uploading: HashSet<usize>,
+    pub notice: Option<Toast>,
     /// Geometry belongs to the visible slots, never to an individual session.
     pub grid: Vec<(u16, u16)>,
     pane_rects: Vec<Option<[f32; 4]>>,
@@ -106,7 +125,6 @@ pub struct AppState {
     /// The right-hand tool sidebar (connection, forwards, network sharing).
     pub tools_open: bool,
     pub tools_machine: Option<String>,
-    pub inactive_open: bool,
     pub forwards: ForwardManager,
     /// Last URL per active mapping. Query strings may contain tokens. Never save these to disk.
     pub forward_urls: HashMap<u64, String>,
@@ -114,6 +132,8 @@ pub struct AppState {
     pub tab_drag: Option<TabDrag>,
     /// Bells already seen per terminal; more than this marks the tab.
     pub(crate) bells_seen: HashMap<usize, u64>,
+    #[cfg(unix)]
+    pub(crate) signals_seen: HashMap<usize, u64>,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
     last_tools_tick: f64,
@@ -178,12 +198,21 @@ pub struct TabDrag {
     pub dy: f32,
 }
 
+pub enum SwitchMode {
+    // Sample once when opening the overview. No PTY reads, resizes or repeated
+    // serialization of every background terminal while the user is browsing.
+    Pages(HashMap<String, Vec<String>>),
+    Connect,
+}
+
 /// Mutually exclusive forms and popovers.
 pub enum Panel {
     None,
     Split(Box<crate::split::Draft>),
     Switcher {
+        mode: SwitchMode,
         query: Box<TextEdit>,
+        selected_for: String,
         selected: usize,
     },
     MachineMenu(String),
@@ -219,7 +248,7 @@ impl AppState {
                 // Do not overwrite malformed or inaccessible files with an empty workspace.
                 let mut state = Self::with_config(AppConfig::default());
                 state.ensure_terminal();
-                state.notice = Some(tr!("app.fallback", error = error));
+                state.warn(tr!("app.fallback", error = error));
                 return state;
             }
         };
@@ -237,7 +266,7 @@ impl AppState {
                     #[cfg(unix)]
                     {
                         if let Some(mismatch) = &link.mismatch {
-                            state.notice = Some(tr!("app.upgrade", mismatch = mismatch));
+                            state.warn(tr!("app.upgrade", mismatch = mismatch));
                         }
                         state.daemon = Some(link);
                     }
@@ -246,7 +275,7 @@ impl AppState {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    state.notice = Some(tr!("app.direct", error = error));
+                    state.warn(tr!("app.direct", error = error));
                 }
             }
         }
@@ -273,6 +302,8 @@ impl AppState {
         let mut config = config;
         config.repair();
         let forward_idle = config.forward_idle_minutes;
+        #[cfg(unix)]
+        let (paste_tx, paste_rx) = std::sync::mpsc::channel();
         Self {
             config,
             applied_fonts: None,
@@ -294,9 +325,13 @@ impl AppState {
             history_job: None,
             #[cfg(unix)]
             inbox: crate::inbox::Inbox::new(PathBuf::new(), Default::default()),
+            #[cfg(unix)]
+            paste_tx,
+            #[cfg(unix)]
+            paste_rx,
+            #[cfg(unix)]
+            uploading: HashSet::new(),
             notice: None,
-            feedback: None,
-            feedback_until: None,
             grid: vec![(INITIAL_ROWS, INITIAL_COLS); 2],
             pane_rects: vec![None; 2],
             cell_width: 7.8,
@@ -321,11 +356,12 @@ impl AppState {
             focus_form: false,
             tools_open: false,
             tools_machine: None,
-            inactive_open: false,
             forwards: ForwardManager::new(Duration::from_secs(forward_idle * 60)),
             forward_urls: HashMap::new(),
             tab_drag: None,
             bells_seen: HashMap::new(),
+            #[cfg(unix)]
+            signals_seen: HashMap::new(),
             scratch: TextEdit::new(""),
             last_tools_tick: -1.0,
         }
@@ -510,6 +546,14 @@ impl AppState {
         }
     }
 
+    pub fn pane_size(&self, slot: usize) -> (f32, f32) {
+        self.pane_rects
+            .get(slot)
+            .copied()
+            .flatten()
+            .map_or((self.main_width, self.main_height), |r| (r[2], r[3]))
+    }
+
     fn update_grid(&mut self, slot: usize) {
         let Some(rect) = self.pane_rects[slot] else {
             return;
@@ -540,12 +584,38 @@ impl AppState {
     // ---- frame loop ----------------------------------------------------------------------
 
     pub fn acknowledge(&mut self, message: impl Into<String>) {
-        self.feedback = Some(message.into());
-        self.feedback_until = None;
+        self.notice = Some(Toast {
+            message: message.into(),
+            warning: false,
+            until: None,
+        });
+    }
+
+    pub fn warn(&mut self, message: impl Into<String>) {
+        self.notice = Some(Toast {
+            message: message.into(),
+            warning: true,
+            until: None,
+        });
     }
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = self.font_catalog.poll();
+        #[cfg(unix)]
+        while let Ok((id, result)) = self.paste_rx.try_recv() {
+            self.uploading.remove(&id);
+            changed = true;
+            if !self.can_paste(id) {
+                if self.session(id).is_some() {
+                    self.acknowledge(tr!("paste.skipped"))
+                }
+                continue;
+            }
+            match result {
+                Ok(text) => self.paste_for(id, &text),
+                Err(error) => self.warn(tr!("paste.cacheFailed", error = error)),
+            }
+        }
         let scheme = self.appearance().theme.scheme();
         if self.applied_scheme != Some(scheme) {
             tx.set_color_scheme(scheme);
@@ -562,7 +632,7 @@ impl AppState {
             changed |= form.poll(&self.config);
         }
         if let Some(error) = self.persistence.as_ref().and_then(Storage::error) {
-            self.notice = Some(error);
+            self.warn(error);
             changed = true;
         }
         #[cfg(unix)]
@@ -570,9 +640,16 @@ impl AppState {
             changed |= self.poll_hosts();
             changed |= self.poll_history(tx);
             self.inbox.set_visible(matches!(self.panel, Panel::Inbox));
+            let mut issue = None;
             changed |= self
                 .inbox
-                .poll_window(self.config.auto_receive, &mut self.notice, tx);
+                .poll_window(self.config.auto_receive, &mut issue, tx);
+            let confirmation = self.inbox.confirmation.take();
+            if let Some(issue) = issue {
+                self.warn(issue);
+            } else if let Some(message) = confirmation {
+                self.acknowledge(message);
+            }
         }
         let focused = self.focused_id();
         if self
@@ -615,6 +692,13 @@ impl AppState {
             && let Some(bells) = self.session(id).map(TerminalSession::bell_count)
         {
             self.bells_seen.insert(id, bells);
+            #[cfg(unix)]
+            if matches!(self.panel, Panel::None)
+                && !self.tools_open
+                && let Some((seq, _)) = self.session(id).and_then(TerminalSession::program_signal)
+            {
+                self.signals_seen.insert(id, seq);
+            }
         }
         #[cfg(unix)]
         let connected = self.hosts.has_connections();
@@ -637,13 +721,14 @@ impl AppState {
             }
         }
         changed |= self.update_tray(clock, tx);
-        if self.feedback.is_some() {
-            let until = *self.feedback_until.get_or_insert(clock + 2.6);
+        if let Some(toast) = &mut self.notice {
+            let duration = if toast.warning { 4.5 } else { 2.4 };
+            let until = *toast.until.get_or_insert(clock + duration);
             if clock >= until {
-                self.feedback = None;
+                self.notice = None;
                 changed = true;
             } else {
-                tx.wake_after(Duration::from_secs_f64((until - clock).min(2.6)));
+                tx.wake_after(Duration::from_secs_f64((until - clock).min(duration)));
             }
         }
         // Tabs switched or panes swapped without a layout change still need the right size.
@@ -656,8 +741,9 @@ impl AppState {
             let field = self.form_field(index);
             field.anchor = 0;
             field.focus = field.text.len();
-            if matches!(self.panel, Panel::Switcher { .. }) {
+            if let Panel::Switcher { selected, .. } = &self.panel {
                 tx.focus("quick-query", false);
+                tx.scroll_into_view(format!("switch-item-{selected}"));
             } else {
                 tx.focus(format!("form-field-{index}"), false);
             }
@@ -674,7 +760,12 @@ impl AppState {
                 if let Some(id) = self.focused_id() {
                     tx.scroll_into_view(format!("terminal-tab-{id}"));
                 }
-                tx.scroll_into_view(format!("page-{}", self.active_page_id()));
+                let page = self.config.active_page();
+                tx.scroll_into_view(if page.is_root() {
+                    format!("machine-open-{}", page.machine_id)
+                } else {
+                    format!("page-{}", page.id)
+                });
                 changed = true;
             }
         }

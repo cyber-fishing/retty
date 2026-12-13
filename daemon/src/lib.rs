@@ -3,11 +3,13 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+pub mod cache;
 mod cli;
 mod client;
 pub use cli::{FILE_HELP, file_cli};
 mod events;
 mod flow_control;
+pub mod program;
 mod protocol;
 mod server;
 mod session;

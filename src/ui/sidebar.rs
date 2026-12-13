@@ -1,5 +1,5 @@
-//! Frequent destinations stay one click away. Management lives in contextual menus
-//! and Settings. Inactive hosts remain searchable, even while their section is folded.
+//! Only connected machines live in the sidebar. Saved destinations stay in
+//! the connection picker and Settings until the user explicitly opens them.
 use super::*;
 use crate::config::{Machine, WorkPage};
 use retty_net::forward::Mapping;
@@ -95,6 +95,22 @@ fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
                 .font(label_font(13., if active { 650. } else { 500. }))
                 .color(if active { ui.foreground } else { ui.body }),
         )
+        .children(
+            (!active)
+                .then(|| {
+                    tabs::signal(
+                        ui,
+                        state,
+                        state
+                            .pages
+                            .get(&page.id)
+                            .into_iter()
+                            .flat_map(|v| v.tabs.iter().copied()),
+                        format!("page-signal-{}", page.id),
+                    )
+                })
+                .flatten(),
+        )
         .child(more(ui, page.id.clone(), false))
 }
 
@@ -149,135 +165,101 @@ fn network_badge(ui: &Ui, state: &AppState, host: &str, mappings: &[Mapping]) ->
     Some(badge)
 }
 
-/// A disconnected host is a destination, not an expanded workspace tree.
-/// Enter its current (or first) page directly; connection state will move the
-/// host into the active groups above and reveal its pages there.
-fn inactive_machine(ui: &Ui, state: &AppState, machine: &Machine) -> El {
-    let id = machine.id.clone();
-    let name = machine.display_name(ui.messages).to_owned();
-    let active = state.config.active_page();
-    let page_id = if active.machine_id == id {
-        Some(active.id.clone())
-    } else {
-        state
-            .config
-            .pages_of(&id)
-            .next()
-            .map(|page| page.id.clone())
-    };
-    let selected = active.machine_id == id;
-    let open_id = id.clone();
-    let row = row()
-        .key(format!("machine-open-{id}"))
-        .w_full()
-        .h(34.)
-        .pl(10.)
-        .pr(8.)
-        .radius(8.)
-        .center_y()
-        .gap(8.)
-        .hover_group()
-        .hover(ui.foreground.alpha(0.045))
-        .role("button")
-        .label(name.clone())
-        .cursor(rune::Cursor::Pointer)
-        .fill(if selected {
-            ui.accent.alpha(0.09)
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .on_press(move |s: &mut AppState| {
-            if let Some(page_id) = &page_id {
-                s.select_page(page_id);
-            } else {
-                s.new_page(&open_id);
-            }
-        })
-        .child(symbol(
-            if machine.is_local() { &LAPTOP } else { &SERVER },
-            16.,
-            ui.muted,
-        ))
-        .child(
-            text(name)
-                .ml(1.)
-                .min_w(0.)
-                .grow(1.)
-                .truncate_fade()
-                .font(label_font(13., 600.))
-                .color(if selected { ui.foreground } else { ui.body }),
-        )
-        .child(more(ui, id.clone(), true))
-        .child(symbol(&RIGHT, 13., ui.muted));
-    col().key(format!("machine-{id}")).w_full().child(row)
-}
-
-fn machine_group(
-    ui: &Ui,
-    state: &AppState,
-    machine: &Machine,
-    mappings: &[Mapping],
-    active: bool,
-) -> El {
+fn machine_group(ui: &Ui, state: &AppState, machine: &Machine, mappings: &[Mapping]) -> El {
     let id = machine.id.clone();
     let name = machine.display_name(ui.messages).to_owned();
     let hidden = state.collapsed.contains(&id);
-    let mut header = row()
-        .key(format!("machine-toggle-{id}"))
-        .w_full()
-        .h(34.)
-        .pl(10.)
-        .pr(8.)
-        .radius(8.)
-        .center_y()
-        .gap(8.)
-        .hover_group()
-        .hover(ui.foreground.alpha(0.045))
+    let current = state.config.active_page();
+    let selected = current.machine_id == id && (current.is_root() || hidden);
+    let mut pages = state
+        .config
+        .pages_of(&machine.id)
+        .filter(|page| !page.is_root())
+        .peekable();
+    let has_pages = pages.peek().is_some();
+    let pending = state.sessions.iter().any(|s| {
+        matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
+            && state
+                .config
+                .page(&s.page_id)
+                .is_some_and(|p| p.machine_id == machine.id)
+    });
+    let mut header = button(ui, row())
+        .key(format!("machine-open-{id}"))
         .role("button")
         .label(name.clone())
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut AppState| {
-            if !s.collapsed.remove(&id) {
-                s.collapsed.insert(id.clone());
-            }
-            s.save();
+        .h(34.)
+        .w_full()
+        .pl(10.)
+        .pr(5.)
+        .gap(6.)
+        .center_y()
+        .radius(8.)
+        .hover_group()
+        .fill(if selected {
+            ui.accent.alpha(0.12)
+        } else {
+            rune::Color::TRANSPARENT
         })
-        .child(symbol(
-            if machine.is_local() { &LAPTOP } else { &SERVER },
-            16.,
-            ui.muted,
-        ))
+        .on_press(move |s: &mut AppState| s.connect_machine(&id))
         .child(
             text(name)
-                .ml(1.)
                 .min_w(0.)
                 .shrink()
                 .truncate_fade()
                 .font(label_font(13., 650.))
-                .color(if active { ui.foreground } else { ui.body }),
+                .color(ui.foreground),
         );
-    if !machine.is_local() && active {
-        let pending = state.sessions.iter().any(|s| {
-            matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
-                && state
-                    .config
-                    .page(&s.page_id)
-                    .is_some_and(|p| p.machine_id == machine.id)
-        });
-        header = header.child(dot(if pending { ui.warning } else { ui.online }));
+    let background = state
+        .config
+        .pages_of(&machine.id)
+        .filter(|page| (hidden || page.is_root()) && page.id != current.id)
+        .filter_map(|page| state.pages.get(&page.id))
+        .flat_map(|view| view.tabs.iter().copied());
+    if let Some(signal) = tabs::signal(
+        ui,
+        state,
+        background,
+        format!("machine-signal-{}", machine.id),
+    ) {
+        header = header.child(signal);
+    } else if pending {
+        header = header.child(dot(ui.warning).help(tr!(ui, "session.connecting")));
     }
     header = header
         .children(network_badge(ui, state, &machine.id, mappings))
         .child(el().grow(1.))
-        .child(more(ui, machine.id.clone(), true))
-        .child(symbol(if hidden { &RIGHT } else { &DOWN }, 13., ui.muted));
+        .child(more(ui, machine.id.clone(), true));
+    if has_pages {
+        let id = machine.id.clone();
+        header = header.child(
+            button(ui, row())
+                .key(format!("machine-toggle-{id}"))
+                .role("button")
+                .label(if hidden {
+                    tr!(ui, "sidebar.showPages")
+                } else {
+                    tr!(ui, "sidebar.hidePages")
+                })
+                .size(22., 24.)
+                .center()
+                .radius(5.)
+                .on_press(move |s: &mut AppState| {
+                    if !s.collapsed.remove(&id) {
+                        s.collapsed.insert(id.clone());
+                    }
+                    s.save();
+                })
+                .child(symbol(if hidden { &RIGHT } else { &DOWN }, 14., ui.muted)),
+        );
+    }
     let mut group = col()
         .key(format!("machine-{}", machine.id))
         .w_full()
         .gap(2.)
         .child(header);
     if !hidden {
-        for page in state.config.pages_of(&machine.id) {
+        for page in pages {
             group = group.child(present(state, page_row(ui, state, page), 0., -3.));
         }
     }
@@ -287,14 +269,33 @@ fn machine_group(
 fn machine_list(ui: &Ui, state: &AppState) -> El {
     let mut list = col()
         .key("machines")
-        .gap(17.)
+        .gap(10.)
         .pt(14.)
         .pb(10.)
         .grow(1.)
         .min_h(0.)
         .w_full()
         .scroll(rune::ScrollSpec::default());
-    let mut inactive = Vec::new();
+    let heading = row()
+        .key("machines-heading")
+        .w_full()
+        .h(30.)
+        .px(10.)
+        .center_y()
+        .child(
+            text(tr!(ui, "sidebar.machines"))
+                .font(label_font(12., 650.))
+                .color(ui.muted),
+        )
+        .child(el().grow(1.))
+        .child(glyph_button(
+            ui,
+            "connect-machine",
+            tr!(ui, "sidebar.connectMachine"),
+            &PLUS,
+            |s, _| s.open_connection_picker(),
+        ));
+    list = list.child(heading);
     let mappings = state.forwards.list();
     for m in &state.config.machines {
         if m.is_local()
@@ -302,47 +303,8 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
             || state.shared_port(&m.id).is_some()
             || mappings.iter().any(|row| row.machine_id == m.id)
         {
-            list = list.child(machine_group(ui, state, m, &mappings, true));
-        } else {
-            inactive.push(m)
+            list = list.child(machine_group(ui, state, m, &mappings));
         }
-    }
-    if !inactive.is_empty() {
-        let open = state.inactive_open;
-        let label = tr!(ui, "sidebar.inactive");
-        let mut section = col()
-            .key("inactive")
-            .w_full()
-            .gap(2.)
-            .pt(8.)
-            .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.085))
-            .child(
-                button(ui, row())
-                    .key("toggle-inactive")
-                    .role("button")
-                    .label(label)
-                    .h(32.)
-                    .w_full()
-                    .px(10.)
-                    .center_y()
-                    .gap(7.)
-                    .radius(7.)
-                    .on_press(|s: &mut AppState| s.inactive_open = !s.inactive_open)
-                    .child(symbol(if open { &DOWN } else { &RIGHT }, 13., ui.muted))
-                    .child(text(label).font(label_font(12., 600.)).color(ui.muted))
-                    .child(el().grow(1.))
-                    .child(
-                        text(inactive.len().to_string())
-                            .font(label_font(11., 600.))
-                            .color(ui.muted),
-                    ),
-            );
-        if open {
-            for m in inactive {
-                section = section.child(inactive_machine(ui, state, m));
-            }
-        }
-        list = list.child(section);
     }
     list
 }
@@ -451,7 +413,7 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
             action(
                 "quick-switch",
                 tr!(ui, "switch.title"),
-                &FIND,
+                &GRID,
                 AppState::open_switcher,
             )
             .mt(9.)
@@ -547,7 +509,13 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             &EDIT,
             |s, id, tx| s.start_rename(id, tx),
         ));
-        if state.config.pages_of(&page.machine_id).count() > 1 {
+        if state
+            .config
+            .pages_of(&page.machine_id)
+            .filter(|page| !page.is_root())
+            .count()
+            > 1
+        {
             menu = menu
                 .child(item(
                     format!("page-up-{id}"),

@@ -141,8 +141,8 @@ fn inbox_find_reaches_older_files_and_matches_the_sending_machine() {
 
 #[cfg(unix)]
 #[test]
-fn preview_returns_to_filtered_results_and_never_launches_an_app() {
-    use crate::inbox::{Entry, Phase, Record, preview::Content};
+fn search_opens_only_the_selected_result_and_preserves_filter_and_drag() {
+    use crate::inbox::{Entry, Phase, Record};
     use retty_daemon::{Transfer, TransferId};
     let mut state = state_with_terminal();
     let dir = tempfile::tempdir().unwrap();
@@ -174,51 +174,18 @@ fn preview_returns_to_filtered_results_and_never_launches_an_app() {
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.frame(0.25);
-    press_button(&mut rt, &format!("preview-file-{id}"));
-    assert!(wait(
-        &mut rt,
-        |s| matches!(s.inbox.preview.as_ref().map(|p| &p.content),
-        Some(Content::Text { text, .. }) if text == report)
-    ));
-    rt.frame(0.4);
-    assert!(rt.find("preview-copy").is_some());
-    assert_eq!(rt.state.inbox.unread(), 0);
     assert!(rt.take_path_requests().is_empty());
-    rt.set_viewport((520.0, 360.0), 1.0);
-    rt.frame(0.6);
-    rt.frame(0.6);
-    for key in [
-        "preview-copy",
-        "preview-back",
-        "preview-digest",
-        "preview-id",
-        "preview-text",
-    ] {
-        let (r, _) = rt.presented(key).unwrap();
-        assert!(
-            r[0] >= -1.0 && r[1] >= -1.0 && r[0] + r[2] <= 521.0 && r[1] + r[3] <= 361.0,
-            "{key} {r:?}"
-        );
-    }
-    rt.key(KeyEvent::from(Key::Escape));
+    rt.key(KeyEvent::from(Key::Command('f')));
+    rt.frame(0.4);
     rt.frame(0.5);
-    rt.frame(0.5);
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| s.inbox.unread() == 0));
+    let requests = rt.take_path_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].action, rune::PathAction::Open);
+    assert_eq!(requests[0].path, file);
     assert_eq!(rt.state.inbox.query.text, "result");
     assert!(rt.find("inbox-panel").is_some());
-    rt.key(KeyEvent {
-        key: Key::Command('f'),
-        mods: rune::Mods::CMD,
-    });
-    rt.frame(0.3);
-    rt.frame(0.3);
-    rt.key(KeyEvent::from(Key::Enter));
-    rt.frame(0.4);
-    rt.frame(0.4);
-    assert!(rt.find("inbox-preview").is_some());
-    press_button(&mut rt, "preview-back");
-    rt.frame(0.4);
-    rt.frame(0.4);
-    assert!(rt.state.inbox.preview.is_none());
     let key = format!("drag-file-{id}");
     let (x, y) = rt.find(&key).unwrap();
     rt.pointer_move(x, y);
@@ -287,23 +254,10 @@ fn completed_receipt_opens_or_reveals_the_exact_file_only_on_explicit_command() 
     press_button(&mut rt, &format!("more-file-{id}"));
     rt.frame(1.2);
     rt.frame(1.7);
-    press_button(&mut rt, &format!("open-with-{id}"));
-    rt.frame(2.);
-    let (_, opts) = rt
-        .file_dialog()
-        .expect("the application chooser should open");
-    assert!(opts.directory.as_ref().unwrap().is_absolute());
-    assert_eq!(
-        opts.filters[0].1[0],
-        if cfg!(target_os = "macos") {
-            "app"
-        } else {
-            "desktop"
-        }
-    );
-    rt.resolve_file_dialog(None).unwrap();
+    assert!(rt.find(&format!("open-with-{id}")).is_none());
+    rt.key(KeyEvent::from(Key::Escape));
     rt.frame(2.3);
-    assert_eq!(rt.state.inbox.unread(), 1, "cancelling must not mark read");
+    assert_eq!(rt.state.inbox.unread(), 1);
     assert!(rt.take_path_requests().is_empty());
     let next_request = |rt: &mut Runtime<AppState>| {
         for _ in 0..200 {
@@ -325,24 +279,17 @@ fn completed_receipt_opens_or_reveals_the_exact_file_only_on_explicit_command() 
     press_button(&mut rt, "inbox-all");
     rt.frame(3.1);
     rt.frame(3.4);
-    press_button(&mut rt, &format!("preview-file-{id}"));
-    rt.frame(3.7);
-    rt.frame(4.2);
-    assert!(rt.take_path_requests().is_empty());
-    press_button(&mut rt, &format!("open-file-{id}"));
+    press_button(&mut rt, &format!("receipt-file-{id}"));
     let opened = next_request(&mut rt);
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0].action, rune::PathAction::Open);
     assert_eq!(opened[0].path, file);
-    assert!(rt.state.inbox.preview.is_some());
     assert!(rt.find(&format!("show-file-{id}")).is_some());
-    assert!(rt.find(&format!("open-with-{id}")).is_some());
-
-    // The user may move the file in Finder between opening the preview and pressing Open.
+    // A click after the file moved must not launch a missing file.
     let moved = dir.path().join("elsewhere");
     std::fs::rename(&file, &moved).unwrap();
     rt.state.notice = None;
-    press_button(&mut rt, &format!("open-file-{id}"));
+    press_button(&mut rt, &format!("receipt-file-{id}"));
     assert!(wait(&mut rt, |s| s.notice.is_some()));
     assert_eq!(rt.state.notice.as_deref(), Some(tr!("inbox.moved")));
     assert!(rt.take_path_requests().is_empty());
@@ -351,4 +298,39 @@ fn completed_receipt_opens_or_reveals_the_exact_file_only_on_explicit_command() 
     press_button(&mut rt, &format!("show-file-{id}"));
     assert!(wait(&mut rt, |s| s.notice.is_some()));
     assert!(rt.take_path_requests().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_batch_has_one_brief_warning_and_never_claims_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rt = runtime(state_with_terminal());
+    let initial = rt.state.focused_id();
+    rt.state.inbox.root = tmp.path().join("receipts");
+    rt.state
+        .inbox
+        .send_files(
+            "local",
+            None,
+            vec![tmp.path().join("absent"), tmp.path().join("missing")],
+        )
+        .unwrap();
+    assert!(wait(&mut rt, |s| s.notice.is_some()));
+    assert_eq!(rt.state.inbox.pending(), 0);
+    assert_eq!(rt.state.inbox.sent.len(), 2);
+    assert!(
+        rt.state
+            .inbox
+            .sent
+            .iter()
+            .all(|e| matches!(e.status, inbox::Delivery::Failed(_)))
+    );
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(plural!("upload.failed", 2).as_str())
+    );
+    assert_eq!(rt.state.focused_id(), initial);
+    rt.frame(5.);
+    rt.frame(0.4);
+    assert!(rt.state.notice.is_none());
 }

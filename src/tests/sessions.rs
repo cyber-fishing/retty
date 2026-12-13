@@ -12,7 +12,7 @@ fn exited_shell_shows_its_status_and_enter_closes_it() {
         .is_some_and(
             |s| *s.status() == terminal::SessionStatus::Exited(Some(3))
         )));
-    assert!(runtime.find("exit-banner-0").is_some());
+    assert!(runtime.find("session-status-0").is_some());
     runtime.key(KeyEvent::from(Key::Enter));
     runtime.frame(20.0);
     assert!(runtime.state.active_view().tabs.is_empty());

@@ -168,12 +168,20 @@ impl WorkPage {
         }
     }
 
-    pub fn display_name(&self, messages: &I18n) -> &str {
-        if self
-            .default_name
+    // A machine's ungrouped tabs still need a stable owner for daemon restore.
+    // Never hide a user name, even if someone edited a generated entry in JSON.
+    pub fn is_root(&self) -> bool {
+        self.default_name
             .unwrap_or(self.id == "page-1" && self.machine_id == "local")
-        {
-            return crate::i18n::default_label(&self.name, messages, "workspace.default");
+            && matches!(
+                self.name.as_str(),
+                "General" | "常用" | "Terminal" | "临时终端"
+            )
+    }
+
+    pub fn display_name(&self, messages: &I18n) -> &str {
+        if self.is_root() {
+            return tr!(@get messages, "workspace.default");
         }
         &self.name
     }
@@ -272,9 +280,16 @@ impl AppConfig {
             }
             self.machines.insert(0, local);
         }
-        if self.pages.is_empty() {
-            let page = WorkPage::default_for(&self.machines[0]);
-            self.pages.push(page);
+        let local = self.machines.iter().find(|m| m.is_local()).unwrap();
+        if !self.pages.iter().any(|p| p.machine_id == local.id) {
+            self.pages.push(WorkPage::default_for(local));
+        }
+        // Retain duplicate legacy contexts as ordinary, reachable Pages.
+        let mut roots = std::collections::HashSet::new();
+        for page in &mut self.pages {
+            if page.is_root() && !roots.insert(page.machine_id.clone()) {
+                page.default_name = Some(false);
+            }
         }
         self.appearance.fonts.repair();
         if !(8.0..=32.0).contains(&self.font_size) {
@@ -282,7 +297,14 @@ impl AppConfig {
         }
         self.forward_idle_minutes = self.forward_idle_minutes.clamp(1, 24 * 60);
         if !self.pages.iter().any(|page| page.id == self.active_page_id) {
-            self.active_page_id.clone_from(&self.pages[0].id);
+            // A stale ID (including deletion) must never start a different
+            // SSH destination just because it is first in the saved list.
+            let fallback = self
+                .pages
+                .iter()
+                .find(|p| p.machine_id == local.id)
+                .unwrap();
+            self.active_page_id.clone_from(&fallback.id);
         }
     }
 
@@ -344,10 +366,12 @@ impl AppConfig {
         };
         let machine = self.pages[index].machine_id.clone();
         let siblings: Vec<usize> = (0..self.pages.len())
-            .filter(|i| self.pages[*i].machine_id == machine)
+            .filter(|i| self.pages[*i].machine_id == machine && !self.pages[*i].is_root())
             .collect();
-        let at = siblings.iter().position(|i| *i == index).unwrap_or(0) as isize;
-        let target = at + delta;
+        let Some(at) = siblings.iter().position(|i| *i == index) else {
+            return false;
+        };
+        let target = at as isize + delta;
         if target < 0 || target >= siblings.len() as isize {
             return false;
         }
@@ -388,10 +412,20 @@ impl AppConfig {
         let Some(index) = self.pages.iter().position(|page| page.id == id) else {
             return false;
         };
-        self.pages.remove(index);
+        let removed = self.pages.remove(index);
         if self.active_page_id == id {
-            self.active_page_id
-                .clone_from(&self.pages[index.min(self.pages.len() - 1)].id);
+            if let Some(sibling) = self
+                .pages
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.machine_id == removed.machine_id)
+                .min_by_key(|(at, _)| at.abs_diff(index))
+                .map(|(_, p)| p)
+            {
+                self.active_page_id.clone_from(&sibling.id);
+            } else {
+                self.repair();
+            }
         }
         true
     }
@@ -444,7 +478,7 @@ fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Resul
     }
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let bytes =
@@ -493,7 +527,31 @@ mod tests {
         assert_eq!(config.machines, vec![Machine::local()]);
         assert_eq!(config.pages.len(), 1);
         assert_eq!(config.pages[0].machine_id, "local");
+        assert!(config.pages[0].is_root());
         assert!(config.persist_sessions);
+    }
+
+    #[test]
+    fn generated_contexts_do_not_hide_renamed_or_duplicate_legacy_pages() {
+        let mut cfg = AppConfig::default();
+        for name in ["常用", "General", "Edited by hand"] {
+            let mut page = WorkPage::default_for(&cfg.machines[0]);
+            page.name = name.into();
+            cfg.pages.push(page);
+        }
+        let mut named = WorkPage::new("General", &cfg.machines[0]);
+        named.default_name = Some(false);
+        cfg.pages.push(named);
+        cfg.repair();
+        assert_eq!(cfg.pages.len(), 5);
+        assert_eq!(cfg.pages.iter().filter(|p| p.is_root()).count(), 1);
+        assert!(!cfg.move_page("page-1", 1));
+        assert!(cfg.pages.iter().skip(1).all(|p| !p.is_root()));
+        let mut old = AppConfig::default();
+        old.pages[0].default_name = None;
+        old.pages[0].name = "Custom".into();
+        old.repair();
+        assert!(!old.pages[0].is_root());
     }
 
     #[test]
@@ -537,6 +595,7 @@ mod tests {
         let remote = Machine::ssh("GPU", "gpu.test");
         let remote_id = remote.id.clone();
         config.upsert_machine(remote);
+        config.pages[0].set_name("Tests".into());
         let a = config.pages[0].id.clone();
         let r = config.new_page(&remote_id).unwrap();
         let b = config.new_page("local").unwrap();
@@ -553,6 +612,22 @@ mod tests {
         assert_eq!(config.remove_machine(&remote_id), vec![r.clone()]);
         assert!(config.page(&r).is_none());
         assert!(config.remove_machine("local").is_empty());
+    }
+
+    #[test]
+    fn stale_page_ids_and_deletion_never_activate_an_unrelated_server() {
+        let mut cfg = AppConfig::default();
+        let machine = Machine::ssh("other", "other.test");
+        cfg.pages.insert(0, WorkPage::new("Other", &machine));
+        cfg.upsert_machine(machine);
+        cfg.active_page_id = "missing".into();
+        cfg.repair();
+        assert_eq!(cfg.active_page().machine_id, "local");
+        let page = cfg.new_page("local").unwrap();
+        cfg.remove_page(&page);
+        assert_eq!(cfg.active_page().machine_id, "local");
+        cfg.remove_page("page-1");
+        assert_eq!(cfg.active_page().machine_id, "local");
     }
 
     #[test]

@@ -7,11 +7,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const FILE_HELP: &str = "  retty send [--json] [--] FILE...   queue files for the desktop inbox
+  retty inbox [--json]              list files received from the desktop
   retty outbox [--json]             list undelivered files
   retty cancel [--json] TRANSFER_ID  withdraw one queued copy
+  retty cache put [--json] [--name NAME]  cache stdin for an agent
 Use RETTY_SOCKET or --socket PATH before the command to select the daemon.
 A queued file stays on this server until the desktop has verified receipt.
-With send --json, stdout lists accepted files. Check the exit code for failures.";
+Cached pastes are pruned on the next write after 24 hours. Check the exit code for failures.";
 
 fn socket() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("RETTY_SOCKET").filter(|s| !s.is_empty()) {
@@ -115,8 +117,30 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
     let Some(cmd) = args.next() else {
         return Ok(false);
     };
-    let Some(command @ ("send" | "outbox" | "cancel")) = cmd.to_str() else {
-        return Ok(false);
+    let command = match cmd.to_str() {
+        Some(command @ ("send" | "outbox" | "cancel")) => command,
+        Some("inbox") => {
+            let json = match args.next() {
+                None => false,
+                Some(flag) if flag == "--json" && args.next().is_none() => true,
+                Some(flag) if flag == "--help" || flag == "-h" => {
+                    println!("{FILE_HELP}");
+                    return Ok(true);
+                }
+                _ => return Err(invalid("usage: retty inbox [--json]")),
+            };
+            let files = crate::cache::inbox()?;
+            if json {
+                println!("{}", serde_json::to_string(&files)?)
+            } else {
+                for file in files {
+                    println!("{}  {} bytes", file.path.display(), file.bytes);
+                }
+            }
+            return Ok(true);
+        }
+        Some("cache") => return cache_cli(args),
+        _ => return Ok(false),
     };
     let mut json = false;
     let mut paths = Vec::new();
@@ -199,6 +223,79 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
     };
     if json {
         println!("{}", serde_json::to_string(&items)?);
+    }
+    Ok(true)
+}
+
+fn cache_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<bool> {
+    let usage = "usage: retty cache put [--json] [--name NAME] < FILE";
+    match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("stage") if args.next().is_none() => {
+            println!("{}", serde_json::to_string(&crate::cache::stage()?)?);
+            return Ok(true);
+        }
+        Some("discard") => {
+            let id = args
+                .next()
+                .and_then(|id| id.to_str()?.parse().ok())
+                .ok_or_else(|| invalid("expected staging id"))?;
+            if args.next().is_some() {
+                return Err(invalid("expected one staging id"));
+            }
+            crate::cache::discard(id)?;
+            return Ok(true);
+        }
+        Some("put") => {}
+        Some("--help" | "-h") => {
+            println!("{usage}");
+            return Ok(true);
+        }
+        _ => return Err(invalid(usage)),
+    }
+    let mut inbox = false;
+    let mut sha256 = None;
+    let mut from = None;
+    let mut json = false;
+    let mut name = "clipboard.png".to_owned();
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--inbox" {
+            inbox = true;
+        } else if arg == "--sha256" {
+            sha256 = Some(
+                args.next()
+                    .and_then(|arg| arg.into_string().ok())
+                    .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                    .ok_or_else(|| invalid("expected SHA-256"))?,
+            );
+        } else if arg == "--from" {
+            from = Some(
+                args.next()
+                    .and_then(|id| id.to_str()?.parse().ok())
+                    .ok_or_else(|| invalid("expected staging id"))?,
+            );
+        } else if arg == "--name" {
+            name = args
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .ok_or_else(|| invalid("--name requires a UTF-8 file name"))?;
+        } else if arg == "-h" || arg == "--help" {
+            println!("  retty cache put [--json] [--name NAME] < FILE");
+            println!("Up to 4 GiB. Old cache entries are pruned on the next write after 24 hours.");
+            return Ok(true);
+        } else {
+            return Err(invalid("usage: retty cache put [--json] [--name NAME]"));
+        }
+    }
+    let path = crate::cache::receive(&name, inbox, from, sha256.as_deref())?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| Error::other("cache path is not valid UTF-8"))?;
+    if json {
+        println!("{}", serde_json::to_string(path)?);
+    } else {
+        println!("{path}");
     }
     Ok(true)
 }

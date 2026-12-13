@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Exercise Retty's real tray and file handlers on a private Linux display/session bus.
 
-Requires the test-desktop.py dependencies plus python3-dbus, python3-gi, dbus-run-session
-and gio. The file chooser and file manager are test doubles. Only the ephemeral viewer
-we create here can be selected. No click or D-Bus call reaches the user's desktop.
+Requires the test-desktop.py dependencies plus python3-dbus, python3-gi and dbus-run-session.
+The file chooser, default application and file manager are test doubles.
+Only a temporary file is selected. No click or D-Bus call reaches the user's desktop.
 """
-from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -72,7 +71,7 @@ class OpenPortal(dbus.service.Object):
 
 
 class FilePortal(OpenPortal):
-    viewer = None
+    outgoing = None
     chosen = 0
     cancelled = 0
     opened = []
@@ -94,15 +93,13 @@ class FilePortal(OpenPortal):
     @dbus.service.method("org.freedesktop.portal.FileChooser", in_signature="ssa{sv}",
                          out_signature="o", sender_keyword="sender")
     def OpenFile(self, parent, title, options, sender=None):
-        patterns = [p for _, types in options["filters"] for kind, p in types if kind == 0]
-        assert any(fnmatchcase(self.viewer.name, p) for p in patterns)
-        assert not any(fnmatchcase("receipt.txt", p) for p in patterns)
+        assert options.get("multiple"), "outgoing picker must support multiple files"
         if not self.cancelled:
             self.cancelled += 1
             return self.respond(sender, options["handle_token"], {}, status=1)
         self.chosen += 1
         return self.respond(sender, options["handle_token"], {
-            "uris": dbus.Array([self.viewer.as_uri()], signature="s")
+            "uris": dbus.Array([self.outgoing.as_uri()], signature="s")
         })
 
 def verify(tmp):
@@ -122,12 +119,8 @@ def verify(tmp):
     manager = FileManager(dbus.service.BusName(MANAGER, bus), "/org/freedesktop/FileManager1")
     portal = FilePortal(dbus.service.BusName("org.freedesktop.portal.Desktop", bus),
                         "/org/freedesktop/portal/desktop")
-    portal.viewer = tmp / "Test Viewer.desktop"
-    sink = tmp / "received"
-    viewer = tmp / "viewer"
-    viewer.write_text(f'#!/bin/sh\nprintf %s "$1" > "{sink}"\n')
-    viewer.chmod(0o700)
-    portal.viewer.write_text(f"[Desktop Entry]\nName=Viewer\nType=Application\nExec={viewer} %f\n")
+    portal.outgoing=tmp / "桌面文件 1.txt"
+    portal.outgoing.write_text("outbound")
     loop = GLib.MainLoop()
     thread = threading.Thread(target=loop.run, daemon=True)
     thread.start()
@@ -160,38 +153,43 @@ def verify(tmp):
         sent = json.loads(subprocess.check_output(
             [build / "retty", "send", "--json", "--", source], env=env, cwd=tmp))[0]
         file = config / "inbox" / sent["id"] / "files" / source.name
-        wait_for(lambda: "Inbox · Unread 1" in entries(), "tray unread count")
+        wait_for(lambda: "Transfers · Unread 1" in entries(), "tray unread count")
         assert file.read_bytes() == source.read_bytes()
-        click("Inbox")
-        ui.click(1233, 185)  # More on the receipt, without previewing it.
+        click("Transfers")
+        ui.click(1233, 185)  # More on a completed receipt
         ui.capture("receipt-menu")
-        assert "Inbox · Unread 1" in entries()
-        assert not (manager.files or portal.opened or portal.chosen or sink.exists())
-        ui.click(1096, 260)  # Cancel the first "Open with…" request.
-        wait_for(lambda: portal.cancelled, "choose from the receipt menu")
-        time.sleep(0.35)
-        assert "Inbox · Unread 1" in entries()
-        assert not (manager.files or portal.opened or portal.chosen or sink.exists())
+        assert "Transfers · Unread 1" in entries()
+        assert not (manager.files or portal.opened or portal.chosen)
+        ui.keys("Escape")
+        time.sleep(0.3)
         ui.click(986, 184)
-        ui.capture("from-status-menu")
-        wait_for(lambda: "Inbox · Unread 0" in entries(), "mark read from preview")
-        assert not (manager.files or portal.opened or portal.chosen or sink.exists())
-        ui.click(942, 762)
-        wait_for(lambda: manager.files, "reveal in file manager")
-        assert manager.files == [file.as_uri()], manager.files
-        ui.click(1226, 762)
-        wait_for(lambda: portal.opened, "open default app")
+        wait_for(lambda: portal.opened, "open with the default application")
+        wait_for(lambda: "Transfers · Unread 0" in entries(), "mark read after open")
         assert portal.opened == [file]
-        ui.click(1140, 762)
-        wait_for(sink.exists, "Open with… via gio")
-        assert Path(sink.read_text()) == file and portal.chosen == 1
-        ui.keys("Escape")
+        assert not portal.chosen
+        ui.click(1201, 185)
+        wait_for(lambda: manager.files, "reveal in the file manager")
+        assert manager.files == [file.as_uri()], manager.files
+        print("PASS  default application and file manager receive exactly the chosen local receipt")
+        ui.click(943, 761)
+        ui.capture("send-picker")
+        ui.click(1187, 214)  # Cancel the multi-file picker
+        wait_for(lambda: portal.cancelled, "cancel send")
         time.sleep(0.35)
-        ui.click(1201, 185)  # The row itself offers a direct reveal.
-        wait_for(lambda: len(manager.files) == 2, "reveal from the receipt row")
-        assert manager.files == [file.as_uri(), file.as_uri()]
-        print("PASS  inbox menu cancellation, preview isolation, two reveal actions and chosen application path")
+        assert not (tmp / ".retty/inbox").exists()
+        ui.click(1187, 214)
+        wait_for(lambda: portal.chosen, "send selected files")
+        wait_for((config / "inbox/sent.json").is_file, "write outgoing receipt")
+        delivered = json.loads(subprocess.check_output(
+            [build / "retty", "inbox", "--json"], env=env, cwd=tmp))
+        assert len(delivered) == 1
+        copy = Path(delivered[0]["path"])
+        assert copy.name == portal.outgoing.name and copy.read_bytes() == portal.outgoing.read_bytes()
+        ui.capture("sent")
+        assert portal.opened == [file]
+        print("PASS  cancellation and desktop-to-agent file delivery")
         ui.keys("Escape")
+        time.sleep(0.3)
         click("Settings")
         ui.click(568, 166)
         ui.capture("tray-settings")
@@ -205,7 +203,7 @@ def verify(tmp):
         ui.click(900, 683)
         wait_for(lambda: host.item != address, "register new status item")
         menu = dbus.Interface(client.get_object(host.item, "/MenuBar"), "com.canonical.dbusmenu")
-        wait_for(lambda: "Inbox · Unread 0" in entries(), "restored tray")
+        wait_for(lambda: "Transfers · Unread 0" in entries(), "restored tray")
         click("Quit Retty")
         assert app.wait(timeout=8) == 0
         print("PASS  menu settings, hide, show and quit")

@@ -1,7 +1,71 @@
 //! Terminal keys, shortcuts, IME composition and paste confirmation.
 use super::*;
+use rune::ClipboardContent;
 
 impl AppState {
+    pub(super) fn can_paste(&self, id: usize) -> bool {
+        matches!(self.panel, Panel::None)
+            && !self.tools_open
+            && self.search.is_none()
+            && self.renaming.is_none()
+            && self.pending_paste.is_none()
+            && self.focused_id() == Some(id)
+            && self.session(id).is_some_and(|s| s.alive())
+    }
+
+    pub fn paste_clipboard(&mut self, id: usize, content: &ClipboardContent) {
+        if !self.can_paste(id) {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(payload) = crate::paste::Payload::from_clipboard(content) {
+            if self.uploading.contains(&id) {
+                self.acknowledge(tr!("paste.busy"));
+                return;
+            }
+            let Some(session) = self.session(id) else {
+                return;
+            };
+            let target = if session.is_remote() {
+                let Some(machine) = self
+                    .config
+                    .page(&session.page_id)
+                    .and_then(|p| self.config.machine(&p.machine_id))
+                else {
+                    return;
+                };
+                if !session.hosted_remote {
+                    self.warn(tr!("paste.cacheNeedsDaemon"));
+                    return;
+                }
+                match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
+                    Ok(target) => Some(target),
+                    Err(error) => {
+                        self.warn(error);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let sender = self.paste_tx.clone();
+            let wake = self.wake.clone();
+            self.uploading.insert(id);
+            if let Err(e) = std::thread::Builder::new()
+                .name("retty-paste".into())
+                .spawn(move || {
+                    let _ = sender.send((id, payload.prepare(target)));
+                    crate::terminal::wake(&wake);
+                })
+            {
+                self.uploading.remove(&id);
+                self.warn(tr!("paste.cacheFailed", error = e));
+            }
+            return;
+        }
+        self.paste_for(id, content.text());
+    }
+
     /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
     pub fn pane_key(&mut self, event: &KeyEvent) -> bool {
         if self.paste_key(event) {
@@ -84,19 +148,12 @@ impl AppState {
     }
 
     pub fn paste_for(&mut self, id: usize, text: &str) {
-        if text.is_empty()
-            || !matches!(self.panel, Panel::None)
-            || self.search.is_some()
-            || self.renaming.is_some()
-        {
+        if text.is_empty() || !self.can_paste(id) {
             return;
         }
-        let Some(session) = self.session(id).filter(|s| s.alive()) else {
+        let Some(session) = self.session(id) else {
             return;
         };
-        if self.pending_paste.is_some() || self.focused_id() != Some(id) {
-            return;
-        }
         if self.config.confirm_paste
             && text.contains(['\r', '\n'])
             && !session.screen().bracketed_paste()
@@ -216,8 +273,9 @@ impl AppState {
                 self.back();
                 return true;
             }
-            if event.is_command('f') && !self.inbox.entries.is_empty() {
-                self.inbox.preview = None;
+            if event.is_command('f')
+                && !(self.inbox.entries.is_empty() && self.inbox.sent.is_empty())
+            {
                 if self.inbox.filter == crate::inbox::Filter::Servers {
                     self.inbox.select(crate::inbox::Filter::All);
                 }
@@ -326,7 +384,7 @@ impl AppState {
         } else if event.is_command('v') && self.search.is_none() {
             // Pin delayed OS reads to the tab that requested the paste.
             if let Some(id) = self.focused_id() {
-                tx.read_clipboard(move |s: &mut AppState, data, _| s.paste_for(id, data.text()));
+                tx.read_clipboard(move |s: &mut AppState, data, _| s.paste_clipboard(id, data));
             }
         } else if event.is_command('c') {
             #[cfg(unix)]

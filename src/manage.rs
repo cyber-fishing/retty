@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use rune::{TextEdit, Tx};
 
-use crate::app::{AppState, Panel};
-use crate::config::{Machine, WorkPage, home_dir};
+use crate::app::{AppState, Panel, SwitchMode};
+use crate::config::{Machine, home_dir};
 use crate::import::{ImportForm, expand_home, valid_host, valid_user};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,7 +110,6 @@ impl AppState {
     pub fn close_panel(&mut self) {
         #[cfg(unix)]
         {
-            self.inbox.preview = None;
             self.inbox.actions = None;
             self.inbox.confirm_remove = None;
         }
@@ -122,7 +121,7 @@ impl AppState {
         self.focus_requested = true;
     }
 
-    /// Escape backs out of a nested preview or remove confirmation before closing its drawer.
+    /// Escape backs out of a nested menu or remove confirmation before closing its drawer.
     pub fn back(&mut self) {
         #[cfg(unix)]
         if matches!(self.panel, Panel::Inbox) {
@@ -130,7 +129,7 @@ impl AppState {
                 self.inbox.confirm_remove = None;
                 return;
             }
-            if self.inbox.confirm_remove.take().is_some() || self.inbox.preview.take().is_some() {
+            if self.inbox.confirm_remove.take().is_some() {
                 return;
             }
             if self.inbox.filter == crate::inbox::Filter::Servers {
@@ -147,9 +146,45 @@ impl AppState {
     }
 
     pub fn open_switcher(&mut self) {
+        let snapshots = self
+            .pages
+            .iter()
+            .filter_map(|(page, view)| {
+                let screen = self.session(view.active?)?.contents();
+                let mut lines: Vec<_> = screen
+                    .lines()
+                    .rev()
+                    .filter(|line| !line.trim().is_empty())
+                    .take(5)
+                    .map(|line| line.chars().take(72).collect::<String>())
+                    .collect();
+                lines.reverse();
+                Some((page.clone(), lines))
+            })
+            .collect();
+        let selected = self
+            .config
+            .machines
+            .iter()
+            .flat_map(|machine| self.config.pages_of(&machine.id))
+            .filter(|page| !page.is_root() || self.terminal_count(&page.id) > 0)
+            .position(|p| p.id == self.config.active_page_id)
+            .unwrap_or(0);
         self.begin_panel();
         self.panel = Panel::Switcher {
+            mode: SwitchMode::Pages(snapshots),
             query: Box::new(edit("")),
+            selected_for: String::new(),
+            selected,
+        };
+    }
+
+    pub fn open_connection_picker(&mut self) {
+        self.begin_panel();
+        self.panel = Panel::Switcher {
+            mode: SwitchMode::Connect,
+            query: Box::new(edit("")),
+            selected_for: String::new(),
             selected: 0,
         };
     }
@@ -195,7 +230,6 @@ impl AppState {
         self.tools_machine = None;
         #[cfg(unix)]
         {
-            self.inbox.preview = None;
             self.inbox.actions = None;
             self.inbox.confirm_remove = None;
         }
@@ -269,6 +303,37 @@ impl AppState {
         }));
     }
 
+    pub fn open_servers_settings(&mut self) {
+        self.open_settings();
+        self.focus_form = false;
+        if let Panel::Settings(form) = &mut self.panel {
+            form.tab = SettingsTab::Servers;
+        }
+    }
+
+    /// Server management can switch machines while preferences are still
+    /// being previewed. Preserve that draft until Done or Cancel.
+    pub fn connect_from_settings(&mut self, id: &str) {
+        let Panel::Settings(form) = &self.panel else {
+            return;
+        };
+        let dirty = form.appearance != self.config.appearance
+            || form.persist != self.config.persist_sessions
+            || form.reduce_motion != self.config.reduce_motion
+            || form.show_tray != self.config.show_tray
+            || form.allow_clipboard != self.config.allow_clipboard
+            || form.confirm_paste != self.config.confirm_paste
+            || form.auto_receive != self.config.auto_receive
+            || form.fields[0].text != self.config.font_size.to_string()
+            || form.fields[1].text != self.config.forward_idle_minutes.to_string();
+        let draft = std::mem::replace(&mut self.panel, Panel::None);
+        self.connect_machine(id);
+        if dirty {
+            self.panel = draft;
+            self.focus_requested = false;
+        }
+    }
+
     pub fn save_settings(&mut self) -> bool {
         let Panel::Settings(form) = &mut self.panel else {
             return false;
@@ -315,7 +380,7 @@ impl AppState {
         self.dismiss_panel();
         self.save();
         if restart {
-            self.notice = Some(tr!("settings.restart").into());
+            self.acknowledge(tr!("settings.restart"));
         }
         true
     }
@@ -368,12 +433,9 @@ impl AppState {
         for row in form.rows.drain(..).filter(|row| row.selected) {
             let mut machine = row.machine;
             machine.remote_daemon = !form.direct;
-            self.config.pages.push(WorkPage::default_for(&machine));
             self.config.upsert_machine(machine);
         }
         self.dismiss_panel();
-        self.sidebar_open = true;
-        self.inactive_open = true;
         self.acknowledge(plural!("import.done", count));
         self.save();
     }
@@ -520,7 +582,6 @@ impl AppState {
             machine.cwd = machine.cwd.map(|p| expand_home(&p));
         }
         let id = machine.id.clone();
-        let created = form.id.is_none();
         let changed_endpoint = self.config.machine(&id).is_some_and(|old| {
             !is_local
                 && (old.control_path() != machine.control_path()
@@ -582,28 +643,8 @@ impl AppState {
                 self.ensure_terminal();
             }
         }
-        if created {
-            // Selecting the new page opens it immediately. Preserve any unrelated settings draft.
-            let parent = self.settings_parent.take().filter(|f| {
-                f.appearance != self.config.appearance
-                    || f.persist != self.config.persist_sessions
-                    || f.reduce_motion != self.config.reduce_motion
-                    || f.show_tray != self.config.show_tray
-                    || f.allow_clipboard != self.config.allow_clipboard
-                    || f.confirm_paste != self.config.confirm_paste
-                    || f.auto_receive != self.config.auto_receive
-                    || f.fields[0].text != self.config.font_size.to_string()
-                    || f.fields[1].text != self.config.forward_idle_minutes.to_string()
-            });
-            self.new_page(&id);
-            if let Some(parent) = parent {
-                self.panel = Panel::Settings(parent);
-                self.focus_requested = false;
-            }
-        } else {
-            self.dismiss_panel();
-            self.save();
-        }
+        self.dismiss_panel();
+        self.save();
         true
     }
 
@@ -627,9 +668,14 @@ impl AppState {
         self.disconnect_host(id);
         self.config.remove_machine(id);
         self.forwards.close_machine(id);
-        self.panel = Panel::None;
+        let parent = self.settings_parent.take();
+        self.dismiss_panel();
         let active = self.active_page_id();
         self.select_page(&active);
+        if let Some(form) = parent {
+            self.panel = Panel::Settings(form);
+            self.focus_requested = false;
+        }
     }
 
     /// Turns network sharing on or off for a machine. Applies to terminals opened afterwards.
@@ -641,7 +687,6 @@ impl AppState {
             return;
         }
         machine.share_network = !machine.share_network;
-        let on = machine.share_network;
         #[cfg(unix)]
         {
             self.retry_share(machine_id);
@@ -649,14 +694,9 @@ impl AppState {
                 self.hosts.share(&machine, self.wake.clone());
             }
         }
-        let name = machine.name.clone();
+        // The switch reflects intent. Only the acknowledged channel earns a badge.
         self.config.upsert_machine(machine);
         self.save();
-        self.acknowledge(if on {
-            tr!("share.enabled", name = name)
-        } else {
-            tr!("share.disabled", name = name)
-        });
     }
 
     // ---- pages ---------------------------------------------------------------------------
@@ -790,7 +830,7 @@ impl AppState {
             match self.spawn_terminal(&page_id, size, crate::app::StartDirectory::Path(cwd)) {
                 Ok(new_id) => new_id,
                 Err(error) => {
-                    self.notice = Some(error);
+                    self.warn(error);
                     return;
                 }
             };
@@ -814,6 +854,8 @@ impl AppState {
         }
         self.selections.remove(&id);
         self.bells_seen.remove(&id);
+        #[cfg(unix)]
+        self.signals_seen.remove(&id);
         if let Some(position) = self.sessions.iter().position(|session| session.id == id) {
             let mut old = self.sessions.remove(position);
             old.terminate();
@@ -855,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn machine_form_validates_and_adds_a_machine_with_a_page() {
+    fn saving_a_machine_does_not_create_a_page_or_connect() {
         let mut state = state();
         state.open_machine_form(None);
         assert!(!state.save_machine_form(), "host is required");
@@ -877,11 +919,26 @@ mod tests {
         assert_eq!(machine.destination().as_deref(), Some("me@gpu.example"));
         assert_eq!(machine.port, Some(2222));
         assert!(machine.share_network);
-        // A first page for the new machine is created and selected.
-        assert_eq!(state.config.active_page().machine_id, machine.id);
+        assert_eq!(state.config.active_page().machine_id, "local");
+        assert_eq!(state.config.pages_of(&machine.id).count(), 0);
+        assert!(state.sessions.is_empty());
         state.delete_machine(&machine.id);
         assert!(state.config.machine(&machine.id).is_none());
         assert!(state.config.active_page().machine_id == "local");
+    }
+
+    #[test]
+    fn server_action_does_not_commit_or_discard_a_settings_draft() {
+        let mut state = state();
+        state.open_servers_settings();
+        let original = state.config.font_size;
+        state.form_field(0).text = "26".into();
+        state.connect_from_settings("local");
+        assert_eq!(state.form_field(0).text, "26");
+        assert_eq!(state.config.font_size, original);
+        state.dismiss_panel();
+        assert_eq!(state.config.font_size, original);
+        assert!(state.focused_session().unwrap().alive());
     }
 
     #[test]

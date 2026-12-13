@@ -337,14 +337,14 @@ impl AppState {
         match self.resolve_link(id, &link.url) {
             Ok(url) => {
                 if let Err(error) = tx.open_url(&url) {
-                    self.notice = Some(tr!(
+                    self.warn(tr!(
                         "links.open",
                         url = url,
                         error = format_args!("{error:?}")
                     ));
                 }
             }
-            Err(error) => self.notice = Some(error),
+            Err(error) => self.warn(error),
         }
     }
 
@@ -387,7 +387,7 @@ impl AppState {
             .map_err(|error| tr!("links.forwardError", error = error))?;
         let local = links::rewrite(&target, mapping.local_port).ok_or(tr!("links.rewrite"))?;
         self.forward_urls.insert(mapping.id, local.clone());
-        self.notice = Some(tr!(
+        self.acknowledge(tr!(
             "links.forwarded",
             name = machine.name,
             host = host,

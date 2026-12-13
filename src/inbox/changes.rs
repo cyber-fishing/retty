@@ -1,13 +1,13 @@
 //! Serialize small file mutations in click order, including fast pause-resume
 //! sequences. A full disk or a slow unlink must not stop terminal input.
-use super::{Event, Record, Sender, TransferId, disk, preview};
+use super::{Event, Record, Sender, TransferId, disk};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 pub(super) enum Change {
+    Sent(Vec<super::Dispatch>),
     Read(Vec<TransferId>),
-    Preview(Record, std::sync::Weak<()>),
     Pause(Record, bool),
     Discard(Vec<Record>),
     Remove(Record),
@@ -24,12 +24,11 @@ impl Changes {
         let worker = thread::spawn(move || {
             for change in rx {
                 match change {
-                    Change::Preview(record, ticket) => {
-                        if ticket.strong_count() != 0 {
-                            let content = preview::load(&root, &record).unwrap_or_else(|e| {
-                                preview::Content::Error(tr!("preview.readError", error = e))
-                            });
-                            sender.emit(Event::Previewed(ticket, content));
+                    Change::Sent(records) => {
+                        if let Err(e) = disk::private(&root).and_then(|()| {
+                            crate::config::write_json(&root.join("sent.json"), &records)
+                        }) {
+                            sender.emit(Event::Notice(tr!("upload.saveFailed", error = e)));
                         }
                     }
                     Change::Read(ids) => {

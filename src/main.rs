@@ -15,6 +15,8 @@ mod inbox;
 mod interact;
 mod manage;
 #[cfg(unix)]
+mod paste;
+#[cfg(unix)]
 mod remote;
 mod render;
 mod split;
@@ -22,6 +24,8 @@ mod storage;
 mod terminal;
 mod tray;
 mod ui;
+#[cfg(unix)]
+mod upload;
 
 use rune::{App, AppSpec, KeyEvent, Tx};
 
@@ -162,7 +166,19 @@ fn main() {
             return;
         }
     }
-    if let Err(error) = rune::set_app_icon(include_bytes!("../assets/icon.png").to_vec()) {
+    // Leave an installed app's icon to AppKit. Overriding it on launch
+    // causes a visible size jump between Finder and the running Dock item.
+    #[cfg(target_os = "macos")]
+    let icon = if std::env::current_exe().is_ok_and(|file| file.ends_with("Contents/MacOS/retty")) {
+        None
+    } else {
+        Some(include_bytes!("../assets/icon-macos.png").as_slice())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let icon = Some(include_bytes!("../assets/icon.png").as_slice());
+    if let Some(bytes) = icon
+        && let Err(error) = rune::set_app_icon(bytes)
+    {
         eprintln!("Retty could not set its application icon: {error}");
     }
     let application = app(spec());

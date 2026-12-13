@@ -198,13 +198,32 @@ impl Session {
         Ok(session)
     }
 
-    fn read_output(&self, mut reader: Box<dyn Read + Send>, done: mpsc::Sender<()>) {
+    fn read_output(self: &Arc<Self>, mut reader: Box<dyn Read + Send>, done: mpsc::Sender<()>) {
+        let mut reply: Option<std::thread::JoinHandle<()>> = None;
         let mut buf = vec![0; 64 * 1024];
         // EOF or EIO once every holder of the slave side is gone.
         while let Ok(n @ 1..) = reader.read(&mut buf) {
             // Short critical sections, so frames and requests get in between during a flood.
             for chunk in buf[..n].chunks(PARSE_CHUNK) {
-                self.update(|term| term.parser.process(chunk));
+                let mut query = false;
+                self.update(|term| {
+                    term.parser.process(chunk);
+                    query = term.parser.callbacks_mut().program.take_query();
+                });
+                // The output reader must keep draining even if the application
+                // is temporarily not reading its PTY. Never queue stale replies.
+                if query && reply.as_ref().is_none_or(|job| job.is_finished()) {
+                    let session = self.clone();
+                    reply = std::thread::Builder::new()
+                        .name("retty-status".into())
+                        .spawn(move || {
+                            if let Ok(mut writer) = session.writer.try_lock() {
+                                let _ = writer.write_all(crate::program::REPLY);
+                                let _ = writer.flush();
+                            }
+                        })
+                        .ok();
+                }
             }
         }
         let _ = done.send(());
@@ -351,6 +370,7 @@ impl Session {
             cwd: events.cwd.clone(),
             clipboard: events.clipboard.clone(),
             bell: events.bell,
+            program: events.program.current(),
         };
         parser.screen_mut().set_scrollback(0);
         frame
@@ -488,6 +508,40 @@ mod tests {
         assert_eq!(frame.cwd.as_deref(), Some(Path::new("/tmp/a b")));
         assert_eq!(frame.session.cwd, frame.cwd);
         assert_eq!(frame.clipboard, Some((2, "second".into())));
+        session.close();
+    }
+
+    #[test]
+    fn status_capability_reply_and_reports_survive_snapshotting() {
+        use crate::program::{REPLY, State};
+        // Simulate a TUI that enables reporting only after the terminal
+        // confirms support. Read the fixed reply in raw mode without echo.
+        let script = format!(
+            r#"stty raw -echo
+printf '\033]7501;?\033\\'
+reply=$(dd bs=1 count={} 2>/dev/null)
+case "$reply" in
+  *'7501;?:states=idle,working,done,blocked,error'*) printf '\033]7501;state=blocked:app=test\033\\';;
+esac
+dd bs=1 count=1 >/dev/null 2>&1
+printf '\033]7501;state=done\007'
+sleep 30"#,
+            REPLY.len()
+        );
+        let session = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), script],
+            ..Default::default()
+        })
+        .unwrap();
+        let frame = wait(&session, "waiting for input", |f| {
+            f.program == Some((1, State::Blocked))
+        });
+        assert!(!frame.vt.contains("7501"));
+        session.input(b"x").unwrap();
+        let done = wait(&session, "done", |f| f.program == Some((2, State::Done)));
+        assert_eq!(done.bell, 0);
+        assert_eq!(session.frame(0).program, done.program);
         session.close();
     }
 

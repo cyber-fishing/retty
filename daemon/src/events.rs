@@ -12,6 +12,7 @@ pub(crate) struct Events {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) clipboard: Option<(u64, String)>,
     pub(crate) bell: u64,
+    pub(crate) program: crate::program::Reports,
 }
 
 impl vt100::Callbacks for Events {
@@ -35,6 +36,7 @@ impl vt100::Callbacks for Events {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        self.program.osc(params);
         if let [b"7", rest @ ..] = params
             && let Some(path) = osc7_path(&rest.join(&b';'))
         {

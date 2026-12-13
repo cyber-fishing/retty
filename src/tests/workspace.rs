@@ -68,7 +68,7 @@ fn first_frame_contains_the_core_workspace_shell() {
     runtime.frame(0.0);
     assert!(runtime.find("sidebar").is_some());
     assert!(runtime.find("machine-local").is_some());
-    assert!(runtime.find("page-page-1").is_some());
+    assert!(runtime.find("page-page-1").is_none());
     assert!(runtime.find("menu-machine-local").is_some());
     assert!(runtime.find("add-machine").is_none());
     assert!(runtime.find("terminal-tabs").is_some());
@@ -127,6 +127,8 @@ fn zoom_changes_font_and_grid() {
 fn pages_rename_inline_and_tabs_drop_onto_the_right_pane() {
     let mut runtime = runtime(state_with_terminal());
     runtime.frame(0.0);
+    runtime.state.new_page("local");
+    runtime.frame(0.01);
     let page = runtime.state.active_page_id();
     let key = format!("page-{page}");
     let (x, y) = runtime.find(&key).unwrap();
@@ -263,7 +265,7 @@ fn narrow_settings_and_import_are_reachable_and_isolated() {
     let machine = &rt.state.config.machines[1];
     assert_eq!(machine.destination().as_deref(), Some("user@two"));
     assert_eq!(machine.port, Some(2222));
-    assert_eq!(rt.state.config.pages_of(&machine.id).count(), 1);
+    assert_eq!(rt.state.config.pages_of(&machine.id).count(), 0);
     assert_eq!(rt.state.focused_id(), active);
     assert_eq!(rt.state.sessions.len(), 1, "import never logs in");
 }
@@ -405,7 +407,7 @@ fn a_single_tab_stays_compact_and_new_tabs_scroll_into_view() {
 }
 
 #[test]
-fn inactive_hosts_stay_searchable_and_quick_switch_never_sends_text_to_the_shell() {
+fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     let mut config = local_config();
     let mut local = config.pages[0].clone();
     local.name = "Build reports".into();
@@ -413,9 +415,9 @@ fn inactive_hosts_stay_searchable_and_quick_switch_never_sends_text_to_the_shell
     config.pages.push(local);
     let mut machine = config::Machine::ssh("Studio GPU", "studio.invalid");
     machine.user = Some("research".into());
+    let machine_id = machine.id.clone();
     let remote = config::WorkPage::new("Model training", &machine);
-    let machine_key = format!("machine-{}", machine.id);
-    let open_key = format!("machine-open-{}", machine.id);
+    let machine_key = format!("machine-{machine_id}");
     let page_key = format!("page-{}", remote.id);
     config.upsert_machine(machine);
     config.pages.push(remote);
@@ -425,19 +427,24 @@ fn inactive_hosts_stay_searchable_and_quick_switch_never_sends_text_to_the_shell
     let mut rt = runtime(state);
     rt.frame(0.);
     rt.frame(0.5);
-    assert!(rt.find("toggle-inactive").is_some());
+    assert!(rt.find("connect-machine").is_some());
     assert!(rt.find(&machine_key).is_none());
+    assert!(rt.find("toggle-inactive").is_none());
+    assert!(rt.find(&page_key).is_none());
+    press_button(&mut rt, "connect-machine");
+    rt.frame(0.8);
+    assert!(rt.find("switch-item-0").is_some());
+    assert!(rt.find("switch-item-1").is_none());
     assert!(rt.find("add-machine").is_none());
     assert!(rt.find("import-machines").is_none());
-    press_button(&mut rt, "toggle-inactive");
-    rt.frame(0.8);
-    assert!(rt.find(&machine_key).is_some());
-    assert!(rt.find(&open_key).is_some());
-    assert!(
-        rt.find(&page_key).is_none(),
-        "disconnected hosts must not repeat their default workspace"
-    );
-    press_button(&mut rt, "toggle-inactive");
+    assert_eq!(rt.state.sessions.len(), 1);
+    press_button(&mut rt, "manage-servers");
+    rt.frame(0.95);
+    assert!(rt.find("add-machine").is_some());
+    assert!(rt.find("import-machines").is_some());
+    assert!(rt.find(&format!("server-settings-{machine_id}")).is_some());
+    assert!(rt.find(&format!("connect-server-{machine_id}")).is_some());
+    rt.key(KeyEvent::from(Key::Escape));
     rt.frame(1.);
     rt.frame(1.3);
     assert!(rt.find(&machine_key).is_none());
@@ -493,13 +500,146 @@ fn clipboard_feedback_in_a_drawer_expires_without_moving_the_grid() {
     press_button(&mut rt, "copy-send");
     rt.frame(1.5);
     rt.frame(1.9);
-    let (dx, _) = rt.find("drawer").unwrap();
-    let (x, y) = rt.find("notice").unwrap();
-    assert!((dx - x).abs() < 5. && y < 770.);
+    let (drawer, _) = rt.presented("drawer").unwrap();
+    let (toast, _) = rt.presented("notice").unwrap();
+    assert!(toast[0] >= drawer[0] && toast[0] + toast[2] <= drawer[0] + drawer[2]);
+    assert!(toast[2] <= 348. && toast[3] <= 30.);
+    assert!(toast[1] < 770.);
     assert_eq!(rt.state.focused_session().unwrap().size(), size);
     rt.frame(6.);
     rt.frame(6.4);
     assert!(rt.find("notice").is_none());
     assert!(rt.find("copy-send").is_some());
     assert_eq!(rt.state.focused_session().unwrap().size(), size);
+}
+
+#[test]
+fn transient_feedback_expires_without_resizing_or_intercepting_input() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    rt.frame(0.4);
+    let geometry = rt.presented(app::PRIMARY_PANE).unwrap().0;
+    let focused = rt.state.focused_id();
+    rt.update(|s, _| s.warn("first"));
+    rt.frame(0.1);
+    rt.frame(4.);
+    rt.update(|s, _| s.warn("replacement"));
+    rt.frame(0.1);
+    rt.frame(0.8);
+    assert_eq!(rt.state.notice.as_deref(), Some("replacement"));
+    let (rect, _) = rt.presented("notice").unwrap();
+    assert!(rect[0] + rect[2] <= 1280. && rect[1] + rect[3] < 768.);
+    assert!(rect[2] < 180. && rect[3] <= 32.);
+    assert_eq!(rt.presented(app::PRIMARY_PANE).unwrap().0, geometry);
+    type_text(&mut rt, "echo ACTIVE_$((3+8))");
+    rt.key(Key::Enter.into());
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "ACTIVE_11")));
+    assert_eq!(rt.state.focused_id(), focused);
+    rt.frame(4.);
+    rt.frame(0.5);
+    assert!(rt.find("notice").is_none());
+    assert_eq!(rt.presented(app::PRIMARY_PANE).unwrap().0, geometry);
+}
+
+#[test]
+fn overview_moves_across_cards_and_returns_to_ungrouped_tabs() {
+    let mut rt = runtime(state_with_terminal());
+    let root = rt.state.focused_id();
+    for _ in 0..5 {
+        rt.state.new_page("local");
+    }
+    let pages = rt.state.config.pages.clone();
+    rt.state.collapsed.insert("local".into());
+    rt.state.sidebar_open = false;
+    let original = rt.state.focused_id();
+    rt.frame(0.);
+    rt.frame(0.5);
+    let grid = rt.state.grid[0];
+    rt.key(Key::Command('k').into());
+    rt.frame(1.);
+    rt.frame(1.4);
+    assert!(rt.find("page-overview-row-1").is_some());
+    assert_eq!(rt.state.grid[0], grid);
+    rt.key(Key::Up.into());
+    rt.frame(1.6);
+    rt.key(Key::Escape.into());
+    rt.frame(1.9);
+    assert_eq!(rt.state.focused_id(), original);
+    assert!(!rt.state.sidebar_open);
+    assert!(rt.state.collapsed.contains("local"));
+    rt.key(Key::Command('k').into());
+    rt.frame(2.);
+    rt.frame(2.4);
+    assert!(matches!(
+        &rt.state.panel,
+        app::Panel::Switcher { selected: 5, .. }
+    ));
+    rt.key(Key::Up.into());
+    rt.frame(2.6);
+    assert!(matches!(
+        &rt.state.panel,
+        app::Panel::Switcher { selected: 1, .. }
+    ));
+    rt.key(Key::Enter.into());
+    rt.frame(3.);
+    rt.frame(3.4);
+    assert_eq!(rt.state.active_page_id(), pages[1].id);
+    assert!(rt.state.sidebar_open);
+    assert!(!rt.state.collapsed.contains("local"));
+    assert!(rt.find(&format!("page-{}", pages[1].id)).is_some());
+    press_button(&mut rt, "machine-open-local");
+    rt.frame(3.8);
+    assert_eq!(rt.state.focused_id(), root);
+    assert_eq!(rt.state.sessions.len(), 6);
+    assert_eq!(rt.state.config.pages.len(), 6);
+}
+
+#[cfg(unix)]
+#[test]
+fn program_reports_surface_only_on_their_own_tab_page_or_collapsed_machine() {
+    let mut rt = runtime(state_with_terminal());
+    rt.state.new_page("local");
+    let page = rt.state.active_page_id();
+    let id = rt.state.focused_id().unwrap();
+    rt.state.add_terminal();
+    rt.frame(0.);
+    rt.state
+        .session(id)
+        .unwrap()
+        .send("printf '\\033]7501;state=blocked:kind=question\\007'\r");
+    assert!(wait(&mut rt, |s| s
+        .session(id)
+        .unwrap()
+        .program_signal()
+        .is_some()));
+    rt.frame(1.);
+    assert!(rt.find(&format!("tab-signal-{id}")).is_some());
+    assert!(rt.find("notice").is_none());
+    rt.state.connect_machine("local");
+    rt.frame(1.5);
+    rt.frame(1.9);
+    assert!(rt.find(&format!("page-signal-{page}")).is_some());
+    rt.key(Key::Command('k').into());
+    rt.frame(0.25);
+    rt.frame(0.4);
+    assert!(rt.find(&format!("overview-signal-{page}")).is_some());
+    rt.key(Key::Escape.into());
+    rt.frame(0.4);
+    press_button(&mut rt, "machine-toggle-local");
+    rt.frame(2.3);
+    rt.frame(2.8);
+    assert!(rt.find("machine-signal-local").is_some());
+    assert!(rt.state.config.active_page().is_root());
+    rt.state
+        .session(id)
+        .unwrap()
+        .send("printf '\\033]7501;state=clear\\007'\r");
+    assert!(wait(&mut rt, |s| s
+        .session(id)
+        .unwrap()
+        .program_signal()
+        .is_none()));
+    rt.frame(3.4);
+    assert!(rt.find("machine-signal-local").is_none());
+    assert!(rt.find("notice").is_none());
 }

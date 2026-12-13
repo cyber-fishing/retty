@@ -120,11 +120,6 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
     {
         let host = machine.id.clone();
         let id = state.focused_id();
-        let target = state
-            .config
-            .pages_of(machine_id)
-            .next()
-            .map(|p| p.id.clone());
         let connected = state.hosts.connected(machine_id)
             || current
                 && state.focused_session().is_some_and(|s| {
@@ -142,9 +137,9 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
             move |s, _| {
                 if connected {
                     s.disconnect_host(&host);
-                } else if !current && let Some(page) = &target {
+                } else if !current {
                     s.toggle_tools();
-                    s.select_page(page);
+                    s.connect_machine(&host);
                 } else if let Some(id) = id {
                     s.resume_page();
                     s.restart_terminal(id);
@@ -249,8 +244,7 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                         false,
                         move |s: &mut AppState, tx: &mut Tx| {
                             if let Err(e) = tx.open_url(&link) {
-                                s.notice =
-                                    Some(tr!("tools.openError", error = format_args!("{e:?}")));
+                                s.warn(tr!("tools.openError", error = format_args!("{e:?}")));
                             }
                         },
                     )

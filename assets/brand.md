@@ -24,8 +24,16 @@
 ## 文件
 
 - `icon.svg`：主图标的矢量母版。
-- `icon.png`：512 × 512 RGBA，已内嵌到原生程序，用于窗口、Dock 和应用切换器。
+- `icon.png` 为 512 × 512 RGBA，供 Linux 等平台使用。
+- `icon-macos.png` 在 1024 × 1024 的透明画布中居中保留 824 × 824 的原始标志，用于独立程序和多尺寸 `.icns`。启用 `.app` 时由系统读取包内图标，启动时保持相同尺寸。
 - `tray.svg`：同一符号的单色、透明矢量版本。
 - `tray-18.png` / `tray-36.png`：托盘的 1× / 2× RGBA 位图。
 
 更新视觉时先修改 SVG，再同步生成 PNG。图标最小显示尺寸为 16 px；小尺寸仍只使用 `>_`，不添加产品名或其他装饰。
+
+
+可通过 librsvg 从相同母版导出 macOS 构建素材。
+
+```sh
+rsvg-convert --width 824 --height 824 --page-width 1024 --page-height 1024 --left 100 --top 100 assets/icon.svg -o assets/icon-macos.png
+```

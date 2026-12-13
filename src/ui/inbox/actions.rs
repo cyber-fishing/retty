@@ -40,47 +40,6 @@ pub(super) fn hover(ui: &Ui, entry: &Entry, selected: bool) -> El {
         .child(more(ui, id))
 }
 
-pub(super) fn footer(ui: &Ui, entry: &Entry) -> El {
-    let id = entry.record.file.id;
-    row()
-        .w_full()
-        .h(if ui.panel.short { 48. } else { 60. })
-        .px(15.)
-        .gap(7.)
-        .center_y()
-        .fill(ui.raised)
-        .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.08))
-        .child(more(ui, id))
-        .child(
-            text_button(
-                ui,
-                format!("show-file-{id}"),
-                reveal_label(ui),
-                false,
-                move |s, _| s.inbox.request_path(id, rune::PathAction::Reveal),
-            )
-            .px(6.),
-        )
-        .child(el().grow(1.))
-        .child(
-            text_button(
-                ui,
-                format!("open-with-{id}"),
-                tr!(ui, "file.openWith"),
-                false,
-                move |s, tx| s.inbox.choose_application(id, tx),
-            )
-            .px(6.),
-        )
-        .child(text_button(
-            ui,
-            format!("open-file-{id}"),
-            tr!(ui, "file.open"),
-            true,
-            move |s, _| s.inbox.request_path(id, rune::PathAction::Open),
-        ))
-}
-
 fn item(
     ui: &Ui,
     key: String,
@@ -131,31 +90,22 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             s.inbox.actions = None;
             s.inbox.confirm_remove = None
         });
-    if state.inbox.preview.is_none() {
-        body = body
-            .child(item(
-                ui,
-                format!("open-file-{id}"),
-                tr!(ui, "file.open"),
-                &OPEN,
-                move |s, _| s.inbox.request_path(id, rune::PathAction::Open),
-            ))
-            .child(item(
-                ui,
-                format!("open-with-{id}"),
-                tr!(ui, "file.openWith"),
-                &DOCUMENT,
-                move |s, tx| s.inbox.choose_application(id, tx),
-            ))
-            .child(item(
-                ui,
-                format!("reveal-file-{id}"),
-                reveal_label(ui),
-                &FOLDER_OPEN,
-                move |s, _| s.inbox.request_path(id, rune::PathAction::Reveal),
-            ))
-            .child(el().h(1.).w_full().my(2.).fill(ui.border));
-    }
+    body = body
+        .child(item(
+            ui,
+            format!("open-file-{id}"),
+            tr!(ui, "file.open"),
+            &OPEN,
+            move |s, _| s.inbox.request_path(id, rune::PathAction::Open),
+        ))
+        .child(item(
+            ui,
+            format!("reveal-file-{id}"),
+            reveal_label(ui),
+            &FOLDER_OPEN,
+            move |s, _| s.inbox.request_path(id, rune::PathAction::Reveal),
+        ))
+        .child(el().h(1.).w_full().my(2.).fill(ui.border));
     body = body
         .child(item(
             ui,
@@ -183,41 +133,37 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 tx.save_file(opts, move |s: &mut AppState, result, _| match result {
                     Ok(Some(target)) => s.inbox.export(id, source, target),
                     Ok(None) => {}
-                    Err(e) => {
-                        s.notice = Some(tr!("file.dialogError", error = format_args!("{e:?}")))
-                    }
+                    Err(e) => s.warn(tr!("file.dialogError", error = format_args!("{e:?}"))),
                 });
             },
         ));
-    if state.inbox.preview.is_none() {
-        let confirming = state.inbox.confirm_remove == Some(id);
-        let label = if confirming {
-            tr!(ui, "file.confirmRemove")
-        } else {
-            tr!(ui, "file.removeLocal")
-        };
-        body = body
-            .child(el().h(1.).w_full().my(2.).fill(ui.border))
-            .child(
-                button(ui, row())
-                    .key(format!("remove-file-{id}"))
-                    .role("button")
-                    .label(label)
-                    .h(33.)
-                    .w_full()
-                    .px(10.)
-                    .radius(6.)
-                    .center_y()
-                    .gap(10.)
-                    .on_press(move |s: &mut AppState| {
-                        s.inbox.remove(id);
-                        if confirming {
-                            s.inbox.actions = None;
-                        }
-                    })
-                    .child(symbol(&CLOSE, 15., ui.warning))
-                    .child(text(label).font(field_font()).color(ui.warning)),
-            );
-    }
+    let confirming = state.inbox.confirm_remove == Some(id);
+    let label = if confirming {
+        tr!(ui, "file.confirmRemove")
+    } else {
+        tr!(ui, "file.removeLocal")
+    };
+    body = body
+        .child(el().h(1.).w_full().my(2.).fill(ui.border))
+        .child(
+            button(ui, row())
+                .key(format!("remove-file-{id}"))
+                .role("button")
+                .label(label)
+                .h(33.)
+                .w_full()
+                .px(10.)
+                .radius(6.)
+                .center_y()
+                .gap(10.)
+                .on_press(move |s: &mut AppState| {
+                    s.inbox.remove(id);
+                    if confirming {
+                        s.inbox.actions = None;
+                    }
+                })
+                .child(symbol(&CLOSE, 15., ui.warning))
+                .child(text(label).font(field_font()).color(ui.warning)),
+        );
     Some(present(state, floating(ui, body, 11.), 0., -3.))
 }

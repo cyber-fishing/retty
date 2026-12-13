@@ -5,6 +5,7 @@ import ctypes as c
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import struct
 import subprocess
@@ -138,18 +139,18 @@ def remote_delivery(ui, home, config, env):
     settings = workspace()
     remote = next(m for m in settings["machines"] if m.get("host") == "retty-test")
     assert remote["remote_daemon"]
-    page = next(p for p in settings["pages"] if p["machine_id"] == remote["id"])
-    assert settings["active_page_id"] != page["id"]
+    assert not any(p["machine_id"] == remote["id"] for p in settings["pages"])
     assert not path.exists(), "import must not trigger installation"
     ui.capture("imported")
     ui.keys("Escape")
     ui.capture("inactive-server")
-    ui.keys("Control_L", "Shift_L", "k")
+    ui.click(189, 179)  # + opens saved destinations, without adding a server
     time.sleep(0.3)
     ui.type_text("retty test")
     ui.capture("switch-server")
+    assert not path.exists(), "search must not start SSH"
     ui.keys("Return")
-    wait_for(lambda: workspace()["active_page_id"] == page["id"], "select remote work page")
+    wait_for(lambda: workspace()["active_page_id"] != settings["active_page_id"], "connect machine")
     wait_for(path.is_socket, "deploy packaged daemon")
     sessions = wait_for(lambda: request(path, "list")["sessions"], "remote shell")
     assert len(sessions) == 1
@@ -191,12 +192,12 @@ def remote_delivery(ui, home, config, env):
     for name in "result":
         ui.keys(name)
     ui.capture("remote-find")
-    ui.keys("Return")  # Preview a search result without starting another app.
     result = next(item for item in sent if item["name"] == "result.csv")
-    wait_for((config / "inbox" / result["id"] / "read").exists, "read remote CSV preview")
-    ui.capture("remote-preview")
-    ui.keys("Escape")
-    ui.capture("back-to-results")
+    marker = config / "inbox" / result["id"] / "read"
+    assert not marker.exists(), "searching must not open the file"
+    ui.click(1198, 761)  # Mark read without launching a desktop application
+    wait_for(marker.exists, "mark received files read")
+    ui.capture("remote-read")
     ui.click(1238, 41)  # Close inbox, not the underlying session.
     if os.environ.get("RETTY_TEST_SLOW_LINK") == "1":
         # Under a reproducible bandwidth cap there is enough time to
@@ -233,7 +234,7 @@ def remote_delivery(ui, home, config, env):
         print("PASS  native pause, continued on same inode and verified 16 MiB")
     ui.keys("Control_L", "Shift_L", "w")
     wait_for(lambda: not request(path, "list")["sessions"], "close remote shell")
-    print("PASS  native SSH import, deployment, input, external CLI, verified files, repeated name, search, preview, close")
+    print("PASS  native SSH import, deployment, input, external CLI, verified files, repeated name, search, read state, close")
 
 
 def run(tmp):
@@ -278,14 +279,29 @@ def run(tmp):
         wait_for(ui.clipboard_ready, "OSC 52 clipboard ownership")
         rows = sessions()[0]["size"]["rows"]
         ui.keys("Control_L", "Shift_L", "v")
-        # The confirmation strip reduces the actual PTY height. Wait for it
-        # before sending Enter even on a cold software renderer.
-        wait_for(lambda: sessions()[0]["size"]["rows"] < rows, "paste preview")
+        # The prompt floats above the existing grid even with a cold renderer.
         ui.capture("paste")
+        assert sessions()[0]["size"]["rows"] == rows
         assert "PASTE_49" not in output()
         ui.keys("Control_L", "Return")
         wait_for(lambda: "PASTE_49" in output(), "confirmed paste")
         wait_for(lambda: sessions()[0]["size"]["rows"] == rows, "restored terminal height")
+        if shutil.which("xclip"):
+            image = (Path(__file__).resolve().parent.parent / "assets/tray-36.png").read_bytes()
+            subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-i"],
+                           input=image, check=True, env=env)
+            wait_for(ui.clipboard_ready, "image clipboard ownership")
+            ui.keys("Control_L", "Shift_L", "v")
+            wait_for(lambda: "clipboard.png" in output(), "paste image as local cache path")
+            cached = next(tmp.glob(".retty/cache/*/clipboard.png"))
+            assert cached.read_bytes() == image and str(cached) in output()
+            ui.capture("clipboard-image")
+            ui.keys("Control_L", "c")
+        ui.keys("Control_L", "Shift_L", "k")
+        ui.capture("overview")
+        assert len(sessions()) == 1
+        ui.keys("Escape")
+        time.sleep(0.3)
         ui.keys("Control_L", "Shift_L", "d")
         ui.capture("split-picker")
         assert len(sessions()) == 1, "opening the picker must not create a shell"
@@ -379,6 +395,10 @@ def run(tmp):
         wait_for(lambda: not request(path, "outbox", watch=False)["files"], "receipt ACK")
         ui.keys("Control_L", "Shift_L", "i")
         ui.capture("inbox")
+        ui.click(940, 762)
+        ui.capture("send")
+        ui.keys("Escape")
+        time.sleep(0.3)
         if directory := os.environ.get("RETTY_TEST_SCREENSHOTS"):
             # Reuse the isolated window's own PNG as a local picture fixture.
             picture = (Path(directory) / "native-settings.png").resolve()
@@ -394,10 +414,10 @@ def run(tmp):
             for name in "settings":
                 ui.keys(name)
             ui.capture("image-find")
-            ui.click(988, 231)
-            wait_for((receipt / "read").exists, "PNG preview")
-            ui.capture("image-preview")
-            ui.keys("Escape")
+            assert not (receipt / "read").exists()
+            ui.click(1198, 761)
+            wait_for((receipt / "read").exists, "mark received PNG read")
+            ui.capture("image-read")
             ui.click(1238, 41)
         else:
             ui.keys("Escape")

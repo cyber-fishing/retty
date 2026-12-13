@@ -23,6 +23,43 @@ pub(super) fn titles(state: &AppState) -> std::collections::HashMap<usize, Strin
         .collect()
 }
 
+// One small cue per destination, including grouped tabs. The program chooses
+// its state, but all icon shapes and wording are owned by the desktop.
+pub(super) fn signal(
+    ui: &Ui,
+    state: &AppState,
+    ids: impl Iterator<Item = usize>,
+    key: String,
+) -> Option<El> {
+    #[cfg(unix)]
+    {
+        use retty_daemon::program::State;
+        let status = ids
+            .filter_map(|id| {
+                let (seq, status) = state.session(id)?.program_signal()?;
+                let seen = state.signals_seen.get(&id) == Some(&seq);
+                match status {
+                    State::Done | State::Error if seen => None,
+                    State::Working if state.focused_id() == Some(id) => None,
+                    _ => Some(status),
+                }
+            })
+            .max()?;
+        let (icon, color, label) = match status {
+            State::Blocked => (&INFO, ui.warning, tr!(ui, "program.blocked")),
+            State::Error => (&ALERT, ui.warning, tr!(ui, "program.error")),
+            State::Done => (&CHECK, ui.online, tr!(ui, "program.done")),
+            State::Working => (&ACTIVITY, ui.muted, tr!(ui, "program.working")),
+        };
+        Some(symbol(icon, 13., color).key(key).label(label).help(label))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ui, state, ids, key);
+        None
+    }
+}
+
 fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     let view = state.current_view()?;
     let session = state.session(id)?;
@@ -163,7 +200,14 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
                 .color(ui.accent),
         );
     }
-    if members.iter().any(|&member| state.tab_has_bell(member)) {
+    if let Some(indicator) = signal(
+        ui,
+        state,
+        members.iter().copied(),
+        format!("tab-signal-{id}"),
+    ) {
+        tab = tab.child(indicator);
+    } else if members.iter().any(|&member| state.tab_has_bell(member)) {
         tab = tab.child(dot(ui.online));
     } else if !session.alive()
         && !matches!(
@@ -292,7 +336,11 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
         .user
         .as_ref()
         .map_or_else(|| name.to_owned(), |user| format!("{user}@{name}"));
-    let mut breadcrumb = format!("{}  /  {}", name, page.display_name(ui.messages));
+    let mut breadcrumb = if page.is_root() {
+        name.clone()
+    } else {
+        format!("{}  /  {}", name, page.display_name(ui.messages))
+    };
     let mut color = ui.faint;
     if let Some(s) = state.focused_session() {
         let cwd = s.display_cwd();
@@ -302,6 +350,10 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
             _ => ui.faint,
         };
         breadcrumb.push_str(&format!("\n{}", cwd.display()));
+    }
+    if let Some(notice) = state.notice.as_ref().filter(|n| n.warning) {
+        breadcrumb.push('\n');
+        breadcrumb.push_str(&notice.message);
     }
     let mut bar = row()
         .key("status-bar")
@@ -339,6 +391,14 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
         )
         .child(el().grow(1.));
     if let Some(session) = state.focused_session() {
+        #[cfg(unix)]
+        if state.uploading.contains(&session.id) {
+            bar = bar.child(
+                symbol(&SEND, 14., ui.accent)
+                    .key("paste-progress")
+                    .help(tr!(ui, "paste.uploading")),
+            );
+        }
         let (rows, cols) = session.size();
         if state.main_width > 410. {
             bar = bar.child(

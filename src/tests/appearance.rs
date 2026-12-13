@@ -56,7 +56,7 @@ fn appearance_is_previewed_without_mutating_the_workspace_and_cancel_restores_it
     press_button(&mut rt, "form-cancel");
     settle(&mut rt, 6.0);
     assert_eq!(rt.state.config, original);
-    assert!(contains(&rt, "Inbox"));
+    assert!(contains(&rt, "Transfers"));
     assert_eq!(rt.state.focused_id(), id);
     assert_eq!(fill(&rt, app::PRIMARY_PANE), rune::Color::srgb(0x151620));
 }

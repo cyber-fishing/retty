@@ -504,7 +504,7 @@ impl AppState {
         if let Some((id, previous)) = &self.hosts.last_share_error
             && id == host
         {
-            if self.notice.as_ref() == Some(previous) {
+            if self.notice.as_deref() == Some(previous.as_str()) {
                 self.notice = None;
             }
             self.hosts.last_share_error = None;
@@ -516,9 +516,8 @@ impl AppState {
             && machine.share_network == requested
         {
             machine.share_network = !requested;
-            self.feedback = None;
             self.hosts.last_share_error = Some((host.to_owned(), error.clone()));
-            self.notice = Some(error);
+            self.warn(error);
             self.save();
         }
     }
@@ -547,8 +546,7 @@ impl AppState {
                     match result {
                         Ok(socket) => self.inbox.watch(&host, &machine.name, socket),
                         Err(error) => {
-                            self.notice =
-                                Some(tr!("host.inbox", name = machine.name, error = error))
+                            self.warn(tr!("host.inbox", name = machine.name, error = error))
                         }
                     }
                 }
@@ -587,6 +585,8 @@ impl AppState {
                     if rebuilt {
                         self.selections.remove(&id);
                         self.bells_seen.remove(&id);
+                        #[cfg(unix)]
+                        self.signals_seen.remove(&id);
                     }
                     if let Some(socket) = socket
                         && let Some(machine) = self.config.machine(&host)
@@ -602,7 +602,7 @@ impl AppState {
                         }
                     }
                     if rebuilt {
-                        self.notice = Some(tr!("host.recreated").into());
+                        self.acknowledge(tr!("host.recreated"));
                     }
                     if self.focused_id() == Some(id) {
                         self.focus_requested = true;
@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(state.notice.as_deref(), Some("refused"));
         state.retry_share("another");
         assert_eq!(state.notice.as_deref(), Some("refused"));
-        state.notice = Some("different failure".into());
+        state.warn("different failure");
         state.retry_share(&host);
         assert_eq!(state.notice.as_deref(), Some("different failure"));
     }
