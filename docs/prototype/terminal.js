@@ -1,13 +1,13 @@
 // The prototype only interprets a few demo commands. No commands leave this page.
 let nextId=1;
 function shell(title, cwd, initial = [], kind='shell'){
-  const tab={id:'t'+nextId++,title,cwd,kind,input:'',history:[],entries:[],line:-1,scroll:0};
+  const tab={id:'t'+nextId++,title,cwd,kind,input:'',history:[],entries:[],line:-1,scroll:Infinity};
   for (const cmd of initial) { tab.entries.push({cmd,cwd}); tab.history.push(cmd); }
   return tab;
 }
 function folder(name,dir,initial=[],extra=[]){
   const first=shell(dir.split('/').at(-1)==='~'?'zsh':dir.split('/').at(-1),dir,initial);
-  return {id:'p'+nextId++,name,dir,tabs:[first,...extra],active:first.id,pair:[],ratio:.54};
+  return {id:'p'+nextId++,name,dir,tabs:[first,...extra],active:first.id,groups:[]};
 }
 function demoMachines(){
   const aurora=folder('Aurora','~/work/aurora',['fastfetch','ls'],[
@@ -176,8 +176,8 @@ function mirror(input,t){
 function bindScreen(pane,t){
   const screen=pane.querySelector('.screen');
   const input=screen.querySelector('.cmd');
-  screen.scrollTop=t.scroll;
-  screen.addEventListener('scroll',()=>{if(screen.isConnected)t.scroll=screen.scrollTop},{passive:true});
+  screen.scrollTop=t.scroll===Infinity?screen.scrollHeight:t.scroll;
+  screen.addEventListener('scroll',()=>{if(screen.isConnected)t.scroll=screen.scrollTop+screen.clientHeight>=screen.scrollHeight-2?Infinity:screen.scrollTop},{passive:true});
   input.setSelectionRange(t.input.length,t.input.length);
   mirror(input,t);
   for(const ev of ['input','keyup','select','click','focus'])input.addEventListener(ev,()=>mirror(input,t));
@@ -206,38 +206,9 @@ function bindScreen(pane,t){
     input.focus({preventScroll:true});
   });
 }
-function canSplit(){return $('#panes').clientWidth>=668}
-function dual(){return workspace().pair.length===2&&canSplit()}
 function renderPane(t,pair){
-  const head=pair?`<div class="pane-label" data-do="focus-pane" data-value="${t.id}">${ico(t.kind==='monitor'?'activity':'terminal',14)}<span class="ellipsis">${esc(t.title)}</span>${iconBtn('only', 'maximize-2', L('单独显示','Show only this pane'),t.id,'',14)}</div>`:'';
+  const head=pair?`<div class="pane-label" data-do="focus-pane" data-value="${t.id}">${ico(t.kind==='monitor'?'activity':'terminal',14)}<span class="ellipsis">${esc(t.title)}</span>${iconBtn('only',groupOf(t.id)?.zoom?'minimize-2':'maximize-2',groupOf(t.id)?.zoom?L('返回分屏','Restore split'):L('单独显示','Show only this pane'),t.id,'',14)}</div>`:'';
   return `<section class="pane ${workspace().active===t.id?'focused':''}" data-id="${t.id}">${head}<div class="screen">${t.entries.map(e=>`<div class="entry">${prompt(e.cwd,e.cmd)}${result(e)}</div>`).join('')}<div class="entry edit">${prompt(t.cwd,t.input,true)}</div></div></section>`;
-}
-function showPanes(){
-  const w=workspace(),pane=$('#panes'), split=dual();
-  const tabs=split?w.pair.map(current):[current()];
-  pane.innerHTML=tabs.map(t=>renderPane(t,split)).join(`<div class="pane-splitter" role="separator" tabindex="0" aria-label="${L('调整分屏宽度','Resize panes')}" aria-orientation="vertical" aria-valuemin="30" aria-valuemax="70"></div>`);
-  if(split) {
-    const divider=$('.pane-splitter');
-    function resize(r){
-      w.ratio=Math.max(.3,Math.min(.7,r));
-      $('.pane').style.flex='0 0 '+(w.ratio*100)+'%';
-      divider.setAttribute('aria-valuenow',Math.round(w.ratio*100));
-      dimensions();
-    }
-    resize(w.ratio);
-    divider.onpointerdown=e=>{divider.setPointerCapture(e.pointerId);divider.classList.add('dragging')};
-    divider.onpointermove=e=>{
-      if(divider.hasPointerCapture(e.pointerId)){
-        const rect=pane.getBoundingClientRect();resize((e.clientX-rect.left)/rect.width);
-      }
-    };
-    divider.onlostpointercapture=()=>divider.classList.remove('dragging');
-    divider.ondblclick=()=>resize(.5);
-    divider.onkeydown=e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();resize(w.ratio+(e.key==='ArrowLeft'?-.02:.02))}};
-  }
-  $$('.pane').forEach((el,i)=>bindScreen(el,tabs[i]));
-  dimensions();
-  if(S.find)highlight();
 }
 function dimensions(){
   const el=$('.pane.focused .screen'),out=$('#dimensions');

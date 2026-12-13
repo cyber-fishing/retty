@@ -92,15 +92,12 @@ function showTabs(){
   const w=workspace(),split=dual();
   $('#tabbar').innerHTML=`${iconBtn('rail','panel-left',L('展开侧栏','Show sidebar'),'','⌘B',18,'collapsed-action')}
     <div id="tabs" role="tablist" aria-label="${L('终端标签','Terminal tabs')}">
-      ${w.tabs.map(t=>`<div class="tab ${t.id===w.active?'active':(split&&w.pair.includes(t.id)?'secondary':'')}" data-id="${t.id}">
-        <button class="close-tab" ${act('close-tab',t.id)} ${tip(L('关闭 ','Close ')+t.title,t.id===w.active?'⌘W':'')}>${ico('x',14)}${ico(t.kind==='monitor'?'activity':t.kind==='train'?'file-code':'terminal',15)}</button>
-        <button class="tab-label" role="tab" aria-selected="${t.id===w.active}" ${act('tab',t.id)}><span class="ellipsis">${esc(t.title)}</span>${split&&w.pair.includes(t.id)?ico('columns-2',13):''}</button>
-      </div>`).join('')}
+      ${units().map(groupTab).join('')}
     </div>
     ${iconBtn('new-tab','plus',L('新建终端','New terminal'),'','⌘T',18)}
     <div class="window-controls">
       ${iconBtn('find','search',L('查找终端内容','Find in terminal'),'','⌘F',17,'find-action')}
-      ${iconBtn('split','columns-2',split?L('收起分屏','Leave split'):L('左右分屏','Split right'),'','⌘D',17,'split-action '+(split?'on':''))}
+      ${iconBtn('split','columns-2',split?L('调整分屏','Edit split'):L('组合分屏','Create split'),'','⌘D',17,'split-action '+(split?'on':''))}
       <span class="tool-divide"></span>
       ${iconBtn('tools','panel-right',L('连接与端口','Connection tools'),'','',17,S.layer==='tools'?'on':'')}
     </div>`;
@@ -117,10 +114,11 @@ function showStatus(){
   dimensions();
 }
 function activeMode(){
+  if(S.layer==='compose')return 'split';
   if(['inbox','preview','receive'].includes(S.layer))return 'inbox';
   if(['connect','progress'].includes(S.layer))return 'connect';
   if(S.layer==='settings')return 'settings';
-  return dual()?'split':'work';
+  return dual()&&!groupOf().zoom?'split':'work';
 }
 function moveIndicator(){
   const node=$('.modes .chosen'),i=$('.mode-indicator');
@@ -161,42 +159,30 @@ function flipRail(){
 }
 function focusPane(id){
   const w=workspace();w.active=id;
+  if(groupOf(id))groupOf(id).focus=id;
   for(const pane of $$('.pane'))pane.classList.toggle('focused',pane.dataset.id===id);
   showTabs();dimensions();
 }
 function chooseTab(id){
   const w=workspace();
   if(!current(id))return;
-  if(w.pair.length&&!w.pair.includes(id))w.pair[0]=id;
+  if(groupOf(id))groupOf(id).focus=id;
   w.active=id;hideFind();
   showTabs();showPanes();guide();focusShell();
 }
 function closeTab(id){
   const w=workspace(),idx=w.tabs.findIndex(t=>t.id===id);if(idx===-1)return;
   const [closed]=w.tabs.splice(idx,1);
-  if(w.active===id)w.active=w.pair.find(it=>it!==id)||w.tabs[Math.min(idx,w.tabs.length-1)]?.id;
-  if(w.pair.includes(id))w.pair=[];
+  const g=groupOf(id);
+  if(g) {
+    g.members=g.members.filter(t=>t!==id);g.sizes={};
+    if(g.focus===id)g.focus=g.members[0];
+    if(g.members.length<2)w.groups=w.groups.filter(it=>it!==g);
+  }
+  if(w.active===id)w.active=g?.focus||w.tabs[Math.min(idx,w.tabs.length-1)]?.id;
   if(!w.tabs.length){w.tabs=[shell('zsh',w.dir)];w.active=w.tabs[0].id}
   S.lastClosed={closed,idx,workspace:w.id};chooseTab(w.active);
   notice(L('已关闭 ','Closed ')+closed.title,'undo',L('撤销','Undo'),'rotate-ccw',3900);
-}
-function split(ensure=false){
-  const w=workspace();hideFind();
-  if(w.pair.length&&!ensure)w.pair=[];
-  else if(!w.pair.length){
-    let other=w.tabs.find(t=>t.id!==w.active&&t.kind==='monitor')||w.tabs.find(t=>t.id!==w.active);
-    if(!other){other=shell('zsh',current().cwd);w.tabs.push(other)}
-    w.pair=[w.active,other.id];
-  }
-  if(w.pair.length&&!canSplit()){
-    if(!narrow()&&!S.collapsed&&$('#desk').offsetWidth+$('#sidebar').offsetWidth>=668)flipRail();
-    else {
-      w.active=w.pair.find(t=>t!==w.active);
-      notice(L('窗口较窄，两个终端可通过标签切换','Use the tabs while the window is narrow'));
-    }
-  }
-  showTabs();showPanes();guide();focusShell();
-  if(dual())motion($$('.pane').at(-1),{opacity:.15,transform:'translateX(24px)'},420);
 }
 function selectPage(id){
   const m=machine(id);if(!m)return;
@@ -232,9 +218,14 @@ function scene(name){
   if(S.layer)closeLayer(false);
   hideMenu();hideFind();
   if(name==='work'){
-    workspace().pair=[];if(narrow())S.collapsed=true;refresh();focusShell();
+    if(groupOf()){
+      const standalone=workspace().tabs.find(t=>!groupOf(t.id));
+      if(standalone)chooseTab(standalone.id);
+      else { groupOf().zoom=true;showPanes() }
+    }
+    if(narrow())S.collapsed=true;refresh();focusShell();
   }else if(name==='split'){
-    split(true);
+    split();
   }else openLayer(name);
 }
 function resetDemo(){
@@ -272,7 +263,12 @@ function perform(a,v='',node){
       workspace().tabs.splice(prev.idx,0,prev.closed);
       S.lastClosed=null;clearNotice();chooseTab(prev.closed.id);break;
     }
-    case 'only':w.pair=[];chooseTab(v);break;
+    case 'only':onlyPane(v);break;
+    case 'dissolve':dissolve(v);break;
+    case 'pick-tab':updatePicker(v);break;
+    case 'pick-layout':updatePicker(v,true);break;
+    case 'add-pick':addPick();break;
+    case 'apply-split':applySplit();break;
     case 'tab':chooseTab(v);break;
     case 'focus-pane':focusPane(v);focusShell();break;
     case 'split':split();break;
@@ -394,12 +390,14 @@ document.addEventListener('keydown',e=>{
     else if(S.find)perform('close-find');
     else if(!S.collapsed&&narrow())flipRail();
     else if(S.full)setFull();
-    else if(dual())split();
+    else if(groupOf()?.zoom)onlyPane(current().id);
     else focusShell();
     return;
   }
   if(S.away)return;
   if(S.layer){
+    if(S.layer==='compose'&&/^[1-9]$/.test(k)&&S.pick.options[k-1]){e.preventDefault();updatePicker(S.pick.options[k-1].id);return}
+    if(S.layer==='compose'&&k==='enter'&&(cmd||!node.matches('button'))){e.preventDefault();applySplit();return}
     if(S.layer==='switch'&&['arrowdown','arrowup','enter'].includes(k)&&node.id==='launch-search'){
       e.preventDefault();
       const list=$$('.result'),next=list.findIndex(el=>el.classList.contains('selected'))+(k==='arrowdown'?1:k==='arrowup'?-1:0);
@@ -424,7 +422,7 @@ document.addEventListener('keydown',e=>{
   if(!cmd)return;
   const id=({k:'switch',b:'rail',d:'split',t:'new-tab',',':'settings',f:'find',w:'close-tab',i:e.shiftKey?'inbox':null})[k];
   if(id){e.preventDefault();perform(id,id==='close-tab'?current().id:'');return}
-  if(/^[1-9]$/.test(k)&&workspace().tabs[k-1]){e.preventDefault();chooseTab(workspace().tabs[k-1].id)}
+  if(/^[1-9]$/.test(k)&&units()[k-1]){e.preventDefault();chooseTab(units()[k-1].id)}
 });
 let compact=narrow();
 window.addEventListener('resize',()=>{
@@ -435,8 +433,6 @@ window.addEventListener('resize',()=>{
   moveIndicator();dimensions();
 });
 new ResizeObserver(()=>{
-  const old=$$('.pane').length;
-  if(old&&dual()!==(old===2)&&!S.away){showTabs();showPanes();guide();focusShell()}
   dimensions();
 }).observe($('#panes'));
 refresh();focusShell();

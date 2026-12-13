@@ -1,7 +1,7 @@
 // File receipts, connection steps and persisted preferences are represented in memory only.
 function demoFiles(){
   return [
-    {id:'f1',name:'evaluation.md',source:'orion',size:'12 KB',time:'10:32',progress:100,read:false},
+    {id:'f1',name:'run-07.md',source:'orion',size:'12 KB',time:'10:32',progress:100,read:false},
     {id:'f2',name:'loss-curve.png',source:'orion',size:'328 KB',time:'10:31',progress:100,read:false},
     {id:'f3',name:'metrics.csv',source:'orion',size:'64 KB',time:'09:48',progress:100,read:true},
     {id:'f4',name:'adapter-v2.zip',source:'studio',size:'186 MB',time:'22:10',progress:100,read:true,old:true},
@@ -58,7 +58,7 @@ function behavior(){
 function keysView(){
   return [
     [L('快速切换','Quick switch'),'⌘ K'],[L('新建终端','New terminal'),'⌘ T'],[L('关闭标签','Close tab'),'⌘ W'],
-    [L('收起或展开侧栏','Toggle sidebar'),'⌘ B'],[L('切换分屏','Toggle split'),'⌘ D'],
+    [L('收起或展开侧栏','Toggle sidebar'),'⌘ B'],[L('组合分屏','Create split'),'⌘ D'],
     [L('在终端中查找','Find in terminal'),'⌘ F'],[L('打开收件箱','Show Inbox'),'⇧ ⌘ I'],
     [L('清屏','Clear screen'),'Ctrl L'],[L('打开设置','Open settings'),'⌘ ,'],[L('返回终端','Return to terminal'),'Esc']
   ].map(([name,keys])=>`<div class="shortcut">${name}<span>${keys.split(' ').map(k=>`<kbd>${k}</kbd>`).join('')}</span></div>`).join('')+
@@ -82,7 +82,7 @@ function changePrefs(){
 function quickResults(){
   const list=S.machines.flatMap(m=>m.pages.map(p=>({id:p.id,kind:'page',icon:'folder',title:p.name,description:m.name})));
   for(const [id,i,t,hint] of [
-    ['new-tab','plus',L('新建终端','New terminal'),'⌘ T'],['split','columns-2',L('切换分屏','Toggle split'),'⌘ D'],['inbox','inbox',L('收件箱','Inbox'),'⇧ ⌘ I'],['connect','server',L('添加服务器','Add server'),'SSH'],['settings','settings',L('设置','Settings'),'⌘ ,'],['tools','panel-right',L('连接与端口','Connection tools'),'']
+    ['new-tab','plus',L('新建终端','New terminal'),'⌘ T'],['split','columns-2',L('组合分屏','Create split'),'⌘ D'],['inbox','inbox',L('收件箱','Inbox'),'⇧ ⌘ I'],['connect','server',L('添加服务器','Add server'),'SSH'],['settings','settings',L('设置','Settings'),'⌘ ,'],['tools','panel-right',L('连接与端口','Connection tools'),'']
   ])list.push({id,kind:'action',icon:i,title:t,description:hint});
   const results=list.filter(r=>(r.title+' '+r.description+' '+r.id).toLocaleLowerCase().includes(S.query.trim().toLocaleLowerCase()));
   return results.map((r,i)=>`${i===0||r.kind!==results[i-1].kind?`<div class="group-title">${r.kind==='page'?L('工作页','Workspaces'):L('操作','Actions')}</div>`:''}<button class="result ${i===0?'selected':''}" ${act('jump',r.id)}>${ico(r.icon,16)}<span class="grow">${esc(r.title)}</span><span class="subtle">${esc(r.description)}</span></button>`).join('')||`<div class="empty">${L('找不到匹配项','No results')}</div>`;
@@ -94,7 +94,7 @@ function launcher(){
 function aboutView(){
   const notes=[
     ['panel-left',L('先看到正在工作的地方','The workspace comes first'),L('左边选设备和工作页，顶部只切换当前页的终端。关闭键留在标签左侧。点绿色窗口按钮，可以隐藏网页导览。','Pick a machine and workspace on the left. Tabs belong to that workspace. Click the green window control to hide the guide.')],
-    ['columns-2',L('回到刚才的输入位置','Keep your place'),L('分屏可拖动中线，双击等分。收件箱与设置浮在原终端上，按 Esc 返回，没输完的命令还在。','Drag the split divider or double-click to balance. Press Esc to return from Inbox or Settings with your draft intact.')],
+    ['columns-2',L('回到刚才的输入位置','Keep your place'),L('勾选标签组合分屏。分隔线可拖动，双击等分。收件箱与设置浮在原终端上，按 Esc 返回，没输完的命令还在。','Drag the split divider or double-click to balance. Press Esc to return from Inbox or Settings with your draft intact.')],
     ['send',L('从云端送回文件','Bring files back'),L('在 orion 里输入下面的命令，或点击下方按钮。收件时可以继续打字，完成后再看文件。','In orion run the command below or use the button. Continue typing while the file arrives.')]
   ];
   return heading(L('Retty 交互设计稿','Retty interactive study'),'info')+`<div class="content">
@@ -303,7 +303,9 @@ function tryDelivery(){
   const m=S.machines.find(m=>m.id==='orion');
   m.live=true;m.daemon=true;
   selectPage(m.pages[0].id);
+  const draft=current().input;
   runLine(current(),'retty send outputs/evaluation.md');
+  current().input=draft;showPanes();
   openLayer('inbox');
 }
 
@@ -314,9 +316,9 @@ function nameDialog(){
   return heading(title,'folder')+`<div class="content"><div class="field">${ico('folder',17)}<input id="page-name" aria-label="${title}" placeholder="${L('工作页名称','Workspace name')}" maxlength="56" value="${esc(val)}" autocomplete="off"></div></div>`+cancelSave('save-page',editing?L('完成','Done'):L('创建','Create'));
 }
 function renderLayer(animate=true){
-  const views={settings:preferences,inbox,preview:filePreview,receive:receiving,switch:launcher,connect:serverForm,tools:toolPanel,progress:connectionProgress,about:aboutView,rename:nameDialog};
+  const views={compose:picker,settings:preferences,inbox,preview:filePreview,receive:receiving,switch:launcher,connect:serverForm,tools:toolPanel,progress:connectionProgress,about:aboutView,rename:nameDialog};
   const drawer=['tools','inbox','preview','receive'].includes(S.layer);
-  const kind=drawer?'drawer':({switch:'launcher',settings:'prefs',connect:'add-server'})[S.layer]||'';
+  const kind=drawer?'drawer':({compose:'composer',switch:'launcher',settings:'prefs',connect:'add-server'})[S.layer]||'';
   $('#window').classList.toggle('drawer-open',drawer);
   $('#layer').innerHTML=`<section class="dialog ${kind}" role="dialog" ${S.layer==='switch'?'aria-label="'+L('快速切换','Quick switch')+'"':'aria-labelledby="dialog-title"'} tabindex="-1">${views[S.layer]()}</section>`;
   if(animate)motion($('.dialog'),drawer?{opacity:.32,transform:'translateX(62px)'}:{opacity:.18,transform:'translateY(10px) scale(.976)'},drawer?430:320);

@@ -220,3 +220,71 @@
   .pill-tabs button{font-size:11px;gap:4px}
   .pill-tabs button svg{display:none}
 }
+
+/* Split composition is staged. The workspace beneath it changes only on confirmation. */
+.dialog.composer{width:min(100%,614px)}
+.compose-layout{display:grid;grid-template-columns:40% minmax(0,1fr);padding:5px 24px 18px;min-height:0;gap:22px;overflow:auto}
+.pick-list{display:flex;flex-direction:column;min-height:0;max-height:260px}
+.pick-list>.btn{align-self:flex-start;margin-top:6px}
+.pick-heading{height:29px;flex:none;color:var(--muted);font-size:12px}
+#pick-rows{overflow-y:auto;scrollbar-width:thin;min-height:84px}
+.pick-row{display:flex;justify-content:flex-start;height:50px;width:100%;gap:12px;text-align:left;margin-bottom:3px;padding:0 10px}
+.pick-row:hover{background:var(--hover)}
+.pick-row.picked{background:var(--tint)}
+.check-order{width:18px;height:18px;flex:none;border:1px solid var(--glint);border-radius:6px;font-size:11px;font-weight:750;display:grid;place-items:center;color:var(--accentText)}
+.picked .check-order{background:var(--accent);border-color:transparent}
+.pick-name{min-width:0;display:flex;flex:1;flex-direction:column;gap:2px}
+.pick-name b{font-size:13px;font-weight:640}
+.pick-name small{font-size:10.5px;font-family:var(--mono);color:var(--muted)}
+.pick-preview{display:flex;min-width:0;flex-direction:column;gap:12px}
+.pick-preview .subtle{font-size:11.5px}
+.pick-preview .pill-tabs button{gap:5px;font-size:11.5px}
+.pick-preview .pill-tabs button[data-value=stack] svg{transform:rotate(90deg)}
+.pick-map{height:162px;width:100%;background:var(--well);border-radius:11px;padding:9px;display:flex;gap:5px;align-items:stretch;justify-content:center;overflow:hidden}
+.pick-map>.i{align-self:center;color:var(--muted)}
+.map-column{min-width:0;flex:1;display:flex;gap:5px;flex-direction:column}
+.map-cell{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;flex:1;min-height:0;border-radius:6px;background:var(--tint);border:1px solid var(--line);overflow:hidden}
+.map-cell span{font-size:11px;color:var(--accent);font-weight:700}
+.map-cell b{font-size:11px;font-family:var(--mono);font-weight:400;line-height:1.5;max-width:96%;color:var(--body)}
+.map-column:has(>.map-cell:nth-child(3)) .map-cell{flex-direction:row}
+.pane-column{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1}
+.pane-column>.pane{height:auto}
+.pane-splitter.horizontal{width:100%;height:1px;cursor:row-resize}
+.pane-splitter.horizontal:before{inset:-5px 0}
+.pane-label{cursor:pointer}
+.tab-count{font-size:10.5px;color:var(--accent);background:var(--tint);border-radius:5px;padding:2px 5px;font-weight:700}
+.group-tab .tab-label>.i{color:var(--accent)}
+.group-tab:not(:hover,:focus-within,.active) .tab-label>.i{display:none}
+@container frame (max-width:640px){
+  .compose-layout{gap:12px;grid-template-columns:minmax(120px,38%) minmax(0,1fr);padding:0 15px 12px}
+  .pick-preview .pill-tabs button{font-size:11px}
+  .pick-preview .pill-tabs button svg{display:none}
+  .pick-row{padding:0 5px;gap:5px}
+}
+@container frame (max-width:460px){
+  .compose-layout{grid-template-columns:1fr}
+  .pick-list{max-height:194px}
+  .pick-map{height:130px}
+  .pick-row{height:41px}
+  .composer .foot .btn{font-size:11px;padding:0 7px}
+}
+
+#panes,.pane-column{overflow:hidden}
+.pane-column{height:100%}
+.pane-column>.pane{height:0;min-height:0;overflow:hidden;container-type:size}
+@container term (min-width:414px) and (max-width:463px){
+  .fetch{display:grid;grid-template-columns:39% minmax(0,1fr);gap:1em}
+  .fetch-art{width:100%}
+  .specs{font-size:min(1em,2.6cqw)}
+}
+@container term (max-height:415px){
+  .screen{padding:11px 16px 14px;font-size:max(11px,calc(var(--fs) - 2px))}
+  .monitor{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .monitor h4,.monitor table{display:none}
+  .meter{margin-bottom:1px}
+  .meter svg{height:3.5em}
+  .meter div:last-child{font-size:10px}
+  .entry{margin-bottom:.85em}
+  .pane-label{height:30px}
+}
+#panes>.pane-splitter{z-index:3}
