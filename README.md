@@ -21,6 +21,24 @@ Linux 原生窗口示例　[轻提示与状态图标](docs/screenshots/toast.png
 
 ## 运行
 
+### 从 GitHub Actions 下载安装包
+
+打开 [Desktop installers](https://github.com/cyber-fishing/retty/actions/workflows/desktop-packages.yml)，选择成功的运行，在页面底部的 Artifacts 下载与你的系统和架构对应的文件。解压后可以看到安装包、便携包和各自的 SHA-256 校验文件。
+
+| 平台 | Actions 产物 | 安装包 | 便携包 |
+| --- | --- | --- | --- |
+| Mac，Apple Silicon | `retty-macos-arm64` | DMG | tar.gz |
+| Mac，Intel | `retty-macos-x86_64` | DMG | tar.gz |
+| Linux，x86_64 | `retty-linux-x86_64` | DEB，amd64 | tar.gz |
+| Linux，ARM64 | `retty-linux-arm64` | DEB，arm64 | tar.gz |
+| Windows，x64 | `retty-windows-x86_64` | 当前用户 MSI | ZIP |
+
+Mac 打开 DMG 后把 Retty 拖到「应用程序」。Linux 可在解压目录执行 `sudo apt install ./retty_*.deb`。Windows 双击 MSI 安装，或解压便携 ZIP 后运行 `retty.exe`。
+
+Windows 版使用 ConPTY、本机 PowerShell 和系统 OpenSSH，支持本地终端与普通 SSH。终端持久化、自动部署 daemon、收发箱、远端图片粘贴和反向共享目前仅在 macOS 和 Linux 桌面端可用。macOS 使用本机临时签名，Windows 安装包未做发布者签名。
+
+工作流可通过 **Run workflow** 手动运行。推送到 `main`、推送 `v*` 标签或在 PR 中改动打包脚本时也会运行。产物保留 14 天，构建不会创建 GitHub Release。
+
 ### 在 Mac 上构建
 
 准备稳定版 Rust 和 Xcode 命令行工具。在仓库根目录运行以下命令。
@@ -37,6 +55,8 @@ open target/release/Retty.app
 ### 发布包
 
 macOS 解压后打开 `Retty.app`，Linux 运行 `./retty`。主程序内嵌 Linux x86_64 和 ARM64 静态 daemon，可以单独复制。包内也保留原生 daemon 和独立的 Linux 载荷。
+
+在 Linux 上运行 `./scripts/build-linux.sh` 生成 DEB 及归档，需要 `dpkg-dev` 和 `desktop-file-utils`。在 Windows x64 的 PowerShell 7 中运行 `./scripts/build-windows.ps1` 生成 MSI 和 ZIP，需要 Rust MSVC、Windows SDK 和 WiX 3。默认输出目录分别为 `target/release` 和 `target/installers`。
 
 ### 从源码运行
 

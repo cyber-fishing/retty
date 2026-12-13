@@ -263,6 +263,9 @@ impl AppState {
         }
     }
     pub fn open_inbox(&mut self) {
+        if !cfg!(unix) {
+            return;
+        }
         self.begin_panel();
         self.focus_form = false;
         self.panel = Panel::Inbox;
@@ -432,7 +435,7 @@ impl AppState {
         }
         for row in form.rows.drain(..).filter(|row| row.selected) {
             let mut machine = row.machine;
-            machine.remote_daemon = !form.direct;
+            machine.remote_daemon = cfg!(unix) && !form.direct;
             self.config.upsert_machine(machine);
         }
         self.dismiss_panel();
@@ -475,7 +478,7 @@ impl AppState {
                 id: None,
                 fields: std::array::from_fn(|_| edit("")),
                 advanced: false,
-                remote_daemon: true,
+                remote_daemon: cfg!(unix),
                 share_network: false,
                 error: None,
             },

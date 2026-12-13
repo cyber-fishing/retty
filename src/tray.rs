@@ -94,6 +94,7 @@ impl Summary {
             )
             .enabled(false),
             TrayItem::Separator,
+            #[cfg(unix)]
             TrayItem::action("inbox", tr!(@get lang,"tray.inbox",unread=self.unread)),
             links,
             TrayItem::Separator,

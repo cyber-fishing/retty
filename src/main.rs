@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[macro_use]
 mod i18n;
 mod app;
@@ -95,6 +97,7 @@ const SCENES: &[Scene] = &[
     }),
     ("machine", |state| state.open_machine_form(None)),
     ("settings", |state| state.open_settings()),
+    #[cfg(unix)]
     ("inbox", |state| state.open_inbox()),
     ("import", |state| {
         let mut form = import::ImportForm {
@@ -156,11 +159,20 @@ fn main() {
         }
         if first == "--help" || first == "-h" {
             println!("Usage: retty            open the terminal window");
+            #[cfg(unix)]
             println!("       retty --daemon [--socket PATH]   run the session daemon");
+            #[cfg(not(unix))]
+            println!(
+                "       retty --snap out.png --scene split|pages|tools|settings|machine|import"
+            );
+            #[cfg(unix)]
             println!(
                 "       retty --snap out.png --scene split|pages|tools|settings|machine|import|inbox"
             );
+            #[cfg(unix)]
             println!("Environment: RETTY_CONFIG_DIR, RETTY_DAEMON_DIR, RETTY_NO_DAEMON=1");
+            #[cfg(not(unix))]
+            println!("Environment: RETTY_CONFIG_DIR");
             #[cfg(unix)]
             println!("{}", retty_daemon::FILE_HELP);
             return;

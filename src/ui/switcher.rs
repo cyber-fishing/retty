@@ -112,6 +112,7 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
             "Ctrl Shift D",
             AppState::open_split,
         ),
+        #[cfg(unix)]
         (
             &INBOX,
             tr!(ui, "inbox.title"),

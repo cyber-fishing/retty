@@ -234,9 +234,11 @@ fn machine(ui: &Ui, form: &MachineForm, local: bool) -> El {
                 .child(f(4, tr!(ui, "machine.keyHint")))
                 .child(f(5, "~"));
         }
-        body = body.child(divider(ui)).child(daemon);
-        if form.advanced {
-            body = body.child(share);
+        if cfg!(unix) {
+            body = body.child(divider(ui)).child(daemon);
+            if form.advanced {
+                body = body.child(share);
+            }
         }
     }
     body
@@ -543,7 +545,10 @@ fn import(ui: &Ui, form: &crate::import::ImportForm) -> El {
             )));
         }
     }
-    body.child(divider(ui)).child(daemon)
+    if cfg!(unix) {
+        body = body.child(divider(ui)).child(daemon);
+    }
+    body
 }
 
 pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option<El> {

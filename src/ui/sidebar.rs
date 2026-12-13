@@ -419,7 +419,7 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
             .mt(9.)
             .child(hint("⌘ K", "Ctrl ⇧ K")),
         )
-        .child(inbox)
+        .children(cfg!(unix).then_some(inbox))
         .child(el().w_full().h(1.).mt(16.).fill(ui.foreground.alpha(0.09)))
         .child(machine_list(ui, state))
         .child(el().w_full().h(1.).mb(7.).fill(ui.foreground.alpha(0.09)))

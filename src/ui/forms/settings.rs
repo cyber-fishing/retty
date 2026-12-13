@@ -25,7 +25,7 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
             false,
             "15",
         ))
-        .child(switch(
+        .children(cfg!(unix).then_some(switch(
             ui,
             "setting-persist",
             tr!(ui, "settings.persist"),
@@ -36,7 +36,7 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
                     f.persist = !f.persist
                 }
             },
-        ))
+        )))
         .child(switch(
             ui,
             "setting-clipboard",
@@ -61,7 +61,7 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
                 }
             },
         ))
-        .child(switch(
+        .children(cfg!(unix).then_some(switch(
             ui,
             "setting-receive",
             tr!(ui, "settings.receive"),
@@ -72,7 +72,7 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
                     f.auto_receive = !f.auto_receive;
                 }
             },
-        ))
+        )))
         .child(motion(ui, form))
         .child(switch(
             ui,
@@ -566,6 +566,7 @@ fn shortcuts(ui: &Ui) -> El {
         (tr!(ui, "search.title"), "⌘ F", "Ctrl Shift F"),
         (tr!(ui, "sidebar.toggle"), "⌘ B", "Ctrl Shift B"),
         (tr!(ui, "tools.toggle"), "⇧ ⌘ B", "Ctrl Shift Alt B"),
+        #[cfg(unix)]
         (tr!(ui, "inbox.title"), "⇧ ⌘ I", "Ctrl Shift I"),
         (
             tr!(ui, "terminal.zoom"),

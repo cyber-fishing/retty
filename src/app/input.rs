@@ -375,7 +375,7 @@ impl AppState {
             }
         } else if event.is_command(',') {
             self.open_settings();
-        } else if event.is_command('i') && event.mods.shift {
+        } else if cfg!(unix) && event.is_command('i') && event.mods.shift {
             self.open_inbox();
         } else if event.is_command(']') || (shift && event.is_command('}')) {
             self.cycle_terminal(1);

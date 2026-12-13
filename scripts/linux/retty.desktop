@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Retty
+GenericName=Terminal
+GenericName[zh_CN]=终端
+Comment=Local and remote terminals with persistent sessions
+Comment[zh_CN]=支持会话托管的本地和远程终端
+Exec=retty
+TryExec=retty
+Terminal=false
+Icon=retty
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;ssh;

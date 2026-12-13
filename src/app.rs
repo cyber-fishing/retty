@@ -281,6 +281,13 @@ impl AppState {
         }
         #[cfg(unix)]
         state.restore();
+        #[cfg(not(unix))]
+        if let Some(storage) = &state.persistence {
+            state.sidebar_open = storage.initial.sidebar_open.unwrap_or(true);
+            state
+                .collapsed
+                .extend(storage.initial.collapsed.iter().cloned());
+        }
         #[cfg(unix)]
         if let Some(link) = &state.daemon
             && link.info.as_ref().is_some_and(|info| info.compatible())
