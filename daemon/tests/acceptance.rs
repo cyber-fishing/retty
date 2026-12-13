@@ -14,6 +14,19 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Exercise the shipped binary, optionally through a cross-architecture runner.
+fn daemon_command() -> Command {
+    let binary = std::env::var_os("RETTY_TEST_DAEMON_BIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_retty-daemon").into());
+    if let Some(runner) = std::env::var_os("RETTY_TEST_RUNNER") {
+        let mut command = Command::new(runner);
+        command.arg(binary);
+        command
+    } else {
+        Command::new(binary)
+    }
+}
+
 struct Daemon {
     child: Child,
     socket: PathBuf,
@@ -28,7 +41,7 @@ impl Daemon {
     /// Starts a daemon on `dir/run/daemon.sock`, e.g. again after a previous one stopped.
     fn start_in(dir: tempfile::TempDir) -> Self {
         let socket = dir.path().join("run/daemon.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_retty-daemon"))
+        let child = daemon_command()
             .arg("--socket")
             .arg(&socket)
             .spawn()
@@ -159,7 +172,7 @@ fn reconnect_resize_exit_and_close() {
     assert_eq!(mode(&daemon.socket), 0o600);
 
     // A second daemon on the same socket refuses to start and leaves the first one alone.
-    let second = Command::new(env!("CARGO_BIN_EXE_retty-daemon"))
+    let second = daemon_command()
         .arg("--socket")
         .arg(&daemon.socket)
         .output()
@@ -301,7 +314,7 @@ fn stale_socket_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_retty-daemon"))
+    let mut child = daemon_command()
         .arg("--socket")
         .arg(&socket)
         .spawn()
@@ -499,5 +512,224 @@ fn cwd_clipboard_and_bell_reach_frames() {
     let frame = wait_frame(&rx, "bells", |f| text(f).contains("BELL_3"));
     assert_eq!(frame.bell, 3);
     assert_eq!(frame.clipboard, Some((1, "hello world".into())));
+    client.close(id).unwrap();
+}
+
+#[test]
+fn history_preserves_order_across_overlapping_last_page_and_clears() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let mut launch = spec(daemon._dir.path());
+    launch.size = Size { rows: 7, cols: 30 };
+    launch.args = vec![
+        "-c".into(),
+        "i=0; while [ $i -lt 33 ]; do echo row-$i; i=$((i+1)); done; printf '中文ok'; sleep 20"
+            .into(),
+    ];
+    let id = client.create(launch).unwrap().id;
+    let frame = wait_snapshot(&mut client, id, "中文ok");
+    assert_eq!(frame.history_rows, 27);
+    let lines = client.history(id, None).unwrap();
+    assert_eq!(lines.len(), 34);
+    for (i, line) in lines.iter().enumerate().take(33) {
+        assert_eq!(line, &format!("row-{i}"));
+    }
+    assert_eq!(
+        client.history(id, Some(((29, 2), (31, 2)))).unwrap(),
+        ["w-29", "row-30", "row"]
+    );
+    assert_eq!(
+        client.history(id, Some(((33, 2), (33, 4)))).unwrap(),
+        ["文o"]
+    );
+    assert_eq!(
+        client
+            .history(id, Some(((100, 0), (200, 0))))
+            .unwrap()
+            .len(),
+        0
+    );
+    client.clear_history(id).unwrap();
+    assert_eq!(client.snapshot(id, 0).unwrap().history_rows, 0);
+    assert_eq!(client.history(id, None).unwrap().len(), 7);
+    client.close(id).unwrap();
+}
+
+#[test]
+fn agent_cli_queues_offline_then_resumes_binary_delivery_after_restart() {
+    use sha2::{Digest, Sha256};
+    let daemon = Daemon::start();
+    let mut events = Client::subscribe_files(&daemon.socket).unwrap();
+    assert!(events.recv().unwrap().is_empty());
+    let files = tempfile::tempdir().unwrap();
+    let source = files.path().join("云端 报告.tar");
+    let body: Vec<_> = (0..530_017u32).map(|n| (n % 256) as u8).collect();
+    std::fs::write(&source, &body).unwrap();
+    let output = daemon_command()
+        .env("RETTY_SOCKET", &daemon.socket)
+        .args(["send", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let items: Vec<retty_daemon::Transfer> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(events.recv().unwrap(), items);
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.name, "云端 报告.tar");
+    assert_eq!(item.sha256, format!("{:x}", Sha256::digest(&body)));
+    std::fs::write(&source, b"changed").unwrap();
+    let mut bad = item.clone();
+    bad.sha256 = "0".repeat(64);
+    assert!(daemon.client().received(&bad).is_err());
+    assert!(Client::fetch_file(&daemon.socket, item, item.bytes + 1, |_| Ok(())).is_err());
+    let mut got = Vec::new();
+    let interrupted = Client::fetch_file(&daemon.socket, item, 0, |chunk| {
+        got.extend_from_slice(chunk);
+        Err(io::ErrorKind::Interrupted.into())
+    });
+    assert!(interrupted.is_err() && !got.is_empty() && got.len() < body.len());
+    daemon.client().shutdown(false).unwrap();
+    let daemon = Daemon::start_in(daemon.into_dir());
+    assert_eq!(daemon.client().outbox().unwrap(), items);
+    Client::fetch_file(&daemon.socket, item, got.len() as u64, |chunk| {
+        got.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got.len(), body.len());
+    assert!(got == body);
+    daemon.client().received(item).unwrap();
+    assert!(daemon.client().outbox().unwrap().is_empty());
+    assert_eq!(std::fs::read(&source).unwrap(), b"changed");
+}
+
+#[test]
+fn file_cli_handles_multiple_sources_cancellation_and_invalid_inputs() {
+    let daemon = Daemon::start();
+    let cli = || {
+        let mut command = daemon_command();
+        command.arg("--socket").arg(&daemon.socket);
+        command
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("-name");
+    let b = dir.path().join("b.bin");
+    let link = dir.path().join("link");
+    std::fs::write(&a, []).unwrap();
+    std::fs::write(&b, [0, 1, 255]).unwrap();
+    std::os::unix::fs::symlink(&b, &link).unwrap();
+    for bad in [
+        &link,
+        &dir.path().to_path_buf(),
+        &dir.path().join("missing"),
+    ] {
+        let result = cli()
+            .args(["send", "--json"])
+            .arg(&b)
+            .arg(bad)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let queued: Vec<retty_daemon::Transfer> = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(queued.is_empty());
+        assert!(!result.stderr.is_empty());
+    }
+    assert!(
+        daemon.client().outbox().unwrap().is_empty(),
+        "batch preflight"
+    );
+    assert!(
+        cli()
+            .current_dir(dir.path())
+            .args(["send", "--", "-name", "b.bin"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let output = cli().args(["outbox", "--json"]).output().unwrap();
+    let items: Vec<retty_daemon::Transfer> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(items.len(), 2);
+    let empty = items.iter().find(|i| i.name == "-name").unwrap();
+    assert_eq!(empty.bytes, 0);
+    assert!(
+        cli()
+            .arg("cancel")
+            .arg(empty.id.to_string())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(daemon.client().outbox().unwrap().len(), 1);
+    assert!(a.exists() && b.exists());
+}
+
+#[test]
+fn vim_alternate_screen_resize_paste_and_shell_restore() {
+    if !Command::new("vim")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("Vim is unavailable, skipping the optional full-screen integration check");
+        return;
+    }
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let cwd = daemon._dir.path();
+    let mut launch = spec(cwd);
+    launch
+        .env
+        .push(("HOME".into(), cwd.to_string_lossy().into_owned()));
+    let id = client.create(launch).unwrap().id;
+    let rx = frames(Client::attach(&daemon.socket, id).unwrap());
+    wait_frame(&rx, "shell prompt", |f| text(f).contains("$ "));
+    client.input(id, b"echo SHELL_$((6+3))\r").unwrap();
+    wait_frame(&rx, "original shell", |f| text(f).contains("SHELL_9"));
+    client
+        .input(
+            id,
+            b"vim -Nu NONE -n -i NONE -X --noplugin -c 'set encoding=utf-8 showmode laststatus=2 statusline=%f' result.txt\r",
+        )
+        .unwrap();
+    let vim = wait_frame(&rx, "full-screen Vim", |f| {
+        f.alternate_screen && text(f).contains('~')
+    });
+    let screen = vim.screen().unwrap();
+    assert!(screen.alternate_screen());
+    assert_eq!(screen.application_cursor(), vim.application_cursor);
+    assert_eq!(screen.bracketed_paste(), vim.bracketed_paste);
+    assert!(!screen.contents().contains("SHELL_9"));
+    let size = Size { rows: 31, cols: 95 };
+    client.resize(id, size).unwrap();
+    wait_frame(&rx, "Vim resize", |f| {
+        f.session.size == size && f.alternate_screen
+    });
+    client.input(id, b"i").unwrap();
+    let insert = wait_frame(&rx, "insert mode", |f| text(f).contains("INSERT"));
+    if insert.bracketed_paste {
+        client
+            .input(id, "\x1b[200~hello\n中文 123\x1b[201~".as_bytes())
+            .unwrap();
+    } else {
+        client.input(id, "hello\r中文 123".as_bytes()).unwrap();
+    }
+    wait_frame(&rx, "multilingual input", |f| text(f).contains("中文 123"));
+    client.input(id, b"\x1b:wq\r").unwrap();
+    wait_frame(&rx, "restore main screen", |f| {
+        !f.alternate_screen && text(f).contains("SHELL_9")
+    });
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("result.txt")).unwrap(),
+        "hello\n中文 123\n"
+    );
+    client.input(id, b"echo RETURN_$((7+1))\r").unwrap();
+    wait_frame(&rx, "input after Vim", |f| text(f).contains("RETURN_8"));
     client.close(id).unwrap();
 }

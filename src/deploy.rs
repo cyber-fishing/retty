@@ -1,0 +1,479 @@
+//! A machine owns one foreground OpenSSH master. Its stdin is a lifetime lease:
+//! even if the GUI dies, EOF ends the remote cat and releases our forwards.
+//! Only the remote, per-user daemon and its PTYs are meant to survive.
+use crate::config::Machine;
+use crate::import::{valid_host, valid_user};
+use crate::remote::DaemonLink;
+use retty_net::share::{NetworkShare, shell_quote};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use wait_timeout::ChildExt;
+
+type Result<T> = std::result::Result<T, String>;
+const TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Debug, PartialEq)]
+struct Platform {
+    os: &'static str,
+    arch: &'static str,
+}
+
+impl Platform {
+    fn parse(os: &str, arch: &str) -> Result<Self> {
+        let unsupported = || format!("暂不支持 {os} / {arch}，可使用普通 SSH");
+        Ok(Self {
+            os: match os {
+                "Linux" => "linux",
+                "Darwin" => "macos",
+                _ => return Err(unsupported()),
+            },
+            arch: match arch {
+                "x86_64" | "amd64" => "x86_64",
+                "arm64" | "aarch64" => "aarch64",
+                _ => return Err(unsupported()),
+            },
+        })
+    }
+
+    fn binary(&self) -> Result<Option<PathBuf>> {
+        let exe = std::env::current_exe().map_err(err)?;
+        let dir = exe.parent().ok_or("无法定位程序目录")?;
+        let name = format!("retty-daemon-{}-{}", self.os, self.arch);
+        let mut paths = Vec::new();
+        if let Some(dir) = std::env::var_os("RETTY_DAEMON_DIR") {
+            paths.push(PathBuf::from(dir).join(&name));
+        }
+        paths.push(dir.join("daemons").join(&name));
+        paths.push(crate::config::config_dir().join("daemons").join(&name));
+        if self.os == std::env::consts::OS && self.arch == std::env::consts::ARCH {
+            paths.push(dir.join("retty-daemon"));
+            #[cfg(test)]
+            paths.extend(dir.ancestors().take(5).map(|p| p.join("retty-daemon")));
+        }
+        Ok(paths.into_iter().find(|path| path.is_file()))
+    }
+}
+
+fn err(e: io::Error) -> String {
+    e.to_string()
+}
+
+fn ssh(machine: &Machine, control: &Path) -> Command {
+    let mut cmd = Command::new("ssh");
+    #[cfg(test)]
+    if let Some(config) = std::env::var_os("RETTY_TEST_SSH_CONFIG") {
+        cmd.arg("-F").arg(config);
+    }
+    cmd.arg("-S").arg(control).args([
+        "-T",
+        "-oBatchMode=yes",
+        "-oConnectTimeout=12",
+        "-oServerAliveInterval=15",
+        "-oServerAliveCountMax=3",
+        "-oControlPersist=no",
+        "-oRemoteCommand=none",
+        "-oForwardAgent=no",
+        "-oForwardX11=no",
+    ]);
+    if let Some(port) = machine.port {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    if let Some(path) = &machine.identity_file {
+        cmd.arg("-i").arg(path);
+    }
+    cmd
+}
+
+fn log_text(file: &mut File) -> String {
+    let mut buf = Vec::new();
+    let _ = file.rewind();
+    let _ = file.take(4096).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf)
+        .trim()
+        .replace(['\r', '\n'], " ")
+}
+
+fn run(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<String> {
+    let mut output = tempfile::tempfile().map_err(err)?;
+    let mut errors = tempfile::tempfile().map_err(err)?;
+    let mut child = cmd
+        .stdin(stdin)
+        .stdout(output.try_clone().map_err(err)?)
+        .stderr(errors.try_clone().map_err(err)?)
+        .spawn()
+        .map_err(err)?;
+    match child.wait_timeout(timeout).map_err(err)? {
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("SSH 操作超时，请检查网络后重试".into())
+        }
+        Some(status) if !status.success() => {
+            Err(format!("SSH {status} · {}", log_text(&mut errors)))
+        }
+        _ => Ok(log_text(&mut output)),
+    }
+}
+
+struct Master {
+    child: Child,
+    dir: tempfile::TempDir,
+    machine: Machine,
+    destination: String,
+}
+
+impl Drop for Master {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Master {
+    fn control(&self) -> PathBuf {
+        self.dir.path().join("cm")
+    }
+    fn command(&self) -> Command {
+        ssh(&self.machine, &self.control())
+    }
+
+    fn start(machine: &Machine) -> Result<(Self, Platform, PathBuf)> {
+        #[cfg(test)]
+        if std::env::var_os("RETTY_TEST_SSH_CONFIG").is_none() {
+            return Err("未启用 SSH 测试服务器".into());
+        }
+        if !machine.host.as_deref().is_some_and(valid_host)
+            || machine.user.as_deref().is_some_and(|u| !valid_user(u))
+        {
+            return Err("SSH 主机或用户名无效".into());
+        }
+        let destination = machine.destination().ok_or("没有 SSH 目标")?;
+        let dir = tempfile::Builder::new()
+            .prefix("retty-")
+            .tempdir_in("/tmp")
+            .map_err(err)?;
+        let mut errors = tempfile::tempfile().map_err(err)?;
+        let mut probe = tempfile::tempfile().map_err(err)?;
+        let mut cmd = ssh(machine, &dir.path().join("cm"));
+        let script = r#"printf '\nRETTY\t%s\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME"; exec cat >/dev/null"#;
+        let child = cmd
+            .args(["-M", "-oClearAllForwardings=yes", "--", &destination])
+            .arg(format!("sh -c {}", shell_quote(script)))
+            .stdin(Stdio::piped())
+            .stdout(probe.try_clone().map_err(err)?)
+            .stderr(errors.try_clone().map_err(err)?)
+            .spawn()
+            .map_err(|e| format!("启动 OpenSSH 失败：{e}"))?;
+        let mut master = Self {
+            child,
+            dir,
+            destination,
+            machine: machine.clone(),
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if master.child.try_wait().map_err(err)?.is_some() {
+                return Err(format!(
+                    "SSH 登录失败，请先通过普通 SSH 验证主机和密钥。{}",
+                    log_text(&mut errors)
+                ));
+            }
+            if probe.metadata().map_err(err)?.len() > 0 {
+                probe.rewind().map_err(err)?;
+                let mut text = String::new();
+                (&mut probe)
+                    .take(65536)
+                    .read_to_string(&mut text)
+                    .map_err(err)?;
+                if let Some((_, tail)) = text.split_once("\nRETTY\t")
+                    && let Some((line, _)) = tail.split_once('\n')
+                    && let [os, arch, home] = line.split('\t').collect::<Vec<_>>().as_slice()
+                {
+                    let platform = Platform::parse(os, arch)?;
+                    let base = PathBuf::from(home).join(".retty/remote");
+                    return Ok((master, platform, base));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("SSH 登录超时，无法检测服务器环境".into());
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+
+    fn script(&self, script: &str, upload: Option<File>) -> Result<String> {
+        let mut cmd = self.command();
+        cmd.args(["-oClearAllForwardings=yes", "--", &self.destination])
+            .arg(format!("sh -c {}", shell_quote(script)));
+        let timeout = if upload.is_some() {
+            Duration::from_secs(180)
+        } else {
+            TIMEOUT
+        };
+        run(
+            cmd,
+            upload.map(Stdio::from).unwrap_or_else(Stdio::null),
+            timeout,
+        )
+    }
+
+    fn forward(&self, args: &[String]) -> Result<()> {
+        let mut cmd = self.command();
+        cmd.args(args).args(["--", &self.destination]);
+        run(cmd, Stdio::null(), TIMEOUT).map(|_| ())
+    }
+
+    /// The binary stays private. Verify the bytes and executable before atomic replacement.
+    fn install(&self, base: &Path, platform: &Platform, progress: &impl Fn(&str)) -> Result<()> {
+        let setup = format!(
+            r#"set -eu
+umask 077
+d={}
+mkdir -p "$d"
+test ! -L "$d"
+chmod 700 "$d"
+cd "$d"
+digest() {{
+  if command -v sha256sum >/dev/null; then sha256sum "$1"
+  elif command -v shasum >/dev/null; then shasum -a 256 "$1"
+  else echo 'sha256sum / shasum unavailable' >&2; exit 1; fi
+}}
+"#,
+            shell_quote(&base.to_string_lossy())
+        );
+        if let Some(path) = platform.binary()? {
+            let mut file = File::open(&path).map_err(err)?;
+            let mut sha = Sha256::new();
+            io::copy(&mut file, &mut sha).map_err(err)?;
+            file.rewind().map_err(err)?;
+            let digest = format!("{:x}", sha.finalize());
+            let current = self.script(
+                &format!("{setup}if test -x ./daemon; then digest ./daemon; fi"),
+                None,
+            )?;
+            if current.split_whitespace().next() != Some(&digest) {
+                progress("正在上传并校验 daemon");
+                let install = format!(
+                    r#"{setup}
+tmp=$(mktemp ./upload.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp"
+hash=$(digest "$tmp")
+test "${{hash%% *}}" = {digest} || {{ echo 'SHA-256 mismatch' >&2; exit 1; }}
+chmod 700 "$tmp"
+test "$("$tmp" --version)" = {} || {{ echo 'incompatible daemon binary' >&2; exit 1; }}
+mv -f "$tmp" ./daemon
+"#,
+                    shell_quote(retty_daemon::build_id())
+                );
+                self.script(&install, Some(file))
+                    .map_err(|e| format!("安装失败，请检查架构、运行库及执行权限。{e}"))?;
+            }
+        } else {
+            let installed = self.script(
+                &format!("{setup}if test -x ./daemon; then ./daemon --version; fi"),
+                None,
+            )?;
+            if installed != retty_daemon::build_id() {
+                return Err(format!(
+                    "缺少 retty-daemon-{}-{}，请安装对应服务端包或选择普通 SSH",
+                    platform.os, platform.arch
+                ));
+            }
+        }
+        progress("正在启动会话服务");
+        self.script(
+            &format!(
+                r#"{setup}
+mkdir -p bin
+test ! -L bin
+chmod 700 bin
+for name in retty retty-daemon; do
+    if test ! -e "bin/$name" && test ! -L "bin/$name"; then
+        ln -s ../daemon "bin/$name"
+    fi
+done
+exec ./daemon --ensure "$d/daemon.sock""#
+            ),
+            None,
+        )?;
+        Ok(())
+    }
+}
+
+// Give every loopback machine a separate install and outbox so that a failed
+// offline-delivery assertion can never leak its queued files to the next test.
+#[cfg(test)]
+pub(crate) fn test_install_dir(machine: &Machine) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("RETTY_TEST_REMOTE_DIR")?);
+    Some(root.join(&machine.id))
+}
+
+pub struct Connection {
+    master: Master,
+    pub link: DaemonLink,
+    pub home: PathBuf,
+    pub description: String,
+    shared: Option<NetworkShare>,
+}
+
+impl Connection {
+    pub fn connect(machine: &Machine, progress: impl Fn(&str)) -> Result<Self> {
+        progress("正在登录并检测服务器");
+        let (master, platform, base) = Master::start(machine)?;
+        let home = base
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("无效的服务器主目录")?
+            .to_owned();
+        #[cfg(test)]
+        let base = test_install_dir(machine).unwrap_or(base);
+        let socket = base.join("daemon.sock");
+        let remote = socket
+            .to_str()
+            .filter(|p| p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() < 104)
+            .ok_or("服务器主目录不支持 Unix socket 路径")?;
+        progress("正在检查 daemon 版本");
+        master.install(&base, &platform, &progress)?;
+        let local = master.dir.path().join("daemon.sock");
+        master.forward(&[
+            "-O".into(),
+            "forward".into(),
+            "-L".into(),
+            format!("{}:{remote}", local.display()),
+        ])?;
+        progress("正在验证 SSH 隧道");
+        let link = DaemonLink::connect(local)?;
+        let info = link.info.as_ref().filter(|i| i.compatible()).ok_or(
+            "服务器未响应兼容协议，请检查 SSH 的 AllowStreamLocalForwarding 和 daemon 版本",
+        )?;
+        let description = format!(
+            "{} · {} · daemon {}",
+            platform.os, platform.arch, info.build
+        );
+        let mut connection = Self {
+            master,
+            link,
+            home,
+            description,
+            shared: None,
+        };
+        connection.share(machine.network_share())?;
+        Ok(connection)
+    }
+
+    pub fn alive(&mut self) -> bool {
+        matches!(self.master.child.try_wait(), Ok(None))
+    }
+    pub fn control(&self) -> PathBuf {
+        self.master.control()
+    }
+    pub fn share(&mut self, next: Option<NetworkShare>) -> Result<()> {
+        if next == self.shared {
+            return Ok(());
+        }
+        if let Some(previous) = self.shared {
+            self.master.forward(&previous.control_args(false))?;
+            self.shared = None;
+        }
+        if let Some(share) = next {
+            self.master
+                .forward(&share.control_args(true))
+                .map_err(|e| format!("无法共享网络，请检查服务器转发权限或端口占用。{e}"))?;
+            self.shared = next;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selects_only_compatible_binaries() {
+        assert_eq!(Platform::parse("Darwin", "arm64").unwrap().arch, "aarch64");
+        assert_eq!(Platform::parse("Linux", "amd64").unwrap().arch, "x86_64");
+        assert!(Platform::parse("Linux", "armv7l").is_err());
+        assert!(Platform::parse("FreeBSD", "x86_64").is_err());
+    }
+}
+
+#[cfg(test)]
+mod ssh_tests {
+    use super::*;
+    use retty_daemon::{Client, CreateSpec};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(mut c) = Client::connect(&self.0.join("daemon.sock")) {
+                let _ = c.shutdown(true);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+    fn loopback_ssh_install_reconnect() {
+        let machine = Machine::ssh("test", "retty-test");
+        let base = test_install_dir(&machine).unwrap();
+        let _guard = Cleanup(base.clone());
+        let report = |s: &str| eprintln!("{s}");
+        let mut first = Connection::connect(&machine, report).unwrap();
+        let path = base.join("daemon");
+        let original = path.metadata().unwrap();
+        assert_eq!(original.permissions().mode() & 0o777, 0o700);
+        assert!(first.alive());
+        let mut c = first.link.client().unwrap();
+        let hello = c.hello().unwrap();
+        let session = c
+            .create(CreateSpec {
+                shell: Some("/bin/sh".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        c.input(session.id, b"export KEEP=48\r").unwrap();
+        drop(c);
+        drop(first);
+        let mut second = Connection::connect(&machine, report).unwrap();
+        assert_eq!(
+            original.ino(),
+            path.metadata().unwrap().ino(),
+            "unchanged binary must not be uploaded"
+        );
+        let mut c = second.link.client().unwrap();
+        assert_eq!(c.hello().unwrap().pid, hello.pid);
+        assert_eq!(c.list().unwrap()[0].id, session.id);
+        c.input(session.id, b"echo ALIVE_$((KEEP+3))\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !c.snapshot(session.id, 0).unwrap().vt.contains("ALIVE_51") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        second.share(Some(NetworkShare::new(port))).unwrap();
+        let mut socks = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socks
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        std::io::Write::write_all(&mut socks, &[5, 1, 0]).unwrap();
+        let mut reply = [0; 2];
+        socks.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [5, 0]);
+        drop(socks);
+        second.share(None).unwrap();
+        c.close(session.id).unwrap();
+        assert!(c.list().unwrap().is_empty());
+        c.shutdown(false).unwrap();
+    }
+}

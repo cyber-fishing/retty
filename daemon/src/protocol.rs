@@ -4,20 +4,22 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 pub type SessionId = uuid::Uuid;
+/// Inclusive (line, column) pairs. Line zero is the oldest retained row.
+pub type TextRange = ((usize, u16), (usize, u16));
 /// Framing version byte. Message-level compatibility is tracked by [`PROTOCOL_VERSION`].
 const VERSION: u8 = 1;
 
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        2
+        5
     };
 }
 
 /// Message protocol version reported by `hello`. A GUI should restart a daemon that differs.
 pub const PROTOCOL_VERSION: u32 = protocol_version!();
 
-/// Crate version plus protocol version, e.g. `0.1.0+protocol.2`. Deterministic for a given build.
+/// Crate version plus protocol version, e.g. `0.1.0+protocol.5`. Deterministic for a given build.
 pub fn build_id() -> &'static str {
     concat!(env!("CARGO_PKG_VERSION"), "+protocol.", protocol_version!())
 }
@@ -30,6 +32,13 @@ pub struct DaemonInfo {
     pub pid: u32,
     /// Sessions in the table, including exited ones that were not closed yet.
     pub sessions: usize,
+}
+
+impl DaemonInfo {
+    /// Protocol 4 can still serve an active shell and unpaced file requests.
+    pub fn compatible(&self) -> bool {
+        (4..=PROTOCOL_VERSION).contains(&self.protocol)
+    }
 }
 
 /// Bounds for an attachment's minimum time between frames.
@@ -126,6 +135,9 @@ impl Frame {
         let size = self.session.size.validate()?;
         let (rows, cols) = (size.rows.try_into().unwrap(), size.cols.try_into().unwrap());
         let mut parser = vt100::Parser::new(rows, cols, 0);
+        if self.alternate_screen {
+            parser.process(b"\x1b[?1049h");
+        }
         parser.process(self.vt.as_bytes());
         Ok(parser.screen().clone())
     }
@@ -142,6 +154,25 @@ pub(crate) enum Request {
         force: bool,
     },
     List,
+    /// Only metadata uses JSON. A successful offer or fetch reserves this
+    /// socket for exactly the declared number of binary bytes.
+    Offer {
+        name: String,
+        bytes: u64,
+    },
+    Fetch {
+        id: crate::TransferId,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paced: bool,
+    },
+    Outbox {
+        watch: bool,
+    },
+    Received {
+        id: crate::TransferId,
+        sha256: String,
+    },
     Create {
         cwd: Option<PathBuf>,
         size: Size,
@@ -169,6 +200,14 @@ pub(crate) enum Request {
     Resize {
         id: SessionId,
         size: Size,
+    },
+    /// A single plain-text pass for search and copy, avoiding one round trip per viewport.
+    History {
+        id: SessionId,
+        range: Option<TextRange>,
+    },
+    ClearHistory {
+        id: SessionId,
     },
     Snapshot {
         id: SessionId,
@@ -221,6 +260,9 @@ impl From<ErrorCode> for io::ErrorKind {
 pub(crate) enum Response {
     Hello(DaemonInfo),
     Sessions(Vec<SessionInfo>),
+    Lines(Vec<String>),
+    Queued(crate::Transfer),
+    Files(Vec<crate::Transfer>),
     Created(SessionInfo),
     Frame(Box<Frame>),
     Ack,

@@ -3,15 +3,21 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+mod cli;
 mod client;
+pub use cli::{FILE_HELP, file_cli};
 mod events;
+mod flow_control;
 mod protocol;
 mod server;
 mod session;
+mod transfer;
 
-pub use client::{AttachOptions, Attachment, Client, ShutdownHandle};
+pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
+
+pub use client::{AttachOptions, Attachment, Client, FileSubscription, ShutdownHandle};
 pub use protocol::{
-    DaemonInfo, Frame, PROTOCOL_VERSION, SessionId, SessionInfo, Size, Status, build_id,
+    DaemonInfo, Frame, PROTOCOL_VERSION, SessionId, SessionInfo, Size, Status, TextRange, build_id,
 };
 pub use server::serve;
 pub use session::{CreateSpec, process_cwd};

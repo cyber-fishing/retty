@@ -1,5 +1,9 @@
 //! Application state: machines, work pages, their terminals and the actions the UI triggers.
 
+mod input;
+mod restore;
+mod workspace;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -30,12 +34,12 @@ pub struct PageView {
     pub tabs: Vec<usize>,
     pub active: Option<usize>,
     pub secondary: Option<usize>,
+    pub hidden_secondary: Option<usize>,
+    pub split_percent: Option<u8>,
+    pub focus_secondary: bool,
 }
 
-struct Persistence {
-    config: PathBuf,
-    state: PathBuf,
-}
+use crate::storage::Storage;
 
 /// A connection to the session daemon (nothing on platforms without one).
 #[cfg(unix)]
@@ -45,13 +49,19 @@ pub type Link = ();
 
 pub struct AppState {
     pub config: AppConfig,
-    persistence: Option<Persistence>,
+    persistence: Option<Storage>,
     pub sessions: Vec<TerminalSession>,
     pub pages: HashMap<String, PageView>,
     next_id: usize,
     pub wake: SharedWaker,
     #[cfg(unix)]
     daemon: Option<DaemonLink>,
+    #[cfg(unix)]
+    pub hosts: crate::hosts::Hosts,
+    #[cfg(unix)]
+    pub history_job: Option<crate::history::Task>,
+    #[cfg(unix)]
+    pub inbox: crate::inbox::Inbox,
     pub notice: Option<String>,
     /// Whether keyboard input goes to the right-hand terminal.
     pub focus_secondary: bool,
@@ -62,12 +72,17 @@ pub struct AppState {
     pub cell_width: f32,
     /// Input-method composition in progress.
     pub preedit: String,
+    pub pending_paste: Option<PendingPaste>,
     pub sidebar_open: bool,
+    pub collapsed: HashSet<String>,
+    pub window_width: f32,
+    pub confirm_delete: bool,
     pub main_width: f32,
+    divider_start: Option<u8>,
     /// Ask the UI to move keyboard focus to the focused pane on the next frame.
     pub focus_requested: bool,
-    /// Text selected with the mouse.
-    pub selection: Option<Selection>,
+    /// Each tab owns its selection, including while another tab has keyboard focus.
+    pub selections: HashMap<usize, Selection>,
     /// A mouse button held down while the program receives mouse reports.
     pub(crate) mouse_report: Option<(usize, u8)>,
     pub(crate) wheel_accum: f32,
@@ -76,9 +91,12 @@ pub struct AppState {
     pub renaming: Option<(String, TextEdit)>,
     /// A settings form shown in place of the terminals.
     pub panel: Panel,
+    pub(crate) focus_form: bool,
     /// The right-hand tool sidebar (connection, forwards, network sharing).
     pub tools_open: bool,
     pub forwards: ForwardManager,
+    /// Last URL per active mapping. Query strings may contain tokens. Never save these to disk.
+    pub forward_urls: HashMap<u64, String>,
     /// A tab being dragged towards a pane.
     pub tab_drag: Option<TabDrag>,
     /// Bells already seen per terminal; more than this marks the tab.
@@ -91,7 +109,6 @@ pub struct AppState {
 /// Where a mouse selection starts and ends: line index (history first) and column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
-    pub terminal: usize,
     pub anchor: (usize, u16),
     pub head: (usize, u16),
     /// The word or line the press selected, kept selected while dragging.
@@ -119,6 +136,19 @@ impl Selection {
     }
 }
 
+pub(crate) enum StartDirectory {
+    Page,
+    Current,
+    Path(PathBuf),
+}
+
+pub struct PendingPaste {
+    pub id: usize,
+    text: String,
+    pub preview: String,
+    pub lines: usize,
+}
+
 /// Find-in-terminal state.
 pub struct Search {
     pub terminal: usize,
@@ -138,8 +168,11 @@ pub struct TabDrag {
 /// Settings forms that replace the terminal area while open.
 pub enum Panel {
     None,
+    Inbox,
     Machine(Box<crate::manage::MachineForm>),
     Page(Box<crate::manage::PageForm>),
+    Settings(Box<crate::manage::SettingsForm>),
+    Import(Box<crate::import::ImportForm>),
 }
 
 impl AppState {
@@ -159,12 +192,23 @@ impl AppState {
 
     /// Opens the app state stored in `dir`, hosting terminals in the daemon `connect` returns.
     pub fn open(dir: PathBuf, connect: impl FnOnce() -> Result<Option<Link>, String>) -> Self {
-        let persistence = Persistence {
-            config: dir.join("config.json"),
-            state: dir.join("state.json"),
+        let wake = Arc::new(Mutex::new(None));
+        let (config, persistence) = match Storage::open(&dir, wake.clone()) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                // Do not overwrite malformed or inaccessible files with an empty workspace.
+                let mut state = Self::with_config(AppConfig::default());
+                state.ensure_terminal();
+                state.notice = Some(format!("{error}。已临时打开本机终端，原文件未更改。"));
+                return state;
+            }
         };
-        let config = AppConfig::load_from(&persistence.config);
         let mut state = Self::with_config(config);
+        #[cfg(unix)]
+        {
+            state.inbox = crate::inbox::Inbox::new(dir.join("inbox"), wake.clone());
+        }
+        state.wake = wake;
         state.persistence = Some(persistence);
         if state.config.persist_sessions && std::env::var_os("RETTY_NO_DAEMON").is_none() {
             match connect() {
@@ -177,7 +221,6 @@ impl AppState {
                             ));
                         }
                         state.daemon = Some(link);
-                        state.restore();
                     }
                     #[cfg(not(unix))]
                     let () = link;
@@ -188,7 +231,20 @@ impl AppState {
                 }
             }
         }
+        #[cfg(unix)]
+        state.restore();
+        #[cfg(unix)]
+        if let Some(link) = &state.daemon
+            && link.info.as_ref().is_some_and(|info| info.compatible())
+            && let Some(local) = state.config.machines.iter().find(|m| m.is_local())
+        {
+            state
+                .inbox
+                .watch(&local.id, &local.name, link.socket.clone());
+        }
+        let startup_notice = state.notice.take();
         state.ensure_terminal();
+        state.notice = state.notice.or(startup_notice);
         state.save();
         state
     }
@@ -207,23 +263,36 @@ impl AppState {
             wake: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
             daemon: None,
+            #[cfg(unix)]
+            hosts: Default::default(),
+            #[cfg(unix)]
+            history_job: None,
+            #[cfg(unix)]
+            inbox: crate::inbox::Inbox::new(PathBuf::new(), Default::default()),
             notice: None,
             focus_secondary: false,
             grid: [(INITIAL_ROWS, INITIAL_COLS); 2],
             pane_rects: [None; 2],
             cell_width: 7.8,
             preedit: String::new(),
+            pending_paste: None,
             sidebar_open: true,
+            collapsed: HashSet::new(),
+            window_width: 1280.0,
+            confirm_delete: false,
             main_width: 1000.0,
+            divider_start: None,
             focus_requested: true,
-            selection: None,
+            selections: HashMap::new(),
             mouse_report: None,
             wheel_accum: 0.0,
             search: None,
             renaming: None,
             panel: Panel::None,
+            focus_form: false,
             tools_open: false,
             forwards: ForwardManager::new(Duration::from_secs(forward_idle * 60)),
+            forward_urls: HashMap::new(),
             tab_drag: None,
             bells_seen: HashMap::new(),
             scratch: TextEdit::new(""),
@@ -259,6 +328,23 @@ impl AppState {
 
     /// How terminals are hosted, for the tool sidebar.
     pub fn daemon_label(&self) -> String {
+        #[cfg(unix)]
+        if let Some(machine) = self.config.machine(&self.config.active_page().machine_id)
+            && !machine.is_local()
+        {
+            if let Some(session) = self.focused_session().filter(|s| s.hosted_remote) {
+                return match session.status() {
+                    SessionStatus::Connecting(_) => "正在连接".into(),
+                    SessionStatus::Lost(_) | SessionStatus::Dormant => "远程会话未连接".into(),
+                    SessionStatus::Exited(_) => "远程会话已结束".into(),
+                    SessionStatus::Running => self
+                        .hosts
+                        .label(&machine.id)
+                        .unwrap_or_else(|| "远程会话已连接".into()),
+                };
+            }
+            return "普通 SSH".into();
+        }
         #[cfg(unix)]
         if let Some(link) = &self.daemon {
             return link.describe();
@@ -307,6 +393,30 @@ impl AppState {
             && self.main_width >= SPLIT_MIN_WIDTH
     }
 
+    pub fn resize_split(&mut self, drag: &rune::Drag) {
+        let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {
+            return;
+        };
+        match drag.phase {
+            rune::Phase::Down => self.divider_start = Some(view.split_percent.unwrap_or(50)),
+            rune::Phase::Move => {
+                if let Some(start) = self.divider_start {
+                    let next = f32::from(start) + drag.dx * 100.0 / self.main_width.max(1.0);
+                    view.split_percent = Some(next.round().clamp(30.0, 70.0) as u8);
+                }
+            }
+            rune::Phase::Up => {
+                if drag.cancelled() {
+                    view.split_percent = self.divider_start;
+                } else if drag.clicks >= 2 && drag.dx.abs() < 4.0 {
+                    view.split_percent = None;
+                }
+                self.divider_start = None;
+                self.save();
+            }
+        }
+    }
+
     /// The terminal ids drawn in the primary and secondary panes.
     pub fn visible(&self) -> (Option<usize>, Option<usize>) {
         let view = self.active_view();
@@ -335,445 +445,6 @@ impl AppState {
 
     pub fn terminal_count(&self, page_id: &str) -> usize {
         self.pages.get(page_id).map_or(0, |view| view.tabs.len())
-    }
-
-    // ---- terminals -----------------------------------------------------------------------
-
-    /// Starts a terminal for `page_id` in the page root, or `cwd` when given.
-    pub(crate) fn spawn_terminal(
-        &mut self,
-        page_id: &str,
-        size: (u16, u16),
-        cwd: Option<PathBuf>,
-    ) -> Result<usize, String> {
-        let page = self
-            .config
-            .page(page_id)
-            .ok_or_else(|| "工作页不存在".to_owned())?
-            .clone();
-        let machine = self
-            .config
-            .machine(&page.machine_id)
-            .ok_or_else(|| "Machine 不存在".to_owned())?
-            .clone();
-        let target = machine.target();
-        let cwd = cwd.unwrap_or_else(|| page.cwd.clone());
-        let env: Vec<(String, String)> = page
-            .env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let mut session = 'spawned: {
-            #[cfg(unix)]
-            if let Some(link) = self.daemon.clone() {
-                target.prepare()?;
-                let launch = target.launch(&cwd, &env);
-                let info = link.create(&launch, size)?;
-                break 'spawned TerminalSession::from_daemon(
-                    id,
-                    page.id.clone(),
-                    cwd.clone(),
-                    target.display_name(),
-                    (info.size.rows, info.size.cols),
-                    info.pid,
-                    !machine.is_local(),
-                    |frames, ended| link.open(&info, frames, ended),
-                    Arc::clone(&self.wake),
-                )?;
-            }
-            TerminalSession::spawn(
-                id,
-                page.id.clone(),
-                cwd.clone(),
-                target,
-                &env,
-                Arc::clone(&self.wake),
-            )?
-        };
-        session.resize(size.0, size.1);
-        for command in page
-            .init
-            .iter()
-            .filter(|command| !command.trim().is_empty())
-        {
-            session.send(format!("{}\r", command.trim_end()));
-        }
-        self.sessions.push(session);
-        Ok(id)
-    }
-
-    /// Opens a terminal in the active page and focuses it.
-    pub fn add_terminal(&mut self) {
-        let page_id = self.active_page_id();
-        match self.spawn_terminal(&page_id, self.grid[0], None) {
-            Ok(id) => {
-                let view = self.pages.entry(page_id).or_default();
-                view.tabs.push(id);
-                view.active = Some(id);
-                if view.secondary == Some(id) {
-                    view.secondary = None;
-                }
-                self.focus_secondary = false;
-                self.focus_requested = true;
-                self.notice = None;
-                self.save();
-            }
-            Err(error) => self.notice = Some(error),
-        }
-    }
-
-    /// Opens a new terminal on the right, keeping the current one on the left.
-    pub fn open_right(&mut self) {
-        let page_id = self.active_page_id();
-        if self.active_view().active.is_none() {
-            self.add_terminal();
-            return;
-        }
-        // The helper terminal starts where the current one is working.
-        let cwd = self
-            .focused_session()
-            .and_then(TerminalSession::current_cwd);
-        match self.spawn_terminal(&page_id, self.grid[1], cwd) {
-            Ok(id) => {
-                let view = self.pages.entry(page_id).or_default();
-                view.tabs.push(id);
-                view.secondary = Some(id);
-                self.focus_secondary = true;
-                self.focus_requested = true;
-                self.save();
-            }
-            Err(error) => self.notice = Some(error),
-        }
-    }
-
-    /// Hides the right pane if shown, otherwise shows it (opening a terminal when needed).
-    pub fn toggle_right(&mut self) {
-        let page_id = self.active_page_id();
-        let view = self.active_view();
-        if view.secondary.is_some() {
-            if let Some(view) = self.pages.get_mut(&page_id) {
-                view.secondary = None;
-            }
-            self.focus_secondary = false;
-            self.focus_requested = true;
-            self.save();
-            return;
-        }
-        // Reuse the most recent other tab before opening a new terminal.
-        if let Some(other) = view
-            .tabs
-            .iter()
-            .rev()
-            .find(|id| Some(**id) != view.active)
-            .copied()
-        {
-            if let Some(view) = self.pages.get_mut(&page_id) {
-                view.secondary = Some(other);
-            }
-            self.focus_secondary = true;
-            self.focus_requested = true;
-            self.save();
-        } else {
-            self.open_right();
-        }
-    }
-
-    /// Selects a terminal tab. The right pane's terminal stays where it is.
-    pub fn activate_terminal(&mut self, id: usize) {
-        let page_id = self.active_page_id();
-        let Some(view) = self.pages.get_mut(&page_id) else {
-            return;
-        };
-        if !view.tabs.contains(&id) {
-            return;
-        }
-        if view.secondary == Some(id) {
-            self.focus_secondary = true;
-        } else {
-            view.active = Some(id);
-            self.focus_secondary = false;
-        }
-        self.focus_requested = true;
-        self.save();
-    }
-
-    pub fn cycle_terminal(&mut self, step: isize) {
-        let view = self.active_view();
-        if view.tabs.is_empty() {
-            return;
-        }
-        let current = self
-            .focused_id()
-            .and_then(|id| view.tabs.iter().position(|tab| *tab == id))
-            .unwrap_or(0);
-        let next = (current as isize + step).rem_euclid(view.tabs.len() as isize) as usize;
-        self.activate_terminal(view.tabs[next]);
-    }
-
-    pub fn activate_index(&mut self, index: usize) {
-        if let Some(id) = self.active_view().tabs.get(index).copied() {
-            self.activate_terminal(id);
-        }
-    }
-
-    /// Ends a terminal's program and removes its tab.
-    pub fn close_terminal(&mut self, id: usize) {
-        let Some(position) = self.sessions.iter().position(|session| session.id == id) else {
-            return;
-        };
-        let mut session = self.sessions.remove(position);
-        session.terminate();
-        let page_id = session.page_id.clone();
-        drop(session);
-        if let Some(view) = self.pages.get_mut(&page_id) {
-            let index = view.tabs.iter().position(|tab| *tab == id).unwrap_or(0);
-            view.tabs.retain(|tab| *tab != id);
-            if view.secondary == Some(id) {
-                view.secondary = None;
-                self.focus_secondary = false;
-            }
-            if view.active == Some(id) {
-                view.active = view
-                    .tabs
-                    .iter()
-                    .copied()
-                    .filter(|tab| Some(*tab) != view.secondary)
-                    .nth(index.saturating_sub(1))
-                    .or_else(|| {
-                        view.tabs
-                            .iter()
-                            .copied()
-                            .find(|tab| Some(*tab) != view.secondary)
-                    });
-                if view.active.is_none() {
-                    // Only the right-hand terminal is left: it becomes the main one.
-                    view.active = view.secondary.take();
-                    self.focus_secondary = false;
-                }
-            }
-        }
-        self.focus_requested = true;
-        self.save();
-    }
-
-    pub fn close_focused(&mut self) {
-        if let Some(id) = self.focused_id() {
-            self.close_terminal(id);
-        }
-    }
-
-    /// Makes sure the active page has at least one terminal.
-    pub fn ensure_terminal(&mut self) {
-        if self.active_view().tabs.is_empty() {
-            self.add_terminal();
-        }
-    }
-
-    // ---- pages ---------------------------------------------------------------------------
-
-    pub fn select_page(&mut self, page_id: &str) {
-        if self.config.page(page_id).is_none() {
-            return;
-        }
-        self.config.active_page_id = page_id.to_owned();
-        self.focus_secondary = false;
-        self.focus_requested = true;
-        self.preedit.clear();
-        self.ensure_terminal();
-        self.save();
-    }
-
-    pub fn new_page(&mut self, machine_id: &str) {
-        if let Some(page_id) = self.config.new_page(machine_id) {
-            self.select_page(&page_id);
-        }
-    }
-
-    pub fn remove_page(&mut self, page_id: &str) {
-        if self.config.pages.len() <= 1 {
-            self.notice = Some("至少保留一个工作页".into());
-            return;
-        }
-        let ids = self.page_view(page_id).tabs;
-        for id in ids {
-            self.close_terminal(id);
-        }
-        self.pages.remove(page_id);
-        self.config.remove_page(page_id);
-        let active = self.active_page_id();
-        self.select_page(&active);
-    }
-
-    // ---- input ---------------------------------------------------------------------------
-
-    /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
-    pub fn pane_key(&mut self, slot: usize, event: &KeyEvent) -> bool {
-        let (primary, secondary) = self.visible();
-        let Some(id) = (if slot == 0 { primary } else { secondary }) else {
-            return false;
-        };
-        let mods = event.mods;
-        // History scrolling stays in the app.
-        if mods.shift && !mods.cmd && !mods.ctrl {
-            let page = i32::from(self.grid[slot.min(1)].0.saturating_sub(1).max(1));
-            let delta = match event.key {
-                Key::PageUp => Some(page),
-                Key::PageDown => Some(-page),
-                Key::Up => Some(1),
-                Key::Down => Some(-1),
-                _ => None,
-            };
-            if let Some(delta) = delta
-                && let Some(session) = self.session_mut(id)
-                && !session.screen().alternate_screen()
-            {
-                session.scroll_by(delta as isize);
-                return true;
-            }
-        }
-        let Some(session) = self.session(id) else {
-            return false;
-        };
-        if !session.alive() {
-            if mods.cmd || mods.ctrl {
-                return false;
-            }
-            match &event.key {
-                Key::Enter => self.close_terminal(id),
-                Key::Text(text) if text.eq_ignore_ascii_case("r") => self.restart_terminal(id),
-                _ => return false,
-            }
-            return true;
-        }
-        let Some(bytes) = encode_key(event, KeyModes::of(session.screen())) else {
-            return false;
-        };
-        let scrolled = session.scroll_offset() > 0;
-        self.selection = None;
-        if scrolled && let Some(session) = self.session_mut(id) {
-            session.scroll_to(0);
-        }
-        if let Some(session) = self.session(id) {
-            session.send(bytes);
-        }
-        true
-    }
-
-    pub fn pane_paste(&mut self, slot: usize, text: &str) {
-        let (primary, secondary) = self.visible();
-        if let Some(id) = if slot == 0 { primary } else { secondary }
-            && let Some(session) = self.session_mut(id)
-        {
-            if session.scroll_offset() > 0 {
-                session.scroll_to(0);
-            }
-            session.paste(text);
-        }
-    }
-
-    /// Input-method events for the focused terminal.
-    pub fn ime(&mut self, event: &rune::Ime) -> bool {
-        match event {
-            rune::Ime::Preedit(text, ..) => {
-                self.preedit.clone_from(text);
-                true
-            }
-            rune::Ime::Commit(text) => {
-                self.preedit.clear();
-                if let Some(session) = self.focused_session() {
-                    session.send(text.as_bytes().to_vec());
-                }
-                true
-            }
-            rune::Ime::Disabled => {
-                self.preedit.clear();
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The pane clicked or focused by the user.
-    pub fn focus_slot(&mut self, slot: usize) {
-        let secondary = slot == 1 && self.split_visible();
-        if self.focus_secondary != secondary {
-            self.focus_secondary = secondary;
-            self.preedit.clear();
-        }
-    }
-
-    /// Application shortcuts, reached when the terminal didn't consume the key.
-    pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        let shift = event.mods.shift;
-        let alt = event.mods.alt;
-        if event.mods.cmd && alt && matches!(event.key, Key::Up | Key::Down) {
-            let page = self.active_page_id();
-            let delta = if event.key == Key::Up { -1 } else { 1 };
-            if self.config.move_page(&page, delta) {
-                self.save();
-            }
-        } else if event.key == Key::Escape && !matches!(self.panel, Panel::None) {
-            self.close_panel();
-        } else if event.is_command('t') {
-            self.add_terminal();
-        } else if event.is_command('w') {
-            self.close_focused();
-        } else if event.is_command('d') {
-            if shift {
-                self.toggle_right();
-            } else {
-                self.open_right();
-            }
-        } else if event.is_command('n') {
-            let machine = self.config.active_page().machine_id.clone();
-            self.new_page(&machine);
-        } else if event.is_command('b') {
-            if shift {
-                self.tools_open = !self.tools_open;
-            } else {
-                self.sidebar_open = !self.sidebar_open;
-            }
-        } else if event.is_command('f') {
-            self.open_search(tx);
-        } else if event.is_command('g') {
-            self.search_step(!shift);
-        } else if event.is_command('=') || event.is_command('+') {
-            self.zoom(1.0);
-        } else if event.is_command('-') {
-            self.zoom(-1.0);
-        } else if event.is_command('0') {
-            self.zoom(0.0);
-        } else if event.is_command('k') {
-            self.clear_history();
-        } else if event.is_command(',') {
-            self.open_page_settings(&self.active_page_id());
-        } else if event.is_command(']') || (shift && event.is_command('}')) {
-            self.cycle_terminal(1);
-        } else if event.is_command('[') || (shift && event.is_command('{')) {
-            self.cycle_terminal(-1);
-        } else if event.is_command('c') {
-            let text = if shift {
-                self.focused_session().map(TerminalSession::contents)
-            } else if alt {
-                self.recent_output(200)
-            } else {
-                self.selected_text()
-            };
-            match text {
-                Some(text) if !text.is_empty() => tx.copy(text),
-                _ => return false,
-            }
-        } else if event.is_command('a') {
-            self.select_all();
-        } else if let rune::Key::Command(digit @ '1'..='9') = event.key {
-            self.activate_index(digit as usize - '1' as usize);
-        } else {
-            return false;
-        }
-        true
     }
 
     /// A pane was laid out at `rect`; size its terminal to fit.
@@ -812,7 +483,10 @@ impl AppState {
     pub(crate) fn fit_visible(&mut self) {
         let (primary, secondary) = self.visible();
         for session in &mut self.sessions {
-            session.set_visible(Some(session.id) == primary || Some(session.id) == secondary);
+            session.set_visible(
+                matches!(self.panel, Panel::None)
+                    && (Some(session.id) == primary || Some(session.id) == secondary),
+            );
         }
         for (slot, id) in [(0, primary), (1, secondary)] {
             let (rows, cols) = self.grid[slot];
@@ -828,15 +502,47 @@ impl AppState {
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
+        if let Panel::Import(form) = &mut self.panel {
+            changed |= form.poll(&self.config);
+        }
+        if let Some(error) = self.persistence.as_ref().and_then(Storage::error) {
+            self.notice = Some(error);
+            changed = true;
+        }
+        #[cfg(unix)]
+        {
+            changed |= self.poll_hosts();
+            changed |= self.poll_history(tx);
+            changed |= self.inbox.poll(self.config.auto_receive, &mut self.notice);
+        }
+        let focused = self.focused_id();
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|s| Some(s.terminal) != focused)
+        {
+            self.close_search();
+            changed = true;
+        }
         let mut more = false;
         for session in &mut self.sessions {
             let (session_changed, session_more) = session.drain_output();
             changed |= session_changed;
             more |= session_more;
             // Programs may set the clipboard (OSC 52), as in other terminals.
-            if let Some(text) = session.take_clipboard() {
+            if let Some(text) = session.take_clipboard()
+                && self.config.allow_clipboard
+            {
                 tx.copy(text);
             }
+        }
+        if self
+            .pending_paste
+            .as_ref()
+            .is_some_and(|p| Some(p.id) != focused || self.session(p.id).is_none_or(|s| !s.alive()))
+        {
+            self.finish_paste(false);
+            changed = true;
         }
         if more {
             tx.wake_after(Duration::from_millis(8));
@@ -847,15 +553,29 @@ impl AppState {
             self.bells_seen.insert(id, bells);
         }
         // Keep the tool sidebar's forward list fresh while it's open.
-        if self.tools_open {
-            tx.wake_after(Duration::from_secs(1));
+        if self.tools_open || !self.forward_urls.is_empty() {
+            tx.wake_after(Duration::from_secs(if self.tools_open { 1 } else { 15 }));
             if clock - self.last_tools_tick >= 1.0 {
                 self.last_tools_tick = clock;
-                changed = true;
+                let mappings = self.forwards.list();
+                self.forward_urls
+                    .retain(|id, _| mappings.iter().any(|m| m.id == *id));
+                changed |= self.tools_open;
             }
         }
         // Tabs switched or panes swapped without a layout change still need the right size.
         self.fit_visible();
+        if std::mem::take(&mut self.focus_form) && !matches!(self.panel, Panel::None) {
+            let index = match &self.panel {
+                Panel::Machine(form) if form.id.is_none() => 1,
+                _ => 0,
+            };
+            let field = self.form_field(index);
+            field.anchor = 0;
+            field.focus = field.text.len();
+            tx.focus(format!("form-field-{index}"), false);
+            changed = true;
+        }
         if self.focus_requested {
             self.focus_requested = false;
             if self.renaming.is_none() && matches!(self.panel, Panel::None) && self.search.is_none()
@@ -866,176 +586,21 @@ impl AppState {
                     PRIMARY_PANE
                 };
                 tx.focus(key, false);
+                if let Some(id) = self.focused_id() {
+                    tx.scroll_into_view(format!("terminal-tab-{id}"));
+                }
+                tx.scroll_into_view(format!("page-{}", self.active_page_id()));
                 changed = true;
             }
         }
         changed
     }
 
-    // ---- persistence ---------------------------------------------------------------------
-
-    /// Saves page definitions and, with the daemon, which sessions belong to which page.
-    pub fn save(&self) {
-        let Some(persistence) = &self.persistence else {
-            return;
-        };
-        if let Err(error) = self.config.save(&persistence.config) {
-            eprintln!("retty: saving config failed: {error}");
-        }
-        if !self.uses_daemon() {
-            return;
-        }
-        let mut state = RuntimeState::default();
-        let daemon_id = |id: Option<usize>| {
-            id.and_then(|id| self.session(id))
-                .and_then(TerminalSession::daemon_id)
-                .map(|id| id.to_string())
-        };
-        for (page_id, view) in &self.pages {
-            state.pages.insert(
-                page_id.clone(),
-                PageRuntime {
-                    sessions: view
-                        .tabs
-                        .iter()
-                        .filter_map(|id| daemon_id(Some(*id)))
-                        .collect(),
-                    active: daemon_id(view.active),
-                    secondary: daemon_id(view.secondary),
-                },
-            );
-        }
-        if let Err(error) = state.save(&persistence.state) {
-            eprintln!("retty: saving session state failed: {error}");
-        }
-    }
-
-    /// Re-attaches the daemon's sessions to the pages they belonged to.
-    #[cfg(unix)]
-    fn restore(&mut self) {
-        let Some(link) = self.daemon.clone() else {
-            return;
-        };
-        let Some(persistence) = &self.persistence else {
-            return;
-        };
-        let saved = RuntimeState::load_from(&persistence.state);
-        let infos = match link.sessions() {
-            Ok(infos) => infos,
-            Err(error) => {
-                self.notice = Some(error);
-                return;
-            }
-        };
-        let mut by_daemon_id: HashMap<String, usize> = HashMap::new();
-        let mut claimed: HashSet<String> = HashSet::new();
-        let page_ids: Vec<String> = self
-            .config
-            .pages
-            .iter()
-            .map(|page| page.id.clone())
-            .collect();
-        let active_page = self.active_page_id();
-
-        let attach =
-            |state: &mut Self, page_id: &str, info: &retty_daemon::SessionInfo| -> Option<usize> {
-                let page = state.config.page(page_id)?.clone();
-                let id = state.next_id;
-                state.next_id += 1;
-                let program = info
-                    .shell
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("shell")
-                    .to_owned();
-                let remote = program == "ssh";
-                let shell_name = match (
-                    remote,
-                    info.args.iter().rev().find(|arg| !arg.contains(' ')),
-                ) {
-                    (true, Some(destination)) => format!("ssh {destination}"),
-                    _ => program,
-                };
-                match TerminalSession::from_daemon(
-                    id,
-                    page.id.clone(),
-                    info.initial_cwd.clone(),
-                    shell_name,
-                    (info.size.rows, info.size.cols),
-                    info.pid,
-                    remote,
-                    |frames, ended| link.open(info, frames, ended),
-                    Arc::clone(&state.wake),
-                ) {
-                    Ok(session) => {
-                        state.sessions.push(session);
-                        state.pages.entry(page.id).or_default().tabs.push(id);
-                        Some(id)
-                    }
-                    Err(error) => {
-                        state.notice = Some(error);
-                        None
-                    }
-                }
-            };
-
-        let mut lost = 0;
-        for page_id in &page_ids {
-            let Some(runtime) = saved.pages.get(page_id) else {
-                continue;
-            };
-            for daemon_id in &runtime.sessions {
-                match infos.iter().find(|info| info.id.to_string() == *daemon_id) {
-                    Some(info) => {
-                        if claimed.insert(daemon_id.clone())
-                            && let Some(id) = attach(self, page_id, info)
-                        {
-                            by_daemon_id.insert(daemon_id.clone(), id);
-                        }
-                    }
-                    None => {
-                        // The daemon restarted (or the machine rebooted): rebuild the terminal
-                        // from the page definition in the same place.
-                        lost += 1;
-                        if let Ok(id) = self.spawn_terminal(page_id, self.grid[0], None) {
-                            self.pages.entry(page_id.clone()).or_default().tabs.push(id);
-                            by_daemon_id.insert(daemon_id.clone(), id);
-                        }
-                    }
-                }
-            }
-            let view = self.pages.entry(page_id.clone()).or_default();
-            let lookup =
-                |key: &Option<String>| key.as_ref().and_then(|key| by_daemon_id.get(key)).copied();
-            view.active = lookup(&runtime.active).or_else(|| view.tabs.first().copied());
-            view.secondary = lookup(&runtime.secondary).filter(|id| Some(*id) != view.active);
-        }
-
-        // Sessions no page remembers: keep running ones visible, clean up finished ones.
-        for info in &infos {
-            let daemon_id = info.id.to_string();
-            if claimed.contains(&daemon_id) {
-                continue;
-            }
-            if matches!(info.status, retty_daemon::Status::Running) {
-                if let Some(id) = attach(self, &active_page, info) {
-                    let view = self.pages.entry(active_page.clone()).or_default();
-                    view.active.get_or_insert(id);
-                }
-            } else {
-                link.close(info.id);
-            }
-        }
-        if lost > 0 {
-            self.notice = Some(format!(
-                "{lost} 个终端的会话已不在 daemon 中（daemon 可能重启过），已按工作页配置重新创建"
-            ));
-        }
-    }
-
     pub fn status_label(session: &TerminalSession) -> Option<String> {
         match session.status() {
             SessionStatus::Running => None,
+            SessionStatus::Connecting(message) => Some(message.clone()),
+            SessionStatus::Dormant => Some("已断开，远程会话保留在服务器".into()),
             SessionStatus::Exited(Some(255)) if session.is_remote() => {
                 Some("SSH 连接已断开或无法建立（255）".into())
             }

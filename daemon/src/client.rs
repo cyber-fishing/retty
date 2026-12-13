@@ -59,9 +59,10 @@ fn check(response: Response) -> io::Result<Response> {
 
 impl Client {
     pub fn connect(path: &Path) -> io::Result<Client> {
-        Ok(Client {
-            stream: UnixStream::connect(path)?,
-        })
+        let stream = UnixStream::connect(path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+        Ok(Client { stream })
     }
 
     fn call(&mut self, request: &Request) -> io::Result<Response> {
@@ -78,7 +79,12 @@ impl Client {
 
     pub fn list(&mut self) -> io::Result<Vec<SessionInfo>> {
         match self.call(&Request::List)? {
-            Response::Sessions(list) => Ok(list),
+            Response::Sessions(list) => {
+                for session in &list {
+                    session.size.validate()?;
+                }
+                Ok(list)
+            }
             other => Err(unexpected(other)),
         }
     }
@@ -98,7 +104,10 @@ impl Client {
             args,
             env,
         })? {
-            Response::Created(info) => Ok(info),
+            Response::Created(info) => {
+                info.size.validate()?;
+                Ok(info)
+            }
             other => Err(unexpected(other)),
         }
     }
@@ -119,10 +128,23 @@ impl Client {
 
     /// `offset` is the number of scrollback rows to scroll the viewport up by.
     pub fn snapshot(&mut self, id: SessionId, offset: usize) -> io::Result<Frame> {
-        match self.call(&Request::Snapshot { id, offset })? {
-            Response::Frame(frame) => Ok(*frame),
+        checked_frame(self.call(&Request::Snapshot { id, offset })?, id)
+    }
+
+    /// Read text in display order, including scrollback, with optional inclusive endpoints.
+    pub fn history(
+        &mut self,
+        id: SessionId,
+        range: Option<crate::TextRange>,
+    ) -> io::Result<Vec<String>> {
+        match self.call(&Request::History { id, range })? {
+            Response::Lines(lines) => Ok(lines),
             other => Err(unexpected(other)),
         }
+    }
+
+    pub fn clear_history(&mut self, id: SessionId) -> io::Result<()> {
+        self.ack(&Request::ClearHistory { id })
     }
 
     /// Ends the shell (SIGHUP, then SIGKILL after a grace period) and forgets the session.
@@ -156,7 +178,7 @@ impl Client {
         id: SessionId,
         options: AttachOptions,
     ) -> io::Result<Attachment> {
-        let mut stream = UnixStream::connect(path)?;
+        let mut stream = Self::connect(path)?.stream;
         // The default is left implicit so that the request also works with older daemons.
         let interval_ms =
             (options != AttachOptions::default()).then(|| interval_ms(options.min_interval));
@@ -165,7 +187,9 @@ impl Client {
             &Request::Attach { id, interval_ms },
             REQUEST_LIMIT,
         )?;
-        let first = read_frame(&mut stream)?;
+        let first = read_frame(&mut stream, id)?;
+        // An idle terminal can legitimately produce no frames for hours.
+        stream.set_read_timeout(None)?;
         Ok(Attachment {
             id,
             stream,
@@ -174,9 +198,28 @@ impl Client {
     }
 }
 
-fn read_frame(stream: &mut UnixStream) -> io::Result<Frame> {
-    match check(read_message(stream, RESPONSE_LIMIT)?)? {
-        Response::Frame(frame) => Ok(*frame),
+fn read_frame(stream: &mut UnixStream, id: SessionId) -> io::Result<Frame> {
+    checked_frame(check(read_message(stream, RESPONSE_LIMIT)?)?, id)
+}
+
+fn checked_frame(response: Response, id: SessionId) -> io::Result<Frame> {
+    match response {
+        Response::Frame(frame) => {
+            frame.session.size.validate()?;
+            if frame.session.id != id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "wrong session in frame",
+                ));
+            }
+            if frame.history_rows > 4000 || frame.offset > frame.history_rows {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid history offset",
+                ));
+            }
+            Ok(*frame)
+        }
         other => Err(unexpected(other)),
     }
 }
@@ -200,7 +243,7 @@ impl Attachment {
     pub fn recv(&mut self) -> io::Result<Frame> {
         match self.pending.take() {
             Some(frame) => Ok(frame),
-            None => read_frame(&mut self.stream),
+            None => read_frame(&mut self.stream, self.id),
         }
     }
 
@@ -233,5 +276,139 @@ impl ShutdownHandle {
     /// Same as [`Attachment::set_interval`].
     pub fn set_interval(&self, interval: Duration) -> io::Result<()> {
         send_interval(&self.0, interval)
+    }
+}
+
+/// A connection used only for receiving outbox changes, including the initial snapshot.
+pub struct FileSubscription(UnixStream);
+
+fn files(response: Response) -> io::Result<Vec<crate::Transfer>> {
+    let Response::Files(items) = response else {
+        return Err(unexpected(response));
+    };
+    if items.len() > crate::transfer::MAX_ENTRIES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many queued files",
+        ));
+    }
+    for item in &items {
+        item.validate()?;
+    }
+    Ok(items)
+}
+
+impl FileSubscription {
+    pub fn recv(&mut self) -> io::Result<Vec<crate::Transfer>> {
+        files(check(read_message(&mut self.0, RESPONSE_LIMIT)?)?)
+    }
+    pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
+        Ok(ShutdownHandle(self.0.try_clone()?))
+    }
+}
+
+impl Client {
+    pub fn subscribe_files(path: &Path) -> io::Result<FileSubscription> {
+        let mut client = Self::connect(path)?;
+        write_message(
+            &mut client.stream,
+            &Request::Outbox { watch: true },
+            REQUEST_LIMIT,
+        )?;
+        client.stream.set_read_timeout(None)?;
+        Ok(FileSubscription(client.stream))
+    }
+
+    pub fn outbox(&mut self) -> io::Result<Vec<crate::Transfer>> {
+        files(self.call(&Request::Outbox { watch: false })?)
+    }
+
+    /// Submit an already-open regular file. Only the basename crosses the wire.
+    pub fn send_file(
+        path: &Path,
+        name: String,
+        file: &mut std::fs::File,
+    ) -> io::Result<crate::Transfer> {
+        use std::io::{Read, Seek};
+        crate::Transfer::check_name(&name)?;
+        let bytes = crate::Transfer::input_size(file)?;
+        file.rewind()?;
+        let mut client = Self::connect(path)?;
+        client
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(60)))?;
+        client
+            .stream
+            .set_write_timeout(Some(Duration::from_secs(60)))?;
+        client.ack(&Request::Offer { name, bytes })?;
+        if io::copy(&mut file.take(bytes), &mut client.stream)? != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "source changed while sending",
+            ));
+        }
+        match check(read_message(&mut client.stream, RESPONSE_LIMIT)?)? {
+            Response::Queued(item) => {
+                item.validate()?;
+                Ok(item)
+            }
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Stream a bounded suffix to a caller-supplied sink. An interrupted
+    /// receiver can reconnect with the length it wrote so far.
+    pub fn fetch_file(
+        path: &Path,
+        expected: &crate::Transfer,
+        offset: u64,
+        write: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Self::connect(path)?.download(expected, offset, write)
+    }
+
+    /// Allows a view to interrupt a stalled download, independent of the
+    /// terminal or outbox subscription on the same machine.
+    pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
+        Ok(ShutdownHandle(self.stream.try_clone()?))
+    }
+
+    /// A transfer consumes this connection. Other requests remain independent.
+    pub fn download(
+        mut self,
+        expected: &crate::Transfer,
+        offset: u64,
+        write: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        expected.validate()?;
+        if offset > expected.bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resume offset exceeds file length",
+            ));
+        }
+        let remaining = expected.bytes - offset;
+        let paced = remaining > crate::flow_control::INITIAL && self.hello()?.protocol >= 5;
+        let started = std::time::Instant::now();
+        let reply = self.call(&Request::Fetch {
+            id: expected.id,
+            offset,
+            paced,
+        })?;
+        let rtt = paced.then(|| started.elapsed());
+        if !matches!(reply, Response::Queued(ref item) if item == expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "queued file identity changed",
+            ));
+        }
+        crate::flow_control::receive(&mut self.stream, remaining, rtt, write)
+    }
+
+    pub fn received(&mut self, item: &crate::Transfer) -> io::Result<()> {
+        self.ack(&Request::Received {
+            id: item.id,
+            sha256: item.sha256.clone(),
+        })
     }
 }

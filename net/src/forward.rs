@@ -800,7 +800,7 @@ impl ReaperSignal {
 }
 
 struct Inner {
-    lease: Duration,
+    lease: Mutex<Duration>,
     state: Mutex<State>,
     next_id: AtomicU64,
     reaper: Arc<ReaperSignal>,
@@ -822,12 +822,13 @@ impl Inner {
 
     fn reap(&self) -> Vec<Mapping> {
         let now = Instant::now();
+        let lease = *lock(&self.lease);
         let victims: Vec<Arc<MapState>> = {
             let mut state = lock(&self.state);
             let ids: Vec<u64> = state
                 .mappings
                 .iter()
-                .filter(|(_, m)| m.close_if_idle(now, self.lease))
+                .filter(|(_, m)| m.close_if_idle(now, lease))
                 .map(|(id, _)| *id)
                 .collect();
             ids.into_iter().filter_map(|id| state.remove(id)).collect()
@@ -883,7 +884,7 @@ impl ForwardManager {
     /// yourself).
     pub fn with_reap_interval(idle_lease: Duration, reap_interval: Option<Duration>) -> Self {
         let inner = Arc::new(Inner {
-            lease: idle_lease,
+            lease: Mutex::new(idle_lease),
             state: Mutex::new(State::default()),
             next_id: AtomicU64::new(1),
             reaper: Arc::new(ReaperSignal::default()),
@@ -901,7 +902,12 @@ impl ForwardManager {
     }
 
     pub fn idle_lease(&self) -> Duration {
-        self.inner.lease
+        *lock(&self.inner.lease)
+    }
+
+    /// Applies a new lease on the next sweep without disrupting open connections.
+    pub fn set_idle_lease(&self, lease: Duration) {
+        *lock(&self.inner.lease) = lease;
     }
 
     /// Returns the mapping for (`machine_id`, `host`, `port`), creating it if
@@ -1104,16 +1110,16 @@ fn reaper_loop(inner: Weak<Inner>, signal: Arc<ReaperSignal>, interval: Duration
     }
 }
 
-/// Binds `127.0.0.1:preferred` when allowed and free, else an OS-assigned
-/// port. "Free" also means nothing answers on it: std sets `SO_REUSEADDR`,
-/// which on BSD/macOS would let us bind next to a wildcard listener and
-/// silently shadow a local service.
+/// Ask the OS for an exclusive bind. The std listener enables SO_REUSEADDR
+/// on Unix, which may shadow a BSD wildcard listener. Probing with connect
+/// would send unsolicited connections to unrelated services on this machine.
 fn bind_local(preferred: u16, try_preferred: bool) -> io::Result<TcpListener> {
     if try_preferred {
+        use socket2::{Domain, Socket, Type};
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, preferred));
-        let answers = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
-        if !answers && let Ok(listener) = TcpListener::bind(addr) {
-            return Ok(listener);
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        if socket.bind(&addr.into()).is_ok() && socket.listen(128).is_ok() {
+            return Ok(socket.into());
         }
     }
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1129,6 +1135,21 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn conflict_does_not_probe_existing_service() {
+        for host in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+            let existing = TcpListener::bind((host, 0)).unwrap();
+            let port = existing.local_addr().unwrap().port();
+            let mapped = bind_local(port, true).unwrap();
+            assert_ne!(mapped.local_addr().unwrap().port(), port);
+            existing.set_nonblocking(true).unwrap();
+            assert_eq!(
+                existing.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]

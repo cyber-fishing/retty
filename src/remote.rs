@@ -18,7 +18,7 @@ const FOREGROUND_INTERVAL: Duration = Duration::from_millis(16);
 /// A reachable daemon socket.
 #[derive(Clone, Debug)]
 pub struct DaemonLink {
-    socket: PathBuf,
+    pub(crate) socket: PathBuf,
     /// What the daemon said about itself, or why it couldn't.
     pub info: Option<DaemonInfo>,
     /// Set when the running daemon is older or newer than this program.
@@ -99,7 +99,7 @@ impl DaemonLink {
         }
     }
 
-    fn client(&self) -> Result<Client, String> {
+    pub(crate) fn client(&self) -> Result<Client, String> {
         Client::connect(&self.socket).map_err(|error| format!("连接 daemon 失败：{error}"))
     }
 
@@ -113,7 +113,7 @@ impl DaemonLink {
         let mut env = vec![("TERM_PROGRAM".into(), "Retty".into())];
         env.extend(launch.env.iter().cloned());
         let spec = CreateSpec {
-            cwd: launch.cwd.clone().filter(|dir| dir.is_dir()),
+            cwd: launch.checked_cwd()?.map(Path::to_owned),
             size: Size {
                 rows: size.0.clamp(2, 200),
                 cols: size.1.clamp(10, 400),
@@ -137,13 +137,27 @@ impl DaemonLink {
     pub fn open(
         &self,
         info: &SessionInfo,
-        frames: mpsc::Sender<Box<Frame>>,
+        frames: mpsc::SyncSender<Box<Frame>>,
         ended: mpsc::Sender<SessionStatus>,
+    ) -> Result<DaemonSession, String> {
+        self.open_guarded(info, frames, ended, ())
+    }
+
+    /// Keep the master alive until all input preceding a user disconnect has
+    /// been acknowledged. The window thread never waits for these writes.
+    pub fn open_guarded(
+        &self,
+        info: &SessionInfo,
+        frames: mpsc::SyncSender<Box<Frame>>,
+        ended: mpsc::Sender<SessionStatus>,
+        lease: impl Send + 'static,
     ) -> Result<DaemonSession, String> {
         let id = info.id;
         let mut attachment = Client::attach(&self.socket, id)
             .map_err(|error| format!("挂接 daemon 会话失败：{error}"))?;
         let detach = attachment.shutdown_handle().ok();
+        let abort = attachment.shutdown_handle().ok();
+        let visibility = attachment.shutdown_handle().ok();
         std::thread::Builder::new()
             .name(format!("retty-attach-{id}"))
             .spawn(move || {
@@ -169,16 +183,46 @@ impl DaemonLink {
         std::thread::Builder::new()
             .name(format!("retty-control-{id}"))
             .spawn(move || {
-                while let Ok(command) = command_rx.recv() {
+                let _lease = lease;
+                let mut next = None;
+                while let Some(command) = next.take().or_else(|| command_rx.recv().ok()) {
                     let result = match command {
-                        Command::Input(bytes) => client.input(id, &bytes),
+                        Command::Input(mut bytes) => {
+                            // Coalesce queued keystrokes behind a slow SSH acknowledgement,
+                            // preserving the ordering of resize and close requests.
+                            while bytes.len() < 65536
+                                && let Ok(following) = command_rx.try_recv()
+                            {
+                                if let Command::Input(more) = following {
+                                    bytes.extend(more);
+                                } else {
+                                    next = Some(following);
+                                    break;
+                                }
+                            }
+                            client.input(id, &bytes)
+                        }
                         Command::Resize(size) => client.resize(id, size),
+                        Command::Interval(duration) => {
+                            if let Some(visibility) = &visibility {
+                                let _ = visibility.set_interval(duration);
+                            }
+                            Ok(())
+                        }
+                        Command::Clear => {
+                            let _ = client.clear_history(id);
+                            Ok(())
+                        }
                         Command::Close => {
                             let _ = client.close(id);
                             return;
                         }
                     };
                     if result.is_err() {
+                        // A broken control path must be visible even for a quiet shell.
+                        if let Some(handle) = abort {
+                            let _ = handle.shutdown();
+                        }
                         return;
                     }
                 }
@@ -190,6 +234,8 @@ impl DaemonLink {
             socket: self.socket.clone(),
             commands,
             detach,
+            viewport: None,
+            waker: Default::default(),
         })
     }
 }
@@ -208,13 +254,17 @@ fn ended_status(last: &Status, error: &io::Error) -> SessionStatus {
 enum Command {
     Input(Vec<u8>),
     Resize(Size),
+    Interval(Duration),
     Close,
+    Clear,
 }
 
 /// The GUI's handle on one daemon session.
 pub struct DaemonSession {
     id: SessionId,
-    socket: PathBuf,
+    pub socket: PathBuf,
+    pub viewport: Option<crate::history::Viewport>,
+    pub waker: crate::terminal::SharedWaker,
     commands: mpsc::Sender<Command>,
     detach: Option<ShutdownHandle>,
 }
@@ -235,14 +285,12 @@ impl DaemonSession {
 
     /// Slows the frame stream down while the terminal isn't visible.
     pub fn set_visible(&self, visible: bool) {
-        if let Some(handle) = &self.detach {
-            let interval = if visible {
-                FOREGROUND_INTERVAL
-            } else {
-                BACKGROUND_INTERVAL
-            };
-            let _ = handle.set_interval(interval);
-        }
+        let interval = if visible {
+            FOREGROUND_INTERVAL
+        } else {
+            BACKGROUND_INTERVAL
+        };
+        let _ = self.commands.send(Command::Interval(interval));
     }
 
     pub fn input(&self, bytes: Vec<u8>) {
@@ -257,11 +305,16 @@ impl DaemonSession {
         let _ = self.commands.send(Command::Close);
     }
 
-    /// A frame scrolled `offset` rows into history. Blocking, but local and small.
-    pub fn snapshot(&self, offset: usize) -> Option<Frame> {
-        Client::connect(&self.socket)
-            .and_then(|mut client| client.snapshot(self.id, offset))
-            .ok()
+    pub fn scroll(&mut self, offset: usize) {
+        self.viewport
+            .get_or_insert_with(|| {
+                crate::history::Viewport::start(self.socket.clone(), self.id, self.waker.clone())
+            })
+            .request(offset);
+    }
+
+    pub fn clear(&self) {
+        let _ = self.commands.send(Command::Clear);
     }
 }
 

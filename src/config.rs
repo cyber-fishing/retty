@@ -35,13 +35,16 @@ pub struct Machine {
     /// Let remote programs reach the network through this computer (reverse SOCKS over SSH).
     #[serde(default)]
     pub share_network: bool,
+    /// Older configurations used ordinary SSH. Only newly added hosts opt into installation.
+    #[serde(default)]
+    pub remote_daemon: bool,
 }
 
 impl Machine {
     pub fn local() -> Self {
         Self {
             id: "local".into(),
-            name: "Local machine".into(),
+            name: "本机".into(),
             host: None,
             user: None,
             port: None,
@@ -49,6 +52,7 @@ impl Machine {
             shell: None,
             cwd: None,
             share_network: false,
+            remote_daemon: false,
         }
     }
 
@@ -58,6 +62,7 @@ impl Machine {
             id: unique_id("machine"),
             name: name.to_owned(),
             host: Some(host.to_owned()),
+            remote_daemon: true,
             ..Self::local()
         }
     }
@@ -76,6 +81,17 @@ impl Machine {
             })
     }
 
+    pub fn control_path(&self) -> PathBuf {
+        // A changed account must never reuse the previous destination's master.
+        ssh_control_path(&format!(
+            "{}:{:?}:{:?}:{:?}",
+            self.id,
+            self.destination(),
+            self.port,
+            self.identity_file
+        ))
+    }
+
     pub fn target(&self) -> TerminalTarget {
         match self.destination() {
             Some(destination) => {
@@ -84,7 +100,7 @@ impl Machine {
                     destination,
                     port: self.port,
                     identity_file: self.identity_file.clone(),
-                    control_path: ssh_control_path(&self.id),
+                    control_path: self.control_path(),
                     extra_args: share
                         .as_ref()
                         .map(NetworkShare::ssh_args)
@@ -143,7 +159,7 @@ impl WorkPage {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
     pub machines: Vec<Machine>,
@@ -155,6 +171,10 @@ pub struct AppConfig {
     pub font_size: f32,
     /// Minutes an unused port forward is kept before it is closed.
     pub forward_idle_minutes: u64,
+    pub reduce_motion: bool,
+    pub allow_clipboard: bool,
+    pub confirm_paste: bool,
+    pub auto_receive: bool,
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
@@ -165,24 +185,25 @@ impl Default for AppConfig {
             machines: vec![Machine::local()],
             pages: vec![WorkPage {
                 id: "page-1".into(),
-                ..WorkPage::new("General", &Machine::local())
+                ..WorkPage::new("常用", &Machine::local())
             }],
             active_page_id: "page-1".into(),
             persist_sessions: true,
             font_size: DEFAULT_FONT_SIZE,
             forward_idle_minutes: 15,
+            reduce_motion: false,
+            allow_clipboard: true,
+            confirm_paste: true,
+            auto_receive: true,
         }
     }
 }
 
 impl AppConfig {
-    pub fn load_from(path: &Path) -> Self {
-        let mut config = fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .unwrap_or_default();
+    pub fn load_from(path: &Path) -> io::Result<Self> {
+        let mut config: Self = read_json(path)?;
         config.repair();
-        config
+        Ok(config)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -202,10 +223,14 @@ impl AppConfig {
         let mut seen = std::collections::HashSet::new();
         self.pages.retain(|page| seen.insert(page.id.clone()));
         if !self.machines.iter().any(Machine::is_local) {
-            self.machines.insert(0, Machine::local());
+            let mut local = Machine::local();
+            if self.machine(&local.id).is_some() {
+                local.id = unique_id("local");
+            }
+            self.machines.insert(0, local);
         }
         if self.pages.is_empty() {
-            let page = WorkPage::new("General", &self.machines[0]);
+            let page = WorkPage::new("常用", &self.machines[0]);
             self.pages.push(page);
         }
         if !(8.0..=32.0).contains(&self.font_size) {
@@ -241,7 +266,7 @@ impl AppConfig {
         let machine = self.machine(machine_id)?.clone();
         let taken: Vec<&str> = self.pages.iter().map(|page| page.name.as_str()).collect();
         let name = (1..)
-            .map(|number| format!("Work page {number}"))
+            .map(|number| format!("工作页 {number}"))
             .find(|name| !taken.contains(&name.as_str()))
             .expect("an unused name exists");
         let page = WorkPage::new(&name, &machine);
@@ -336,24 +361,35 @@ pub struct PageRuntime {
     pub sessions: Vec<String>,
     pub active: Option<String>,
     pub secondary: Option<String>,
+    pub focus_secondary: bool,
+    pub hidden_secondary: Option<String>,
+    pub split_percent: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RuntimeState {
     pub pages: BTreeMap<String, PageRuntime>,
+    pub collapsed: Vec<String>,
+    pub sidebar_open: Option<bool>,
+    pub tools_open: bool,
 }
 
 impl RuntimeState {
-    pub fn load_from(path: &Path) -> Self {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    pub fn load_from(path: &Path) -> io::Result<Self> {
+        read_json(path)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         write_json(path, self)
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e),
     }
 }
 
@@ -362,11 +398,11 @@ fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     fs::create_dir_all(parent)?;
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|error| io::Error::other(error.to_string()))?;
-    let temporary = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&temporary)?;
+    // A unique 0600 sibling also avoids following a stale .tmp symlink.
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(temporary, path)
+    file.as_file().sync_all()?;
+    file.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
 pub fn home_dir() -> PathBuf {
@@ -434,6 +470,7 @@ mod tests {
             persist_sessions: false,
             font_size: 100.0,
             forward_idle_minutes: 0,
+            ..AppConfig::default()
         };
         config.repair();
         assert_eq!(config.machines, vec![Machine::local()]);
@@ -472,10 +509,10 @@ mod tests {
         let mut config = AppConfig::default();
         let id = config.new_page("local").unwrap();
         assert_eq!(config.active_page_id, id);
-        assert_eq!(config.page(&id).unwrap().name, "Work page 1");
+        assert_eq!(config.page(&id).unwrap().name, "工作页 1");
         let second = config.new_page("local").unwrap();
         assert_ne!(id, second);
-        assert_eq!(config.page(&second).unwrap().name, "Work page 2");
+        assert_eq!(config.page(&second).unwrap().name, "工作页 2");
         assert!(config.new_page("nope").is_none());
         assert!(config.remove_page(&second));
         assert_ne!(config.active_page_id, second);
@@ -490,7 +527,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.new_page("local");
         config.save(&config_path).unwrap();
-        let loaded = AppConfig::load_from(&config_path);
+        let loaded = AppConfig::load_from(&config_path).unwrap();
         assert_eq!(loaded.pages, config.pages);
         assert_eq!(loaded.active_page_id, config.active_page_id);
 
@@ -502,10 +539,11 @@ mod tests {
                 sessions: vec!["a".into(), "b".into()],
                 active: Some("b".into()),
                 secondary: Some("a".into()),
+                ..PageRuntime::default()
             },
         );
         state.save(&state_path).unwrap();
-        assert_eq!(RuntimeState::load_from(&state_path), state);
+        assert_eq!(RuntimeState::load_from(&state_path).unwrap(), state);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -513,7 +551,13 @@ mod tests {
     fn older_config_files_without_new_fields_still_load() {
         let json = br#"{"machines":[{"id":"local","name":"Local machine","host":null,"user":null,"port":null,"identity_file":null}],"pages":[{"id":"page-1","name":"General","machine_id":"local","cwd":"/"}],"active_page_id":"page-1"}"#;
         let config: AppConfig = serde_json::from_slice(json).unwrap();
-        assert_eq!(config.machines[0], Machine::local());
+        assert_eq!(
+            config.machines[0],
+            Machine {
+                name: "Local machine".into(),
+                ..Machine::local()
+            }
+        );
         assert!(config.persist_sessions);
     }
 }

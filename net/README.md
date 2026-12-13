@@ -1,6 +1,6 @@
 # retty-net
 
-Retty 的链接识别、按需端口转发与本地网络共享（对应 `docs/design.md` 第 9、10 节）。纯 std 实现，基于线程，无异步运行时，`#![forbid(unsafe_code)]`。
+Retty 的链接识别、按需端口转发与本地网络共享（对应 `docs/design.md` 第 9、10 节）。使用标准库线程和 socket2，无异步运行时，`#![forbid(unsafe_code)]`。
 
 ## 模块
 
@@ -14,7 +14,7 @@ Retty 的链接识别、按需端口转发与本地网络共享（对应 `docs/d
 
 ### `forward`：按需转发与自动回收
 
-- `ForwardManager::ensure(machine_id, connector, host, port)`：点击链接时调用。以 (Machine, 主机, 端口) 为身份复用映射；新建时在 `127.0.0.1` 上监听，优先使用与远程相同的端口（端口空闲且无人应答时），否则由系统分配。并发调用同一目标只会创建一个监听。重复调用会刷新使用时间，并替换 connector（例如 SSH 重连后）。
+- `ForwardManager::ensure(machine_id, connector, host, port)`：点击链接时调用。以 (Machine, 主机, 端口) 为身份复用映射；新建时在 `127.0.0.1` 上监听，优先直接绑定远端同号端口，若已占用则由系统分配，避免向占用端口的其他服务发起探测连接。并发调用同一目标只会创建一个监听。重复调用会刷新使用时间，并替换 connector（例如 SSH 重连后）。
 - 每个被接受的本地连接都会通过 `Connector` 单独打开一条到远程服务的字节流。`SshConnector` 使用 `ssh -W host:port`，经由 OpenSSH ControlMaster（`ControlMaster=auto`、`ControlPersist=10m`）多路复用，因此 Retty 能看到每一条 TCP/WebSocket 连接。`TcpConnector` 直接连接（本机与测试使用）。
 - 失败处理：连接打不开时记录 `last_error`（例如 “remote service refused the connection (…stdio forwarding failed)” 或 ssh 的 stderr），并关闭浏览器一侧的 socket。下一条收到数据的连接会清除该错误。`probe(id, wait)` 可主动检查远端是否可达。
 - 关闭：`close(id)`、`close_machine(machine_id)`（SSH 断线或移除 Machine 时）、`shutdown()`（最后一个句柄 Drop 时也会执行）都会停止监听，并中断活动连接（关闭 socket，kill 并回收 ssh 子进程）。
@@ -48,7 +48,7 @@ Retty 的链接识别、按需端口转发与本地网络共享（对应 `docs/d
 - **HTTPS 与主机名**：主机仍是 loopback，转发是纯 TCP，TLS 端到端不受影响；但 `rewrite` 把 `localhost` 改写成 `127.0.0.1` 后，只签发给 `localhost` 的证书会出现名称不匹配，此时请用 `rewrite_preserving_host`。基于主机名的 cookie、OAuth 回调地址、`*.localhost` 子域名同理（子域名不被识别为 loopback）。端口变化（原端口被占用时）也可能影响把端口写死在重定向或 CORS 配置里的应用。
 - **远程端口检测**：`ssh -W` 在通道打开前不会给出信号，因此“远程服务拒绝连接”只能在第一条连接（或 `probe`）结束时得知；成功的 `probe` 总会等待完整的 `wait` 时长。
 - **ssh 前提**：`SshConnector` 假设 Machine 的 ControlMaster 已由主会话建立（或可用密钥免交互登录）；没有 TTY 时无法输入密码。若 master 由 `ssh -W` 首次启动，它会以 `ControlPersist=10m` 在后台存活。`-W` 主机名在远端解析（`localhost` 可能先尝试 `::1`）。
-- **端口占用判断**：优先端口只有在无法连接且可以绑定时才会使用，这避免了 macOS 上 `SO_REUSEADDR` 导致的“与通配监听并存”而遮蔽本机服务。本机 Machine（`TcpConnector`，`is_local() == true`）永远不复用原端口，以免转发到自身。
+- **端口占用判断** 通过 socket2 独占绑定回环地址。同端口被占用时交给系统分配新端口，不向本机已有服务发送探测连接。
 - **崩溃遗留**：所有资源属于进程本身，客户端崩溃时由操作系统回收监听；后台的 ControlMaster 会按 `ControlPersist` 自行退出。
 - **网络共享**：只对读取代理环境变量的工具生效；`socks5h` 在 `http_proxy` 中被 curl、Go、Python requests（需 PySocks）等支持，但并非所有工具都支持。`shell_exports` 适用于 sh/bash/zsh/fish ≥ 3.0，不支持 csh。服务器 `AllowTcpForwarding no` 或远端端口被占用时转发会失败（只有警告）。
 - 未识别不带 scheme 的 `localhost:8080`。

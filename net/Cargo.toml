@@ -6,3 +6,4 @@ publish = false
 description = "Link detection and on-demand SSH port forwarding for Retty"
 
 [dependencies]
+socket2 = "0.6"

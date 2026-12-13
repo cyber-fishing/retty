@@ -283,6 +283,54 @@ impl Session {
         self.closed.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn clear_history(&self) {
+        self.update(|term| term.parser.screen_mut().clear_scrollback());
+    }
+
+    pub(crate) fn history(&self, range: Option<crate::TextRange>) -> Vec<String> {
+        let mut term = self.term();
+        let screen = term.parser.screen_mut();
+        let (rows, cols) = screen.size();
+        let height = usize::from(rows.get());
+        let history = screen.scrollback_len();
+        let ((start, first), (end, last)) = range.unwrap_or(((0, 0), (usize::MAX, u16::MAX)));
+        let mut result = Vec::new();
+        let mut offset = history.saturating_sub(start);
+        let mut next = start;
+        loop {
+            screen.set_scrollback(offset);
+            let top = history.saturating_sub(screen.scrollback());
+            let skip = next.saturating_sub(top);
+            for (row, line) in screen.rows(0, cols.get()).enumerate().skip(skip) {
+                let index = top + row;
+                if index > end {
+                    break;
+                }
+                let from = if index == start { first } else { 0 };
+                let to = if index == end { last } else { u16::MAX };
+                let line = if from == 0 && to >= cols.get() - 1 {
+                    line
+                } else {
+                    (from..=to.min(cols.get() - 1))
+                        .filter_map(|col| screen.cell(row as u16, col))
+                        .filter(|c| !c.is_wide_continuation())
+                        .map(|c| if c.has_contents() { c.contents() } else { " " })
+                        .collect()
+                };
+                result.push(line.trim_end().to_owned());
+            }
+            if offset == 0 || top + height > end {
+                break;
+            }
+            // The last page can overlap the preceding one. Start it after the
+            // last emitted row by advancing the absolute lower bound.
+            next = top + height;
+            offset = offset.saturating_sub(height);
+        }
+        screen.set_scrollback(0);
+        result
+    }
+
     pub(crate) fn frame(&self, offset: usize) -> Frame {
         let mut term = self.term();
         let session = term.info();

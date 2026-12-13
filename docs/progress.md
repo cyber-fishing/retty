@@ -1,87 +1,68 @@
-# Retty 开发进度与交接
+# Retty 实现与验证
 
-更新于 2026 年 12 月 13 日。本文记录已完成的实现、测试与性能基线，以及当前边界。产品目标和对象模型见[产品与技术设计](design.md)。
+当前实现沿用[产品设计](design.md)中的设备、工作页、终端三层模型。构建、导入、按键和部署条件见[使用指南](../README.md)。
 
-## 当前结论
+## 主流程
 
-Workspace 包含三个成员包：`retty`（主窗口与交互）、`retty-daemon`（会话持久化守护进程）和 `retty-net`（链接识别、按需 SSH 端口转发与本机网络共享）。三个包均已可编译并通过全部单元测试、集成测试、验收测试、Clippy 严格检查和格式检查。
-
-**仍需用户在原生窗口与真实 SSH 主机中亲自验收。** 开发环境没有 macOS 辅助功能权限和免密 SSH 登录环境，无法向原生窗口自动发送按键或端到端连接真实远程 SSH 服务器。
-
-## 代码结构
-
-| 路径 | 职责 |
+| 场景 | 行为与代码 |
 | --- | --- |
-| `src/main.rs` | 入口（`retty` 窗口 / `retty --daemon [--socket PATH]`）、GUI 集成测试与 `--scene` 预览 |
-| `src/app.rs` | 应用状态：Machine、工作页、标签、左右分屏、焦点调度、快捷键、配置与运行时持久化 |
-| `src/ui.rs` | Rune 界面：左侧 Machine → 工作页导航、内联重命名、终端标签与拖拽分屏、查找栏、设置表单、右侧工具栏 |
-| `src/interact.rs` | 指针选区（拖选/双击选词/三击选行）、滚轮、历史查找、最近输出复制、⌘ 点击链接与端口转发触发 |
-| `src/manage.rs` | Machine 与工作页图形化表单校验、工作页排序/重命名、标签拖拽分屏、退出终端原地重启 |
-| `src/terminal.rs` | 终端会话：直连 PTY（有界通道 + 每帧 128 KiB 解析上限防洪泛卡死）或 daemon 后端、VT/OSC 回调、按键与鼠标上报编码 |
-| `src/render.rs` | `vt100` 单元格渲染：16/256/真彩色、粗体/暗淡/斜体/下划线/反显、选区与查找高亮、光标与预编辑 |
-| `src/remote.rs` | GUI 侧 daemon 客户端：版本握手、空闲旧 daemon 自动替换、可见性驱动后台降频（16 ms / 1 s）、重连与控制通道 |
-| `src/config.rs` | `config.json`（Machine、工作页、字体大小、转发租期、网络共享）与 `state.json`（页面会话与分屏恢复） |
-| `daemon/` | `retty-daemon` 包：独立 PTY 会话托管、Unix socket 权限与对端校验、版本握手、优雅关闭、节流订阅与 OSC 捕获，见 [daemon 文档](../daemon/README.md) |
-| `net/` | `retty-net` 包：URL 识别与 loopback 改写、`ssh -W` 端口转发与闲置回收、反向 SOCKS 网络共享参数，见 [net 文档](../net/README.md) |
+| 本机启动 | `src/app.rs` 恢复活跃工作页，首次直接进入本机终端。`src/storage.rs` 在后台合并写入，配置和运行状态各自经同目录临时文件原子替换。损坏的配置会触发临时工作区。 |
+| 设置 | `src/manage.rs` 校验本机 Shell、目录、SSH 参数、字号、代理和转发闲置时间。`src/ui/forms.rs` 提供首字段聚焦、滚动表单、固定操作栏和删除确认。 |
+| 批量导入 | `src/import.rs` 读取具体 SSH 别名和有限深度的 Include，也能解析粘贴的地址，按主机、用户与端口去重。导入不联网。 |
+| 服务器托管 | `src/deploy.rs` 负责探测、SSH 复用、哈希校验、上传安装、启动、转发和协议握手。`src/hosts.rs` 在工作线程中复用连接，处理取消、断线、挂回和重建。 |
+| 快捷操作 | `src/ui/`、`src/app/input.rs`、`src/interact.rs` 和 `src/terminal.rs` 实现快捷键、输入法、选择、鼠标、查找和软换行链接。Rune 弹簧用于侧栏、表单、开关与按钮。终端字符和分隔线立即跟随尺寸变化。 |
+| 分屏 | 右侧终端可独立保留。拖动分隔线可在 30% 到 70% 之间调整，双击等分。主区域小于 760 点时只显示焦点终端，放宽后恢复。 |
+| 历史 | `src/history.rs` 在独立通道合并滚动请求。查找和跨屏复制使用历史查询。按帧修订号过滤迟到的实时画面。前台终端订阅间隔为 16 ms，后台为 1 s。 |
+| 文件发送 | `daemon/src/cli.rs` 和 `daemon/src/transfer.rs` 在服务器校验输入、保存文件快照、计算摘要并通知订阅者。`send --json` 适合在 Agent 脚本中使用。 |
+| 桌面收件 | `src/inbox.rs` 在后台载入收据和暂停标记，再处理每台设备的接收队列。确认消息丢失后，重试前会重新核对文件。`src/inbox/disk.rs` 管理断点、校验、持久化与导出。`src/inbox/changes.rs` 异步处理暂停、继续、标记已读与删除。`src/ui/inbox.rs` 支持筛选、搜索、拖出副本和单独连接收件。`src/inbox/preview.rs` 按需读取有限长度的纯文本或解码图片首帧。 |
+| 网络 | [网络模块](../net/README.md)按设备、目标主机和端口复用映射。工具栏保留最近访问的完整链接，可复制、打开、固定或关闭。网络共享使用可选的反向 SOCKS。 |
 
-## 已完成能力
+## 验证路径
 
-### 1. 终端输入、显示、搜索与鼠标交互
+- 默认检查运行 `cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 与 `cargo fmt --all --check`。客户端测试使用真实 PTY、Rune 无窗口运行时和临时 daemon。网络测试使用回环服务。
+- `scripts/test-ssh.sh` 启动隔离的密钥认证 SSH 服务，执行需主动启用的五项测试。覆盖带空格的安装目录、首次上传、相同文件免传、会话存活、分屏比例、目录与环境、初始化只执行一次、历史搜索、端口冲突、SSH 转发、取消标签、daemon 重启后恢复、独立 Agent 冷启动发送、离线收件和同名文件。另用 64 MiB 文件测试暂停、继续、传输期间的终端输入、断线与同一临时文件续传，并逐块对比内容。
+- `scripts/bundle.sh` 构建静态 Linux x86_64 和 ARM64 服务端。设置 `RETTY_DAEMON_DIR="$PWD/target/release/daemons"` 后再运行 SSH 脚本可验证打包版本。可通过 `RETTY_LINUX_SYSROOT` 为 Linux 桌面端指定兼容旧版 glibc 的链接目录。模拟器测试说明见 [daemon 文档](../daemon/README.md)。
+- `scripts/test-desktop.py` 在 Linux x86_64 上通过 Xvfb 运行原生 X11 窗口，使用 XTest 操作输入、多行粘贴确认、分屏、设置、标签和收件箱，并比对接收文件与源文件。`RETTY_TEST_NATIVE_SSH=1 scripts/test-ssh.sh` 还会在真实窗口导入 SSH 别名、选择工作页，再启动独立的 SSH 会话发送文件，验证原生窗口中收件、查找、预览 CSV 和回到终端的全过程。设置 `RETTY_TEST_SCREENSHOTS` 后，测试还会将当前虚拟窗口的设置截图作为本机 PNG 预览用例。同时设置 `RETTY_TEST_SLOW_LINK=1` 会用原生指针在传输 16 MiB 文件期间暂停与继续。Rune 离屏预览使用临时状态，不连接用户的服务器。
+- 可选 Vim 用例在独立临时目录中测试备用屏幕、调整窗口、中英文插入、保存和退出后的 Shell 画面。桌面收件测试会主动中断接收、篡改临时文件、移走成品、撤回排队文件，检查重连行为和保留范围。
+- 发布版文本渲染测试可用 `cargo test --release --locked -p retty perf_render -- --ignored --nocapture` 复现。120×40 屏幕填充彩色中英文混合内容，连续采样 500 次。该测试只测生成文本与样式的 CPU 耗时，不涵盖布局、GPU 和传输。
 
-- 完整按键与 IME 支持：Ctrl 组合（含 C0 折叠与符号控制键）、Option-as-Meta、Shift+Tab、F1–F12、Insert、DECCKM 应用光标、bracketed paste、中文 IME 光标锚点与预编辑显示。
-- 单元格级渲染：16 色、256 色与 24-bit 真彩色；粗体、暗淡、斜体、下划线、反显；块状光标与宽字符占位；运行时按等宽字形实际宽度计算行列数。
-- 字号缩放与清屏：⌘= / ⌘- / ⌘0 调整并持久化字号且自动重算 PTY 行列；⌘K 清理历史并重绘。
-- 选区与复制：鼠标拖选、双击选词、三击选行、⌘A 全选、⌘C 复制选区（支持跨历史）、⌘⇧C 复制当前屏幕、⌥⌘C 复制最近 200 行输出、OSC 52 剪贴板写入。
-- 历史滚动与查找：Shift+PageUp/PageDown、Shift+↑/↓ 或滚轮浏览历史；在开启鼠标上报的程序里按协议（X10/UTF-8/SGR）转发鼠标与滚轮；⌘F 打开查找栏跨历史搜索，⌘G / ⌘⇧G 跳转匹配项并高亮。
-- 高输出防卡死：直连 PTY 使用有界 `sync_channel(64)` 与每帧 128 KiB 解析预算，daemon 端以 8 KiB 分片并让屏幕读取优先且按 `watch` 合并帧，避免持续大量输出拖垮界面或阻塞 Ctrl+C。
+| 当前 Linux 环境单次采样 | 优化前中位数 | 优化后中位数 | 优化后 P95 |
+| --- | ---: | ---: | ---: |
+| 普通画面 | 242 µs | 103 µs | 122 µs |
+| 启用搜索高亮 | 790 µs | 256 µs | 266 µs |
 
-### 2. Machine、工作页与布局管理
+### 发布包兼容性
 
-- 左侧导航展示 Machine → 工作页两层结构，支持添加/编辑/删除 SSH Machine、新增/重命名（双击）/排序（⌘⌥↑/↓）/删除工作页、配置工作页根目录、环境变量与初始化命令。
-- 布局与导航：⌘D 在右侧打开继承当前终端实际目录（OSC 7 或本地进程 `cwd`）的辅助终端；⌘⇧D 收起或恢复右侧终端；切换主标签时右侧辅助终端保持可见；支持把标签向下拖到左/右半区设置为主/辅终端；窄窗口（主区域 `< 760` 点）自动单栏显示焦点终端。
-- 生命周期反馈：子进程退出后显示退出码（SSH 255 单独提示断连/建连失败），支持按 Enter 关闭或按 R 原地重启；后台标签产生响铃时指示灯高亮。
+本次 Linux x86_64 包使用 Ubuntu 20.04 的 glibc 2.31 开发文件链接桌面程序和本机 daemon。`readelf` 显示两者引用的最高 glibc 符号版本均为 2.30。用隔离的 glibc 2.31、X11 和 Mesa 用户态库复测原生窗口，沿用宿主内核与 Xvfb。包内的 x86_64 静态 daemon、QEMU 用户态模拟的 ARM64 静态 daemon 和 glibc 2.31 下的本机 daemon 各通过 11 项进程验收。测试使用系统的 `/bin/sh` 和 Vim。
 
-### 3. 本地 daemon 与版本/节流/恢复
+### 文件传输期间的输入响应
 
-- `retty-daemon` 托管 PTY，独立于 GUI 运行。GUI 启动时自动连接或以独立进程组拉起 `retty --daemon`。
-- 协议版本握手（`hello`，当前协议版本 2）：若后台是旧版且无运行中终端，GUI 自动优雅关闭旧 daemon 并拉起新版；若有运行中终端则保留会话并在界面提示。
-- 后台终端节流：可见终端按 ~16 ms（约 60 fps）同步，不可见后台终端自动通过 `set_interval` 降频至 1 s。
-- 断线与重建：GUI 重连时按 `state.json` 恢复工作页、标签顺序及左右布局；若 daemon 曾经重启导致会话丢失，按工作页保存的配置与环境变量/初始化命令在原位重新创建并提示用户。
+在同一 Linux 主机上为测试 SSH 连接的两个方向各增加 30 ms 延迟，限制下行 2 MiB/s。使用相同的桌面测试程序、64 MiB 文件和 SSH 主连接，在下载期间依次请求 9 次 Shell 运算。计时从发出命令到桌面帧中出现对应输出行，包含轮询与画面同步。两轮测试均包含暂停、断线、重连和文件内容比对。
 
-### 4. 自动端口转发与本机网络共享
+| 静态 Linux x86_64 服务端 | 中位数 | 最慢一次 |
+| --- | ---: | ---: |
+| 协议 4，连续发送 | 1074 ms | 1151 ms |
+| 协议 5，接收端分配发送额度 | 114 ms | 147 ms |
 
-- ⌘ 点击终端中的 URL：普通链接直接打开浏览器；远程终端里的 loopback 链接（`localhost`、`127.0.0.1`、`0.0.0.0`、`[::1]`）通过 `ForwardManager` + `SshConnector`（复用 `ControlMaster` 的 `ssh -W`）优先绑定原端口（冲突时回退空闲端口），保留路径、查询串与 fragment 后打开本地浏览器。
-- 右侧可折叠工具栏（⌘⇧B）：展示当前 Machine 连接状态、活动端口转发列表（连接数、闲置时间、错误反馈、打开、固定/取消固定、手动关闭）和本机网络共享开关（远程反向 SOCKS `-R 127.0.0.1:PORT` 与代理环境变量注入）。
-- 转发自动回收：无活动连接且未固定的映射在超过配置租期（默认 15 分钟）后由后台回收线程清理。
+运行 `RETTY_TEST_SLOW_LINK=1 RETTY_DAEMON_DIR="$PWD/target/release/daemons" scripts/test-ssh.sh` 可重测。另设 `RETTY_TEST_DAEMON_V4` 指向先前的协议 4 可执行文件时，测试先在旧进程中打开 Shell，并检查新程序安装后原进程号和会话状态。这是受控回环链路的一次采样，真实网络受丢包、抖动和拥塞影响。
 
-## 验证记录
+## 参考与取舍
 
-| 范围 | 结果 |
-| --- | --- |
-| `cargo fmt --all --check` | 通过（零格式差异） |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 通过（零警告） |
-| `cargo test --workspace` | 全部 113 个测试通过：根项目 `retty` 47 个、daemon 11 个单元测试 + 7 个验收测试、`retty-net` 30 个单元测试 + 17 个集成测试 + 1 个文档测试 |
-| GUI 集成测试（Rune Runtime + 真实 `/bin/sh`） | 覆盖点击输入、退格、Ctrl+C、IME 预编辑与上屏、左右分屏与标签拖拽、鼠标拖选/双击/滚轮历史、⌘F 跨历史查找、字号缩放、页面环境变量与初始化命令、退出重启、高输出洪泛下帧响应与 Ctrl+C 中断、daemon 重启后按页配置重建、本地与远程链接转发及工具栏渲染 |
-| daemon 验收测试（独立进程 + Unix socket） | 覆盖 `DELAYED_21`/`R_42` 断线重连恢复、窗口尺寸调整、`exit 7`、重复启动防护、0700/0600 权限、SIGHUP/SIGTERM、慢订阅不阻塞、`hello`/`shutdown`、动态降频、OSC 7/OSC 52/响铃捕获 |
-| `retty-net` 测试 | 覆盖链接提取/截断/分类/改写、`ForwardManager` 双向转发/同端口优先与冲突回退/并发去重/租期回收/活动连接保活/固定/子进程失败 stderr 捕获、`NetworkShare` 参数与 shell 引号转义 |
-| 离屏渲染截图（`--snap --scene split|pages|tools|machine`） | 已生成并人工核验截图，修复了工具栏长文本右边界截断及表单输入无障碍标签警告 |
+- [tty7 的安装流程](https://github.com/l0ng-ai/tty7/blob/main/crates/tty7-core/src/daemon/install/mod.rs)为按平台部署提供参考。Retty 选择随桌面包提供静态 Linux 服务端，用用户已有的 SSH 连接传输，逐次比较摘要。
+- [kitty 的 SSH 实现说明](https://sw.kovidgoyal.net/kitty/kittens/ssh/)与 [WezTerm 的远程复用说明](https://wezterm.org/multiplexing.html)帮助区分交互登录与远程会话托管。Retty 保留 OpenSSH Host 别名，提供普通 SSH 入口，并让托管工作页、文件接收和转发共享同一主连接。
+- [WezTerm 的分屏导航](https://wezterm.org/config/lua/keyassignment/ActivatePaneDirection.html)提供了按方向移动焦点的参考。Retty 保留左右两块终端，切换主标签时右侧监控保持可见。
+- [Ghostty 的粘贴逻辑](https://github.com/ghostty-org/ghostty/blob/main/src/input/paste.zig)提供了检查换行和括号粘贴模式的参考。Retty 加入预览与目标标签校验，Esc 取消，确认前不会把按键发给 Shell。
 
-验证环境为 macOS Apple Silicon，其他平台尚未验证。
+## 边界
 
-## 性能基线（macOS Apple Silicon，debug 构建）
+- 托管模式依赖 OpenSSH 非交互登录、Unix socket 转发和可执行的用户主目录。服务器策略可能在注销时回收后台进程。密码、首登确认和不支持的服务器可使用普通 SSH。
+- 旧版本的本机 daemon 若正在运行终端会保留原进程。协议 4 提供收件箱。协议 5 新增按接收速度分配发送额度，兼容协议 4 的现有会话。更早的服务需要在活跃会话结束后升级。退出窗口保留托管进程，明确关闭在线标签会结束会话。
+- 终端解析基于 vt100。图形扩展、复杂文字排版、嵌套 SSH 的目标推断、网络漫游和预测回显未作为当前能力承诺。已在 Linux 上对 Intel 与 Apple Silicon 的 macOS 目标执行 `cargo check --workspace --all-targets`。缺少 Apple SDK，ARM 检查跳过 BLAKE3 的 NEON 编译。尚未在物理 ARM64 主机、macOS 原生桌面、广域弱网及所有输入法中实测。
+
+## 历史基线（macOS Apple Silicon，debug 构建）
 
 | 测量项 | 指标与结果 |
 | --- | --- |
 | 离屏空载渲染（`1280×800 @2x`，121 帧 60 fps，`/bin/sh`） | GPU 初始化 `18.3 ms`；首帧 `35.94 ms`；帧 CPU `mean 0.334 ms`、`p50 0.220 ms`、`p95 0.277 ms`、`p99 7.090 ms`；超 16.67 ms 预算 `0/120` 帧；60 节点，109 字形 |
 | 离屏高输出洪泛（`1280×800 @2x`，121 帧 60 fps，持续彩色输出） | GPU 初始化 `8.6 ms`；首帧 `56.63 ms`；帧 CPU `mean 41.620 ms`、`p50 41.589 ms`、`p95 42.075 ms`、`p99 42.928 ms`（每帧上限 128 KiB 解析，2049 字形，debug 未开优化） |
 | 本地 daemon 生命周期（`retty --daemon`，`/bin/sh`，5 次均值） | 冷启动 + `hello`：`10.39 ms`；创建会话 `create`：`mean 1.99 ms`（`1.89–2.15 ms`）；首帧挂接 `attach`：`mean 14.18 ms`（`14.00–14.34 ms`）；快照 `snapshot`：`mean 14.03 ms`（`13.88–14.22 ms`） |
-
-## 仍需确认与已知边界
-
-1. **原生窗口手工实测：** 开发环境无辅助功能按键注入权限，建议通过 `cargo run` 在真实窗口中验证键盘、中文输入法候选框位置、vim/htop、⌘ 点击链接和跨重启恢复体验。
-2. **真实 SSH 服务器：** `SshConnector`、`ControlMaster` 复用和远程反向 SOCKS `-R` 仅通过参数校验、伪子进程和本地 TCP 测试验证，尚需在真实远程 SSH 主机上做端到端实测。
-3. **跨平台：** daemon 与部分测试仅支持 Unix（macOS / Linux）；目前仅在 macOS Apple Silicon 上执行过测试。
-4. **后续优化空间：**
-   - 渲染仍按变化帧重建整屏样式区间，尚未做增量/局部更新与 release 模式性能复测。
-   - 远程服务器侧的独立 `retty-daemon`（与远程端脱机保留会话）属于后续远端部署阶段，目前远程终端通过本地 daemon 托管 `ssh -tt` 进程与 `ControlMaster` 复用实现。
-   - Kitty 键盘协议与跨客户端同步的更多测试矩阵可按实际需要补充。

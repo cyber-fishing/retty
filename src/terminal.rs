@@ -17,7 +17,7 @@ const EVENT_CHANNEL_CAP: usize = 64;
 
 pub type SharedWaker = Arc<Mutex<Option<Waker>>>;
 
-fn wake(waker: &SharedWaker) {
+pub(crate) fn wake(waker: &SharedWaker) {
     if let Ok(waker) = waker.lock()
         && let Some(waker) = waker.as_ref()
     {
@@ -54,9 +54,25 @@ pub struct LaunchCommand {
     pub env: Vec<(String, String)>,
 }
 
+impl LaunchCommand {
+    /// Never execute a work page's initialization commands in an unintended
+    /// default directory just because the saved directory was moved.
+    pub fn checked_cwd(&self) -> Result<Option<&Path>, String> {
+        if let Some(dir) = self.cwd.as_deref()
+            && !dir.is_dir()
+        {
+            return Err(format!(
+                "工作目录不可用，请检查工作页设置。{}",
+                dir.display()
+            ));
+        }
+        Ok(self.cwd.as_deref())
+    }
+}
+
 impl TerminalTarget {
     /// The command that starts this target in `cwd` with the page's variables `env`.
-    pub fn launch(&self, cwd: &Path, env: &[(String, String)]) -> LaunchCommand {
+    pub fn launch(&self, cwd: &Path, env: &[(String, String)], init: &[String]) -> LaunchCommand {
         match self {
             Self::Local { shell } => LaunchCommand {
                 program: shell.clone(),
@@ -92,6 +108,7 @@ impl TerminalTarget {
                     args.push(identity_file.display().to_string());
                 }
                 args.extend(extra_args.iter().cloned());
+                args.push("--".into());
                 args.push(destination.clone());
                 let exports: String = remote_env
                     .iter()
@@ -100,13 +117,24 @@ impl TerminalTarget {
                     .map(|(key, value)| format!("export {key}={}; ", shell_quote(value)))
                     .collect();
                 let remote = cwd.to_string_lossy();
-                let enter = if !remote.is_empty() && remote != "." && remote != "~" {
+                let enter = if let Some(rest) = remote.strip_prefix("~/") {
+                    format!("cd \"$HOME\"/{} && ", shell_quote(rest))
+                } else if !remote.is_empty() && remote != "." && remote != "~" {
                     format!("cd {} && ", shell_quote(&remote))
                 } else {
                     String::new()
                 };
-                if !exports.is_empty() || !enter.is_empty() {
-                    args.push(format!("{exports}{enter}exec \"${{SHELL:-/bin/sh}}\" -l"));
+                // Initialization is part of the authenticated remote command, never
+                // keystrokes that might accidentally answer an authentication prompt.
+                let setup = if init.is_empty() {
+                    String::new()
+                } else {
+                    format!("{{\n{}\n}}; ", init.join("\n"))
+                };
+                if !exports.is_empty() || !enter.is_empty() || !setup.is_empty() {
+                    args.push(format!(
+                        "{exports}{enter}{setup}exec \"${{SHELL:-/bin/sh}}\" -l"
+                    ));
                 }
                 LaunchCommand {
                     program: "ssh".into(),
@@ -125,21 +153,47 @@ impl TerminalTarget {
                 .and_then(|name| name.to_str())
                 .unwrap_or("shell")
                 .to_owned(),
+            Self::Ssh {
+                destination,
+                port: Some(port),
+                ..
+            } => format!("ssh -p {port} {destination}"),
             Self::Ssh { destination, .. } => format!("ssh {destination}"),
         }
     }
 
     /// Creates the private directory OpenSSH needs for its control socket.
     pub fn prepare(&self) -> Result<(), String> {
-        if let Self::Ssh { control_path, .. } = self
+        if let Self::Ssh {
+            control_path,
+            destination,
+            ..
+        } = self
             && let Some(parent) = control_path.parent()
         {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("创建 SSH 复用目录失败：{error}"))?;
+            let (user, host) = destination
+                .split_once('@')
+                .map_or((None, destination.as_str()), |(u, h)| (Some(u), h));
+            if !crate::import::valid_host(host)
+                || user.is_some_and(|u| !crate::import::valid_user(u))
+            {
+                return Err("主机或用户名不正确".into());
+            }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|e| format!("创建 SSH 复用目录失败：{e}"))?;
+                let meta = parent.symlink_metadata().map_err(|e| e.to_string())?;
+                if !meta.is_dir()
+                    || meta.uid() != nix::unistd::Uid::effective().as_raw()
+                    || meta.mode() & 0o077 != 0
+                {
+                    return Err("SSH 复用目录必须是当前用户的私有目录".into());
+                }
             }
         }
         Ok(())
@@ -157,6 +211,8 @@ pub fn default_shell() -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionStatus {
     Running,
+    Connecting(String),
+    Dormant,
     Exited(Option<u32>),
     Lost(String),
 }
@@ -275,6 +331,8 @@ enum Backend {
     Direct(DirectPty),
     #[cfg(unix)]
     Daemon(crate::remote::DaemonSession),
+    #[cfg(unix)]
+    Pending(Option<retty_daemon::SessionId>),
 }
 
 /// One terminal: a PTY-backed program plus the parsed screen the UI draws.
@@ -291,8 +349,13 @@ pub struct TerminalSession {
     scroll: usize,
     pid: Option<u32>,
     remote: bool,
+    pub hosted_remote: bool,
     /// Rows of history above the screen (daemon sessions learn it from frames).
     history: usize,
+    /// Live frames and history snapshots travel on separate sockets. An
+    /// older response must never repaint over more recent live output.
+    #[cfg(unix)]
+    live_revision: u64,
     clipboard_seen: u64,
     visible: Option<bool>,
 }
@@ -338,10 +401,11 @@ impl TerminalSession {
         cwd: PathBuf,
         target: TerminalTarget,
         env: &[(String, String)],
+        init: &[String],
         wake_slot: SharedWaker,
     ) -> Result<Self, String> {
         target.prepare()?;
-        let launch = target.launch(&cwd, env);
+        let launch = target.launch(&cwd, env, init);
         let system = native_pty_system();
         let pair = system
             .openpty(PtySize {
@@ -360,7 +424,7 @@ impl TerminalSession {
         for (key, value) in &launch.env {
             command.env(key, value);
         }
-        if let Some(dir) = launch.cwd.as_ref().filter(|dir| dir.is_dir()) {
+        if let Some(dir) = launch.checked_cwd()? {
             command.cwd(dir);
         }
 
@@ -437,7 +501,10 @@ impl TerminalSession {
             scroll: 0,
             pid,
             remote: matches!(target, TerminalTarget::Ssh { .. }),
+            hosted_remote: false,
             history: 0,
+            #[cfg(unix)]
+            live_revision: 0,
             clipboard_seen: 0,
             visible: None,
         })
@@ -455,15 +522,16 @@ impl TerminalSession {
         pid: u32,
         remote: bool,
         connect: impl FnOnce(
-            mpsc::Sender<Box<retty_daemon::Frame>>,
+            mpsc::SyncSender<Box<retty_daemon::Frame>>,
             mpsc::Sender<SessionStatus>,
         ) -> Result<crate::remote::DaemonSession, String>,
         wake_slot: SharedWaker,
     ) -> Result<Self, String> {
-        let (event_tx, events) = mpsc::sync_channel::<Event>(EVENT_CHANNEL_CAP);
-        let (frame_tx, frame_rx) = mpsc::channel::<Box<retty_daemon::Frame>>();
+        let (event_tx, events) = mpsc::sync_channel::<Event>(2);
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Box<retty_daemon::Frame>>(2);
         let (end_tx, end_rx) = mpsc::channel::<SessionStatus>();
-        let session = connect(frame_tx, end_tx)?;
+        let mut session = connect(frame_tx, end_tx)?;
+        session.waker = wake_slot.clone();
         // Funnel both channels into the session's single event queue.
         let frames_events = event_tx.clone();
         let frame_wake = Arc::clone(&wake_slot);
@@ -496,10 +564,59 @@ impl TerminalSession {
             scroll: 0,
             pid: Some(pid),
             remote,
+            hosted_remote: false,
             history: 0,
+            #[cfg(unix)]
+            live_revision: 0,
             clipboard_seen: 0,
             visible: None,
         })
+    }
+
+    #[cfg(unix)]
+    pub fn pending(
+        id: usize,
+        page_id: String,
+        cwd: PathBuf,
+        shell_name: String,
+        previous: Option<retty_daemon::SessionId>,
+    ) -> Self {
+        Self {
+            id,
+            page_id,
+            cwd,
+            shell_name,
+            backend: Backend::Pending(previous),
+            events: mpsc::channel().1,
+            status: SessionStatus::Dormant,
+            remote: true,
+            hosted_remote: true,
+            pid: None,
+            parser: parser(INITIAL_ROWS, INITIAL_COLS, 0),
+            last_size: (INITIAL_ROWS, INITIAL_COLS),
+            scroll: 0,
+            history: 0,
+            #[cfg(unix)]
+            live_revision: 0,
+            clipboard_seen: 0,
+            visible: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn disconnect(&mut self, status: SessionStatus) {
+        self.backend = Backend::Pending(self.daemon_id());
+        self.events = mpsc::channel().1;
+        self.status = status;
+    }
+
+    #[cfg(unix)]
+    pub fn daemon(&self) -> Option<&crate::remote::DaemonSession> {
+        if let Backend::Daemon(session) = &self.backend {
+            Some(session)
+        } else {
+            None
+        }
     }
 
     /// The daemon's identifier for this session, when it lives there.
@@ -507,6 +624,7 @@ impl TerminalSession {
     pub fn daemon_id(&self) -> Option<retty_daemon::SessionId> {
         match &self.backend {
             Backend::Daemon(session) => Some(session.id()),
+            Backend::Pending(id) => *id,
             Backend::Direct(_) => None,
         }
     }
@@ -527,18 +645,14 @@ impl TerminalSession {
             }
             #[cfg(unix)]
             Backend::Daemon(session) => session.input(bytes),
+            #[cfg(unix)]
+            Backend::Pending(_) => {}
         }
     }
 
     /// Sends pasted text, bracketed when the program asked for it.
     pub fn paste(&self, text: &str) {
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        if self.parser.screen().bracketed_paste() {
-            let clean = text.replace("\x1b[201~", "");
-            self.send(format!("\x1b[200~{clean}\x1b[201~"));
-        } else {
-            self.send(text);
-        }
+        self.send(paste_bytes(text, self.screen().bracketed_paste()));
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -557,6 +671,8 @@ impl TerminalSession {
                     pixel_height: 0,
                 })
                 .is_ok(),
+            #[cfg(unix)]
+            Backend::Pending(_) => true,
             #[cfg(unix)]
             Backend::Daemon(session) => {
                 session.resize(rows, cols);
@@ -606,8 +722,32 @@ impl TerminalSession {
             }
         }
         #[cfg(unix)]
-        if let Some(frame) = latest_frame {
-            self.apply_frame(&frame);
+        if let Some(frame) = latest_frame
+            && frame.session.revision >= self.live_revision
+        {
+            if self.scroll == 0 || frame.history_rows == 0 || frame.alternate_screen {
+                self.scroll = 0;
+                self.apply_frame(&frame);
+            } else {
+                // Do not jump back to the live viewport while reading history.
+                self.history = frame.history_rows;
+                self.parser.callbacks_mut().bell = frame.bell;
+                self.parser.callbacks_mut().clipboard = frame.clipboard;
+            }
+        }
+        #[cfg(unix)]
+        if let Some(snapshot) = self
+            .daemon()
+            .and_then(|d| d.viewport.as_ref())
+            .and_then(|v| v.receive(self.scroll))
+        {
+            if let Some(frame) = snapshot {
+                self.scroll = frame.offset;
+                self.apply_frame(&frame);
+            } else {
+                self.scroll = 0;
+            }
+            changed = true;
         }
         if let Backend::Direct(pty) = &mut self.backend
             && let Ok(Some(exit)) = pty.child.try_wait()
@@ -621,12 +761,25 @@ impl TerminalSession {
 
     #[cfg(unix)]
     fn apply_frame(&mut self, frame: &retty_daemon::Frame) {
+        if frame.offset == 0 {
+            if frame.session.revision < self.live_revision {
+                return;
+            }
+            self.live_revision = frame.session.revision;
+        }
         let size = frame.session.size;
         let mut next = parser(size.rows, size.cols, 0);
+        if frame.alternate_screen {
+            next.process(b"\x1b[?1049h");
+        }
         next.process(frame.vt.as_bytes());
         let tracker = next.callbacks_mut();
         tracker.title = (!frame.title.is_empty()).then(|| frame.title.clone());
-        tracker.cwd = frame.cwd.clone().or_else(|| frame.session.cwd.clone());
+        tracker.cwd = if self.remote && !self.hosted_remote {
+            frame.cwd.clone()
+        } else {
+            frame.cwd.clone().or_else(|| frame.session.cwd.clone())
+        };
         tracker.clipboard = frame.clipboard.clone();
         tracker.bell = frame.bell;
         self.parser = next;
@@ -649,6 +802,13 @@ impl TerminalSession {
     /// The directory the program is in now: what the shell reported with OSC 7, else (for
     /// local sessions) the working directory of the shell process.
     pub fn current_cwd(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if !self.remote
+            && self.alive()
+            && let Some(cwd) = self.pid.and_then(retty_daemon::process_cwd)
+        {
+            return Some(cwd);
+        }
         if let Some(cwd) = &self.parser.callbacks().cwd {
             return Some(cwd.clone());
         }
@@ -663,12 +823,12 @@ impl TerminalSession {
 
     /// A clipboard write the program requested (OSC 52) that hasn't been taken yet.
     pub fn take_clipboard(&mut self) -> Option<String> {
-        let (seq, text) = self.parser.callbacks().clipboard.clone()?;
-        if seq == self.clipboard_seen {
+        let (seq, text) = self.parser.callbacks().clipboard.as_ref()?;
+        if *seq <= self.clipboard_seen {
             return None;
         }
-        self.clipboard_seen = seq;
-        Some(text)
+        self.clipboard_seen = *seq;
+        Some(text.clone())
     }
 
     pub fn bell_count(&self) -> u64 {
@@ -680,12 +840,16 @@ impl TerminalSession {
         match &self.backend {
             Backend::Direct(_) => self.parser.screen().scrollback_len(),
             #[cfg(unix)]
-            Backend::Daemon(_) => self.history,
+            Backend::Daemon(_) | Backend::Pending(_) => self.history,
         }
     }
 
     /// Every line of history and screen, oldest first, as cells. Restores the viewport after.
     pub fn all_lines(&mut self) -> Vec<Vec<CellText>> {
+        #[cfg(unix)]
+        if !matches!(self.backend, Backend::Direct(_)) {
+            return Vec::new();
+        }
         let rows = usize::from(self.last_size.0);
         let saved = self.scroll;
         let history = self.history_len();
@@ -722,11 +886,7 @@ impl TerminalSession {
                 Some((actual, collect(self.parser.screen())))
             }
             #[cfg(unix)]
-            Backend::Daemon(session) => {
-                let frame = session.snapshot(offset)?;
-                let screen = frame.screen().ok()?;
-                Some((frame.offset, collect(&screen)))
-            }
+            Backend::Pending(_) | Backend::Daemon(_) => None,
         }
     }
 
@@ -759,7 +919,7 @@ impl TerminalSession {
     pub fn title(&self) -> String {
         self.program_title()
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("Terminal {}", self.id))
+            .unwrap_or_else(|| format!("终端 {}", self.id))
     }
 
     pub fn screen(&self) -> &vt100::Screen {
@@ -773,7 +933,7 @@ impl TerminalSession {
 
     pub fn render(&self, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
         let overlay = Overlay {
-            cursor: overlay.cursor && self.alive(),
+            cursor: overlay.cursor && self.alive() && self.scroll == 0,
             ..overlay
         };
         render::render(self.parser.screen(), palette, overlay)
@@ -790,19 +950,17 @@ impl TerminalSession {
     }
 
     pub fn scroll_to(&mut self, rows: usize) {
-        match &self.backend {
+        match &mut self.backend {
             Backend::Direct(_) => {
                 self.parser.screen_mut().set_scrollback(rows);
                 self.scroll = self.parser.screen().scrollback();
             }
             #[cfg(unix)]
+            Backend::Pending(_) => {}
+            #[cfg(unix)]
             Backend::Daemon(session) => {
-                if let Some(frame) = session.snapshot(rows) {
-                    self.scroll = frame.offset.min(rows);
-                    self.apply_frame(&frame);
-                } else {
-                    self.scroll = 0;
-                }
+                self.scroll = rows.min(self.history);
+                session.scroll(self.scroll);
             }
         }
     }
@@ -819,8 +977,12 @@ impl TerminalSession {
         }
     }
 
-    /// Forgets the scrollback kept in this window (daemon sessions keep theirs).
+    /// Clears the owning PTY's history and returns to the live viewport.
     pub fn clear_history(&mut self) {
+        #[cfg(unix)]
+        if let Some(daemon) = self.daemon() {
+            daemon.clear();
+        }
         if let Backend::Direct(_) = &self.backend {
             self.parser.screen_mut().clear_scrollback();
         }
@@ -835,6 +997,8 @@ impl TerminalSession {
             }
             #[cfg(unix)]
             Backend::Daemon(session) => session.close(),
+            #[cfg(unix)]
+            Backend::Pending(_) => {}
         }
     }
 }
@@ -846,6 +1010,34 @@ impl Drop for TerminalSession {
             let _ = pty.child.kill();
         }
     }
+}
+
+/// Preserve line breaks for editors that explicitly requested a bracketed
+/// paste. Otherwise match the Enter key. Control bytes can never end the
+/// bracket early or be interpreted as shortcuts by the receiving PTY.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut out = String::with_capacity(text.len() + 12);
+    if bracketed {
+        out.push_str("\x1b[200~");
+    }
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(if bracketed { '\n' } else { '\r' });
+            }
+            '\t' => out.push(ch),
+            _ if ch.is_control() => {}
+            _ => out.push(ch),
+        }
+    }
+    if bracketed {
+        out.push_str("\x1b[201~");
+    }
+    out.into_bytes()
 }
 
 /// Whether `name` is a valid shell variable name.
@@ -865,7 +1057,10 @@ pub fn ssh_control_path(machine_id: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     machine_id.hash(&mut hasher);
-    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    #[cfg(unix)]
+    let user = nix::unistd::Uid::effective();
+    #[cfg(not(unix))]
+    let user = "user";
     // Unix socket paths are limited to ~104 bytes, so stay under /tmp with a short name.
     PathBuf::from("/tmp")
         .join(format!("retty-{user}"))
@@ -1060,6 +1255,56 @@ mod tests {
         encode_key(&event(key, mods), KeyModes::default())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_delayed_snapshot_cannot_replace_more_recent_live_output() {
+        use retty_daemon::{Frame, SessionId, SessionInfo, Size, Status};
+        let id = SessionId::new_v4();
+        let mut term =
+            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(id));
+        let mut frame = Frame {
+            session: SessionInfo {
+                id,
+                pid: 1,
+                shell: "sh".into(),
+                args: vec![],
+                initial_cwd: "/".into(),
+                size: Size::default(),
+                status: Status::Running,
+                revision: 42,
+                cwd: None,
+            },
+            offset: 0,
+            history_rows: 2,
+            alternate_screen: false,
+            title: "new".into(),
+            application_cursor: false,
+            bracketed_paste: false,
+            vt: "latest output".into(),
+            cwd: None,
+            clipboard: Some((2, "recent".into())),
+            bell: 2,
+        };
+        term.apply_frame(&frame);
+        assert_eq!(term.take_clipboard().as_deref(), Some("recent"));
+        frame.session.revision -= 1;
+        frame.vt = "stale".into();
+        frame.clipboard = Some((1, "old".into()));
+        term.apply_frame(&frame);
+        assert!(term.contents().contains("latest output"));
+        assert!(term.take_clipboard().is_none());
+    }
+
+    #[test]
+    fn paste_preserves_unicode_and_cannot_break_out_of_brackets() {
+        assert_eq!(
+            paste_bytes("写入\r\ntext\tend\n", false),
+            "写入\rtext\tend\r".as_bytes()
+        );
+        let data = paste_bytes("ab\x1b[201~\r\ncd\x00\x03", true);
+        assert_eq!(data, b"\x1b[200~ab[201~\ncd\x1b[201~");
+    }
+
     #[test]
     fn osc_sequences_report_directory_clipboard_and_bell() {
         let mut parser = parser(4, 20, 0);
@@ -1108,7 +1353,7 @@ mod tests {
             remote_env: vec![("ALL_PROXY".into(), "socks5h://127.0.0.1:20001".into())],
         };
         let env = vec![("APP_ENV".to_owned(), "dev's".to_owned())];
-        let launch = target.launch(Path::new("/srv/my app"), &env);
+        let launch = target.launch(Path::new("/srv/my app"), &env, &[]);
         assert_eq!(launch.program, "ssh");
         assert!(launch.args.contains(&"ControlMaster=auto".to_owned()));
         assert!(

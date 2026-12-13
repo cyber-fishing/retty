@@ -125,36 +125,43 @@ fn selected(selection: Option<(Point, Point)>, row: i32, col: u16) -> bool {
     selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) <= end)
 }
 
-/// Columns of each case-insensitive match of `needle` among a row's cells.
-fn match_columns(cells: &[(u16, String)], needle: &str) -> Vec<u16> {
-    if needle.is_empty() {
-        return Vec::new();
+/// A lowercase character can span multiple bytes or originate in a wide
+/// cell. Track its column while matching and reuse scratch space across rows.
+fn match_columns(
+    screen: &vt100::Screen,
+    row: u16,
+    needle: &[char],
+    chars: &mut Vec<(u16, char)>,
+    highlighted: &mut [bool],
+) {
+    chars.clear();
+    highlighted.fill(false);
+    for col in 0..screen.size().1.get() {
+        let Some(cell) = screen.cell(row, col) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let text = if cell.has_contents() {
+            cell.contents()
+        } else {
+            " "
+        };
+        chars.extend(text.chars().flat_map(char::to_lowercase).map(|c| (col, c)));
     }
-    let needle: Vec<char> = needle.to_lowercase().chars().collect();
-    let chars: Vec<(u16, char)> = cells
-        .iter()
-        .flat_map(|(col, text)| {
-            text.to_lowercase()
-                .chars()
-                .map(move |ch| (*col, ch))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let mut out = Vec::new();
     let mut i = 0;
     while i + needle.len() <= chars.len() {
-        if chars[i..i + needle.len()]
-            .iter()
-            .map(|(_, ch)| *ch)
-            .eq(needle.iter().copied())
-        {
-            out.extend(chars[i..i + needle.len()].iter().map(|(col, _)| *col));
+        let slice = &chars[i..i + needle.len()];
+        if slice.iter().map(|(_, ch)| *ch).eq(needle.iter().copied()) {
+            for &(col, _) in slice {
+                highlighted[usize::from(col)] = true;
+            }
             i += needle.len();
         } else {
             i += 1;
         }
     }
-    out
 }
 
 /// Renders the visible viewport of `screen` (honoring its scrollback offset).
@@ -164,28 +171,28 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
     let (cursor_row, cursor_col) = screen.cursor_position();
     let show_cursor = overlay.cursor && !screen.hide_cursor() && screen.scrollback() == 0;
     let mut out = Rendered::default();
-    let mut cells: Vec<(String, Style)> = Vec::with_capacity(cols as usize);
+    let mut cells: Vec<(&str, Style)> = Vec::with_capacity(cols as usize);
+    let needle: Vec<_> = overlay
+        .search
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect();
+    let mut chars = Vec::new();
+    let mut matches = vec![
+        false;
+        if needle.is_empty() {
+            0
+        } else {
+            usize::from(cols)
+        }
+    ];
 
     for row in 0..rows {
         cells.clear();
         let mut cursor_index = None;
-        let raw: Vec<(u16, String)> = if overlay.search.is_empty() {
-            Vec::new()
-        } else {
-            (0..cols)
-                .filter_map(|col| screen.cell(row, col).map(|cell| (col, cell)))
-                .filter(|(_, cell)| !cell.is_wide_continuation())
-                .map(|(col, cell)| {
-                    let text = if cell.has_contents() {
-                        cell.contents().to_owned()
-                    } else {
-                        " ".into()
-                    };
-                    (col, text)
-                })
-                .collect()
-        };
-        let matches = match_columns(&raw, overlay.search);
+        if !needle.is_empty() {
+            match_columns(screen, row, &needle, &mut chars, &mut matches);
+        }
         for col in 0..cols {
             let Some(cell) = screen.cell(row, col) else {
                 continue;
@@ -211,7 +218,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
                 fg = Some(b);
                 bg = Some(f);
             }
-            if matches.contains(&col) {
+            if !matches.is_empty() && matches[usize::from(col)] {
                 bg = Some(palette.search);
                 fg = Some(palette.foreground);
             }
@@ -229,7 +236,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
             if at_cursor && show_cursor && !overlay.preedit.is_empty() {
                 cursor_index = Some(cells.len());
                 cells.push((
-                    overlay.preedit.to_owned(),
+                    overlay.preedit,
                     Style {
                         fg: Some(palette.preedit),
                         underline: true,
@@ -243,16 +250,16 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
                 style.bg = Some(palette.cursor);
             }
             let contents = if cell.has_contents() {
-                cell.contents().to_owned()
+                cell.contents()
             } else {
-                " ".to_owned()
+                " "
             };
             cells.push((contents, style));
         }
         if row == cursor_row && show_cursor && cursor_col >= cols {
             cursor_index = Some(cells.len());
             cells.push((
-                " ".into(),
+                " ",
                 Style {
                     fg: Some(palette.background),
                     bg: Some(palette.cursor),
@@ -264,7 +271,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
         // Trailing blanks without a background carry no information.
         let keep = cells
             .iter()
-            .rposition(|(text, style)| text != " " || style.bg.is_some())
+            .rposition(|(text, style)| *text != " " || style.bg.is_some())
             .map_or(0, |index| index + 1)
             .max(cursor_index.map_or(0, |index| index + 1));
 
@@ -385,8 +392,46 @@ mod tests {
 
     #[test]
     fn search_matches_wide_characters_by_cell() {
-        let cells: Vec<(u16, String)> = vec![(0, "你".into()), (2, "好".into()), (4, "x".into())];
-        assert_eq!(match_columns(&cells, "好x"), vec![2, 4]);
+        let parser = screen("你好x".as_bytes());
+        let mut highlighted = [false; 20];
+        match_columns(
+            parser.screen(),
+            0,
+            &['好', 'x'],
+            &mut Vec::new(),
+            &mut highlighted,
+        );
+        assert_eq!(&highlighted[..5], &[false, false, true, false, true]);
+    }
+
+    #[test]
+    #[ignore = "release-mode render baseline"]
+    fn perf_render() {
+        let mut parser = vt100::Parser::new(40.try_into().unwrap(), 120.try_into().unwrap(), 1000);
+        let line = format!("\x1b[32mINFO\x1b[0m 任务 {}\r\n", "output=42 ".repeat(10));
+        parser.process(line.repeat(80).as_bytes());
+        for search in ["", "output"] {
+            let mut times = Vec::with_capacity(500);
+            for _ in 0..500 {
+                let start = std::time::Instant::now();
+                let out = render(
+                    parser.screen(),
+                    &Palette::default(),
+                    Overlay {
+                        search,
+                        ..Overlay::default()
+                    },
+                );
+                std::hint::black_box(out);
+                times.push(start.elapsed().as_nanos());
+            }
+            times.sort_unstable();
+            eprintln!(
+                "render 120x40 search={search:?} n=500 p50={}µs p95={}µs",
+                times[250] / 1000,
+                times[475] / 1000
+            );
+        }
     }
 
     #[test]

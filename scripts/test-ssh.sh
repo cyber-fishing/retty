@@ -1,0 +1,63 @@
+#!/bin/sh
+# Run as a regular Linux user. Never uses the user's keys, known_hosts or remote directory.
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d /tmp/retty-test.XXXXXXXX)
+trap 'if [ -n "${server:-}" ]; then kill "$server" 2>/dev/null || :; wait "$server" || :; fi; rm -rf "$tmp"' EXIT
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+ssh-keygen -q -N '' -t ed25519 -f "$tmp/host"
+ssh-keygen -q -N '' -t ed25519 -f "$tmp/key"
+echo "[127.0.0.1]:$port $(cat "$tmp/host.pub")" > "$tmp/known_hosts"
+cat > "$tmp/client" <<EOF
+Host retty-test
+    HostName 127.0.0.1
+    Port $port
+    User $(id -un)
+    IdentityFile $tmp/key
+    IdentitiesOnly yes
+    UserKnownHostsFile $tmp/known_hosts
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+EOF
+filter=loopback_ssh
+if test "${RETTY_TEST_SLOW_LINK:-0}" = 1; then
+    cp scripts/test-ssh-link.py "$tmp/link.py"
+    printf '    ProxyCommand python3 -u %s/link.py %s\n' "$tmp" "$port" >> "$tmp/client"
+    filter=loopback_ssh_interrupted_transfer
+fi
+mkdir -m 700 "$tmp/home"
+cat > "$tmp/sshd" <<EOF
+Port $port
+SetEnv HOME=$tmp/home SHELL=/bin/sh
+ListenAddress 127.0.0.1
+AllowUsers $(id -un)
+HostKey $tmp/host
+AuthorizedKeysFile $tmp/key.pub
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+PermitRootLogin no
+AllowTcpForwarding yes
+AllowStreamLocalForwarding yes
+PidFile $tmp/sshd.pid
+EOF
+/usr/sbin/sshd -D -e -f "$tmp/sshd" > "$tmp/log" 2>&1 &
+server=$!
+for i in $(seq 1 40); do
+    test -f "$tmp/sshd.pid" && break
+    sleep .05
+done
+ssh -F "$tmp/client" -o BatchMode=yes retty-test true || { cat "$tmp/log";exit 1; }
+export RETTY_TEST_SSH_CONFIG=$tmp/client RETTY_TEST_REMOTE_DIR="$tmp/remote dir"
+if test "${RETTY_TEST_NATIVE_SSH:-0}" = 1; then
+    # A production desktop infers the install path from the SSH account's
+    # home. Verify the test-only value first, before launching the client.
+    if test "$(ssh -F "$tmp/client" -o BatchMode=yes retty-test 'printf "%s" "$HOME"')" != "$tmp/home"; then
+        echo "sshd did not apply the temporary HOME" >&2
+        exit 1
+    fi
+    RETTY_TEST_SSH_HOME=$tmp/home scripts/test-desktop.py
+fi
+cargo build -p retty-daemon --locked
+cargo test --locked -p retty "$filter" -- --ignored --nocapture --test-threads=1 || { cat "$tmp/log";exit 1; }

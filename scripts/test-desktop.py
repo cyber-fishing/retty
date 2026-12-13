@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Smoke test for a real Linux Rune window. Always send input to a private Xvfb."""
+import base64
+import ctypes as c
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def wait_for(predicate, label, seconds=12):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if value := predicate():
+            return value
+        time.sleep(0.05)
+    raise TimeoutError(label)
+
+
+class Desktop:
+    def __init__(self):
+        self.x = c.CDLL("libX11.so.6")
+        self.test = c.CDLL("libXtst.so.6")
+        self.x.XOpenDisplay.restype = c.c_void_p
+        self.display = c.c_void_p(self.x.XOpenDisplay(None))
+        assert self.display
+        window = wait_for(self.window, "Retty window")
+        self.x.XSetInputFocus(self.display, window, 1, 0)
+        self.x.XFlush(self.display)
+        time.sleep(0.7)
+
+    @staticmethod
+    def window():
+        windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
+        for line in windows.splitlines():
+            if '"Retty"' in line:
+                return int(line.split()[0], 16)
+
+    def clipboard_ready(self):
+        atom = self.x.XInternAtom(self.display, b"CLIPBOARD", 0)
+        return bool(self.x.XGetSelectionOwner(self.display, atom))
+
+    def keys(self, *names):
+        codes = []
+        for name in names:
+            sym = self.x.XStringToKeysym(name.encode())
+            code = self.x.XKeysymToKeycode(self.display, sym)
+            assert code, name
+            codes.append(code)
+        for code in codes:
+            self.test.XTestFakeKeyEvent(self.display, code, 1, 0)
+        for code in reversed(codes):
+            self.test.XTestFakeKeyEvent(self.display, code, 0, 0)
+        self.x.XFlush(self.display)
+        time.sleep(0.045)
+
+    def click(self, x, y):
+        self.test.XTestFakeMotionEvent(self.display, 0, x, y, 0)
+        for down in (1, 0):
+            self.test.XTestFakeButtonEvent(self.display, 1, down, 0)
+        self.x.XFlush(self.display)
+        time.sleep(0.2)
+
+    def capture(self, name):
+        time.sleep(0.55)
+        if directory := os.environ.get("RETTY_TEST_SCREENSHOTS"):
+            from PIL import ImageGrab
+            path = Path(directory)
+            path.mkdir(parents=True, exist_ok=True)
+            ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).save(path / f"native-{name}.png")
+
+
+def request(path, op, **kwargs):
+    payload = json.dumps({"op": op, **kwargs}).encode()
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(4)
+        sock.connect(str(path))
+        sock.sendall(struct.pack("!BI", 1, len(payload)) + payload)
+        with sock.makefile("rb") as stream:
+            version, size = struct.unpack("!BI", stream.read(5))
+            assert version == 1 and size <= 16 * 1024 * 1024
+            reply = json.loads(stream.read(size))
+            assert "error" not in reply, reply
+            return reply
+
+
+def prepare_ssh(tmp, env):
+    """Use only the isolated sshd created by test-ssh.sh, never ~/.ssh."""
+    if not os.environ.get("RETTY_TEST_SSH_HOME"):
+        return None
+    home = Path(os.environ["RETTY_TEST_SSH_HOME"]).resolve()
+    ssh_config = Path(os.environ["RETTY_TEST_SSH_CONFIG"]).resolve()
+    if (home.parent.parent != Path("/tmp") or not home.parent.name.startswith("retty-test.")
+            or home.name != "home" or ssh_config != home.parent / "client"):
+        raise ValueError("Expected the isolated SSH test fixture")
+    wrapper = tmp / "bin"
+    wrapper.mkdir()
+    ssh = wrapper / "ssh"
+    ssh.write_text('#!/bin/sh\nexec /usr/bin/ssh -F "$RETTY_TEST_SSH_CONFIG" "$@"\n')
+    ssh.chmod(0o700)
+    env["PATH"] = f"{wrapper}:{env['PATH']}"
+    env.pop("RETTY_DAEMON_DIR", None)
+    # Exercise actual Include discovery. Only this one literal alias should be
+    # importable. The wildcard must never become a connection destination.
+    conf = tmp / ".ssh"
+    conf.mkdir(mode=0o700)
+    (conf / "config").write_text(f'Include "{ssh_config}"\nHost * !blocked\n')
+    return home
+
+
+def remote_delivery(ui, home, config, env):
+    import shlex
+
+    path = home / ".retty" / "remote" / "daemon.sock"
+    def workspace():
+        return json.loads((config / "config.json").read_text())
+
+    assert not path.exists()
+    ui.click(83, 720)
+    ui.capture("import")
+    ui.click(990, 762)
+    wait_for(lambda: len(workspace()["machines"]) == 2, "import selected SSH alias")
+    settings = workspace()
+    remote = next(m for m in settings["machines"] if m.get("host") == "retty-test")
+    assert remote["remote_daemon"]
+    page = next(p for p in settings["pages"] if p["machine_id"] == remote["id"])
+    assert settings["active_page_id"] != page["id"]
+    assert not path.exists(), "import must not trigger installation"
+    ui.click(90, 188)
+    wait_for(lambda: workspace()["active_page_id"] == page["id"], "select remote work page")
+    wait_for(path.is_socket, "deploy packaged daemon")
+    sessions = wait_for(lambda: request(path, "list")["sessions"], "remote shell")
+    assert len(sessions) == 1
+    session = sessions[0]["id"]
+    assert Path(sessions[0]["initial_cwd"]) == home
+    ui.capture("remote-login")
+
+    def output():
+        return "\n".join(request(path, "history", id=session, range=None)["lines"])
+
+    for key in "echo remote42":
+        ui.keys("space" if key == " " else key)
+    ui.keys("Return")
+    wait_for(lambda: any(s.strip() == "remote42" for s in output().splitlines()), "remote input")
+
+    files = {
+        "评测报告 07.md": "# Run 07\n\n评测完成。\n".encode(),
+        "result.csv": b"model,score\nbaseline,0.78\ntrial,0.85\n",
+        "features.bin": bytes(range(255, -1, -1)) * 16391,
+    }
+    for name, data in files.items():
+        (home / name).write_bytes(data)
+    command = 'cd "$HOME" && .retty/remote/daemon send --json -- ' + shlex.join(files)
+    sent = json.loads(subprocess.check_output(
+        ["ssh", "-oBatchMode=yes", "retty-test", command], env=env, timeout=15))
+    assert len(sent) == len(files)
+    for item in sent:
+        receipt = config / "inbox" / item["id"] / "receipt.json"
+        wait_for(receipt.is_file, "desktop receives remote file")
+        wait_for(lambda: json.loads(receipt.read_text())["received_at"], "committed receipt")
+        assert json.loads(receipt.read_text())["machine"] == remote["name"]
+        local = receipt.parent / "files" / item["name"]
+        assert local.read_bytes() == files[item["name"]]
+        assert (home / item["name"]).read_bytes() == local.read_bytes()
+    wait_for(lambda: not request(path, "outbox", watch=False)["files"], "remote receipt ACK")
+    assert len(list((config / "inbox").glob("*/files/features.bin"))) == 2
+    ui.keys("Control_L", "Shift_L", "i")
+    ui.capture("remote-inbox")
+    ui.keys("Control_L", "Shift_L", "f")
+    for name in "result":
+        ui.keys(name)
+    ui.capture("remote-find")
+    ui.keys("Return")  # Preview a search result without starting another app.
+    result = next(item for item in sent if item["name"] == "result.csv")
+    wait_for((config / "inbox" / result["id"] / "read").exists, "read remote CSV preview")
+    ui.capture("remote-preview")
+    ui.keys("Escape")
+    ui.capture("back-to-results")
+    ui.click(1112, 37)  # Close inbox, not the underlying session.
+    if os.environ.get("RETTY_TEST_SLOW_LINK") == "1":
+        # Under a reproducible bandwidth cap there is enough time to
+        # exercise the progress row using real pointer clicks.
+        payload = bytes(range(256)) * 65536
+        name = "checkpoint-08.bin"
+        (home / name).write_bytes(payload)
+        command = 'cd "$HOME" && .retty/remote/daemon send --json -- ' + name
+        queued = json.loads(subprocess.check_output(
+            ["ssh", "-oBatchMode=yes", "retty-test", command], env=env, timeout=20))[0]
+        folder = config / "inbox" / queued["id"]
+        part = folder / "partial"
+        marker = folder / "paused"
+        local = folder / "files" / name
+        wait_for(lambda: part.exists() and part.stat().st_size > 524288, "partial download")
+        ui.keys("Control_L", "Shift_L", "i")
+        ui.capture("receiving")
+        ui.click(485, 170)  # Pending only
+        ui.capture("pending")
+        ui.click(1095, 235)  # Pause
+        wait_for(marker.exists, "pause marker")
+        ui.capture("paused")
+        before = part.stat()
+        assert before.st_size > 0 and not local.exists()
+        assert request(path, "outbox", watch=False)["files"] == [queued]
+        time.sleep(0.35)
+        assert part.stat().st_size == before.st_size
+        ui.click(1095, 235)  # Continue
+        wait_for(local.is_file, "resume", seconds=24)
+        assert local.stat().st_ino == before.st_ino and local.read_bytes() == payload
+        wait_for(lambda: not request(path, "outbox", watch=False)["files"], "final ACK")
+        assert not marker.exists()
+        ui.keys("Escape")
+        print("PASS  native pause, continued on same inode and verified 16 MiB")
+    ui.keys("Control_L", "Shift_L", "w")
+    wait_for(lambda: not request(path, "list")["sessions"], "close remote shell")
+    print("PASS  native SSH import, deployment, input, external CLI, verified files, repeated name, search, preview, close")
+
+
+def run(tmp):
+    build = Path(os.environ.get("RETTY_TEST_BUILD_DIR", "target/release")).resolve()
+    desktop = build / "retty"
+    runtime = tmp / "run"
+    runtime.mkdir(mode=0o700)
+    config = tmp / "config"
+    path = runtime / "retty" / "daemon.sock"
+    env = dict(os.environ, HOME=str(tmp), SHELL="/bin/sh", XDG_RUNTIME_DIR=str(runtime),
+               RETTY_CONFIG_DIR=str(config), PATH=f"{build}:{os.environ['PATH']}")
+    for name in ("RETTY_NO_DAEMON", "RETTY_SOCKET", "RETTY_CLI", "WAYLAND_DISPLAY",
+                 "XDG_CONFIG_HOME", "DBUS_SESSION_BUS_ADDRESS"):
+        env.pop(name, None)
+
+    home = prepare_ssh(tmp, env)
+    server = subprocess.Popen([build / "retty-daemon", "--socket", path], env=env, cwd=tmp)
+    app = None
+    try:
+        wait_for(path.is_socket, "daemon startup")
+        app = subprocess.Popen([desktop], env=env, cwd=tmp)
+        ui = Desktop()
+
+        def sessions():
+            return request(path, "list")["sessions"]
+
+        first = wait_for(sessions, "first shell")[0]["id"]
+
+        def output():
+            return "\n".join(request(path, "history", id=first, range=None)["lines"])
+
+        for name in "echo native42":
+            ui.keys("space" if name == " " else name)
+        ui.keys("Return")
+        wait_for(lambda: any(s.strip() == "native42" for s in output().splitlines()), "typed text")
+        command = base64.b64encode(b"echo PASTE_$((7*7))\n").decode()
+        osc52 = f"printf '\\033]52;c;{command}\\007'\r"
+        request(path, "input", id=first, bytes=list(osc52.encode()))
+        wait_for(ui.clipboard_ready, "OSC 52 clipboard ownership")
+        rows = sessions()[0]["size"]["rows"]
+        ui.keys("Control_L", "Shift_L", "v")
+        # The confirmation strip reduces the actual PTY height. Wait for it
+        # before sending Enter even on a cold software renderer.
+        wait_for(lambda: sessions()[0]["size"]["rows"] < rows, "paste preview")
+        ui.capture("paste")
+        assert "PASTE_49" not in output()
+        ui.keys("Control_L", "Return")
+        wait_for(lambda: "PASTE_49" in output(), "confirmed paste")
+        wait_for(lambda: sessions()[0]["size"]["rows"] == rows, "restored terminal height")
+        ui.keys("Control_L", "Shift_L", "d")
+        wait_for(lambda: len(sessions()) == 2, "split shell")
+        ui.capture("split")
+        ui.keys("Control_L", "comma")
+        ui.capture("settings")
+        ui.keys("Escape")
+        ui.keys("Control_L", "Shift_L", "t")
+        wait_for(lambda: len(sessions()) == 3, "third tab")
+        ui.capture("tabs")
+
+        files = {
+            "实验报告 01.md": "# 实验结果\n\n运行正常。\n".encode(),
+            "metrics.csv": b"step,loss\n1,0.25\n2,0.11\n",
+            "features.bin": bytes(range(256)) * 4096,
+        }
+        for name, data in files.items():
+            (tmp / name).write_bytes(data)
+        sent = json.loads(subprocess.check_output(
+            [desktop, "send", "--json", "--", *files], env=env, cwd=tmp))
+        assert len(sent) == len(files)
+        for item in sent:
+            local = config / "inbox" / item["id"] / "files" / item["name"]
+            wait_for(local.is_file, f"receive {item['name']}")
+            assert local.read_bytes() == files[item["name"]]
+        wait_for(lambda: not request(path, "outbox", watch=False)["files"], "receipt ACK")
+        ui.keys("Control_L", "Shift_L", "i")
+        ui.capture("inbox")
+        if directory := os.environ.get("RETTY_TEST_SCREENSHOTS"):
+            # Reuse the isolated window's own PNG as a local picture fixture.
+            picture = (Path(directory) / "native-settings.png").resolve()
+            photo = json.loads(subprocess.check_output(
+                [desktop, "send", "--json", "--", picture], env=env, cwd=tmp))[0]
+            receipt = config / "inbox" / photo["id"]
+            wait_for((receipt / "files" / picture.name).is_file, "local image")
+            # The published file may be visible before its directory and
+            # receipt have been synced. Only confirmed rows are clickable.
+            wait_for(lambda: not request(path, "outbox", watch=False)["files"],
+                     "local image receipt ACK", seconds=30)
+            ui.keys("Control_L", "Shift_L", "f")
+            for name in "settings":
+                ui.keys(name)
+            ui.capture("image-find")
+            ui.click(511, 228)
+            wait_for((receipt / "read").exists, "PNG preview")
+            ui.capture("image-preview")
+            ui.keys("Escape")
+            ui.click(1112, 37)
+        else:
+            ui.keys("Escape")
+        ui.keys("Control_L", "Shift_L", "w")
+        wait_for(lambda: len(sessions()) == 2, "focus restored")
+        assert app.poll() is None
+        print("PASS  native keyboard, clipboard, split, settings, tabs, CLI, inbox, close")
+        if home:
+            remote_delivery(ui, home, config, env)
+    finally:
+        if home:
+            remote = home / ".retty" / "remote" / "daemon.sock"
+            if remote.is_socket():
+                try:
+                    request(remote, "shutdown", force=True)
+                    wait_for(lambda: not remote.exists(), "remote shutdown")
+                except OSError:
+                    pass
+        for process in (app, server):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+if __name__ == "__main__":
+    # No switch can accidentally direct test keystrokes into the user's display.
+    subprocess.run([
+        "xvfb-run", "-a", "-s", "-screen 0 1280x800x24",
+        sys.executable, "-c",
+        'import sys,runpy; runpy.run_path(sys.argv[1], run_name="__xvfb__")',
+        __file__,
+    ], check=True)
+elif __name__ == "__xvfb__":
+    with tempfile.TemporaryDirectory(prefix="retty-window-", dir="/tmp") as directory:
+        run(Path(directory))

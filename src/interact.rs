@@ -36,6 +36,39 @@ fn word_bounds(cells: &[CellText], col: u16) -> (u16, u16) {
     (cells[start].0, cells[end].0)
 }
 
+/// Follow soft wraps only. Notebook URLs commonly split across three or more
+/// visual rows. A hard line break must never become part of the token.
+fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Link> {
+    let (rows, cols) = screen.size();
+    let mut first = row;
+    while first > 0 && screen.row_wrapped(first - 1) {
+        first -= 1;
+    }
+    let mut line = String::new();
+    let mut index = 0;
+    for r in first..rows.get() {
+        for c in 0..cols.get() {
+            let cell = screen.cell(r, c)?;
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let value = if cell.has_contents() {
+                cell.contents()
+            } else {
+                " "
+            };
+            if (r, c) < (row, col) {
+                index += value.chars().count();
+            }
+            line.push_str(value);
+        }
+        if !screen.row_wrapped(r) {
+            break;
+        }
+    }
+    links::link_at(&line, index)
+}
+
 impl AppState {
     fn pane_terminal(&self, slot: usize) -> Option<usize> {
         let (primary, secondary) = self.visible();
@@ -116,8 +149,8 @@ impl AppState {
                     }
                     return;
                 }
-                if self.selection.as_ref().is_some_and(Selection::is_empty) {
-                    self.selection = None;
+                if self.selections.get(&id).is_some_and(Selection::is_empty) {
+                    self.selections.remove(&id);
                 }
             }
         }
@@ -139,13 +172,15 @@ impl AppState {
             SelectUnit::Word => word_bounds(&row_cells(session.screen(), row), col),
             SelectUnit::Line => (0, cols.saturating_sub(1)),
         };
-        self.selection = Some(Selection {
-            terminal: id,
-            anchor: (line, start),
-            head: (line, if unit == SelectUnit::Cell { col } else { end }),
-            anchor_end: (line, end),
-            unit,
-        });
+        self.selections.insert(
+            id,
+            Selection {
+                anchor: (line, start),
+                head: (line, if unit == SelectUnit::Cell { col } else { end }),
+                anchor_end: (line, end),
+                unit,
+            },
+        );
     }
 
     fn extend_selection(&mut self, id: usize, row: u16, col: u16) {
@@ -155,7 +190,7 @@ impl AppState {
         let line = session.top_line() + usize::from(row);
         let cols = session.size().1;
         let cells = row_cells(session.screen(), row);
-        let Some(selection) = self.selection.as_mut().filter(|s| s.terminal == id) else {
+        let Some(selection) = self.selections.get_mut(&id) else {
             return;
         };
         let before = (line, col) < selection.anchor;
@@ -171,10 +206,7 @@ impl AppState {
 
     /// The selection of terminal `id` in that terminal's viewport coordinates.
     pub fn selection_in_view(&self, id: usize) -> Option<((i32, u16), (i32, u16))> {
-        let selection = self
-            .selection
-            .as_ref()
-            .filter(|s| s.terminal == id && !s.is_empty())?;
+        let selection = self.selections.get(&id).filter(|s| !s.is_empty())?;
         let top = self.session(id)?.top_line() as i64;
         let ((l0, c0), (l1, c1)) = selection.range();
         let row = |line: usize| (line as i64 - top).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
@@ -183,9 +215,10 @@ impl AppState {
 
     /// Text of the current selection, lines joined with newlines.
     pub fn selected_text(&mut self) -> Option<String> {
-        let selection = self.selection.clone().filter(|s| !s.is_empty())?;
+        let id = self.focused_id()?;
+        let selection = self.selections.get(&id).filter(|s| !s.is_empty())?;
         let ((l0, c0), (l1, c1)) = selection.range();
-        let session = self.session_mut(selection.terminal)?;
+        let session = self.session_mut(id)?;
         let top = session.top_line();
         let rows = usize::from(session.size().0);
         // Visible selections read the screen; others page through history.
@@ -220,13 +253,15 @@ impl AppState {
         };
         let top = session.top_line();
         let (rows, cols) = session.size();
-        self.selection = Some(Selection {
-            terminal: id,
-            anchor: (top, 0),
-            head: (top + usize::from(rows) - 1, cols - 1),
-            anchor_end: (top, 0),
-            unit: SelectUnit::Cell,
-        });
+        self.selections.insert(
+            id,
+            Selection {
+                anchor: (top, 0),
+                head: (top + usize::from(rows) - 1, cols - 1),
+                anchor_end: (top, 0),
+                unit: SelectUnit::Cell,
+            },
+        );
     }
 
     /// The last `count` non-empty lines of the focused terminal, history included.
@@ -251,8 +286,8 @@ impl AppState {
         {
             session.clear_history();
             session.send(vec![0x0c]);
+            self.selections.remove(&id);
         }
-        self.selection = None;
     }
 
     /// Wheel over a pane: program mouse reports, arrow keys in full-screen programs, or history.
@@ -304,14 +339,7 @@ impl AppState {
         let Some(session) = self.session(id) else {
             return;
         };
-        let cells = row_cells(session.screen(), row);
-        let line: String = cells.iter().map(|(_, text)| text.as_str()).collect();
-        let char_index = cells
-            .iter()
-            .take_while(|(c, _)| *c < col)
-            .map(|(_, t)| t.chars().count())
-            .sum();
-        let Some(link) = links::link_at(&line, char_index) else {
+        let Some(link) = link_at_cell(session.screen(), row, col) else {
             return;
         };
         match self.resolve_link(id, &link.url) {
@@ -341,12 +369,15 @@ impl AppState {
             .machine(&page.machine_id)
             .ok_or("Machine 不存在")?
             .clone();
+        let control_path = machine.control_path();
+        #[cfg(unix)]
+        let control_path = self.hosts.control(&machine.id).unwrap_or(control_path);
         let connector: Arc<dyn Connector> = match machine.destination() {
             Some(destination) => Arc::new(SshConnector {
                 destination,
                 port: machine.port,
                 identity_file: machine.identity_file.clone(),
-                control_path: crate::terminal::ssh_control_path(&machine.id),
+                control_path,
             }),
             None => Arc::new(TcpConnector),
         };
@@ -356,6 +387,7 @@ impl AppState {
             .ensure(&machine.id, connector, &host, port)
             .map_err(|error| format!("建立端口转发失败：{error}"))?;
         let local = links::rewrite(&target, mapping.local_port).ok_or("无法改写链接")?;
+        self.forward_urls.insert(mapping.id, local.clone());
         self.notice = Some(format!(
             "{} 的 {host}:{port} 已转发到本机 {}，正在打开浏览器",
             machine.name, mapping.local_port
@@ -408,6 +440,10 @@ impl AppState {
             return;
         }
         if search.indexed.as_deref() != Some(query.as_str()) {
+            #[cfg(unix)]
+            if self.request_text(id, crate::history::Action::Find(query.clone(), older)) {
+                return;
+            }
             let Some(session) = self.session_mut(id) else {
                 return;
             };
@@ -473,5 +509,19 @@ mod tests {
         assert_eq!(word_bounds(&cells, 5), (3, 12));
         assert_eq!(word_bounds(&cells, 0), (0, 1));
         assert_eq!(word_bounds(&cells, 2), (2, 2));
+    }
+
+    #[test]
+    fn wrapped_link_preserves_token_and_obeys_real_newlines() {
+        let mut p = vt100::Parser::new(8.try_into().unwrap(), 22.try_into().unwrap(), 50);
+        let url = "https://localhost:9999/lab/tree?token=abcdef123456#section";
+        p.process(format!("地址 {url}\r\nnext").as_bytes());
+        for (row, col) in [(0, 5), (1, 12), (2, 3)] {
+            assert_eq!(link_at_cell(p.screen(), row, col).unwrap().url, url);
+        }
+        assert!(link_at_cell(p.screen(), 3, 1).is_none());
+        let mut restored = vt100::Parser::new(8.try_into().unwrap(), 22.try_into().unwrap(), 0);
+        restored.process(p.screen().state_formatted().as_bytes());
+        assert_eq!(link_at_cell(restored.screen(), 1, 12).unwrap().url, url);
     }
 }

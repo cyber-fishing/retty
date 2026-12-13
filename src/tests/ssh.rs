@@ -1,0 +1,577 @@
+use super::*;
+
+struct TestServer(std::path::PathBuf);
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Ok(mut c) = retty_daemon::Client::connect(&self.0.join("daemon.sock")) {
+            let _ = c.shutdown(true);
+        }
+    }
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_inbox_only_never_starts_a_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    let machine = config::Machine::ssh("构建服务器", "retty-test");
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let host = machine.id.clone();
+    let mut page = config::WorkPage::new("构建", &machine);
+    page.cwd = base.clone();
+    page.init.push("echo initialized > unexpected-init".into());
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
+    rt.frame(0.0);
+    let original = rt.state.focused_id();
+    assert!(!rt.state.inbox.watching(&host));
+    press_button(&mut rt, "inbox");
+    rt.frame(0.5);
+    rt.frame(0.5);
+    press_button(&mut rt, "inbox-servers");
+    rt.frame(0.5);
+    press_button(&mut rt, &format!("sync-inbox-{host}"));
+    assert!(
+        wait(&mut rt, |s| s.inbox.watching(&host)),
+        "{:?}",
+        rt.state.notice
+    );
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    assert!(client.list().unwrap().is_empty());
+    assert_eq!(rt.state.focused_id(), original);
+    // Simulate a reboot with the app disconnected and no daemon. An
+    // independent agent can still queue its files before the next login.
+    press_button(&mut rt, &format!("stop-inbox-{host}"));
+    assert!(wait(&mut rt, |s| !s.inbox.watching(&host)));
+    let old_pid = client.hello().unwrap().pid;
+    client.shutdown(false).unwrap();
+    assert!(wait(&mut rt, |_| !base.join("daemon.sock").exists()));
+    let cmd = format!(
+        "cd {} && printf 'build A' > 'build A.txt' && ./daemon send --json -- 'build A.txt'",
+        retty_net::share::shell_quote(base.to_str().unwrap())
+    );
+    let output = std::process::Command::new("ssh")
+        .arg("-F")
+        .arg(std::env::var_os("RETTY_TEST_SSH_CONFIG").unwrap())
+        .args(["-oBatchMode=yes", "retty-test", &cmd])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sent: Vec<retty_daemon::Transfer> = serde_json::from_slice(&output.stdout).unwrap();
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    assert_ne!(client.hello().unwrap().pid, old_pid);
+    assert_eq!(client.outbox().unwrap(), sent);
+    // A later non-interactive agent can inspect queued work even if the
+    // server has rebooted before the desktop reconnects.
+    client.shutdown(false).unwrap();
+    assert!(wait(&mut rt, |_| !base.join("daemon.sock").exists()));
+    let output = std::process::Command::new(base.join("daemon"))
+        .env_remove("RETTY_SOCKET")
+        .args(["outbox", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pending: Vec<retty_daemon::Transfer> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(pending, sent);
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    assert!(rt.state.inbox.entries.is_empty());
+    rt.frame(0.4);
+    press_button(&mut rt, &format!("sync-inbox-{host}"));
+    assert!(wait(&mut rt, |s| s.inbox.unread() == 1));
+    let got = &rt.state.inbox.entries[0].record;
+    assert_eq!(got.file, sent[0]);
+    assert_eq!(
+        std::fs::read(got.path(&rt.state.inbox.root)).unwrap(),
+        b"build A"
+    );
+    assert!(wait(&mut rt, |_| client.outbox().unwrap().is_empty()));
+    assert!(client.list().unwrap().is_empty());
+    assert!(!base.join("unexpected-init").exists());
+    assert!(rt.find("inbox-panel").is_some());
+    press_button(&mut rt, &format!("stop-inbox-{host}"));
+    assert!(wait(&mut rt, |s| !s.inbox.watching(&host)));
+    assert_eq!(rt.state.focused_id(), original);
+    client.shutdown(false).unwrap();
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    use crate::inbox::Phase;
+    let mut cfg = local_config();
+    let machine = config::Machine::ssh("训练服务器", "retty-test");
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let host = machine.id.clone();
+    let mut page = config::WorkPage::new("训练", &machine);
+    page.cwd = base.clone();
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let open = || runtime(AppState::open(dir.path().into(), || Ok(None)));
+    let mut rt = open();
+    rt.frame(0.0);
+    assert!(wait(&mut rt, |s| s.focused_session().unwrap().alive()));
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    let name = "训练结果 01.bin";
+    let source = base.join(name);
+    let bytes: Vec<_> = (0..2_097_177u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&source, &bytes).unwrap();
+    // Execute the same short command an agent uses in its remote shell.
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send(format!("retty send '{name}' && echo SENT_$((4+5))\r"));
+    assert!(
+        wait(&mut rt, |s| s.inbox.unread() == 1
+            && has_result_line(&screen(s), "SENT_9")),
+        "shell: {} notice: {:?}",
+        screen(&rt.state),
+        rt.state.notice
+    );
+    let entry = &rt.state.inbox.entries[0];
+    assert_eq!(entry.phase, Phase::Received);
+    assert_eq!(entry.record.machine, "训练服务器");
+    let path = entry.record.path(&rt.state.inbox.root);
+    assert!(std::fs::read(&path).unwrap() == bytes);
+    assert!(wait(&mut rt, |_| client.outbox().unwrap().is_empty()));
+
+    // The daemon should accept a command after the desktop disappears.
+    rt.state.focused_session().unwrap().send(format!(
+        "sleep 0.3; printf offline > '{name}'; \"$RETTY_CLI\" send --json '{name}'\r"
+    ));
+    rt.state.disconnect_host(&host);
+    assert!(wait(&mut rt, |_| client.outbox().unwrap().len() == 1));
+    assert_eq!(rt.state.inbox.entries.len(), 1);
+    rt.state.config.auto_receive = false;
+    rt.state.save();
+    drop(rt);
+    let mut rt = open();
+    rt.frame(0.0);
+    assert!(wait(&mut rt, |s| s
+        .inbox
+        .entries
+        .iter()
+        .any(|e| e.phase == Phase::Waiting)));
+    assert_eq!(rt.state.inbox.unread(), 1);
+    press_button(&mut rt, "inbox");
+    rt.frame(0.2);
+    rt.frame(0.2);
+    assert!(rt.find("inbox-panel").is_some());
+    let id = rt.state.inbox.entries[0].record.file.id;
+    assert!(rt.find(&format!("receive-{id}")).is_some());
+    press_button(&mut rt, &format!("receive-{id}"));
+    assert!(wait(&mut rt, |s| s.inbox.unread() == 2));
+    let second = rt.state.inbox.entries[0].record.path(&rt.state.inbox.root);
+    assert_ne!(second, path);
+    assert_eq!(std::fs::read(&second).unwrap(), b"offline");
+    assert!(std::fs::read(&path).unwrap() == bytes);
+    assert!(wait(&mut rt, |_| client.outbox().unwrap().is_empty()));
+    let copy = dir.path().join("export.bin");
+    rt.state.inbox.export(id, second.clone(), copy.clone());
+    assert!(wait(&mut rt, |_| std::fs::read(&copy)
+        .is_ok_and(|b| b == b"offline")));
+    rt.set_viewport((520.0, 360.0), 1.0);
+    rt.frame(0.5);
+    rt.frame(0.5);
+    assert!(rt.find(&format!("export-file-{id}")).is_some());
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    rt.frame(0.4);
+    rt.frame(0.4);
+    let button = format!("remove-file-{id}");
+    press_button(&mut rt, &button);
+    rt.frame(0.3);
+    assert!(second.exists());
+    press_button(&mut rt, &button);
+    rt.frame(0.4);
+    assert!(wait(&mut rt, |s| !s.inbox.removing(id) && !second.exists()));
+    assert!(path.exists() && source.exists() && copy.exists());
+    press_button(&mut rt, "inbox-read");
+    rt.frame(0.3);
+    assert_eq!(rt.state.inbox.unread(), 0);
+    let marker = rt
+        .state
+        .inbox
+        .root
+        .join(rt.state.inbox.entries[0].record.file.id.to_string())
+        .join("read");
+    assert!(wait(&mut rt, |_| marker.exists()));
+    let mut again = inbox::Inbox::new(rt.state.inbox.root.clone(), Default::default());
+    assert!(wait(&mut rt, |_| {
+        again.poll(false, &mut None);
+        !again.loading() && again.entries.len() == 1 && again.unread() == 0
+    }));
+    rt.state.close_panel();
+    rt.state.close_focused();
+    assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
+    client.shutdown(false).unwrap();
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    let machine = config::Machine::ssh("构建", "retty-test");
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let host = machine.id.clone();
+    let mut page = config::WorkPage::new("测试", &machine);
+    page.cwd = base.clone();
+    page.env.insert("TEST_REMOTE".into(), "hello".into());
+    page.init.push("export INIT_COUNT=$((INIT_COUNT+1))".into());
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let open = || runtime(AppState::open(dir.path().into(), || Ok(None)));
+    let mut rt = open();
+    rt.frame(0.0);
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().alive()),
+        "{:?}",
+        rt.state.focused_session().unwrap().status()
+    );
+    let primary = rt.state.focused_session().unwrap().daemon_id().unwrap();
+    let control = rt.state.hosts.control(&host).unwrap();
+    let child_directory = base.join("nested project");
+    std::fs::create_dir_all(&child_directory).unwrap();
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("cd 'nested project' && echo MOVED_$((3+6))\r");
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "MOVED_9")));
+    rt.state.open_right();
+    assert!(wait(&mut rt, |s| s.focused_session().unwrap().alive()));
+    let secondary = rt.state.focused_session().unwrap().daemon_id().unwrap();
+    assert_ne!(primary, secondary);
+    assert_eq!(rt.state.focused_session().unwrap().cwd, child_directory);
+    assert_eq!(rt.state.hosts.control(&host), Some(control.clone()));
+    rt.frame(1.0);
+    rt.frame(2.0);
+    drag_divider(&mut rt, 110.0);
+    let ratio = rt.state.active_view().split_percent;
+    assert!(ratio.is_some());
+    rt.state.focused_session().unwrap().send("export KEEP=41\r");
+    rt.state.disconnect_host(&host);
+    assert!(wait(&mut rt, |_| !control.exists()));
+    rt.state.resume_page();
+    assert!(wait(&mut rt, |s| s.sessions.iter().all(|t| t.alive())));
+    drop(rt);
+    let mut rt = open();
+    rt.frame(0.0);
+    assert!(wait(&mut rt, |s| s.sessions.iter().all(|t| t.alive())));
+    assert_eq!(rt.state.sessions.len(), 2);
+    assert_eq!(rt.state.active_view().split_percent, ratio);
+    assert_eq!(
+        rt.state.focused_session().unwrap().daemon_id(),
+        Some(secondary)
+    );
+    assert_eq!(
+        rt.state
+            .session(rt.state.visible().0.unwrap())
+            .unwrap()
+            .daemon_id(),
+        Some(primary)
+    );
+    type_text(
+        &mut rt,
+        "echo REMOTE_${TEST_REMOTE}_${INIT_COUNT}_$((KEEP+1))",
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(
+        wait(&mut rt, |s| has_result_line(
+            &screen(s),
+            "REMOTE_hello_1_42"
+        )),
+        "{}",
+        screen(&rt.state)
+    );
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("seq 1 220; echo OUTPUT_$((7+5))\r");
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "OUTPUT_12")));
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: rune::Mods::CMD,
+    });
+    rt.frame(1.0);
+    rt.state.search.as_mut().unwrap().edit = rune::TextEdit::new("REMOTE_hello_1_42");
+    rt.state.search_step(true);
+    assert!(wait(&mut rt, |s| s
+        .focused_session()
+        .unwrap()
+        .scroll_offset()
+        > 0
+        && has_result_line(&screen(s), "REMOTE_hello_1_42")));
+    rt.state.close_search();
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "OUTPUT_12")));
+    // A real ssh -W channel must reach the service through the same master
+    // even though the remote port is already in use on this loopback host.
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.read_exact(&mut [0; 5]).unwrap();
+        stream.write_all(b"service").unwrap();
+    });
+    let id = rt.state.focused_id().unwrap();
+    let url = format!("http://127.0.0.1:{port}/notebook?token=hello#sec");
+    let rewritten = rt.state.resolve_link(id, &url).unwrap();
+    let mapped = rt.state.forwards.list()[0].local_port;
+    assert_ne!(mapped, port);
+    assert!(rewritten.ends_with(&format!(":{mapped}/notebook?token=hello#sec")));
+    let mut stream = TcpStream::connect(("127.0.0.1", mapped)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut buf = [0; 7];
+    stream.write_all(b"probe").unwrap();
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"service");
+    service.join().unwrap();
+
+    // Cancel a tab between remote creation and the next GUI poll.
+    let socket = base.join("daemon.sock");
+    let mut client = retty_daemon::Client::connect(&socket).unwrap();
+    rt.state.add_terminal();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while client.list().unwrap().len() != 3 {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(15));
+    }
+    rt.state.close_focused();
+    assert!(wait(&mut rt, |_| client.list().unwrap().len() == 2));
+    // Daemon death can leave an apparently healthy SSH process and socket.
+    // One retry must rebuild without a second manual login attempt.
+    let old_pid = client.hello().unwrap().pid;
+    client.shutdown(true).unwrap();
+    assert!(wait(&mut rt, |s| !socket.exists()
+        && s.sessions.iter().all(|t| !t.alive())));
+    let id = rt.state.focused_id().unwrap();
+    rt.state.restart_terminal(id);
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().alive()),
+        "{:?}",
+        rt.state.focused_session().unwrap().status()
+    );
+    let mut client = retty_daemon::Client::connect(&socket).unwrap();
+    assert_ne!(client.hello().unwrap().pid, old_pid);
+    for id in rt.state.active_view().tabs {
+        rt.state.close_terminal(id);
+    }
+    assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
+    client.shutdown(false).unwrap();
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input() {
+    use crate::inbox::Phase;
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    let machine = config::Machine::ssh("实验室", "retty-test");
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let host = machine.id.clone();
+    // Optional comparison against a running v4 daemon. Its live PTY must
+    // survive the automatic install of the current binary.
+    let socket = base.join("daemon.sock");
+    let previous = std::env::var_os("RETTY_TEST_DAEMON_V4").map(|binary| {
+        let child = std::process::Command::new(binary)
+            .arg("--socket")
+            .arg(&socket)
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let mut old = loop {
+            if let Ok(c) = retty_daemon::Client::connect(&socket) {
+                break c;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(old.hello().unwrap().protocol, 4);
+        let session = old
+            .create(retty_daemon::CreateSpec {
+                cwd: Some(base.clone()),
+                shell: Some("/bin/sh".into()),
+                size: retty_daemon::Size { rows: 24, cols: 80 },
+                args: Vec::new(),
+                env: Vec::new(),
+            })
+            .unwrap();
+        (child, session.id)
+    });
+    let mut page = config::WorkPage::new("下载", &machine);
+    page.cwd = base.clone();
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let open = || runtime(AppState::open(dir.path().into(), || Ok(None)));
+    let mut rt = open();
+    rt.frame(0.0);
+    assert!(wait(&mut rt, |s| s.focused_session().unwrap().alive()));
+    let shell = rt.state.focused_session().unwrap().daemon_id().unwrap();
+    let name = "checkpoint.bin";
+    let source = base.join(name);
+    {
+        let mut file = File::create(&source).unwrap();
+        for n in 0..64 {
+            file.write_all(&vec![n; 1024 * 1024]).unwrap();
+        }
+    }
+    let mut client = retty_daemon::Client::connect(&socket).unwrap();
+    if let Some((old, id)) = &previous {
+        assert_eq!(client.hello().unwrap().pid, old.id());
+        assert!(
+            client
+                .list()
+                .unwrap()
+                .iter()
+                .any(|s| s.id == *id && s.status == retty_daemon::Status::Running)
+        );
+        client.close(*id).unwrap();
+    }
+    let item =
+        retty_daemon::Client::send_file(&socket, name.into(), &mut File::open(&source).unwrap())
+            .unwrap();
+    let partial = rt
+        .state
+        .inbox
+        .root
+        .join(item.id.to_string())
+        .join("partial");
+    let control = rt.state.hosts.control(&host).unwrap();
+    assert!(wait(&mut rt, |_| partial
+        .metadata()
+        .is_ok_and(|m| m.len() > 0)));
+    press_button(&mut rt, "inbox");
+    rt.frame(0.5);
+    rt.frame(0.5);
+    assert!(wait(
+        &mut rt,
+        |s| matches!(s.inbox.entries[0].phase, Phase::Receiving(n) if n > 0)
+    ));
+    let pause = format!("pause-{}", item.id);
+    rt.frame(0.5);
+    press_button(&mut rt, &pause);
+    rt.frame(0.5);
+    assert!(matches!(rt.state.inbox.entries[0].phase, Phase::Paused(_)));
+    assert_eq!(client.outbox().unwrap(), std::slice::from_ref(&item));
+    let offset = partial.metadata().unwrap().len();
+    press_button(&mut rt, &format!("receive-{}", item.id));
+    assert!(wait(&mut rt, |_| partial
+        .metadata()
+        .is_ok_and(|m| m.len() > offset)));
+    press_button(&mut rt, "close-panel");
+    rt.frame(0.5);
+    // The optional slow-link fixture holds the file in flight long enough
+    // to sample several sequential interactive requests on the same master.
+    let count = if std::env::var("RETTY_TEST_SLOW_LINK").as_deref() == Ok("1") {
+        9
+    } else {
+        1
+    };
+    let mut samples = vec![];
+    for i in 0..count {
+        let started = std::time::Instant::now();
+        rt.state
+            .focused_session()
+            .unwrap()
+            .send(format!("echo LIVE_$(({i}+46))\r"));
+        let expected = format!("LIVE_{}", i + 46);
+        assert!(wait(&mut rt, |s| has_result_line(&screen(s), &expected)));
+        samples.push(started.elapsed());
+    }
+    samples.sort();
+    let latency = samples[samples.len() / 2];
+    let max = samples.last().unwrap();
+    rt.state.disconnect_host(&host);
+    assert!(wait(&mut rt, |_| !control.exists()));
+    let part = partial.metadata().unwrap();
+    assert!(part.len() > 0 && part.len() < item.bytes);
+    assert_eq!(client.outbox().unwrap(), std::slice::from_ref(&item));
+    assert_eq!(rt.state.inbox.entries[0].phase, Phase::Offline);
+    eprintln!(
+        "64 MiB download: shell round trip n={count}, p50={latency:?}, max={max:?}, disconnected after {} bytes",
+        part.len()
+    );
+    drop(rt);
+
+    let mut rt = open();
+    rt.frame(0.0);
+    // Hashing 64 MiB with an unoptimized build may exceed the normal
+    // five-second UI timeout. Fail on a stalled download or a real error.
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let mut last_change = std::time::Instant::now();
+    let mut previous_bytes = 0;
+    while rt.state.inbox.unread() == 0 {
+        thread::sleep(Duration::from_millis(15));
+        rt.frame(0.015);
+        let phase = &rt.state.inbox.entries[0].phase;
+        if let Phase::Receiving(n) = phase
+            && *n > previous_bytes
+        {
+            previous_bytes = *n;
+            last_change = std::time::Instant::now();
+        }
+        assert!(
+            !matches!(phase, Phase::Failed(_))
+                && last_change.elapsed() < Duration::from_secs(20)
+                && std::time::Instant::now() < deadline,
+            "transfer status: {phase:?} / {:?}",
+            rt.state.notice
+        );
+    }
+    let received = &rt.state.inbox.entries[0].record;
+    assert_eq!(received.file, item);
+    assert_eq!(rt.state.focused_session().unwrap().daemon_id(), Some(shell));
+    let local = received.path(&rt.state.inbox.root);
+    assert_eq!(
+        local.metadata().unwrap().ino(),
+        part.ino(),
+        "continue the same partial file"
+    );
+    assert!(!partial.exists());
+    let mut data = File::open(&local).unwrap();
+    let mut block = vec![0; 1024 * 1024];
+    for n in 0..64 {
+        data.read_exact(&mut block).unwrap();
+        assert!(block.iter().all(|byte| *byte == n));
+    }
+    assert_eq!(data.read(&mut block).unwrap(), 0);
+    assert!(wait(&mut rt, |_| client.outbox().unwrap().is_empty()));
+    assert_eq!(source.metadata().unwrap().len(), item.bytes);
+    rt.state.close_focused();
+    assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
+    client.shutdown(false).unwrap();
+    if let Some((mut old, _)) = previous {
+        assert!(old.wait().unwrap().success());
+    }
+}

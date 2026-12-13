@@ -6,7 +6,19 @@ use std::path::PathBuf;
 use rune::{TextEdit, Tx};
 
 use crate::app::{AppState, Panel};
-use crate::config::Machine;
+use crate::config::{Machine, WorkPage, home_dir};
+use crate::import::{ImportForm, expand_home, valid_host, valid_user};
+
+pub struct SettingsForm {
+    return_to_inbox: bool,
+    pub fields: [TextEdit; 2],
+    pub persist: bool,
+    pub reduce_motion: bool,
+    pub allow_clipboard: bool,
+    pub confirm_paste: bool,
+    pub auto_receive: bool,
+    pub error: Option<String>,
+}
 use crate::terminal::is_env_name;
 
 pub const RENAME_FIELD: &str = "rename-field";
@@ -20,13 +32,22 @@ fn edit(text: impl Into<String>) -> TextEdit {
 }
 
 /// Labels of the machine form's text fields, in order.
-pub const MACHINE_FIELDS: [&str; 6] = ["名称", "主机", "用户", "端口", "密钥文件", "默认目录"];
+pub const MACHINE_FIELDS: [&str; 7] = [
+    "名称",
+    "主机地址或 SSH 别名",
+    "用户名",
+    "端口",
+    "密钥文件路径",
+    "新工作页的默认目录",
+    "默认 Shell 路径",
+];
 
 /// Adding or editing an SSH machine.
 pub struct MachineForm {
     /// The machine being edited; `None` adds a new one.
     pub id: Option<String>,
-    pub fields: [TextEdit; 6],
+    pub fields: [TextEdit; 7],
+    pub remote_daemon: bool,
     pub share_network: bool,
     pub error: Option<String>,
 }
@@ -44,6 +65,20 @@ pub struct PageForm {
     pub page_id: String,
     pub fields: [TextEdit; 4],
     pub error: Option<String>,
+}
+
+fn executable(path: &std::path::Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
@@ -69,6 +104,8 @@ impl AppState {
     /// The text field `index` of the open form (a scratch field once it closed).
     pub fn form_field(&mut self, index: usize) -> &mut TextEdit {
         match &mut self.panel {
+            Panel::Settings(form) if index < form.fields.len() => &mut form.fields[index],
+            Panel::Import(form) => &mut form.input,
             Panel::Machine(form) if index < form.fields.len() => &mut form.fields[index],
             Panel::Page(form) if index < form.fields.len() => &mut form.fields[index],
             _ => &mut self.scratch,
@@ -76,8 +113,157 @@ impl AppState {
     }
 
     pub fn close_panel(&mut self) {
+        #[cfg(unix)]
+        {
+            self.inbox.preview = None;
+        }
         self.panel = Panel::None;
+        self.focus_form = false;
+        self.confirm_delete = false;
         self.focus_requested = true;
+    }
+
+    pub fn dismiss_panel(&mut self) {
+        if matches!(&self.panel, Panel::Settings(form) if form.return_to_inbox) {
+            self.panel = Panel::Inbox;
+            self.focus_form = false;
+        } else {
+            self.close_panel();
+        }
+    }
+
+    fn begin_panel(&mut self) {
+        #[cfg(unix)]
+        {
+            self.inbox.preview = None;
+        }
+        self.pending_paste = None;
+        self.close_search();
+        self.focus_form = true;
+        self.renaming = None;
+        self.confirm_delete = false;
+        self.preedit.clear();
+        self.focus_requested = false;
+    }
+
+    pub fn submit_form(&mut self) {
+        match self.panel {
+            Panel::Settings(_) => {
+                self.save_settings();
+            }
+            Panel::Page(_) => {
+                self.save_page_form();
+            }
+            Panel::Machine(_) => {
+                self.save_machine_form();
+            }
+            Panel::Import(_) => self.import_selected(),
+            Panel::None | Panel::Inbox => {}
+        }
+    }
+    pub fn open_inbox(&mut self) {
+        self.begin_panel();
+        self.focus_form = false;
+        self.panel = Panel::Inbox;
+        #[cfg(unix)]
+        {
+            self.inbox.select(crate::inbox::Filter::All);
+            self.inbox.clear_search();
+        }
+    }
+
+    pub fn open_settings(&mut self) {
+        self.begin_panel();
+        self.panel = Panel::Settings(Box::new(SettingsForm {
+            return_to_inbox: matches!(self.panel, Panel::Inbox),
+            fields: [
+                edit(self.config.font_size.to_string()),
+                edit(self.config.forward_idle_minutes.to_string()),
+            ],
+            persist: self.config.persist_sessions,
+            reduce_motion: self.config.reduce_motion,
+            allow_clipboard: self.config.allow_clipboard,
+            confirm_paste: self.config.confirm_paste,
+            auto_receive: self.config.auto_receive,
+            error: None,
+        }));
+    }
+
+    pub fn save_settings(&mut self) -> bool {
+        let Panel::Settings(form) = &mut self.panel else {
+            return false;
+        };
+        let Some(size) = form.fields[0]
+            .text
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| (8.0..=32.0).contains(v))
+        else {
+            form.error = Some("字号应在 8 到 32 之间".into());
+            return false;
+        };
+        let Some(lease) = form.fields[1]
+            .text
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|v| (1..=1440).contains(v))
+        else {
+            form.error = Some("转发保留时间应为 1 到 1440 分钟的整数".into());
+            return false;
+        };
+        let restart = form.persist != self.config.persist_sessions;
+        self.config.font_size = size;
+        self.config.forward_idle_minutes = lease;
+        self.config.persist_sessions = form.persist;
+        self.config.reduce_motion = form.reduce_motion;
+        self.config.allow_clipboard = form.allow_clipboard;
+        self.config.confirm_paste = form.confirm_paste;
+        self.config.auto_receive = form.auto_receive;
+        self.forwards
+            .set_idle_lease(std::time::Duration::from_secs(lease * 60));
+        self.dismiss_panel();
+        self.save();
+        if restart {
+            self.notice = Some("本机会话保留设置将在下次启动时生效，当前终端保持不变".into());
+        }
+        true
+    }
+
+    pub fn open_import(&mut self) {
+        self.begin_panel();
+        let mut form = ImportForm::default();
+        form.load(home_dir().join(".ssh"), self.wake.clone());
+        self.panel = Panel::Import(Box::new(form));
+    }
+
+    pub fn import_selected(&mut self) {
+        let Panel::Import(form) = &mut self.panel else {
+            return;
+        };
+        if form.previewed != form.input.text {
+            form.parse(&self.config);
+            return;
+        }
+        if form.pending.is_some() {
+            return;
+        }
+        let count = form.rows.iter().filter(|row| row.selected).count();
+        if count == 0 {
+            form.summary = "请先选择要导入的服务器".into();
+            return;
+        }
+        for row in form.rows.drain(..).filter(|row| row.selected) {
+            let mut machine = row.machine;
+            machine.remote_daemon = !form.direct;
+            self.config.pages.push(WorkPage::new("常用", &machine));
+            self.config.upsert_machine(machine);
+        }
+        self.close_panel();
+        self.sidebar_open = true;
+        self.notice = Some(format!("已导入 {count} 台服务器。点击工作页即可连接。"));
+        self.save();
     }
 
     // ---- machines ------------------------------------------------------------------------
@@ -104,18 +290,21 @@ impl AppState {
                             .map(|p| p.display().to_string())
                             .unwrap_or_default(),
                     ),
+                    edit(m.shell.clone().unwrap_or_default()),
                 ],
+                remote_daemon: m.remote_daemon,
                 share_network: m.share_network,
                 error: None,
             },
             None => MachineForm {
                 id: None,
                 fields: std::array::from_fn(|_| edit("")),
+                remote_daemon: true,
                 share_network: false,
                 error: None,
             },
         };
-        self.focus_requested = false;
+        self.begin_panel();
         self.panel = Panel::Machine(Box::new(form));
     }
 
@@ -142,6 +331,14 @@ impl AppState {
             form.error = Some("请填写主机地址".into());
             return false;
         }
+        if !is_local && (!valid_host(&host) || (!value(2).is_empty() && !valid_user(&value(2)))) {
+            form.error = Some("请分别填写主机和用户名。批量地址可通过导入服务器添加。".into());
+            return false;
+        }
+        if is_local && value(0).is_empty() {
+            form.error = Some("名称不能为空".into());
+            return false;
+        }
         let port = match value(3) {
             text if text.is_empty() => None,
             text => match text.parse::<u16>() {
@@ -163,13 +360,83 @@ impl AppState {
             machine.host = Some(host);
             machine.user = optional(value(2));
             machine.port = port;
-            machine.identity_file = optional(value(4)).map(PathBuf::from);
+            machine.identity_file = optional(value(4))
+                .map(PathBuf::from)
+                .map(|p| expand_home(&p));
+            machine.remote_daemon = form.remote_daemon;
             machine.share_network = form.share_network;
         }
         machine.cwd = optional(value(5)).map(PathBuf::from);
+        if is_local {
+            machine.shell = optional(value(6)).map(|s| {
+                expand_home(std::path::Path::new(&s))
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            machine.cwd = machine.cwd.map(|p| expand_home(&p));
+        }
         let id = machine.id.clone();
         let created = form.id.is_none();
+        let changed_endpoint = self.config.machine(&id).is_some_and(|old| {
+            !is_local
+                && (old.control_path() != machine.control_path()
+                    || old.remote_daemon != machine.remote_daemon)
+        });
+        let retry: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                self.config
+                    .page(&session.page_id)
+                    .is_some_and(|p| p.machine_id == id)
+            })
+            .map(|session| session.id)
+            .collect();
+        if changed_endpoint
+            && self.sessions.iter().any(|s| {
+                retry.contains(&s.id)
+                    && (s.alive()
+                        || s.daemon_id().is_some()
+                        || matches!(s.status(), crate::terminal::SessionStatus::Connecting(_)))
+            })
+        {
+            form.error =
+                Some("这台服务器仍有会话。请先关闭关联标签，或将新地址添加为另一台服务器。".into());
+            return false;
+        }
+        if is_local && machine.cwd.as_ref().is_some_and(|p| !p.is_dir()) {
+            form.error = Some("本机默认目录不存在".into());
+            return false;
+        }
+        if is_local
+            && machine
+                .shell
+                .as_ref()
+                .is_some_and(|s| !executable(std::path::Path::new(s)))
+        {
+            form.error = Some("请输入存在且可执行的 Shell 绝对路径".into());
+            return false;
+        }
+        #[cfg(unix)]
+        if machine.remote_daemon
+            && self
+                .config
+                .machine(&id)
+                .is_some_and(|m| m.share_network != machine.share_network)
+        {
+            self.hosts.share(&machine, self.wake.clone());
+        }
         self.config.upsert_machine(machine);
+        if changed_endpoint {
+            #[cfg(unix)]
+            self.disconnect_host(&id);
+            for tab in retry {
+                self.close_terminal(tab);
+            }
+            if self.config.active_page().machine_id == id {
+                self.ensure_terminal();
+            }
+        }
         self.panel = Panel::None;
         if created {
             self.new_page(&id);
@@ -196,6 +463,8 @@ impl AppState {
             }
             self.pages.remove(page);
         }
+        #[cfg(unix)]
+        self.disconnect_host(id);
         self.config.remove_machine(id);
         self.forwards.close_machine(id);
         self.panel = Panel::None;
@@ -213,6 +482,10 @@ impl AppState {
         }
         machine.share_network = !machine.share_network;
         let on = machine.share_network;
+        #[cfg(unix)]
+        if machine.remote_daemon {
+            self.hosts.share(&machine, self.wake.clone());
+        }
         let name = machine.name.clone();
         self.config.upsert_machine(machine);
         self.save();
@@ -230,7 +503,7 @@ impl AppState {
             return;
         };
         let env: Vec<String> = page.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        self.focus_requested = false;
+        self.begin_panel();
         self.panel = Panel::Page(Box::new(PageForm {
             page_id: page.id.clone(),
             fields: [
@@ -260,6 +533,23 @@ impl AppState {
             return false;
         }
         let cwd = form.fields[1].text.trim().to_owned();
+        let machine = self
+            .config
+            .page(&form.page_id)
+            .and_then(|p| self.config.machine(&p.machine_id))
+            .unwrap();
+        let cwd = if cwd.is_empty() {
+            machine.default_cwd()
+        } else if machine.is_local() {
+            let path = expand_home(std::path::Path::new(&cwd));
+            if !path.is_dir() {
+                form.error = Some("本机目录不存在".into());
+                return false;
+            }
+            path
+        } else {
+            PathBuf::from(cwd)
+        };
         let init: Vec<String> = form.fields[3]
             .text
             .lines()
@@ -270,9 +560,7 @@ impl AppState {
         let page_id = form.page_id.clone();
         if let Some(page) = self.config.pages.iter_mut().find(|page| page.id == page_id) {
             page.name = name;
-            if !cwd.is_empty() {
-                page.cwd = PathBuf::from(cwd);
-            }
+            page.cwd = cwd;
             page.env = env;
             page.init = init;
         }
@@ -326,16 +614,22 @@ impl AppState {
     /// Starts a fresh terminal in place of an exited or lost one (same page, tab and side).
     pub fn restart_terminal(&mut self, id: usize) {
         let Some(old) = self.session(id) else { return };
+        #[cfg(unix)]
+        if old.hosted_remote && !matches!(old.status(), crate::terminal::SessionStatus::Exited(_)) {
+            self.connect_remote(id);
+            return;
+        }
         let page_id = old.page_id.clone();
         let cwd = old.cwd.clone();
         let size = old.size();
-        let new_id = match self.spawn_terminal(&page_id, size, Some(cwd)) {
-            Ok(new_id) => new_id,
-            Err(error) => {
-                self.notice = Some(error);
-                return;
-            }
-        };
+        let new_id =
+            match self.spawn_terminal(&page_id, size, crate::app::StartDirectory::Path(cwd)) {
+                Ok(new_id) => new_id,
+                Err(error) => {
+                    self.notice = Some(error);
+                    return;
+                }
+            };
         if let Some(view) = self.pages.get_mut(&page_id) {
             for tab in &mut view.tabs {
                 if *tab == id {
@@ -349,6 +643,8 @@ impl AppState {
                 view.secondary = Some(new_id);
             }
         }
+        self.selections.remove(&id);
+        self.bells_seen.remove(&id);
         if let Some(position) = self.sessions.iter().position(|session| session.id == id) {
             let mut old = self.sessions.remove(position);
             old.terminate();
