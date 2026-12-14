@@ -801,3 +801,34 @@ fn update_badge_opens_behavior_settings_and_persists_auto_check_toggle() {
     assert!(rt.state.save_settings());
     assert!(!rt.state.config.auto_check_updates);
 }
+
+#[test]
+fn sidebar_shows_tab_counts_for_workspaces_and_machines() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    // The root (default) workspace under local has 1 tab, shown on the machine row.
+    assert!(rt.find("machine-count-local").is_some());
+    assert!(rt.find("menu-machine-local").is_some());
+
+    // Adding a second tab to the root workspace keeps the badge present and updates the count.
+    rt.state.add_terminal();
+    rt.frame(0.2);
+    assert_eq!(rt.state.terminal_count("page-1"), 2);
+    assert!(rt.find("machine-count-local").is_some());
+
+    // Creating a named workspace adds its own count badge and menu button.
+    rt.state.new_page("local");
+    let page = rt.state.active_page_id();
+    rt.state.add_terminal();
+    rt.frame(0.4);
+    assert_eq!(rt.state.terminal_count(&page), 2);
+    assert!(rt.find(&format!("page-count-{page}")).is_some());
+    assert!(rt.find(&format!("menu-page-{page}")).is_some());
+    assert!(rt.find("machine-count-local").is_some());
+
+    // Collapsing the machine hides child rows and aggregates the count on the machine header.
+    press_button(&mut rt, "machine-toggle-local");
+    rt.frame(0.6);
+    assert!(rt.find(&format!("page-count-{page}")).is_none());
+    assert!(rt.find("machine-count-local").is_some());
+}

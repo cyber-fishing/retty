@@ -27,6 +27,55 @@ fn more(ui: &Ui, id: String, machine: bool) -> El {
     .group_opacity(0., 1.)
 }
 
+/// Shows a row's tab count at rest and swaps it for the overflow menu on hover.
+fn count_or_more(ui: &Ui, id: String, machine: bool, count: Option<usize>, active: bool) -> El {
+    let menu = more(ui, id.clone(), machine);
+    let Some(count) = count else {
+        return menu;
+    };
+    let badge_key = if machine {
+        format!("machine-count-{id}")
+    } else {
+        format!("page-count-{id}")
+    };
+    let badge = row()
+        .key(badge_key)
+        .inert()
+        .min_w(19.)
+        .h(19.)
+        .px(5.)
+        .center()
+        .radius(6.)
+        .fill(if count == 0 {
+            rune::Color::TRANSPARENT
+        } else if active {
+            ui.accent.alpha(0.16)
+        } else {
+            ui.foreground.alpha(0.07)
+        })
+        .group_opacity(1., 0.)
+        .child(
+            text(count.to_string())
+                .font(label_font(
+                    11.,
+                    if active && count > 0 { 700. } else { 600. },
+                ))
+                .color(if count == 0 {
+                    ui.faint
+                } else if active {
+                    ui.accent
+                } else {
+                    ui.muted
+                }),
+        );
+    row()
+        .min_w(24.)
+        .h(24.)
+        .center()
+        .child(badge)
+        .child(menu.absolute(0., 0.))
+}
+
 fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
     let active = page.id == state.config.active_page_id;
     let key = format!("page-{}", page.id);
@@ -54,16 +103,12 @@ fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
     let id = page.id.clone();
     let rename_id = id.clone();
     let title = page.display_name(ui.messages).to_owned();
+    let count = state.terminal_count(&page.id);
     let mut line = row()
         .key(key)
         .role("button")
         .label(title.clone())
-        .help(tr!(
-            ui,
-            "workspace.summary",
-            name = &title,
-            count = state.terminal_count(&page.id)
-        ))
+        .help(tr!(ui, "workspace.summary", name = &title, count = count))
         .w_full()
         .h(34.)
         .pl(32.)
@@ -134,7 +179,13 @@ fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
             })
             .flatten(),
     )
-    .child(more(ui, page.id.clone(), false))
+    .child(count_or_more(
+        ui,
+        page.id.clone(),
+        false,
+        Some(count),
+        active,
+    ))
 }
 
 fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
@@ -149,6 +200,21 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         .filter(|page| !page.is_root())
         .peekable();
     let has_pages = pages.peek().is_some();
+    let root_count = state
+        .config
+        .pages_of(&machine.id)
+        .find(|page| page.is_root())
+        .map_or(0, |page| state.terminal_count(&page.id));
+    let total_count: usize = state
+        .config
+        .pages_of(&machine.id)
+        .map(|page| state.terminal_count(&page.id))
+        .sum();
+    let display_count = if hidden && has_pages {
+        total_count
+    } else {
+        root_count
+    };
     let pending = state.sessions.iter().any(|s| {
         matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
             && state
@@ -174,6 +240,14 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
             rune::Color::TRANSPARENT
         })
         .on_press(move |s: &mut AppState| s.connect_machine(&id));
+    if display_count > 0 {
+        header = header.help(tr!(
+            ui,
+            "workspace.summary",
+            name = &name,
+            count = display_count
+        ));
+    }
     if selected && !ui.reduce_motion {
         header = header.child(
             el().key(format!("machine-active-bg-{}", machine.id))
@@ -227,7 +301,13 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
     }
     header = header
         .child(el().key(format!("machine-spacer-{}", machine.id)).grow(1.))
-        .child(more(ui, machine.id.clone(), true))
+        .child(count_or_more(
+            ui,
+            machine.id.clone(),
+            true,
+            (display_count > 0).then_some(display_count),
+            selected,
+        ))
         .children(tools::network_badges(ui, state, &machine.id, true));
     if has_pages {
         let id = machine.id.clone();
