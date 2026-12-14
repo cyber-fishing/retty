@@ -121,8 +121,43 @@ impl AppState {
         self.focus_requested = true;
     }
 
+    pub(crate) fn confirming_removal(&self) -> bool {
+        #[cfg(unix)]
+        if matches!(self.panel, Panel::Inbox) && self.inbox.confirm_remove.is_some() {
+            return true;
+        }
+        self.confirm_delete
+    }
+
+    pub(crate) fn confirm_removal(&mut self) {
+        #[cfg(unix)]
+        if matches!(self.panel, Panel::Inbox) {
+            self.inbox.finish_remove();
+            return;
+        }
+        if !std::mem::take(&mut self.confirm_delete) {
+            return;
+        }
+        match &self.panel {
+            Panel::Page(form) => {
+                let id = form.page_id.clone();
+                self.dismiss_panel();
+                self.remove_page(&id);
+            }
+            Panel::Machine(form) => {
+                if let Some(id) = form.id.clone() {
+                    self.delete_machine(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Escape backs out of a nested menu or remove confirmation before closing its drawer.
     pub fn back(&mut self) {
+        if std::mem::take(&mut self.confirm_delete) {
+            return;
+        }
         #[cfg(unix)]
         if matches!(self.panel, Panel::Inbox) {
             if self.inbox.actions.take().is_some() {

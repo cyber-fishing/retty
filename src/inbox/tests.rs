@@ -423,10 +423,12 @@ fn clearing_offline_progress_is_confirmed_and_keeps_both_originals() {
     let manual = dir.join("files/unrelated");
     fs::write(&manual, "keep").unwrap();
     let mut inbox = f.loaded();
-    inbox.remove(id);
+    inbox.request_remove(id);
     assert_eq!(inbox.confirm_remove, Some(id));
     assert!(dir.join("partial").exists());
-    inbox.remove(id);
+    inbox.request_remove(id);
+    assert!(!inbox.removing(id));
+    inbox.finish_remove();
     until(|| {
         inbox.poll(false, &mut None);
         inbox.entries.is_empty()

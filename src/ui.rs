@@ -1,6 +1,7 @@
 //! Desktop workspace. Dialogs and drawers are independent layers, so opening one never
 //! changes terminal geometry or interrupts a program.
 
+mod confirm;
 mod forms;
 mod icons;
 #[cfg(unix)]
@@ -15,7 +16,7 @@ mod tools;
 
 use forms::panel;
 use icons::*;
-use panes::{paste_prompt, search_bar};
+use panes::search_bar;
 use sidebar::sidebar;
 use tabs::{status_bar, tab_bar};
 use theme::Ui;
@@ -331,7 +332,9 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         chrome.leading = 0.
     }
     let mut overlays = Vec::new();
-    let overlay = if state.tools_open && matches!(state.panel, Panel::None) {
+    let overlay = if let Some(prompt) = confirm::view(ui, state) {
+        Some(prompt)
+    } else if state.tools_open && matches!(state.panel, Panel::None) {
         Some(drawer(ui, state, tools(ui, state)))
     } else {
         panel(ui, state, &mut overlays)
@@ -346,12 +349,6 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .motion(Spring::NONE)
         .fill(c(ui.terminal.background))
         .child(panes::workspace(ui, state))
-        .children(
-            state
-                .pending_paste
-                .as_ref()
-                .map(|paste| paste_prompt(ui, state, paste)),
-        )
         .child(status_bar(ui, state))
         .children(search_bar(ui, state));
     let workspace = col()

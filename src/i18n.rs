@@ -92,9 +92,15 @@ macro_rules! tr {
 }
 
 macro_rules! plural {
-    ($key:literal, $count:expr) => {{
+    ($key:literal, $count:expr) => {
+        plural!(@get $crate::i18n::APP, $key, $count)
+    };
+    ($ui:ident, $key:literal, $count:expr) => {
+        plural!(@get $ui.messages, $key, $count)
+    };
+    (@get $messages:expr, $key:literal, $count:expr) => {{
         const KEY: rune_i18n::PluralKey = rune_i18n::PluralKey::named($crate::i18n::PLURALS, $key);
-        $crate::i18n::APP.plural_format(KEY, $count as u64, &[])
+        $messages.plural_format(KEY, $count as u64, &[])
     }};
 }
 

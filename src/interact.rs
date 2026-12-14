@@ -40,12 +40,21 @@ fn word_bounds(cells: &[CellText], col: u16) -> (u16, u16) {
 /// visual rows. A hard line break must never become part of the token.
 fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Link> {
     let (rows, cols) = screen.size();
+    let col = if screen.cell(row, col)?.is_wide_continuation() {
+        col.checked_sub(1)?
+    } else {
+        col
+    };
+    if !screen.cell(row, col)?.has_contents() {
+        return None;
+    }
     let mut first = row;
     while first > 0 && screen.row_wrapped(first - 1) {
         first -= 1;
     }
     let mut line = String::new();
     let mut index = 0;
+    let mut wraps = false;
     for r in first..rows.get() {
         for c in 0..cols.get() {
             let cell = screen.cell(r, c)?;
@@ -62,11 +71,22 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Lin
             }
             line.push_str(value);
         }
-        if !screen.row_wrapped(r) {
+        wraps = screen.row_wrapped(r);
+        if !wraps {
             break;
         }
     }
-    links::link_at(&line, index)
+    // Discard the incomplete token before punctuation trimming could turn
+    // e.g. a clipped "http://localhost:" into a link to the wrong port.
+    if wraps {
+        line.truncate(line.rfind(links::is_terminator)?);
+    }
+    let link = links::link_at(&line, index)?;
+    let (scheme, _) = link.url.split_once(':')?;
+    ["http", "https", "mailto"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+        .then_some(link)
 }
 
 impl AppState {
@@ -86,22 +106,28 @@ impl AppState {
         (row as u16, col as u16)
     }
 
-    /// Mouse presses and drags in a pane: focus, links (⌘-click), mouse reporting, selection.
+    /// Mouse presses and drags in a pane: focus, links, mouse reporting, selection.
     pub fn pane_drag(&mut self, slot: usize, drag: &Drag, tx: &mut Tx) {
         let Some(id) = self.pane_terminal(slot) else {
             return;
         };
         let (row, col) = self.cell_at(slot, drag.x, drag.y);
         let mods = drag.press_mods();
+        let shortcut = mods.cmd || (!cfg!(target_os = "macos") && mods.ctrl);
+        if self.pressed_link.is_some()
+            && (drag.cancelled()
+                || drag.dx.hypot(drag.dy) > 4.0
+                || self.cell_at(slot, drag.start_x, drag.start_y) != (row, col))
+        {
+            self.pressed_link = None;
+        }
         match drag.phase {
             Phase::Down => {
+                self.pressed_link = None;
                 self.focus_slot(slot);
                 tx.focus(crate::app::pane_name(slot), false);
-                if mods.cmd {
-                    self.open_link_at(id, row, col, tx);
-                    return;
-                }
                 if let Some(session) = self.session(id)
+                    && !shortcut
                     && !mods.shift
                     && let Some(bytes) =
                         encode_mouse(session.screen(), MouseKind::Press(0), row, col, mods)
@@ -110,7 +136,15 @@ impl AppState {
                     self.mouse_report = Some((slot, 0));
                     return;
                 }
-                self.start_selection(id, row, col, drag.clicks);
+                if drag.clicks == 1 && (mods == rune::Mods::NONE || shortcut) {
+                    self.pressed_link = self
+                        .session(id)
+                        .and_then(|session| link_at_cell(session.screen(), row, col))
+                        .map(|link| (id, link.url));
+                }
+                if !shortcut {
+                    self.start_selection(id, row, col, drag.clicks);
+                }
             }
             Phase::Move => {
                 if let Some((report_slot, button)) = self.mouse_report {
@@ -123,7 +157,9 @@ impl AppState {
                     }
                     return;
                 }
-                self.extend_selection(id, row, col);
+                if !shortcut {
+                    self.extend_selection(id, row, col);
+                }
             }
             Phase::Up => {
                 if let Some((report_slot, button)) = self.mouse_report.take() {
@@ -143,6 +179,14 @@ impl AppState {
                 }
                 if self.selections.get(&id).is_some_and(Selection::is_empty) {
                     self.selections.remove(&id);
+                }
+                // Output can scroll or change between press and release.
+                if let Some((pressed_id, url)) = self.pressed_link.take()
+                    && pressed_id == id
+                    && let Some(session) = self.session(id)
+                    && link_at_cell(session.screen(), row, col).is_some_and(|link| link.url == url)
+                {
+                    self.open_link(id, &url, tx);
                 }
             }
         }
@@ -326,22 +370,16 @@ impl AppState {
 
     // ---- links ---------------------------------------------------------------------------
 
-    /// ⌘-click: open the link under the cell, forwarding remote loopback services first.
-    pub fn open_link_at(&mut self, id: usize, row: u16, col: u16, tx: &mut Tx) {
-        let Some(session) = self.session(id) else {
-            return;
-        };
-        let Some(link) = link_at_cell(session.screen(), row, col) else {
-            return;
-        };
-        match self.resolve_link(id, &link.url) {
+    /// Forward remote loopback services only after a completed click.
+    fn open_link(&mut self, id: usize, url: &str, tx: &mut Tx) {
+        match self.resolve_link(id, url) {
             Ok(url) => {
-                if let Err(error) = tx.open_url(&url) {
-                    self.warn(tr!(
-                        "links.open",
-                        url = url,
-                        error = format_args!("{error:?}")
-                    ));
+                if let Err(error) = tx.open_url_redacted_then(&url, |s: &mut Self, result, _| {
+                    if let Err(error) = result {
+                        s.warn(tr!("links.open", error = error));
+                    }
+                }) {
+                    self.warn(tr!("links.open", error = error));
                 }
             }
             Err(error) => self.warn(error),
@@ -525,5 +563,44 @@ mod tests {
         let mut restored = vt100::Parser::new(8.try_into().unwrap(), 22.try_into().unwrap(), 0);
         restored.process(p.screen().state_formatted().as_bytes());
         assert_eq!(link_at_cell(restored.screen(), 1, 12).unwrap().url, url);
+    }
+
+    #[test]
+    fn link_hit_testing_respects_wide_cells_and_grid_bounds() {
+        let mut p = vt100::Parser::new(6.try_into().unwrap(), 40.try_into().unwrap(), 0);
+        let url = "https://example.org/文";
+        p.process(
+            format!("中{url}。\r\n>\r\n)\r\nfile:///tmp/x\r\nmailto:a@example.org").as_bytes(),
+        );
+        let last = 2 + "https://example.org/".len() as u16;
+        for col in [2, last, last + 1] {
+            assert_eq!(link_at_cell(p.screen(), 0, col).unwrap().url, url);
+        }
+        for (row, col) in [
+            (0, 1),
+            (0, last + 2),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (6, 0),
+            (0, 40),
+        ] {
+            assert!(link_at_cell(p.screen(), row, col).is_none());
+        }
+        assert_eq!(
+            link_at_cell(p.screen(), 4, 0).unwrap().url,
+            "mailto:a@example.org"
+        );
+    }
+
+    #[test]
+    fn clipped_wrap_does_not_open_a_truncated_url() {
+        for cols in [16u16, 17] {
+            let mut p = vt100::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 10);
+            p.process(b"first\r\nhttp://localhost:8888/lab");
+            assert!(link_at_cell(p.screen(), 0, 0).is_some());
+            p.screen_mut().set_scrollback(1);
+            assert!(link_at_cell(p.screen(), 1, 0).is_none());
+        }
     }
 }

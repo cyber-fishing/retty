@@ -10,7 +10,8 @@
 //! * a URL ends at whitespace, control characters, `<`, `>`, `"`, backtick,
 //!   `|`, `\`, box drawing characters (TUI borders) and full-width CJK
 //!   punctuation;
-//! * trailing `. , ; : ! ? *` are dropped, as are `' ) ] }` when unbalanced,
+//! * trailing `. , ; : ! ? *` and unpaired quotes are dropped. Unmatched
+//!   closing brackets end a URL,
 //!   so `(see https://en.wikipedia.org/wiki/Rust_(programming_language))`
 //!   yields the Wikipedia URL with its own parentheses intact.
 
@@ -33,7 +34,8 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
-fn is_terminator(c: char) -> bool {
+/// A hard boundary between a URL and the surrounding terminal text.
+pub fn is_terminator(c: char) -> bool {
     c.is_whitespace()
         || c.is_control()
         || matches!(c, '<' | '>' | '"' | '`' | '\\' | '|')
@@ -70,29 +72,24 @@ fn is_terminator(c: char) -> bool {
 /// `line`; the caller maps terminal cells to chars).
 pub fn link_at(line: &str, column: usize) -> Option<Link> {
     let (byte, _) = line.char_indices().nth(column)?;
-    links_in(line)
-        .into_iter()
-        .find(|link| link.start <= byte && byte < link.end)
+    iter_links(line).find(|link| link.start <= byte && byte < link.end)
 }
 
 /// Returns every link in `line`, left to right, non-overlapping.
 pub fn links_in(line: &str) -> Vec<Link> {
-    let bytes = line.as_bytes();
-    let mut links = Vec::new();
+    iter_links(line).collect()
+}
+
+fn iter_links(line: &str) -> impl Iterator<Item = Link> + '_ {
     let mut floor = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b':'
-            && let Some(link) = link_with_colon(line, floor, i)
-        {
-            i = link.end;
-            floor = link.end;
-            links.push(link);
-            continue;
+    line.match_indices(':').filter_map(move |(colon, _)| {
+        if colon < floor {
+            return None;
         }
-        i += 1;
-    }
-    links
+        let link = link_with_colon(line, floor, colon)?;
+        floor = link.end;
+        Some(link)
+    })
 }
 
 /// Tries to read a link whose scheme ends at the `:` at byte `colon`.
@@ -109,7 +106,7 @@ fn link_with_colon(line: &str, floor: usize, colon: usize) -> Option<Link> {
     if start == colon {
         return None;
     }
-    let scheme = line[start..colon].to_ascii_lowercase();
+    let scheme = &line[start..colon];
     let after = colon + 1;
     let hierarchical = line[after..].starts_with("//");
     let body = if hierarchical {
@@ -118,25 +115,53 @@ fn link_with_colon(line: &str, floor: usize, colon: usize) -> Option<Link> {
             return None;
         }
         after + 2
-    } else if OPAQUE_SCHEMES.contains(&scheme.as_str()) {
+    } else if OPAQUE_SCHEMES
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
         after
     } else {
         return None;
     };
 
+    // Reject missing hosts before scanning the body. Otherwise repeated
+    // `http:///` prefixes would each rescan the rest of the line.
+    if hierarchical
+        && !scheme.eq_ignore_ascii_case("file")
+        && line[body..].starts_with(['/', '?', '#'])
+    {
+        return None;
+    }
+
+    // Advance exactly once per character, remembering the last usable end.
+    // Never walk backwards over closing punctuation or recount the prefix.
     let mut end = body;
+    let (mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize);
+    let mut quoted = false;
     for (offset, c) in line[body..].char_indices() {
         if is_terminator(c) {
             break;
         }
+        match c {
+            '(' => parens += 1,
+            '[' => brackets += 1,
+            '{' => braces += 1,
+            ')' if parens > 0 => parens -= 1,
+            ']' if brackets > 0 => brackets -= 1,
+            '}' if braces > 0 => braces -= 1,
+            ')' | ']' | '}' => break,
+            '\'' => {
+                quoted = !quoted;
+                if quoted {
+                    continue;
+                }
+            }
+            '.' | ',' | ';' | ':' | '!' | '?' | '*' => continue,
+            _ => {}
+        }
         end = body + offset + c.len_utf8();
     }
-    let end = start + trimmed_len(&line[start..end]);
-    if end <= body {
-        return None;
-    }
-    // `http:///x` has no host; `file:///x` is fine.
-    if hierarchical && scheme != "file" && line[body..end].starts_with('/') {
+    if end == body {
         return None;
     }
     Some(Link {
@@ -144,32 +169,6 @@ fn link_with_colon(line: &str, floor: usize, colon: usize) -> Option<Link> {
         start,
         end,
     })
-}
-
-/// Length of `url` after removing trailing punctuation that is almost
-/// certainly part of the surrounding prose.
-fn trimmed_len(url: &str) -> usize {
-    let mut end = url.len();
-    loop {
-        let s = &url[..end];
-        let Some(c) = s.chars().next_back() else {
-            break;
-        };
-        let count = |ch: char| s.matches(ch).count();
-        let strip = match c {
-            '.' | ',' | ';' | ':' | '!' | '?' | '*' => true,
-            '\'' => count('\'') % 2 == 1,
-            ')' => count('(') < count(')'),
-            ']' => count('[') < count(']'),
-            '}' => count('{') < count('}'),
-            _ => false,
-        };
-        if !strip {
-            break;
-        }
-        end -= c.len_utf8();
-    }
-    end
 }
 
 /// What a URL points at, from the point of view of the machine that printed it.
@@ -394,9 +393,39 @@ mod tests {
         assert_eq!(one("{https://example.com/a}"), "https://example.com/a");
         assert_eq!(one("https://example.com/a[1]"), "https://example.com/a[1]");
         assert_eq!(
+            urls("(https://a.test/a(b))(see)[https://b.test/]"),
+            ["https://a.test/a(b)", "https://b.test/"]
+        );
+        assert_eq!(
             one("x https://example.com/it's ok"),
             "https://example.com/it's"
         );
+    }
+
+    #[test]
+    fn closing_punctuation_at_column_zero_and_long_malformed_lines() {
+        for text in [
+            ">",
+            ")",
+            "]",
+            "}",
+            "'",
+            "）",
+            "】",
+            ">>>",
+            "http://)",
+            "http://?x",
+        ] {
+            assert!(links_in(text).is_empty(), "{text}");
+            assert_eq!(link_at(text, 0), None);
+        }
+        let line = format!(
+            "{}https://example.org/x{}",
+            "http:///".repeat(16_384),
+            ")".repeat(65_536)
+        );
+        assert_eq!(one(&line), "https://example.org/x");
+        assert_eq!(link_at(&line, line.len() - 1), None);
     }
 
     #[test]

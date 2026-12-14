@@ -160,12 +160,13 @@ impl AppState {
         {
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
             let preview = text
-                .chars()
-                .take(90)
-                .map(|c| match c {
-                    '\n' => '↵',
-                    c if c.is_control() => ' ',
-                    c => c,
+                .lines()
+                .take(4)
+                .map(|line| {
+                    line.chars()
+                        .take(100)
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect::<String>()
                 })
                 .collect();
             self.pending_paste = Some(PendingPaste {
@@ -254,6 +255,12 @@ impl AppState {
     /// Application shortcuts, reached when the terminal didn't consume the key.
     pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.paste_key(event) {
+            return true;
+        }
+        if self.confirming_removal() {
+            if event.key == Key::Escape || event.is_command('w') {
+                self.back();
+            }
             return true;
         }
         if self.tools_open {

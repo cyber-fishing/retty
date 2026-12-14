@@ -12,6 +12,7 @@ pub(super) struct Ui {
     pub panel: PanelLayout,
     pub messages: &'static rune_i18n::I18n,
     pub titles: std::collections::HashMap<usize, String>,
+    pub mappings: Vec<retty_net::forward::Mapping>,
     pub dark: bool,
     pub reduce_motion: bool,
     pub bg: Color,
@@ -30,6 +31,7 @@ pub(super) struct Ui {
     pub accent: Color,
     pub online: Color,
     pub warning: Color,
+    pub danger: Color,
     pub track: Color,
     pub terminal: Palette,
 }
@@ -57,6 +59,7 @@ impl Ui {
         Self {
             panel,
             titles: super::tabs::titles(state),
+            mappings: state.forwards.list(),
             messages: appearance.language.messages(),
             dark,
             reduce_motion: state.reduce_motion(),
@@ -75,6 +78,7 @@ impl Ui {
             faint: color(0x83869e, 0x727890, 0x839995),
             accent: c(accent),
             online: color(0x62d6a4, 0x149b69, 0x74d9a4),
+            danger: color(0xff939c, 0xb4293e, 0xff9995),
             warning: color(0xf0c784, 0x985611, 0xf0c784),
             track: color(0x515364, 0xb2bac6, 0x415652),
             terminal,

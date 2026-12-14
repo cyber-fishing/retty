@@ -1,5 +1,76 @@
 use super::*;
 
+fn forward_label(ui: &Ui, mapping: &retty_net::forward::Mapping) -> String {
+    let host = &mapping.remote_host;
+    let remote = if host.contains(':') {
+        format!("[{host}]:{}", mapping.remote_port)
+    } else {
+        format!("{host}:{}", mapping.remote_port)
+    };
+    tr!(
+        ui,
+        "sidebar.forward",
+        local = mapping.local_port,
+        remote = remote
+    )
+}
+
+/// Only show confirmed channels. A reverse SOCKS listener is separate from
+/// the number of local ports forwarding to this machine.
+pub(super) fn network_badges(ui: &Ui, state: &AppState, host: &str, sidebar: bool) -> Option<El> {
+    let shared = state.shared_port(host);
+    let mut details = Vec::new();
+    if let Some(port) = shared {
+        details.push(tr!(ui, "sidebar.reverse", port = port));
+    }
+    let mut count = 0;
+    for mapping in ui.mappings.iter().filter(|m| m.machine_id == host) {
+        count += 1;
+        details.push(forward_label(ui, mapping));
+    }
+    if details.is_empty() {
+        return None;
+    }
+
+    let key = if sidebar {
+        format!("network-{host}")
+    } else {
+        format!("status-network-{host}")
+    };
+    let host = host.to_owned();
+    let help = details.join("\n");
+    let mut group = button(ui, row())
+        .key(key.clone())
+        .role("button")
+        .label(format!("{} · {help}", tr!(ui, "sidebar.connections")))
+        .help(help)
+        .h(26.)
+        .px(5.)
+        .gap(9.)
+        .center_y()
+        .radius(6.)
+        .on_press(move |s: &mut AppState| s.machine_tools(&host));
+    if shared.is_some() {
+        group = group.child(symbol(&GLOBE, 15., ui.online).key(format!("{key}-share")));
+    }
+    if count > 0 {
+        group = group.child(
+            row()
+                .key(format!("{key}-forwards"))
+                .center_y()
+                .gap(3.)
+                .child(symbol(&PORT_FORWARD, 16., ui.accent))
+                .child(
+                    text(count.to_string())
+                        .key(format!("{key}-count"))
+                        .font(label_font(11.5, 550.).mono())
+                        .color(ui.body),
+                ),
+        );
+    }
+    Some(group)
+}
+
 fn idle_label(ui: &Ui, seconds: u64) -> String {
     match seconds {
         0..=59 => tr!(ui, "tools.recent").to_owned(),
@@ -154,10 +225,9 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
             .font(label_font(12., 650.))
             .color(ui.muted),
     );
-    let mappings: Vec<_> = state
-        .forwards
-        .list()
-        .into_iter()
+    let mappings: Vec<_> = ui
+        .mappings
+        .iter()
         .filter(|m| m.machine_id == machine_id)
         .collect();
     let show_forwards = !mappings.is_empty() || machine.is_some_and(|m| !m.is_local());
@@ -175,11 +245,6 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
         );
     }
     for mapping in mappings {
-        let machine_name = state
-            .config
-            .machine(&mapping.machine_id)
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| mapping.machine_id.clone());
         let (id, port, pinned) = (mapping.id, mapping.local_port, mapping.pinned);
         let mut item = col()
             .key(format!("forward-{id}"))
@@ -190,14 +255,11 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
             .radius(10.)
             .fill(ui.field_bg)
             .child(
-                text(format!(
-                    "{machine_name} {}:{} → localhost:{port}",
-                    mapping.remote_host, mapping.remote_port
-                ))
-                .font(type_::MONO_CAPTION)
-                .color(ui.foreground)
-                .w_full()
-                .wrap_anywhere(),
+                text(forward_label(ui, mapping))
+                    .font(type_::MONO_CAPTION)
+                    .color(ui.foreground)
+                    .w_full()
+                    .wrap_anywhere(),
             )
             .child(
                 text(tr!(

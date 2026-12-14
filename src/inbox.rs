@@ -542,6 +542,9 @@ impl Inbox {
                     .as_ref()
                     .is_some_and(|d| d.id == e.record.file.id);
             if !keep {
+                if self.confirm_remove == Some(e.record.file.id) {
+                    self.confirm_remove = None;
+                }
                 stale.push(e.record.clone());
             }
             keep
@@ -953,19 +956,27 @@ impl Inbox {
         self.removing.contains(&id)
     }
 
-    pub fn remove(&mut self, id: TransferId) {
-        let Some(entry) = self.entries.iter().find(|e| {
+    // Repeating the request (e.g. a double click) must never authorize deletion.
+    pub fn request_remove(&mut self, id: TransferId) {
+        if self.removable(id).is_some() {
+            self.confirm_remove = Some(id);
+        }
+    }
+
+    fn removable(&self, id: TransferId) -> Option<&Entry> {
+        self.entries.iter().find(|e| {
             e.record.file.id == id
                 && (e.phase == Phase::Received
                     || (e.phase == Phase::Offline && e.record.received_at.is_none()))
-        }) else {
-            return;
-        };
-        if self.confirm_remove != Some(id) {
-            self.confirm_remove = Some(id);
-        } else if self.removing.insert(id) {
-            self.confirm_remove = None;
-            self.enqueue(Change::Remove(entry.record.clone()));
+        })
+    }
+
+    pub fn finish_remove(&mut self) {
+        if let Some(id) = self.confirm_remove.take()
+            && let Some(record) = self.removable(id).map(|e| e.record.clone())
+            && self.removing.insert(id)
+        {
+            self.enqueue(Change::Remove(record));
         }
     }
 

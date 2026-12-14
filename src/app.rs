@@ -112,6 +112,8 @@ pub struct AppState {
     pub selections: HashMap<usize, Selection>,
     /// A mouse button held down while the program receives mouse reports.
     pub(crate) mouse_report: Option<(usize, u8)>,
+    /// Terminal and URL under the initial press, invalidated by dragging.
+    pub(crate) pressed_link: Option<(usize, String)>,
     pub(crate) wheel_accum: f32,
     pub search: Option<Search>,
     /// A work page being renamed in the sidebar.
@@ -178,7 +180,7 @@ pub(crate) enum StartDirectory {
 pub struct PendingPaste {
     pub id: usize,
     text: String,
-    pub preview: String,
+    pub preview: Vec<String>,
     pub lines: usize,
 }
 
@@ -347,6 +349,7 @@ impl AppState {
             focus_requested: true,
             selections: HashMap::new(),
             mouse_report: None,
+            pressed_link: None,
             wheel_accum: 0.0,
             search: None,
             renaming: None,

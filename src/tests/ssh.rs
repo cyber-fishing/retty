@@ -210,7 +210,19 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
     press_button(&mut rt, &button);
     rt.frame(0.3);
     assert!(second.exists());
+    assert!(rt.find("remove-prompt").is_some());
+    assert!(rt.state.inbox.actions.is_none());
+    rt.key(Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.inbox.confirm_remove.is_none());
+    assert!(second.exists());
+    press_button(&mut rt, &format!("more-file-{id}"));
+    rt.frame(0.6);
+    rt.frame(0.9);
     press_button(&mut rt, &button);
+    rt.frame(1.0);
+    rt.frame(1.3);
+    press_button(&mut rt, "confirm-remove");
     rt.frame(0.4);
     assert!(wait(&mut rt, |s| !s.inbox.removing(id) && !second.exists()));
     assert!(path.exists() && source.exists() && copy.exists());
@@ -343,6 +355,9 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
     rt.frame(2.0);
     assert!(rt.find(&badge).is_some());
+    assert!(rt.find(&format!("{badge}-share")).is_some());
+    assert!(rt.find(&format!("status-{badge}")).is_none());
+    assert!(rt.find(&format!("{badge}-forwards")).is_none());
     assert_eq!(
         rt.state.shared_port(&host),
         Some(retty_net::share::default_share_port(&host))
@@ -355,6 +370,7 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     assert!(wait(&mut rt, |s| s.shared_port(&host).is_none()));
     rt.frame(3.0);
     assert!(rt.find(&badge).is_none());
+    assert!(rt.find(&format!("status-{badge}")).is_none());
     rt.key(Key::Escape.into());
     rt.frame(3.2);
     assert!(!rt.state.tools_open);
@@ -372,12 +388,29 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
         stream.read_exact(&mut [0; 5]).unwrap();
         stream.write_all(b"service").unwrap();
     });
-    let id = rt.state.focused_id().unwrap();
     let url = format!("http://127.0.0.1:{port}/notebook?token=hello#sec");
-    let rewritten = rt.state.resolve_link(id, &url).unwrap();
+    rt.state.activate_terminal(rt.state.visible_ids()[0]);
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send(format!("echo '{url}'\r"));
+    assert!(wait(&mut rt, |s| row_of(s, &url).is_some()));
+    let row = row_of(&rt.state, &url).unwrap();
+    let (x, y) = cell_point(&rt, row, 8);
+    rt.pointer_down(x, y);
+    rt.frame(4.0);
+    assert!(rt.state.forwards.list().is_empty());
+    rt.pointer_up(x, y);
+    rt.frame(4.1);
+    let requests = rt.take_url_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(rt.find(&format!("{badge}-forwards")).is_some());
     let mapped = rt.state.forwards.list()[0].local_port;
     assert_ne!(mapped, port);
-    assert!(rewritten.ends_with(&format!(":{mapped}/notebook?token=hello#sec")));
+    assert_eq!(
+        requests[0],
+        format!("http://127.0.0.1:{mapped}/notebook?token=hello#sec")
+    );
     let mut stream = TcpStream::connect(("127.0.0.1", mapped)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -387,6 +420,20 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     stream.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"service");
     service.join().unwrap();
+
+    // Both channels remain identifiable when the sidebar is hidden.
+    rt.state.toggle_share(&host);
+    assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
+    rt.update(|s, _| s.sidebar_open = false);
+    rt.frame(5.0);
+    assert!(rt.find(&badge).is_none());
+    assert!(rt.find(&format!("status-{badge}-share")).is_some());
+    press_button(&mut rt, &format!("status-{badge}-forwards"));
+    rt.frame(5.5);
+    assert_eq!(rt.state.tools_machine.as_deref(), Some(host.as_str()));
+    rt.state.toggle_tools();
+    rt.state.toggle_share(&host);
+    assert!(wait(&mut rt, |s| s.shared_port(&host).is_none()));
 
     // Cancel a tab between remote creation and the next GUI poll.
     let socket = base.join("daemon.sock");

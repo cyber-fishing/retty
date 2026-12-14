@@ -643,3 +643,43 @@ fn program_reports_surface_only_on_their_own_tab_page_or_collapsed_machine() {
     assert!(rt.find("machine-signal-local").is_none());
     assert!(rt.find("notice").is_none());
 }
+
+#[test]
+fn removal_prompt_keeps_the_draft_and_requires_a_separate_action() {
+    let mut state = state_with_terminal();
+    let local = state.config.active_page().machine_id.clone();
+    state.new_page(&local);
+    let page = state.active_page_id();
+    state.open_page_settings(&page);
+    state.form_field(0).text = "unsaved".into();
+    let mut rt = runtime(state);
+    rt.set_viewport((520., 360.), 1.);
+    rt.frame(0.);
+    rt.frame(0.4);
+    press_button(&mut rt, "form-delete");
+    rt.frame(0.6);
+    rt.frame(0.9);
+    assert!(rt.find("remove-prompt").is_some());
+    assert!(rt.find("form-delete").is_none());
+    assert!(rt.find("confirm-remove").is_some());
+    rt.key(Key::Enter.into());
+    rt.key(KeyEvent {
+        key: Key::Command('s'),
+        mods: rune::Mods::CMD,
+    });
+    rt.frame(1.0);
+    assert!(rt.state.confirm_delete);
+    assert_ne!(rt.state.config.page(&page).unwrap().name, "unsaved");
+    rt.key(Key::Escape.into());
+    rt.frame(1.1);
+    rt.frame(1.4);
+    assert!(!rt.state.confirm_delete);
+    assert_eq!(rt.state.form_field(0).text, "unsaved");
+    press_button(&mut rt, "form-delete");
+    rt.frame(1.6);
+    rt.frame(1.9);
+    press_button(&mut rt, "confirm-remove");
+    rt.frame(2.1);
+    assert!(rt.state.config.page(&page).is_none());
+    assert!(matches!(rt.state.panel, app::Panel::None));
+}

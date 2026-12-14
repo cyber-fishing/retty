@@ -137,33 +137,14 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 });
             },
         ));
-    let confirming = state.inbox.confirm_remove == Some(id);
-    let label = if confirming {
-        tr!(ui, "file.confirmRemove")
-    } else {
-        tr!(ui, "file.removeLocal")
-    };
     body = body
         .child(el().h(1.).w_full().my(2.).fill(ui.border))
-        .child(
-            button(ui, row())
-                .key(format!("remove-file-{id}"))
-                .role("button")
-                .label(label)
-                .h(33.)
-                .w_full()
-                .px(10.)
-                .radius(6.)
-                .center_y()
-                .gap(10.)
-                .on_press(move |s: &mut AppState| {
-                    s.inbox.remove(id);
-                    if confirming {
-                        s.inbox.actions = None;
-                    }
-                })
-                .child(symbol(&CLOSE, 15., ui.warning))
-                .child(text(label).font(field_font()).color(ui.warning)),
-        );
+        .child(item(
+            ui,
+            format!("remove-file-{id}"),
+            tr!(ui, "file.removeLocal"),
+            &TRASH,
+            move |s, _| s.inbox.request_remove(id),
+        ));
     Some(present(state, floating(ui, body, 11.), 0., -3.))
 }

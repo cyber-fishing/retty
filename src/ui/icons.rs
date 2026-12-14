@@ -164,6 +164,12 @@ line!(
     GRID,
     r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>"#
 );
-line!(ARROW_BACK, r#"<path d="m9 6-6 6 6 6M3 12h18"/>"#);
-line!(ARROW_BOTH, r#"<path d="M3 7h18l-4-4m4 14H3l4 4"/>"#);
-line!(ARROW_FORWARD, r#"<path d="M3 12h18m-6-6 6 6-6 6"/>"#);
+line!(
+    GLOBE,
+    r#"<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2c-5.5 5.5-5.5 14.5 0 20 5.5-5.5 5.5-14.5 0-20Z"/>"#
+);
+line!(PORT_FORWARD, r#"<path d="M3 8h17l-4-4m5 12H4l4 4"/>"#);
+line!(
+    TRASH,
+    r#"<path d="M3 6h18M9 6V3h6v3m-10 0 1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>"#
+);

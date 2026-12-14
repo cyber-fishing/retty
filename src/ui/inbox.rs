@@ -65,13 +65,9 @@ fn transfer_actions(ui: &Ui, state: &AppState, entry: &Entry) -> El {
                     text_button(
                         ui,
                         format!("discard-{id}"),
-                        if state.inbox.confirm_remove == Some(id) {
-                            tr!(ui, "file.confirmDiscard")
-                        } else {
-                            tr!(ui, "file.discard")
-                        },
+                        tr!(ui, "file.discard"),
                         false,
-                        move |s, _| s.inbox.remove(id),
+                        move |s, _| s.inbox.request_remove(id),
                     )
                     .help(tr!(ui, "file.discardHelp")),
                 )
@@ -207,7 +203,7 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
     if ready {
         // Keep the menu anchored to an identifiable row even when the pointer
         // moves into the popover and the usual hover group loses its hover.
-        let selected = state.inbox.actions == Some(id);
+        let selected = state.inbox.actions == Some(id) || state.inbox.confirm_remove == Some(id);
         if selected {
             line = line.fill(ui.foreground.alpha(0.05));
         }
@@ -767,7 +763,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
 
 pub(super) fn view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
     let inbox = &state.inbox;
-    if let Some(menu) = actions::menu(ui, state) {
+    if let Some(menu) = confirm::file(ui, state).or_else(|| actions::menu(ui, state)) {
         overlays.push(menu);
     }
     let sending = inbox.filter == Filter::Servers;

@@ -355,6 +355,11 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
         breadcrumb.push('\n');
         breadcrumb.push_str(&notice.message);
     }
+    let network = if state.sidebar_open {
+        None
+    } else {
+        tools::network_badges(ui, state, &machine.id, false)
+    };
     let mut bar = row()
         .key("status-bar")
         .w_full()
@@ -389,6 +394,7 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
                         .color(ui.muted),
                 ),
         )
+        .children(network)
         .child(el().grow(1.));
     if let Some(session) = state.focused_session() {
         #[cfg(unix)]

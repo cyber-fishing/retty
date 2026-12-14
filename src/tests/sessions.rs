@@ -357,6 +357,16 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
     window.frame(0.0);
     let badge = format!("network-{machine_id}");
     assert!(window.find(&badge).is_some());
+    assert!(window.find(&format!("{badge}-forwards")).is_some());
+    assert!(window.find(&format!("{badge}-share")).is_none());
+    assert!(window.find(&format!("status-{badge}")).is_none());
+    assert!(
+        window
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(&format!("{badge}-count"))
+                && e.text.as_deref() == Some("2"))
+    );
     press_button(&mut window, &badge);
     window.frame(0.4);
     window.frame(0.9);
@@ -384,6 +394,15 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
         press_button(&mut window, &format!("forward-close-{}", mapping.id));
         window.frame(1.5 + index as f64);
         assert_eq!(window.find(&badge).is_some(), index + 1 < mappings.len());
+        if index == 0 {
+            assert!(
+                window
+                    .elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(&format!("{badge}-count"))
+                        && e.text.as_deref() == Some("1"))
+            );
+        }
     }
     assert!(window.state.forwards.list().is_empty());
     window.state.close_terminal(remote_id);

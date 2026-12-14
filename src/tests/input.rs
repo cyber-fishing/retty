@@ -2,6 +2,93 @@ use super::*;
 
 #[cfg(unix)]
 #[test]
+fn terminal_links_open_on_click_but_not_selection_or_cancel() {
+    use rune::{Mods, PhysicalInput};
+
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let url = "https://example.org/lab?token=a%2Fb#section";
+    let line = format!("地址 ({url})。");
+    type_text(&mut rt, &format!("echo '{line}'"));
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| row_of(s, &line).is_some()));
+    let row = row_of(&rt.state, &line).unwrap();
+    let (x, y) = cell_point(&rt, row, 6);
+    let (end, _) = cell_point(&rt, row, 6 + url.len() as u16);
+
+    rt.pointer_down(x, y);
+    rt.frame(10.0);
+    assert!(rt.take_url_requests().is_empty());
+    rt.pointer_up(x, y);
+    rt.frame(10.1);
+    assert_eq!(rt.take_url_requests(), [url]);
+
+    rt.pointer_down(end, y); // Closing parenthesis.
+    rt.pointer_up(end, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(end, y);
+    rt.pointer_up(end, y);
+    rt.frame(11.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert_eq!(rt.state.selected_text().unwrap(), format!("{url})"));
+
+    rt.pointer_down(x, y);
+    rt.cancel_pointer();
+    rt.frame(12.0);
+    assert!(rt.take_url_requests().is_empty());
+
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(13.0);
+    assert!(rt.take_url_requests().is_empty());
+
+    let shortcut = if cfg!(target_os = "macos") {
+        Mods::CMD
+    } else {
+        Mods::CTRL
+    };
+    rt.physical_input(PhysicalInput::Modifiers(shortcut));
+    rt.pointer_down(end - rt.state.cell_width, y);
+    rt.pointer_up(end - rt.state.cell_width, y);
+    rt.frame(14.0);
+    assert_eq!(rt.take_url_requests(), [url]);
+}
+
+#[cfg(unix)]
+#[test]
+fn mouse_reporting_keeps_plain_clicks_and_shortcut_opens_the_link() {
+    use rune::{Mods, PhysicalInput};
+
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let url = "http://localhost:8888/lab?token=abc#x";
+    type_text(
+        &mut rt,
+        &format!("printf '\\033[?1000h\\033[?1006h%s\\n' '{url}'"),
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| row_of(s, url).is_some()));
+    let row = row_of(&rt.state, url).unwrap();
+    let (x, y) = cell_point(&rt, row, 0);
+    rt.pointer_down(x, y);
+    rt.frame(10.0);
+    assert_eq!(rt.state.mouse_report, Some((0, 0)));
+    rt.pointer_up(x, y);
+    rt.frame(10.1);
+    assert!(rt.state.mouse_report.is_none());
+    assert!(rt.take_url_requests().is_empty());
+
+    let (x, y) = cell_point(&rt, row, 8);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::CMD));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(11.0);
+    assert_eq!(rt.take_url_requests(), [url]);
+}
+
+#[cfg(unix)]
+#[test]
 fn clicking_terminal_then_typing_runs_a_shell_command() {
     let mut runtime = runtime(state_with_terminal());
     runtime.frame(0.0);
@@ -261,6 +348,10 @@ fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
     assert_eq!(rt.state.grid[0], original);
     rt.paste("echo RUN_$((7+8))\r\necho DONE_$((7+9))\n");
     rt.frame(0.2);
+    assert_eq!(
+        rt.state.pending_paste.as_ref().unwrap().preview,
+        ["echo RUN_$((7+8))", "echo DONE_$((7+9))"]
+    );
     press_button(&mut rt, "paste-confirm");
     assert!(
         wait(&mut rt, |s| screen(s).contains("DONE_16")),
@@ -270,6 +361,20 @@ fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
     );
     assert!(has_result_line(&screen(&rt.state), "RUN_15"));
     assert!(!screen(&rt.state).contains("CANCELLED_42"));
+    rt.paste("echo SHORTCUT_$((10+11))\n");
+    rt.frame(0.1);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: rune::Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    });
+    assert!(wait(&mut rt, |s| has_result_line(
+        &screen(s),
+        "SHORTCUT_21"
+    )));
     rt.paste("echo LOST_$((3+3))\n");
     rt.frame(0.1);
     let previous = rt.state.focused_id().unwrap();

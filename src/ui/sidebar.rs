@@ -2,7 +2,6 @@
 //! the connection picker and Settings until the user explicitly opens them.
 use super::*;
 use crate::config::{Machine, WorkPage};
-use retty_net::forward::Mapping;
 
 fn more(ui: &Ui, id: String, machine: bool) -> El {
     let key = if machine {
@@ -114,58 +113,7 @@ fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
         .child(more(ui, page.id.clone(), false))
 }
 
-fn network_badge(ui: &Ui, state: &AppState, host: &str, mappings: &[Mapping]) -> Option<El> {
-    let reverse = state.shared_port(host);
-    let mut details = Vec::new();
-    if let Some(port) = reverse {
-        details.push(tr!(ui, "sidebar.reverse", port = port));
-    }
-    let mut count = 0;
-    for mapping in mappings.iter().filter(|m| m.machine_id == host) {
-        count += 1;
-        details.push(tr!(
-            ui,
-            "sidebar.forward",
-            local = mapping.local_port,
-            remote = mapping.remote_port
-        ));
-    }
-    if details.is_empty() {
-        return None;
-    }
-    let icon = match (reverse.is_some(), count > 0) {
-        (true, true) => &ARROW_BOTH,
-        (true, false) => &ARROW_BACK,
-        _ => &ARROW_FORWARD,
-    };
-    let label = details.join("\n");
-    let id = host.to_owned();
-    let mut badge = button(ui, row())
-        .key(format!("network-{host}"))
-        .role("button")
-        .label(format!("{} · {label}", tr!(ui, "sidebar.connections")))
-        .help(label)
-        .h(22.)
-        .min_w(23.)
-        .px(4.)
-        .gap(2.)
-        .center()
-        .radius(6.)
-        .fill(ui.accent.alpha(0.115))
-        .on_press(move |s: &mut AppState| s.machine_tools(&id))
-        .child(symbol(icon, 14., ui.accent));
-    let channels = count + usize::from(reverse.is_some());
-    if channels > 1 {
-        badge = badge.child(
-            text(channels.to_string())
-                .font(label_font(10., 700.))
-                .color(ui.accent),
-        )
-    }
-    Some(badge)
-}
-
-fn machine_group(ui: &Ui, state: &AppState, machine: &Machine, mappings: &[Mapping]) -> El {
+fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
     let id = machine.id.clone();
     let name = machine.display_name(ui.messages).to_owned();
     let hidden = state.collapsed.contains(&id);
@@ -227,9 +175,9 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine, mappings: &[Mappi
         header = header.child(dot(ui.warning).help(tr!(ui, "session.connecting")));
     }
     header = header
-        .children(network_badge(ui, state, &machine.id, mappings))
         .child(el().grow(1.))
-        .child(more(ui, machine.id.clone(), true));
+        .child(more(ui, machine.id.clone(), true))
+        .children(tools::network_badges(ui, state, &machine.id, true));
     if has_pages {
         let id = machine.id.clone();
         header = header.child(
@@ -296,14 +244,13 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
             |s, _| s.open_connection_picker(),
         ));
     list = list.child(heading);
-    let mappings = state.forwards.list();
     for m in &state.config.machines {
         if m.is_local()
             || state.machine_active(&m.id)
             || state.shared_port(&m.id).is_some()
-            || mappings.iter().any(|row| row.machine_id == m.id)
+            || ui.mappings.iter().any(|row| row.machine_id == m.id)
         {
-            list = list.child(machine_group(ui, state, m, &mappings));
+            list = list.child(machine_group(ui, state, m));
         }
     }
     list

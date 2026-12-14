@@ -619,35 +619,18 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         };
     }
     if delete {
-        actions = actions.child(text_button(
-            ui,
-            "form-delete",
-            if state.confirm_delete {
-                tr!(ui, "form.confirmDelete")
-            } else {
-                tr!(ui, "form.delete")
-            },
-            false,
-            |s: &mut AppState, _: &mut Tx| {
-                if !s.confirm_delete {
-                    s.confirm_delete = true;
-                    return;
-                }
-                match &s.panel {
-                    Panel::Page(f) => {
-                        let id = f.page_id.clone();
-                        s.dismiss_panel();
-                        s.remove_page(&id);
-                    }
-                    Panel::Machine(f) => {
-                        if let Some(id) = f.id.clone() {
-                            s.delete_machine(&id);
-                        }
-                    }
-                    _ => {}
-                }
-            },
-        ));
+        actions = actions.child(
+            button(ui, row())
+                .key("form-delete")
+                .role("button")
+                .label(tr!(ui, "form.delete"))
+                .help(tr!(ui, "form.delete"))
+                .size(34., 34.)
+                .center()
+                .radius(7.)
+                .on_press(|s: &mut AppState| s.confirm_delete = true)
+                .child(symbol(&TRASH, 17., ui.danger)),
+        );
     }
     actions = actions
         .child(el().grow(1.0))
@@ -699,13 +682,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             .scroll(rune::ScrollSpec::default())
             .child(content),
     );
-    if state.confirm_delete {
-        wrap = wrap.child(
-            hint(ui, tr!(ui, "form.deleteHelp"))
-                .key("delete-help")
-                .color(ui.warning),
-        );
-    } else if let Some(error) = error {
+    if let Some(error) = error {
         wrap = wrap.child(hint(ui, error.clone()).key("field-error").color(ui.warning));
     }
     let body = col()
