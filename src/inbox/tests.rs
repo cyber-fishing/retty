@@ -564,3 +564,119 @@ fn hidden_downloads_keep_one_latest_update_without_repainting() {
     assert!(inbox.poll(false, &mut notice));
     assert_eq!(notice.as_deref(), Some("finished"));
 }
+
+#[test]
+fn bulk_clear_received_only_removes_snapshotted_copies_and_tolerates_externally_deleted_dirs() {
+    let f = Fixture::start();
+    let first = f.send(b"alpha");
+    let second = f.send(b"beta");
+    let mut inbox = f.watch();
+    until(|| {
+        inbox.poll(true, &mut None);
+        inbox.entries.len() == 2 && inbox.entries.iter().all(|e| e.phase == Phase::Received)
+    });
+    // Simulate user deleting one file's directory externally before clearing.
+    fs::remove_dir_all(first.dir(&f.root)).unwrap();
+    assert!(second.path(&f.root).exists());
+
+    inbox.request_clear_received();
+    assert_eq!(inbox.confirm_clear.as_ref().map(ClearRequest::len), Some(2));
+    // A newly arriving file after the clear request must not be deleted.
+    let third = f.send(b"gamma");
+    until(|| {
+        inbox.poll(true, &mut None);
+        inbox.entries.len() == 3 && inbox.entries.iter().all(|e| e.phase == Phase::Received)
+    });
+
+    inbox.finish_remove();
+    let mut notice = None;
+    until(|| {
+        inbox.poll(true, &mut notice);
+        inbox.entries.len() == 1
+    });
+    assert!(notice.is_none(), "unexpected error notice: {notice:?}");
+    assert_eq!(inbox.entries[0].record.file.id, third.file.id);
+    assert!(!second.path(&f.root).exists());
+    assert!(third.path(&f.root).exists());
+}
+
+#[test]
+fn pending_offer_can_be_cancelled_from_inbox_without_deleting_source() {
+    let f = Fixture::start();
+    let record = f.send(b"queued payload");
+    let id = record.file.id;
+    let mut inbox = f.watch();
+    until(|| {
+        inbox.poll(false, &mut None);
+        inbox
+            .entries
+            .first()
+            .is_some_and(|e| e.record.file.id == id && e.phase == Phase::Waiting)
+    });
+    assert_eq!(f.outbox().len(), 1);
+
+    inbox.request_remove(id);
+    assert_eq!(inbox.confirm_remove, Some(id));
+    inbox.finish_remove();
+    let mut notice = None;
+    until(|| {
+        inbox.poll(false, &mut notice);
+        inbox.entries.is_empty() && f.outbox().is_empty()
+    });
+    assert!(notice.is_none(), "unexpected error notice: {notice:?}");
+    assert_eq!(
+        fs::read(f.temp.path().join("source")).unwrap(),
+        b"queued payload"
+    );
+}
+
+#[test]
+fn sent_history_supports_single_remove_and_bulk_clear_preserving_in_flight() {
+    let f = Fixture::start();
+    let mut inbox = f.loaded();
+    let sending_id = TransferId::new_v4();
+    let sent_a = TransferId::new_v4();
+    let sent_b = TransferId::new_v4();
+    let failed_id = TransferId::new_v4();
+    inbox.sent = vec![
+        Dispatch {
+            id: sending_id,
+            name: "live.bin".into(),
+            machine: "srv".into(),
+            status: Delivery::Sending,
+            time: 10,
+        },
+        Dispatch {
+            id: sent_a,
+            name: "a.txt".into(),
+            machine: "srv".into(),
+            status: Delivery::Sent("/remote/a.txt".into()),
+            time: 9,
+        },
+        Dispatch {
+            id: sent_b,
+            name: "b.txt".into(),
+            machine: "srv".into(),
+            status: Delivery::Sent("/remote/b.txt".into()),
+            time: 8,
+        },
+        Dispatch {
+            id: failed_id,
+            name: "c.txt".into(),
+            machine: "srv".into(),
+            status: Delivery::Failed("offline".into()),
+            time: 7,
+        },
+    ];
+    inbox.select(Filter::Sent);
+    assert_eq!(inbox.clearable_sent(), 3);
+    assert!(!inbox.remove_sent(sending_id));
+    assert!(inbox.remove_sent(sent_a));
+    assert_eq!(inbox.clearable_sent(), 2);
+
+    inbox.request_clear_sent();
+    assert_eq!(inbox.confirm_clear.as_ref().map(ClearRequest::len), Some(2));
+    inbox.finish_remove();
+    assert_eq!(inbox.sent.len(), 1);
+    assert_eq!(inbox.sent[0].id, sending_id);
+}

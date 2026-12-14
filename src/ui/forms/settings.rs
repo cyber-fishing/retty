@@ -473,19 +473,38 @@ pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
             .center()
             .gap(7.)
             .radius(6.)
-            .fill(if selected { ui.raised } else { ui.field_bg })
+            .fill(if selected && ui.reduce_motion {
+                ui.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
             .on_press(move |s: &mut AppState| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.tab = tab;
                 }
                 s.focus_form = false;
             });
+        if selected && !ui.reduce_motion {
+            item = item.child(
+                el().key(format!("{key}-pill"))
+                    .inert()
+                    .absolute(0., 0.)
+                    .w_full()
+                    .h_full()
+                    .radius(6.)
+                    .fill(ui.raised)
+                    .matched("settings-tab-pill")
+                    .matched_in_place()
+                    .matched_motion(Spring::snappy(0.22, 0.04)),
+            );
+        }
         if ui.panel.width > 570. {
-            item = item.child(symbol(icon, 15., color));
+            item = item.child(symbol(icon, 15., color).key(format!("{key}-icon")));
         }
         bar = bar.child(
             item.child(
                 text(label)
+                    .key(format!("{key}-label"))
                     .font(label_font(12., if selected { 700. } else { 550. }))
                     .color(color),
             ),

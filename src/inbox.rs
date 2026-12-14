@@ -61,6 +61,21 @@ pub enum Phase {
     Received,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClearRequest {
+    Received(Vec<TransferId>),
+    Sent(Vec<TransferId>),
+    Pending(Vec<TransferId>),
+}
+
+impl ClearRequest {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Received(ids) | Self::Sent(ids) | Self::Pending(ids) => ids.len(),
+        }
+    }
+}
+
 pub struct Entry {
     pub record: Record,
     pub phase: Phase,
@@ -169,6 +184,10 @@ enum Event {
         id: TransferId,
         partial: bool,
         result: io::Result<()>,
+    },
+    RemovedMany {
+        removed: Vec<(TransferId, bool)>,
+        failed: Vec<(TransferId, String)>,
     },
     Exported(TransferId, PathBuf),
     PathReady(TransferId, rune::PathAction),
@@ -293,6 +312,7 @@ pub struct Inbox {
     pub sent: Vec<Dispatch>,
     pub confirmation: Option<String>,
     pub confirm_remove: Option<TransferId>,
+    pub confirm_clear: Option<ClearRequest>,
     removing: HashSet<TransferId>,
     paused: HashMap<TransferId, u64>,
     changes: Option<Changes>,
@@ -339,6 +359,7 @@ impl Inbox {
             schedule: false,
             auto: false,
             confirm_remove: None,
+            confirm_clear: None,
             paused: HashMap::new(),
             removing: HashSet::new(),
             changes: None,
@@ -368,14 +389,23 @@ impl Inbox {
         }
         self.filter = filter;
         self.actions = None;
-        self.confirm_remove = None;
+        self.clear_confirmations();
         self.limit = PAGE_SIZE;
     }
 
     pub fn clear_search(&mut self) {
         self.query = rune::TextEdit::new("");
-        self.confirm_remove = None;
+        self.clear_confirmations();
         self.limit = PAGE_SIZE;
+    }
+
+    pub fn confirming(&self) -> bool {
+        self.confirm_remove.is_some() || self.confirm_clear.is_some()
+    }
+
+    pub fn clear_confirmations(&mut self) {
+        self.confirm_remove = None;
+        self.confirm_clear = None;
     }
 
     pub fn matching(&self) -> impl Iterator<Item = &Entry> {
@@ -776,20 +806,30 @@ impl Inbox {
                 self.schedule = true;
                 if let Err(e) = result {
                     *notice = Some(tr!("inbox.removeFailed", error = e));
-                } else if partial {
-                    self.paused.remove(&id);
-                    // If a new offer arrived during cleanup, leave it available.
-                    self.entries.retain_mut(|entry| {
-                        if entry.record.file.id != id {
-                            return true;
-                        }
-                        if matches!(entry.phase, Phase::Paused(_)) {
-                            entry.phase = Phase::Waiting;
-                        }
-                        entry.phase != Phase::Offline
-                    });
                 } else {
-                    self.entries.retain(|e| e.record.file.id != id);
+                    self.apply_removed(id, partial);
+                }
+                changed = true;
+                continue;
+            }
+            if let Event::RemovedMany { removed, failed } = event {
+                self.schedule = true;
+                let removed_count = removed.len();
+                for (id, partial) in removed {
+                    self.removing.remove(&id);
+                    self.apply_removed(id, partial);
+                }
+                let mut first_error = None;
+                for (id, err) in failed {
+                    self.removing.remove(&id);
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                if let Some(error) = first_error {
+                    *notice = Some(tr!("inbox.removeFailed", error = error));
+                } else if removed_count > 0 {
+                    self.confirmation = Some(plural!("inbox.clearedFiles", removed_count));
                 }
                 changed = true;
                 continue;
@@ -916,7 +956,8 @@ impl Inbox {
                 | Event::SentBatch { .. }
                 | Event::PathReady(..)
                 | Event::Exported(_, _)
-                | Event::Removed { .. } => unreachable!(),
+                | Event::Removed { .. }
+                | Event::RemovedMany { .. } => unreachable!(),
             }
         }
         if sent_changed {
@@ -952,31 +993,231 @@ impl Inbox {
         }
     }
 
+    fn apply_removed(&mut self, id: TransferId, partial: bool) {
+        self.paused.remove(&id);
+        if partial {
+            // If a new offer arrived during cleanup, leave it available.
+            self.entries.retain_mut(|entry| {
+                if entry.record.file.id != id {
+                    return true;
+                }
+                if matches!(entry.phase, Phase::Paused(_)) {
+                    entry.phase = Phase::Waiting;
+                }
+                entry.phase != Phase::Offline
+            });
+        } else {
+            self.entries.retain(|e| e.record.file.id != id);
+        }
+    }
+
     pub fn removing(&self, id: TransferId) -> bool {
         self.removing.contains(&id)
+    }
+
+    pub fn clearable_received(&self) -> usize {
+        self.matching()
+            .filter(|e| e.phase == Phase::Received && !self.removing(e.record.file.id))
+            .count()
+    }
+
+    pub fn clearable_pending(&self) -> usize {
+        self.matching()
+            .filter(|e| self.is_pending_removable(e) && !self.removing(e.record.file.id))
+            .count()
+    }
+
+    fn is_pending_removable(&self, e: &Entry) -> bool {
+        matches!(
+            e.phase,
+            Phase::Waiting | Phase::Paused(_) | Phase::Failed(_) | Phase::Queued
+        ) || (e.phase == Phase::Offline && e.record.received_at.is_none())
     }
 
     // Repeating the request (e.g. a double click) must never authorize deletion.
     pub fn request_remove(&mut self, id: TransferId) {
         if self.removable(id).is_some() {
+            self.confirm_clear = None;
             self.confirm_remove = Some(id);
+        }
+    }
+
+    pub fn request_clear_received(&mut self) {
+        let ids: Vec<TransferId> = self
+            .matching()
+            .filter(|e| e.phase == Phase::Received && !self.removing(e.record.file.id))
+            .map(|e| e.record.file.id)
+            .collect();
+        if !ids.is_empty() {
+            self.actions = None;
+            self.confirm_remove = None;
+            self.confirm_clear = Some(ClearRequest::Received(ids));
+        }
+    }
+
+    pub fn request_clear_sent(&mut self) {
+        let ids: Vec<TransferId> = self
+            .matching_sent()
+            .filter(|e| !matches!(e.status, Delivery::Sending))
+            .map(|e| e.id)
+            .collect();
+        if !ids.is_empty() {
+            self.actions = None;
+            self.confirm_remove = None;
+            self.confirm_clear = Some(ClearRequest::Sent(ids));
+        }
+    }
+
+    pub fn request_clear_pending(&mut self) {
+        let ids: Vec<TransferId> = self
+            .matching()
+            .filter(|e| self.is_pending_removable(e) && !self.removing(e.record.file.id))
+            .map(|e| e.record.file.id)
+            .collect();
+        if !ids.is_empty() {
+            self.actions = None;
+            self.confirm_remove = None;
+            self.confirm_clear = Some(ClearRequest::Pending(ids));
         }
     }
 
     fn removable(&self, id: TransferId) -> Option<&Entry> {
         self.entries.iter().find(|e| {
-            e.record.file.id == id
-                && (e.phase == Phase::Received
-                    || (e.phase == Phase::Offline && e.record.received_at.is_none()))
+            e.record.file.id == id && (e.phase == Phase::Received || self.is_pending_removable(e))
         })
     }
 
+    fn cancel_offers(&self, jobs: Vec<(Record, Option<PathBuf>)>, batch: bool) {
+        let root = self.root.clone();
+        let sender = self.sender("", Arc::default());
+        std::thread::Builder::new()
+            .name("retty-inbox-cancel".into())
+            .spawn(move || {
+                let mut removed = Vec::with_capacity(jobs.len());
+                let mut failed = Vec::new();
+                for (record, socket) in jobs {
+                    let id = record.file.id;
+                    let (partial, result) = if let Some(socket) = socket {
+                        let ack =
+                            Client::connect(&socket).and_then(|mut c| c.received(&record.file));
+                        match ack {
+                            Ok(()) => (false, disk::discard_partial(&root, &record)),
+                            Err(e) => (false, Err(e)),
+                        }
+                    } else {
+                        (true, disk::discard_partial(&root, &record))
+                    };
+                    if batch {
+                        match result {
+                            Ok(()) => removed.push((id, partial)),
+                            Err(e) => failed.push((id, e.to_string())),
+                        }
+                    } else {
+                        sender.emit(Event::Removed {
+                            id,
+                            partial,
+                            result,
+                        });
+                    }
+                }
+                if batch {
+                    sender.emit(Event::RemovedMany { removed, failed });
+                }
+            })
+            .ok();
+    }
+
     pub fn finish_remove(&mut self) {
-        if let Some(id) = self.confirm_remove.take()
-            && let Some(record) = self.removable(id).map(|e| e.record.clone())
-            && self.removing.insert(id)
-        {
-            self.enqueue(Change::Remove(record));
+        if let Some(id) = self.confirm_remove.take() {
+            let Some((record, online_pending)) = self.removable(id).map(|e| {
+                (
+                    e.record.clone(),
+                    matches!(
+                        e.phase,
+                        Phase::Waiting | Phase::Paused(_) | Phase::Failed(_) | Phase::Queued
+                    ),
+                )
+            }) else {
+                return;
+            };
+            if !self.removing.insert(id) {
+                return;
+            }
+            if online_pending {
+                let socket = self.sources.get(&record.host).map(|s| s.socket.clone());
+                self.cancel_offers(vec![(record, socket)], false);
+            } else {
+                self.enqueue(Change::Remove(record));
+            }
+            return;
+        }
+        let Some(clear) = self.confirm_clear.take() else {
+            return;
+        };
+        match clear {
+            ClearRequest::Received(ids) => {
+                let mut records = Vec::new();
+                for id in ids {
+                    if let Some(record) = self
+                        .entries
+                        .iter()
+                        .find(|e| e.record.file.id == id && e.phase == Phase::Received)
+                        .map(|e| e.record.clone())
+                        && self.removing.insert(id)
+                    {
+                        records.push(record);
+                    }
+                }
+                if !records.is_empty() {
+                    self.enqueue(Change::RemoveMany(records));
+                }
+            }
+            ClearRequest::Sent(ids) => {
+                let count = self.remove_sent_ids(&ids);
+                if count > 0 {
+                    self.confirmation = Some(plural!("inbox.clearedSent", count));
+                }
+            }
+            ClearRequest::Pending(ids) => {
+                let mut offline = Vec::new();
+                let mut online = Vec::new();
+                for id in ids {
+                    let Some((record, is_online)) = self
+                        .entries
+                        .iter()
+                        .find(|e| e.record.file.id == id && self.is_pending_removable(e))
+                        .map(|e| {
+                            (
+                                e.record.clone(),
+                                matches!(
+                                    e.phase,
+                                    Phase::Waiting
+                                        | Phase::Paused(_)
+                                        | Phase::Failed(_)
+                                        | Phase::Queued
+                                ),
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    if !self.removing.insert(id) {
+                        continue;
+                    }
+                    if is_online {
+                        let socket = self.sources.get(&record.host).map(|s| s.socket.clone());
+                        online.push((record, socket));
+                    } else {
+                        offline.push(record);
+                    }
+                }
+                if !offline.is_empty() {
+                    self.enqueue(Change::RemoveMany(offline));
+                }
+                if !online.is_empty() {
+                    self.cancel_offers(online, true);
+                }
+            }
         }
     }
 

@@ -1,6 +1,9 @@
 //! Read on the desktop. The remote shell receives only the final, quoted paths.
+#[cfg(unix)]
 use crate::upload::{Cancellation, Target};
+#[cfg(unix)]
 use rune::{ClipboardContent, ClipboardImage};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 const PREVIEW_LINES: usize = 3;
@@ -70,6 +73,7 @@ pub(crate) fn preview(text: &str) -> (Vec<String>, usize) {
 }
 
 /// Simple paths are also usable by agents that don't understand shell quotes.
+#[cfg(unix)]
 pub fn path_argument(path: &Path) -> Result<String, String> {
     let text = path
         .to_str()
@@ -85,6 +89,7 @@ pub fn path_argument(path: &Path) -> Result<String, String> {
     }
 }
 
+#[cfg(unix)]
 pub enum Payload {
     Image(ClipboardImage),
     Files(Vec<PathBuf>),
@@ -92,6 +97,7 @@ pub enum Payload {
     NativeFallback,
 }
 
+#[cfg(unix)]
 impl Payload {
     pub fn from_clipboard(content: &ClipboardContent) -> Option<Self> {
         // A file manager can also advertise a thumbnail. Preserve the source files.
@@ -297,6 +303,7 @@ mod tests {
         assert!(preview[0].ends_with('…'));
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_win_over_thumbnail_and_paths_are_safe_for_a_shell() {
         let image =

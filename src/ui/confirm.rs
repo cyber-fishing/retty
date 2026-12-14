@@ -183,6 +183,33 @@ fn card(ui: &Ui, prompt: Prompt, preview: Option<El>, keep: bool) -> El {
 /// A file action stays anchored to its row, including at the bottom of the drawer.
 #[cfg(unix)]
 pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
+    if let Some(clear) = &state.inbox.confirm_clear {
+        let count = clear.len();
+        let prompt = match clear {
+            crate::inbox::ClearRequest::Received(_) => Prompt {
+                title: plural!(ui, "inbox.confirmClearReceived", count),
+                message: tr!(ui, "inbox.clearReceivedHelp").into(),
+                action: tr!(ui, "inbox.clear"),
+            },
+            crate::inbox::ClearRequest::Sent(_) => Prompt {
+                title: plural!(ui, "inbox.confirmClearSent", count),
+                message: tr!(ui, "inbox.clearSentHelp").into(),
+                action: tr!(ui, "inbox.clearSent"),
+            },
+            crate::inbox::ClearRequest::Pending(_) => Prompt {
+                title: plural!(ui, "inbox.confirmClearPending", count),
+                message: tr!(ui, "inbox.clearPendingHelp").into(),
+                action: tr!(ui, "inbox.clear"),
+            },
+        };
+        let body = card(ui, prompt, None, false).w(326.).anchored_fit(
+            "inbox-clear",
+            rune::Side::Top,
+            rune::Align::End,
+            5.,
+        );
+        return Some(present(state, body, 0., 3.));
+    }
     let id = state.inbox.confirm_remove?;
     let entry = state
         .inbox
@@ -190,24 +217,31 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
         .iter()
         .find(|e| e.record.file.id == id)?;
     let name = &entry.record.file.name;
-    let (anchor, prompt) = if entry.phase == crate::inbox::Phase::Received {
-        (
+    let (anchor, prompt) = match entry.phase {
+        crate::inbox::Phase::Received => (
             format!("more-file-{id}"),
             Prompt {
                 title: tr!(ui, "file.confirmRemove", name = name),
                 message: tr!(ui, "file.removeHelp").into(),
                 action: tr!(ui, "form.delete"),
             },
-        )
-    } else {
-        (
+        ),
+        crate::inbox::Phase::Offline => (
             format!("discard-{id}"),
             Prompt {
                 title: tr!(ui, "file.confirmDiscard", name = name),
                 message: tr!(ui, "file.discardHelp").into(),
                 action: tr!(ui, "file.discard"),
             },
-        )
+        ),
+        _ => (
+            format!("cancel-file-{id}"),
+            Prompt {
+                title: tr!(ui, "file.confirmCancel", name = name),
+                message: tr!(ui, "file.cancelHelp").into(),
+                action: tr!(ui, "file.cancel"),
+            },
+        ),
     };
     let body = card(ui, prompt, None, false).w(326.).anchored_fit(
         anchor,

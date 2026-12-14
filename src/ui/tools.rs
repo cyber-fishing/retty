@@ -167,28 +167,77 @@ fn history_marks(
         .collect()
 }
 
+fn latency_summary(ui: &Ui, history: &[crate::latency::Observation]) -> String {
+    use crate::latency::Reading;
+    let mut min = None::<std::time::Duration>;
+    let mut max = None::<std::time::Duration>;
+    let mut sum = std::time::Duration::ZERO;
+    let mut count = 0u32;
+    for sample in history {
+        if let Reading::Timed(duration) = sample.reading {
+            min = Some(min.map_or(duration, |m| m.min(duration)));
+            max = Some(max.map_or(duration, |m| m.max(duration)));
+            sum += duration;
+            count += 1;
+        }
+    }
+    if let (Some(min), Some(max)) = (min, max)
+        && count > 0
+    {
+        let avg = sum / count;
+        tr!(
+            ui,
+            "latency.range",
+            min = latency_duration(min),
+            avg = latency_duration(avg),
+            max = latency_duration(max)
+        )
+    } else {
+        tr!(ui, "latency.history").to_owned()
+    }
+}
+
 fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<El> {
     use crate::latency::Reading;
     if snapshot.history.is_empty() {
         return None;
     }
-    let accessible = snapshot
-        .history
-        .iter()
-        .enumerate()
-        .map(|(index, sample)| {
-            let value = match sample.reading {
-                Reading::Timed(duration) => latency_duration(duration),
-                Reading::TimedOut => tr!(ui, "latency.timeout").to_owned(),
-                Reading::Unreachable => tr!(ui, "latency.unreachable").to_owned(),
-                Reading::Unknown => tr!(ui, "latency.unknown").to_owned(),
-                Reading::Pending => tr!(ui, "latency.pending").to_owned(),
-            };
-            format!("{}: {value}", index + 1)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let summary = latency_summary(ui, &snapshot.history);
     let history = snapshot.history.clone();
+    let count = history.len().min(24);
+    let mut overlay = row()
+        .key("latency-history-slots")
+        .absolute(0., 0.)
+        .w_full()
+        .h_full();
+    if count < 24 {
+        overlay = overlay.child(
+            el().key("latency-bar-pad")
+                .flex_basis(0.)
+                .grow((24 - count) as f32)
+                .h_full()
+                .help(summary.clone()),
+        );
+    }
+    for (index, sample) in snapshot.history.iter().enumerate() {
+        let value = match sample.reading {
+            Reading::Timed(duration) => latency_duration(duration),
+            Reading::TimedOut => tr!(ui, "latency.timeout").to_owned(),
+            Reading::Unreachable => tr!(ui, "latency.unreachable").to_owned(),
+            Reading::Unknown => tr!(ui, "latency.unknown").to_owned(),
+            Reading::Pending => tr!(ui, "latency.pending").to_owned(),
+        };
+        let tip = format!("#{}  ·  {value}\n{summary}", index + 1);
+        overlay = overlay.child(
+            el().key(format!("latency-bar-{index}"))
+                .flex_basis(0.)
+                .grow(1.)
+                .h_full()
+                .radius(3.)
+                .hover(ui.foreground.alpha(0.10))
+                .help(tip),
+        );
+    }
     let accent = ui.accent;
     let warning = ui.warning;
     let danger = ui.danger;
@@ -198,8 +247,7 @@ fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<El> {
     Some(
         el().key("latency-history")
             .role("img")
-            .label(format!("{}\n{accessible}", tr!(ui, "latency.history")))
-            .help(accessible)
+            .label(format!("{} · {summary}", tr!(ui, "latency.history")))
             .w_full()
             .h(44.)
             .fill(surface)
@@ -218,7 +266,8 @@ fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<El> {
                     };
                 }
                 shape
-            }),
+            })
+            .child(overlay),
     )
 }
 
@@ -229,6 +278,8 @@ fn latency_details(
     snapshot: &crate::latency::Snapshot,
 ) -> El {
     use crate::latency::{Endpoint, Reading, Service};
+    #[cfg(not(unix))]
+    let _ = state;
     let value = match snapshot.reading {
         Reading::Timed(duration) => latency_duration(duration),
         Reading::Pending => tr!(ui, "latency.pending").to_owned(),

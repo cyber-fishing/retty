@@ -365,15 +365,33 @@ pub fn export(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 pub fn remove(root: &Path, record: &Record) -> io::Result<()> {
+    match root.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => return Err(io::Error::other(tr!("inbox.folderChanged"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
     let dir = record.dir(root);
+    match dir.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => return Err(io::Error::other(tr!("inbox.folderChanged"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
     let data = dir.join("files");
-    for path in [root, &dir, &data] {
-        if !path.symlink_metadata()?.is_dir() {
-            return Err(io::Error::other(tr!("inbox.folderChanged")));
+    let remove_payload = match data.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => return Err(io::Error::other(tr!("inbox.folderChanged"))),
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if remove_payload {
+        match fs::remove_file(record.path(root)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
     }
     for path in [
-        record.path(root),
         dir.join("partial"),
         dir.join("paused"),
         dir.join("read"),

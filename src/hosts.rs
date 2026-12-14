@@ -2,7 +2,7 @@
 //! changes per machine, never on the Rune thread. No input is queued during login.
 mod direct;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -149,11 +149,17 @@ impl Drop for Opened {
     }
 }
 
+struct Discovered {
+    socket: PathBuf,
+    sessions: Vec<(SessionId, Box<TerminalSession>)>,
+}
+
 enum Event {
     Progress(String),
     Ready(Opened),
     Missing,
     Inbox(Result<PathBuf, String>),
+    Discovered(Discovered),
     Health {
         probe: u64,
         connection: u64,
@@ -179,6 +185,8 @@ pub struct Hosts {
     last_share_error: Option<(String, String)>,
     entries: HashMap<String, Shared>,
     pending: HashMap<usize, Arc<()>>,
+    discovery: HashMap<String, Arc<()>>,
+    startup_reconcile: HashSet<String>,
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<Update>,
 }
@@ -191,6 +199,8 @@ impl Default for Hosts {
             last_share_error: None,
             entries: HashMap::new(),
             pending: HashMap::new(),
+            discovery: HashMap::new(),
+            startup_reconcile: HashSet::new(),
             tx,
             rx,
         }
@@ -602,6 +612,8 @@ impl AppState {
     pub fn disconnect_host(&mut self, host: &str) {
         self.inbox.disconnect(host);
         self.cancel_host_recovery(host);
+        self.hosts.discovery.remove(host);
+        self.hosts.startup_reconcile.remove(host);
         self.hosts.entries.remove(host);
         self.forwards.close_machine(host);
         let ids: Vec<usize> = self
@@ -634,6 +646,262 @@ impl AppState {
             {
                 self.connect_remote(id);
             }
+        }
+    }
+
+    /// Probes every configured hosted-remote server in the background on startup
+    /// for an already-running `retty-daemon`, reattaching saved tabs and adopting
+    /// unclaimed running sessions without stealing focus or warning on offline hosts.
+    pub fn discover_remote_daemons(&mut self) {
+        const MAX_WORKERS: usize = 4;
+
+        let candidates: Vec<Machine> = self
+            .config
+            .machines
+            .iter()
+            .filter(|m| !m.is_local() && m.remote_daemon && m.destination().is_some())
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let mut jobs = VecDeque::new();
+        for machine in candidates {
+            let host = machine.id.clone();
+            let active_now = self.hosts.connected(&host)
+                || self.sessions.iter().any(|s| {
+                    s.hosted_remote
+                        && (s.alive() || matches!(s.status(), SessionStatus::Connecting(_)))
+                        && self
+                            .config
+                            .page(&s.page_id)
+                            .is_some_and(|p| p.machine_id == host)
+                });
+            if active_now {
+                // The active startup page is already opening this host; reconcile
+                // any other dormant pages or unclaimed daemon sessions once ready.
+                self.hosts.startup_reconcile.insert(host);
+                continue;
+            }
+            let source = self
+                .hosts
+                .entries
+                .entry(host.clone())
+                .or_insert_with(|| Host::new(machine.share_network))
+                .clone();
+            let token = Arc::new(());
+            let weak = Arc::downgrade(&token);
+            self.hosts.discovery.insert(host.clone(), token);
+            jobs.push_back((host, machine, source, weak));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let workers = jobs.len().min(MAX_WORKERS);
+        let queue = Arc::new(Mutex::new(jobs));
+        for worker in 0..workers {
+            let queue = Arc::clone(&queue);
+            let tx = self.hosts.tx.clone();
+            let waker = self.wake.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("retty-discover-{worker}"))
+                .spawn(move || {
+                    loop {
+                        let next = queue.lock().unwrap().pop_front();
+                        let Some((host, machine, source, request)) = next else {
+                            break;
+                        };
+                        if request.upgrade().is_none() {
+                            continue;
+                        }
+                        let Ok(Some(mut connection)) = Connection::probe_existing(&machine) else {
+                            continue;
+                        };
+                        if request.upgrade().is_none() {
+                            continue;
+                        }
+                        let has_running = connection.link.sessions().is_ok_and(|list| {
+                            list.iter()
+                                .any(|info| info.status == retty_daemon::Status::Running)
+                        });
+                        let has_outbox = connection
+                            .link
+                            .client()
+                            .ok()
+                            .and_then(|mut c| c.outbox().ok())
+                            .is_some_and(|items| !items.is_empty());
+                        if !has_running && !has_outbox {
+                            continue;
+                        }
+                        let link = {
+                            let Ok(mut slot) = source.connection.lock() else {
+                                continue;
+                            };
+                            if request.upgrade().is_none() {
+                                continue;
+                            }
+                            if slot.is_none() {
+                                let risk = connection.logout_risk();
+                                source.logout_risk.store(risk, Ordering::Release);
+                                *source.published.lock().unwrap() =
+                                    Some((connection.control(), connection.description.clone()));
+                                let share_enabled = source.share.lock().unwrap().enabled;
+                                if share_enabled && has_running {
+                                    let _ = connection.share(machine.network_share());
+                                    source.shared_port.store(
+                                        connection.shared_port().unwrap_or(0),
+                                        Ordering::Release,
+                                    );
+                                }
+                                let link = connection.link.clone();
+                                *slot = Some(connection);
+                                source.connection_revision.fetch_add(1, Ordering::AcqRel);
+                                link
+                            } else {
+                                slot.as_ref().unwrap().link.clone()
+                            }
+                        };
+                        if request.upgrade().is_none() {
+                            continue;
+                        }
+                        if let Ok(Some(discovered)) =
+                            discover_from_link(&link, &machine, &source, &waker)
+                        {
+                            let _ = tx.send(Update {
+                                host,
+                                source,
+                                id: 0,
+                                request,
+                                event: Event::Discovered(discovered),
+                            });
+                            wake(&waker);
+                        }
+                    }
+                });
+        }
+    }
+
+    fn reconcile_connected_host(&mut self, host: &str, source: Shared) {
+        let Some(machine) = self
+            .config
+            .machine(host)
+            .cloned()
+            .filter(|m| !m.is_local() && m.remote_daemon)
+        else {
+            return;
+        };
+        let token = Arc::new(());
+        let request = Arc::downgrade(&token);
+        self.hosts.discovery.insert(host.to_owned(), token);
+        let tx = self.hosts.tx.clone();
+        let waker = self.wake.clone();
+        let host = host.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("retty-reconcile".into())
+            .spawn(move || {
+                let link = {
+                    let Ok(slot) = source.connection.lock() else {
+                        return;
+                    };
+                    slot.as_ref().map(|c| c.link.clone())
+                };
+                let Some(link) = link else {
+                    return;
+                };
+                if request.upgrade().is_none() {
+                    return;
+                }
+                if let Ok(Some(discovered)) = discover_from_link(&link, &machine, &source, &waker) {
+                    let _ = tx.send(Update {
+                        host,
+                        source,
+                        id: 0,
+                        request,
+                        event: Event::Discovered(discovered),
+                    });
+                    wake(&waker);
+                }
+            });
+    }
+
+    fn apply_discovered(&mut self, host: &str, discovered: Discovered) {
+        let Some(machine) = self
+            .config
+            .machine(host)
+            .cloned()
+            .filter(|m| !m.is_local() && m.remote_daemon)
+        else {
+            return;
+        };
+        self.inbox.watch(host, &machine.name, discovered.socket);
+        let mut attached: HashSet<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.hosted_remote
+                    && (s.alive() || matches!(s.status(), SessionStatus::Connecting(_)))
+                    && self
+                        .config
+                        .page(&s.page_id)
+                        .is_some_and(|p| p.machine_id == host)
+            })
+            .filter_map(TerminalSession::daemon_id)
+            .collect();
+        let mut modified = false;
+        for (daemon_id, mut fresh) in discovered.sessions {
+            if !attached.insert(daemon_id) {
+                continue;
+            }
+            if let Some(existing_id) = self
+                .sessions
+                .iter()
+                .find(|s| {
+                    s.hosted_remote
+                        && s.daemon_id() == Some(daemon_id)
+                        && self
+                            .config
+                            .page(&s.page_id)
+                            .is_some_and(|p| p.machine_id == host)
+                })
+                .map(|s| s.id)
+                && let Some(slot) = self.session_mut(existing_id)
+            {
+                fresh.id = slot.id;
+                fresh.page_id = slot.page_id.clone();
+                slot.reattach(*fresh);
+                if self.focused_id() == Some(existing_id) {
+                    self.focus_requested = true;
+                }
+                modified = true;
+                continue;
+            }
+            let root_id = match self
+                .config
+                .pages
+                .iter()
+                .find(|p| p.machine_id == host && p.is_root())
+                .map(|p| p.id.clone())
+            {
+                Some(id) => id,
+                None => {
+                    let page = WorkPage::default_for(&machine);
+                    let id = page.id.clone();
+                    self.config.pages.push(page);
+                    id
+                }
+            };
+            let new_id = self.next_id;
+            self.next_id += 1;
+            fresh.id = new_id;
+            fresh.page_id = root_id.clone();
+            self.sessions.push(*fresh);
+            let view = self.pages.entry(root_id).or_default();
+            view.tabs.push(new_id);
+            view.active.get_or_insert(new_id);
+            modified = true;
+        }
+        if modified {
+            self.save();
         }
     }
 
@@ -704,6 +972,18 @@ impl AppState {
                 }
                 continue;
             }
+            if let Event::Discovered(discovered) = event {
+                let valid = self.hosts.discovery.get(&host).is_some_and(|token| {
+                    request
+                        .upgrade()
+                        .is_some_and(|req| Arc::ptr_eq(&req, token))
+                });
+                if valid {
+                    self.hosts.discovery.remove(&host);
+                    self.apply_discovered(&host, discovered);
+                }
+                continue;
+            }
             if let Event::Health {
                 probe,
                 connection,
@@ -765,13 +1045,65 @@ impl AppState {
                     if self.focused_id() == Some(id) {
                         self.focus_requested = true;
                     }
+                    if self.hosts.startup_reconcile.remove(&host) {
+                        self.reconcile_connected_host(&host, source.clone());
+                    }
                     self.save();
                 }
-                Event::Share { .. } | Event::Inbox(_) | Event::Health { .. } => unreachable!(),
+                Event::Share { .. }
+                | Event::Inbox(_)
+                | Event::Discovered(_)
+                | Event::Health { .. } => unreachable!(),
             }
         }
         changed
     }
+}
+
+fn discover_from_link(
+    link: &crate::remote::DaemonLink,
+    machine: &Machine,
+    source: &Shared,
+    waker: &SharedWaker,
+) -> Result<Option<Discovered>, String> {
+    let running: Vec<_> = link
+        .sessions()?
+        .into_iter()
+        .filter(|info| info.status == retty_daemon::Status::Running)
+        .collect();
+    let has_outbox = link
+        .client()
+        .ok()
+        .and_then(|mut c| c.outbox().ok())
+        .is_some_and(|items| !items.is_empty());
+    if running.is_empty() && !has_outbox {
+        return Ok(None);
+    }
+    let display = machine.target().display_name();
+    let mut sessions = Vec::with_capacity(running.len());
+    for info in running {
+        if let Ok(mut session) = TerminalSession::from_daemon(
+            0,
+            String::new(),
+            info.initial_cwd.clone(),
+            display.clone(),
+            (info.size.rows, info.size.cols),
+            info.pid,
+            true,
+            |frames, ended| link.open_guarded(&info, frames, ended, source.clone()),
+            waker.clone(),
+        ) {
+            session.hosted_remote = true;
+            sessions.push((info.id, Box::new(session)));
+        }
+    }
+    if sessions.is_empty() && !has_outbox {
+        return Ok(None);
+    }
+    Ok(Some(Discovered {
+        socket: link.socket.clone(),
+        sessions,
+    }))
 }
 
 #[cfg(test)]
@@ -871,5 +1203,135 @@ mod tests {
             SessionStatus::Connecting(message) if message == "current request"
         ));
         assert!(state.hosts.pending.contains_key(&7));
+    }
+
+    #[test]
+    fn startup_discovery_reattaches_saved_and_adopts_unclaimed_without_stealing_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("remote-daemon.sock");
+        let path = socket.clone();
+        let handle = std::thread::spawn(move || retty_daemon::run_blocking(&path));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let link = loop {
+            if let Ok(link) = crate::remote::DaemonLink::connect(socket.clone()) {
+                break link;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for test daemon"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let machine = Machine::ssh("prod", "prod.invalid");
+        let host = machine.id.clone();
+
+        // Idle daemon with 0 running sessions and 0 queued files must not surface.
+        let source = Host::new(false);
+        let idle = discover_from_link(&link, &machine, &source, &SharedWaker::default()).unwrap();
+        assert!(idle.is_none());
+
+        // Spawn two running remote sessions: one previously saved on a secondary page,
+        // and one completely unclaimed session running on the server.
+        let mut client = link.client().unwrap();
+        let saved_info = client
+            .create(CreateSpec {
+                shell: Some("/bin/sh".into()),
+                cwd: Some(dir.path().to_path_buf()),
+                size: Size { rows: 24, cols: 80 },
+                ..Default::default()
+            })
+            .unwrap();
+        let unclaimed_info = client
+            .create(CreateSpec {
+                shell: Some("/bin/sh".into()),
+                cwd: Some(dir.path().to_path_buf()),
+                size: Size { rows: 24, cols: 80 },
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut config = AppConfig {
+            persist_sessions: false,
+            ..AppConfig::default()
+        };
+        config.machines[0].shell = Some("/bin/sh".into());
+        config.pages[0].cwd = dir.path().to_path_buf();
+        let secondary_page = WorkPage::new("logs", &machine);
+        let secondary_page_id = secondary_page.id.clone();
+        config.upsert_machine(machine.clone());
+        config.pages.push(secondary_page);
+        let mut state = AppState::with_config(config);
+        state.add_terminal();
+        let local_focus = state.focused_id().unwrap();
+        let local_page = state.active_page_id();
+
+        // Add a dormant saved tab for `saved_info.id` on the secondary page.
+        let saved_tab_id = state.next_id;
+        state.next_id += 1;
+        state.sessions.push(TerminalSession::pending(
+            saved_tab_id,
+            secondary_page_id.clone(),
+            dir.path().to_path_buf(),
+            "ssh".into(),
+            Some(saved_info.id),
+        ));
+        state
+            .pages
+            .entry(secondary_page_id.clone())
+            .or_default()
+            .tabs
+            .push(saved_tab_id);
+        assert!(!state.machine_active(&host));
+
+        let discovered = discover_from_link(&link, &machine, &source, &state.wake)
+            .unwrap()
+            .expect("expected live sessions to be discovered");
+        assert_eq!(discovered.sessions.len(), 2);
+
+        let token = Arc::new(());
+        state.hosts.entries.insert(host.clone(), source.clone());
+        state.hosts.discovery.insert(host.clone(), token.clone());
+        state
+            .hosts
+            .tx
+            .send(Update {
+                host: host.clone(),
+                source: source.clone(),
+                id: 0,
+                request: Arc::downgrade(&token),
+                event: Event::Discovered(discovered),
+            })
+            .unwrap();
+        assert!(state.poll_hosts());
+
+        // Focus stays on the local terminal; remote machine now surfaces in sidebar.
+        assert_eq!(state.active_page_id(), local_page);
+        assert_eq!(state.focused_id(), Some(local_focus));
+        assert!(state.machine_active(&host));
+
+        // Saved tab reattached cleanly to its original daemon session id.
+        let reattached = state.session(saved_tab_id).unwrap();
+        assert!(reattached.alive());
+        assert_eq!(reattached.daemon_id(), Some(saved_info.id));
+        assert_eq!(reattached.page_id, secondary_page_id);
+
+        // Unclaimed session was adopted onto the machine's newly created root page.
+        let root_page = state
+            .config
+            .pages
+            .iter()
+            .find(|p| p.machine_id == host && p.is_root())
+            .expect("root page created for adopted session");
+        let adopted = state
+            .sessions
+            .iter()
+            .find(|s| s.daemon_id() == Some(unclaimed_info.id))
+            .expect("unclaimed session adopted");
+        assert!(adopted.alive());
+        assert_eq!(adopted.page_id, root_page.id);
+        assert!(state.pages[&root_page.id].tabs.contains(&adopted.id));
+
+        client.shutdown(true).unwrap();
+        let _ = handle.join();
     }
 }

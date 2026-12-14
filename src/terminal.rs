@@ -198,6 +198,8 @@ impl TerminalTarget {
             {
                 return Err(tr!("ssh.invalid").into());
             }
+            #[cfg(not(unix))]
+            let _ = parent;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -254,7 +256,6 @@ pub enum SessionStatus {
     Dormant,
     Exited(Option<u32>),
     Lost(String),
-    #[cfg(unix)]
     Missing,
 }
 
@@ -1517,6 +1518,7 @@ impl TerminalSession {
         if let Some(daemon) = self.daemon() {
             daemon.clear();
         }
+        #[allow(irrefutable_let_patterns)]
         if let Backend::Direct(_) = &self.backend {
             let (screen, tracker) = self.parser.screen_and_callbacks_mut();
             tracker.shell.clear_history(screen);
@@ -1547,6 +1549,7 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         // Direct PTYs die with their window. Daemon sessions outlive it on purpose.
+        #[allow(irrefutable_let_patterns)]
         if let Backend::Direct(pty) = &mut self.backend {
             let _ = pty.child.kill();
         }

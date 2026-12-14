@@ -92,6 +92,7 @@ impl AppState {
             return Ok(id);
         }
 
+        #[allow(unused_labels)]
         let mut session = 'spawned: {
             #[cfg(unix)]
             if let Some(link) = self.daemon.clone() {
@@ -415,9 +416,13 @@ impl AppState {
             self.file_drop_hover = None;
         }
         self.selections.remove(&id);
+        if self.selection_scroll.is_some_and(|s| s.id == id) {
+            self.selection_scroll = None;
+        }
         self.command_selection.remove(&id);
         self.command_flash = self.command_flash.filter(|flash| flash.id != id);
         self.bells_seen.remove(&id);
+        self.bell_flash.remove(&id);
         #[cfg(unix)]
         self.signals_seen.remove(&id);
         let mut session = self.sessions.remove(position);
@@ -462,6 +467,7 @@ impl AppState {
             self.file_drop_hover = None;
         }
         self.mouse_report = None;
+        self.selection_scroll = None;
         self.wheel_accum = 0.0;
         if let Some(page) = self.config.page(page_id) {
             self.collapsed.remove(&page.machine_id);

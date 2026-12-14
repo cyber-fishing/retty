@@ -50,11 +50,19 @@ pub(super) fn signal(
                 }
             })
             .max()?;
+        if status == State::Working {
+            return Some(
+                spinner(ui, 13., ui.muted)
+                    .key(key)
+                    .label(tr!(ui, "program.working"))
+                    .help(tr!(ui, "program.working")),
+            );
+        }
         let (icon, color, label) = match status {
             State::Blocked => (&INFO, ui.warning, tr!(ui, "program.blocked")),
             State::Error => (&ALERT, ui.warning, tr!(ui, "program.error")),
             State::Done => (&CHECK, ui.online, tr!(ui, "program.done")),
-            State::Working => (&ACTIVITY, ui.muted, tr!(ui, "program.working")),
+            State::Working => unreachable!(),
         };
         Some(symbol(icon, 13., color).key(key).label(label).help(label))
     }
@@ -151,7 +159,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         .hover_group()
         .hover(ui.foreground.alpha(0.05))
         .cursor(rune::Cursor::Pointer)
-        .fill(if active {
+        .fill(if active && ui.reduce_motion {
             ui.selected_bg
         } else {
             rune::Color::TRANSPARENT
@@ -169,7 +177,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         )
         .on_press(move |s: &mut AppState| s.activate_terminal(id))
         .on_secondary_press(move |s: &mut AppState, _, _| s.open_terminal_menu(id))
-        .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
             let [window_x, _] = drag.window_point();
             match drag.phase {
                 Phase::Down => {
@@ -193,12 +201,28 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
                     if dropped.is_some_and(|d| d.dy > TAB_DROP_DISTANCE) {
                         s.drop_tab(id, window_x)
                     } else if drag.dx.abs() < 4. && drag.dy.abs() < 4. {
+                        tx.animated();
                         s.activate_terminal(id)
                     }
                 }
             }
-        })
-        .child(leading);
+        });
+    if active && !ui.reduce_motion {
+        tab = tab.child(
+            el().key(format!("tab-active-bg-{id}"))
+                .inert()
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .radius(9.)
+                .fill(ui.selected_bg)
+                .border(1., ui.foreground.alpha(0.06))
+                .matched("active-tab-pill")
+                .matched_in_place()
+                .matched_motion(Spring::snappy(0.24, 0.04)),
+        );
+    }
+    tab = tab.child(leading);
     if grouped {
         tab = tab.child(
             symbol(&SPLIT, 14., ui.accent)
@@ -240,7 +264,11 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     ) {
         tab = tab.child(indicator);
     } else if members.iter().any(|&member| state.tab_has_bell(member)) {
-        tab = tab.child(dot(ui.online).key(format!("tab-bell-{id}")));
+        let mut bell = dot(ui.online).key(format!("tab-bell-{id}"));
+        if !ui.reduce_motion {
+            bell = bell.cycle(BREATHE_CYCLE);
+        }
+        tab = tab.child(bell);
     } else if !session.alive()
         && !matches!(
             session.status(),
@@ -412,6 +440,7 @@ pub(super) fn tab_bar(
     let mut strip = row()
         .key("tab-strip")
         .scroll_x()
+        .scroll_fade(rune::ScrollFade::feather(18.0))
         .min_w(0.)
         .shrink()
         .h(38.)
@@ -616,10 +645,10 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
             };
             let mut progress = row()
                 .key("paste-progress")
-                .gap(2.)
+                .gap(4.)
                 .center_y()
                 .help(help)
-                .child(symbol(&SEND, 14., ui.accent));
+                .child(spinner(ui, 14., ui.accent));
             if !cancelling {
                 progress = progress.child(
                     glyph_button(

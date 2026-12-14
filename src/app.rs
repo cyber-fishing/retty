@@ -132,7 +132,7 @@ pub struct AppState {
     pub(crate) system_dark: std::cell::Cell<bool>,
     pub(crate) system_reduced_motion: std::cell::Cell<bool>,
     pub pages: HashMap<String, PageView>,
-    next_id: usize,
+    pub(crate) next_id: usize,
     pub wake: SharedWaker,
     #[cfg(unix)]
     daemon: Option<DaemonLink>,
@@ -167,6 +167,11 @@ pub struct AppState {
     ime_owner: Option<usize>,
     ime_cancelled: bool,
     cursor_blink: CursorBlink,
+    /// Per-pane live spring tracks for smooth cursor gliding and sub-row scroll physics.
+    pub(crate) cursor_tracks: std::cell::RefCell<HashMap<usize, CursorTrack>>,
+    pub(crate) scroll_tracks: std::cell::RefCell<HashMap<usize, ScrollTrack>>,
+    /// Brief visual bell pulse deadline per focused terminal: `(bell_count, until_clock)`.
+    pub(crate) bell_flash: HashMap<usize, (u64, f64)>,
     pub pending_paste: Option<PendingPaste>,
     pub(crate) parked: Vec<usize>,
     pub(crate) closing: Option<crate::manage::CloseRequest>,
@@ -190,6 +195,8 @@ pub struct AppState {
     pub(crate) command_flash: Option<crate::command_blocks::Flash>,
     /// A mouse button held down while the program receives mouse reports.
     pub(crate) mouse_report: Option<(usize, u8)>,
+    /// Active edge auto-scroll while drag-selecting past a pane's top or bottom.
+    pub(crate) selection_scroll: Option<SelectionAutoScroll>,
     pub(crate) link_hover: Option<crate::interact::LinkHover>,
     /// Avoid rescanning a long line for every pixel within an ordinary cell.
     pub(crate) link_miss: Option<(usize, u16, u16)>,
@@ -225,6 +232,33 @@ pub struct AppState {
     pub(crate) scratch: TextEdit,
     pub updater: crate::update::Manager,
     last_tools_tick: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelectionAutoScroll {
+    pub slot: usize,
+    pub id: usize,
+    pub dir: i8,
+    pub last_clock: f64,
+    pub accum: f32,
+}
+
+pub(crate) struct CursorTrack {
+    pub rect: rune::Live<[f32; 4]>,
+    pub opacity: rune::Live<f32>,
+    pub session_id: usize,
+    pub grid: (u16, u16),
+    pub scroll: usize,
+    pub last_rect: [f32; 4],
+    pub last_opacity: f32,
+    pub was_visible: bool,
+}
+
+pub(crate) struct ScrollTrack {
+    pub offset: rune::Live<[f32; 2]>,
+    pub session_id: usize,
+    pub last_scroll: usize,
+    pub last_grid: (u16, u16),
 }
 
 /// Where a mouse selection starts and ends: line index (history first) and column.
@@ -403,6 +437,8 @@ impl AppState {
         }
         let startup_notice = state.notice.take();
         state.ensure_terminal();
+        #[cfg(unix)]
+        state.discover_remote_daemons();
         state.notice = state.notice.or(startup_notice);
         state.save();
         state
@@ -460,6 +496,9 @@ impl AppState {
             ime_owner: None,
             ime_cancelled: false,
             cursor_blink: CursorBlink::default(),
+            cursor_tracks: std::cell::RefCell::new(HashMap::new()),
+            scroll_tracks: std::cell::RefCell::new(HashMap::new()),
+            bell_flash: HashMap::new(),
             pending_paste: None,
             parked: Vec::new(),
             closing: None,
@@ -479,6 +518,7 @@ impl AppState {
             command_selection: HashMap::new(),
             command_flash: None,
             mouse_report: None,
+            selection_scroll: None,
             link_hover: None,
             link_miss: None,
             probes: Default::default(),
@@ -931,6 +971,12 @@ impl AppState {
             if session_changed && self.link_miss.is_some_and(|(id, _, _)| id == session.id) {
                 self.link_miss = None;
             }
+            if session_changed
+                && let Some(scroll) = self.selection_scroll
+                && scroll.id == session.id
+            {
+                tx.recheck_held_drag(pane_name(scroll.slot));
+            }
             changed |= session_changed;
             more |= session_more;
             // Programs may set the clipboard (OSC 52), as in other terminals.
@@ -1012,13 +1058,35 @@ impl AppState {
         if let Some(id) = self.focused_id()
             && let Some(bells) = self.session(id).map(TerminalSession::bell_count)
         {
-            self.bells_seen.insert(id, bells);
+            let prev = self.bells_seen.insert(id, bells).unwrap_or(0);
+            if bells > prev {
+                self.bell_flash.insert(id, (bells, clock + 0.48));
+                changed = true;
+            }
             #[cfg(unix)]
             if matches!(self.panel, Panel::None)
                 && !self.tools_open
                 && let Some((seq, _)) = self.session(id).and_then(TerminalSession::program_signal)
             {
                 self.signals_seen.insert(id, seq);
+            }
+        }
+        if !self.bell_flash.is_empty() {
+            let mut next_wake: Option<f64> = None;
+            let before = self.bell_flash.len();
+            self.bell_flash.retain(|_, &mut (_, until)| {
+                if clock >= until {
+                    false
+                } else {
+                    next_wake = Some(next_wake.map_or(until, |cur| cur.min(until)));
+                    true
+                }
+            });
+            if self.bell_flash.len() != before {
+                changed = true;
+            }
+            if let Some(until) = next_wake {
+                tx.wake_after(Duration::from_secs_f64((until - clock).min(0.48)));
             }
         }
         #[cfg(unix)]
@@ -1103,7 +1171,6 @@ impl AppState {
             }
             SessionStatus::Exited(Some(code)) => Some(tr!("session.exitCode", code = code)),
             SessionStatus::Exited(None) => Some(tr!("session.exited").into()),
-            #[cfg(unix)]
             SessionStatus::Missing => Some(tr!("host.missing").into()),
             SessionStatus::Lost(reason) => Some(reason.clone()),
         }

@@ -36,7 +36,7 @@ use crate::manage::RENAME_FIELD;
 use crate::render::Overlay;
 
 fn present(state: &AppState, node: El, x: f32, y: f32) -> El {
-    if state.reduce_motion() {
+    if state.reduce_motion() || state.system_reduced_motion.get() {
         node
     } else {
         node.transition(
@@ -47,6 +47,82 @@ fn present(state: &AppState, node: El, x: f32, y: f32) -> El {
                     Spring::smooth(0.19, 0.0),
                 )),
         )
+    }
+}
+
+const BREATHE_STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.36), (1.0, 1.0)];
+
+const BREATHE_CYCLE: rune::Cycle = rune::Cycle {
+    period: 1.5,
+    phase: 0.0,
+    stops: BREATHE_STOPS,
+    still: 1.0,
+    fps: 30.0,
+};
+
+const SPINNER_STOPS: &[(f32, f32)] = &[(0.0, 0.28), (0.28, 1.0), (0.62, 0.28), (1.0, 0.28)];
+
+const SPINNER_DOTS: &[rune::DotCycleDot] = &[
+    rune::DotCycleDot {
+        x: 1.5,
+        y: 6.25,
+        size: 3.5,
+        radius: 1.75,
+        still: 0.9,
+        cycle: Some(rune::Cycle {
+            period: 0.96,
+            phase: 0.0,
+            stops: SPINNER_STOPS,
+            still: 0.9,
+            fps: 30.0,
+        }),
+    },
+    rune::DotCycleDot {
+        x: 6.25,
+        y: 6.25,
+        size: 3.5,
+        radius: 1.75,
+        still: 0.65,
+        cycle: Some(rune::Cycle {
+            period: 0.96,
+            phase: 0.18,
+            stops: SPINNER_STOPS,
+            still: 0.65,
+            fps: 30.0,
+        }),
+    },
+    rune::DotCycleDot {
+        x: 11.0,
+        y: 6.25,
+        size: 3.5,
+        radius: 1.75,
+        still: 0.4,
+        cycle: Some(rune::Cycle {
+            period: 0.96,
+            phase: 0.36,
+            stops: SPINNER_STOPS,
+            still: 0.4,
+            fps: 30.0,
+        }),
+    },
+];
+
+fn spinner(_ui: &Ui, size: f32, color: rune::Color) -> El {
+    el().size(size, size).dot_cycle(rune::DotCycle {
+        view: 16.0,
+        color,
+        fps: 30.0,
+        dots: SPINNER_DOTS,
+        essential: true,
+    })
+}
+
+fn caret_style(ui: &Ui) -> rune::CaretStyle {
+    let base = rune::CaretStyle::new().width(2.0).radius(1.0);
+    if ui.reduce_motion {
+        base
+    } else {
+        base.pulse(std::time::Duration::from_millis(1100))
     }
 }
 fn button(ui: &Ui, node: El) -> El {
@@ -225,7 +301,12 @@ struct PanelLayout {
 }
 
 fn floating(ui: &Ui, node: El, radius: f32) -> El {
-    node.fill(ui.panel_bg)
+    let base = node
+        .fill(if ui.reduce_motion {
+            ui.panel_bg
+        } else {
+            ui.panel_bg.alpha(if ui.dark { 0.91 } else { 0.94 })
+        })
         .radius(radius)
         .clip_rounded(radius)
         .border(1., ui.foreground.alpha(if ui.dark { 0.13 } else { 0.11 }))
@@ -234,7 +315,12 @@ fn floating(ui: &Ui, node: El, radius: f32) -> El {
             blur: 55.,
             color: c(0x050615).alpha(if ui.dark { 0.38 } else { 0.16 }),
             ..Default::default()
-        })
+        });
+    if ui.reduce_motion {
+        base
+    } else {
+        base.backdrop_blur(rune::BackdropBlur::new(14.0).saturate(1.3))
+    }
 }
 
 fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: bool) -> El {
@@ -428,7 +514,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     if sidebar_visible {
         layout = layout.child(sidebar(ui, state));
     }
-    col()
+    let app_root = col()
         .key("app")
         .on_paste_content(|s: &mut AppState, content, _| {
             if let Some(id) = s.focused_id() {
@@ -448,7 +534,15 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(layout.child(workspace))
         .children(overlay)
         .children(overlays)
-        .children(notice(ui, state, toast_over_panel))
+        .children(notice(ui, state, toast_over_panel));
+    if ui.reduce_motion {
+        app_root
+    } else {
+        app_root.hover_motion_within(
+            rune::Curve::tween(0.08, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+        )
+    }
 }
 fn panel_heading(ui: &Ui, title: &str, icon: &'static rune::Icon) -> El {
     row()

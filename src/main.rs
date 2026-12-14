@@ -27,7 +27,6 @@ mod inbox;
 mod interact;
 mod latency;
 mod manage;
-#[cfg(unix)]
 mod paste;
 #[cfg(unix)]
 mod pictures;
@@ -84,6 +83,9 @@ fn app(spec: AppSpec<AppState>) -> App<AppState> {
             #[cfg(unix)]
             let regained = focused && !state.window_focused;
             state.window_focused = focused;
+            if !focused {
+                state.selection_scroll = None;
+            }
             #[cfg(unix)]
             if regained {
                 state.network_changed();

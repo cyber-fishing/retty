@@ -172,7 +172,7 @@ impl AppState {
         #[cfg(unix)]
         {
             self.inbox.actions = None;
-            self.inbox.confirm_remove = None;
+            self.inbox.clear_confirmations();
             self.close_probe = None;
         }
         self.panel = Panel::None;
@@ -187,7 +187,7 @@ impl AppState {
 
     pub(crate) fn confirming_removal(&self) -> bool {
         #[cfg(unix)]
-        if matches!(self.panel, Panel::Inbox) && self.inbox.confirm_remove.is_some() {
+        if matches!(self.panel, Panel::Inbox) && self.inbox.confirming() {
             return true;
         }
         self.confirm_delete.is_some() || self.closing.is_some()
@@ -247,10 +247,12 @@ impl AppState {
         #[cfg(unix)]
         if matches!(self.panel, Panel::Inbox) {
             if self.inbox.actions.take().is_some() {
-                self.inbox.confirm_remove = None;
+                self.inbox.clear_confirmations();
                 return;
             }
-            if self.inbox.confirm_remove.take().is_some() {
+            if self.inbox.confirm_remove.take().is_some()
+                || self.inbox.confirm_clear.take().is_some()
+            {
                 return;
             }
             if self.inbox.filter == crate::inbox::Filter::Servers {
@@ -357,7 +359,7 @@ impl AppState {
         #[cfg(unix)]
         {
             self.inbox.actions = None;
-            self.inbox.confirm_remove = None;
+            self.inbox.clear_confirmations();
         }
         self.pending_paste = None;
         self.close_search();

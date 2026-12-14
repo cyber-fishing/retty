@@ -151,6 +151,10 @@ pub(crate) fn needs_login(error: &str) -> bool {
 }
 
 fn ssh(machine: &Machine, control: &Path) -> Command {
+    ssh_with_timeout(machine, control, 12)
+}
+
+fn ssh_with_timeout(machine: &Machine, control: &Path, connect_timeout_secs: u64) -> Command {
     let mut cmd = Command::new("ssh");
     #[cfg(test)]
     if let Some(config) = std::env::var_os("RETTY_TEST_SSH_CONFIG") {
@@ -160,7 +164,7 @@ fn ssh(machine: &Machine, control: &Path) -> Command {
         "-T",
         retty_net::compression_option(),
         "-oBatchMode=yes",
-        "-oConnectTimeout=12",
+        &format!("-oConnectTimeout={connect_timeout_secs}"),
         "-oServerAliveInterval=15",
         "-oServerAliveCountMax=3",
         "-oControlPersist=no",
@@ -289,6 +293,14 @@ impl Master {
     }
 
     fn start(machine: &Machine) -> Result<(Self, Platform, PathBuf)> {
+        Self::start_with_timeout(machine, 12, TIMEOUT)
+    }
+
+    fn start_with_timeout(
+        machine: &Machine,
+        connect_timeout_secs: u64,
+        probe_timeout: Duration,
+    ) -> Result<(Self, Platform, PathBuf)> {
         #[cfg(test)]
         if std::env::var_os("RETTY_TEST_SSH_CONFIG").is_none() {
             return Err(tr!("deploy.testDisabled").into());
@@ -305,7 +317,7 @@ impl Master {
             .map_err(err)?;
         let mut errors = tempfile::tempfile().map_err(err)?;
         let mut probe = tempfile::tempfile().map_err(err)?;
-        let mut cmd = ssh(machine, &dir.path().join("cm"));
+        let mut cmd = ssh_with_timeout(machine, &dir.path().join("cm"), connect_timeout_secs);
         // This is an SSH session scope, not a systemd user service. Linger
         // alone cannot protect it from logind killing the session on logout.
         // Missing D-Bus, a different init system or a timeout stays unknown.
@@ -331,7 +343,7 @@ printf '\nRETTY\t%s\t%s\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME" "$risk"; 
             logout_risk: false,
             machine: machine.clone(),
         };
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + probe_timeout;
         loop {
             if master.child.try_wait().map_err(err)?.is_some() {
                 return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
@@ -565,6 +577,53 @@ impl Connection {
         };
         connection.share(machine.network_share())?;
         Ok(connection)
+    }
+
+    /// Read-only startup probe: connects to an already-running compatible remote
+    /// daemon without uploading binaries, creating directories, starting a new
+    /// daemon, or prompting for interactive authentication.
+    pub fn probe_existing(machine: &Machine) -> Result<Option<Self>> {
+        let (master, platform, base) =
+            Master::start_with_timeout(machine, 5, Duration::from_secs(10))?;
+        let home = base
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(tr!("deploy.home"))?
+            .to_owned();
+        #[cfg(test)]
+        let base = test_install_dir(machine).unwrap_or(base);
+        let socket = base.join("daemon.sock");
+        let remote = socket
+            .to_str()
+            .filter(|p| {
+                p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() + 2 < 104
+            })
+            .ok_or(tr!("deploy.socket"))?;
+        let local = master.dir.path().join("daemon.sock");
+        master.forward(&[
+            "-O".into(),
+            "forward".into(),
+            "-L".into(),
+            format!("{}:{remote}", local.display()),
+        ])?;
+        let Ok(link) = DaemonLink::connect(local) else {
+            return Ok(None);
+        };
+        let Some(info) = link.info.as_ref().filter(|i| i.compatible()) else {
+            return Ok(None);
+        };
+        let description = format!(
+            "{} · {} · daemon {}",
+            platform.os, platform.arch, info.build
+        );
+        Ok(Some(Self {
+            master,
+            network: None,
+            link,
+            home,
+            description,
+            shared: None,
+        }))
     }
 
     pub fn logout_risk(&self) -> bool {

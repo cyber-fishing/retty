@@ -392,14 +392,20 @@ impl AppState {
             if event.key == Key::Escape || event.is_command('w') {
                 #[cfg(unix)]
                 if let Some(id) = self.inbox.confirm_remove {
-                    let key = if self.inbox.entries.iter().any(|entry| {
-                        entry.record.file.id == id && entry.phase == crate::inbox::Phase::Received
-                    }) {
-                        format!("more-file-{id}")
-                    } else {
-                        format!("discard-{id}")
+                    let key = match self
+                        .inbox
+                        .entries
+                        .iter()
+                        .find(|entry| entry.record.file.id == id)
+                        .map(|entry| &entry.phase)
+                    {
+                        Some(crate::inbox::Phase::Received) => format!("more-file-{id}"),
+                        Some(crate::inbox::Phase::Offline) => format!("discard-{id}"),
+                        _ => format!("cancel-file-{id}"),
                     };
                     tx.focus(key, true);
+                } else if self.inbox.confirm_clear.is_some() {
+                    tx.focus("inbox-clear", true);
                 }
                 self.back();
             }

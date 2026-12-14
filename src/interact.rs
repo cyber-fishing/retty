@@ -364,6 +364,7 @@ impl AppState {
         }
         match drag.phase {
             Phase::Down => {
+                self.selection_scroll = None;
                 self.pressed_link = None;
                 self.link_hover = None;
                 self.focus_slot(slot);
@@ -406,10 +407,12 @@ impl AppState {
                     return;
                 }
                 if !shortcut {
+                    self.selection_auto_scroll(slot, id, drag, tx);
                     self.extend_selection(id, row, col);
                 }
             }
             Phase::Up => {
+                self.selection_scroll = None;
                 if let Some((report_slot, button)) = self.mouse_report.take() {
                     if report_slot == slot
                         && let Some(session) = self.session(id)
@@ -475,6 +478,89 @@ impl AppState {
                 unit,
             },
         );
+    }
+
+    /// Scrolls smoothly while a selection drag is held above or below a pane.
+    fn selection_auto_scroll(&mut self, slot: usize, id: usize, drag: &Drag, tx: &mut Tx) {
+        if !self.selections.contains_key(&id) {
+            self.selection_scroll = None;
+            return;
+        }
+        let Some(session) = self.session(id) else {
+            self.selection_scroll = None;
+            return;
+        };
+        if session.screen().alternate_screen() {
+            self.selection_scroll = None;
+            return;
+        }
+        let rows = self.grid.get(slot).copied().unwrap_or(self.grid[0]).0;
+        let line_height = self.line_height().max(1.0);
+        let grid_bottom = f32::from(rows) * line_height;
+        let bottom = if drag.h > 0.0 {
+            grid_bottom.min(drag.h)
+        } else {
+            grid_bottom
+        };
+        let (dir, past): (i8, f32) = if drag.y < 0.0 {
+            (1, -drag.y)
+        } else if drag.y >= bottom {
+            (-1, drag.y - bottom)
+        } else {
+            self.selection_scroll = None;
+            return;
+        };
+        let can_scroll = if dir > 0 {
+            session.scroll_offset() < session.history_len()
+        } else {
+            session.scroll_offset() > 0
+        };
+        if !can_scroll {
+            self.selection_scroll = None;
+            return;
+        }
+        let points_per_sec = (10.0 * past.max(8.0)).min(4000.0);
+        let lines_per_sec = points_per_sec / line_height;
+        let now = tx.clock();
+        let steps = match &mut self.selection_scroll {
+            Some(state) if state.slot == slot && state.id == id && state.dir == dir => {
+                let dt = (now - state.last_clock).clamp(0.0, 0.05) as f32;
+                state.last_clock = now;
+                state.accum += lines_per_sec * dt;
+                let steps = state.accum.trunc() as isize;
+                if steps > 0 {
+                    state.accum -= steps as f32;
+                }
+                steps
+            }
+            slot_state => {
+                *slot_state = Some(crate::app::SelectionAutoScroll {
+                    slot,
+                    id,
+                    dir,
+                    last_clock: now,
+                    accum: 0.0,
+                });
+                0
+            }
+        };
+        if steps > 0
+            && let Some(session) = self.session_mut(id)
+        {
+            session.scroll_by(isize::from(dir) * steps);
+        }
+        let still_can_scroll = self.session(id).is_some_and(|session| {
+            if dir > 0 {
+                session.scroll_offset() < session.history_len()
+            } else {
+                session.scroll_offset() > 0
+            }
+        });
+        if still_can_scroll {
+            tx.drag_repeat_next_frame();
+        } else {
+            self.selection_scroll = None;
+        }
     }
 
     fn extend_selection(&mut self, id: usize, row: u16, col: u16) {

@@ -11,6 +11,7 @@ pub(super) enum Change {
     Pause(Record, bool),
     Discard(Vec<Record>),
     Remove(Record),
+    RemoveMany(Vec<Record>),
 }
 
 pub(super) struct Changes {
@@ -64,6 +65,23 @@ impl Changes {
                             partial,
                             result,
                         });
+                    }
+                    Change::RemoveMany(records) => {
+                        let mut removed = Vec::with_capacity(records.len());
+                        let mut failed = Vec::new();
+                        for record in records {
+                            let partial = record.received_at.is_none();
+                            let result = if partial {
+                                disk::discard_partial(&root, &record)
+                            } else {
+                                disk::remove(&root, &record)
+                            };
+                            match result {
+                                Ok(()) => removed.push((record.file.id, partial)),
+                                Err(e) => failed.push((record.file.id, e.to_string())),
+                            }
+                        }
+                        sender.emit(Event::RemovedMany { removed, failed });
                     }
                 }
             }

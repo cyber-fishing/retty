@@ -283,7 +283,7 @@ impl View {
 pub struct Flash {
     pub(crate) id: usize,
     region: (Position, Position),
-    until: f64,
+    pub(crate) until: f64,
 }
 
 impl AppState {

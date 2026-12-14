@@ -36,9 +36,24 @@ fn transfer_actions(ui: &Ui, state: &AppState, entry: &Entry) -> El {
                 .font(type_::LABEL),
         );
     }
+    let cancel_button = || {
+        glyph_button(
+            ui,
+            format!("cancel-file-{id}"),
+            tr!(ui, "file.cancel"),
+            &TRASH,
+            move |s, _| s.inbox.request_remove(id),
+        )
+        .focusable(true)
+        .help(tr!(ui, "file.cancelHelp"))
+    };
     match &entry.phase {
-        FilePhase::Waiting => buttons.child(receive(ui, id, tr!(ui, "file.receive"))),
-        FilePhase::Paused(_) => buttons.child(receive(ui, id, tr!(ui, "file.resume"))),
+        FilePhase::Waiting => buttons
+            .child(receive(ui, id, tr!(ui, "file.receive")))
+            .child(cancel_button()),
+        FilePhase::Paused(_) => buttons
+            .child(receive(ui, id, tr!(ui, "file.resume")))
+            .child(cancel_button()),
         FilePhase::Receiving(n) if *n > 0 && *n < file.bytes => buttons.child(text_button(
             ui,
             format!("pause-{id}"),
@@ -48,7 +63,10 @@ fn transfer_actions(ui: &Ui, state: &AppState, entry: &Entry) -> El {
                 s.inbox.pause(id);
             },
         )),
-        FilePhase::Failed(_) => buttons.child(receive(ui, id, tr!(ui, "file.retry"))),
+        FilePhase::Failed(_) => buttons
+            .child(receive(ui, id, tr!(ui, "file.retry")))
+            .child(cancel_button()),
+        FilePhase::Queued => buttons.child(cancel_button()),
         FilePhase::Offline => {
             let host = entry.record.host.clone();
             let buttons = if state.config.machine(&host).is_some_and(|m| m.remote_daemon) {
@@ -210,14 +228,18 @@ fn item(ui: &Ui, state: &AppState, entry: &Entry) -> El {
         let stamp = receipt_time(entry).map_or(label, |t| t.format("%H:%M").to_string());
         line = line.child(
             row()
-                .w(62.)
+                .w(94.)
                 .h(32.)
                 .child(
-                    text(stamp)
-                        .absolute(24., 0.)
-                        .font(label_font(11., 500.))
-                        .color(ui.muted)
-                        .group_opacity(if selected { 0. } else { 1. }, 0.),
+                    row()
+                        .absolute(0., 0.)
+                        .w(94.)
+                        .h(32.)
+                        .pr(4.)
+                        .center_y()
+                        .group_opacity(if selected { 0. } else { 1. }, 0.)
+                        .child(el().grow(1.))
+                        .child(text(stamp).font(label_font(11., 500.)).color(ui.muted)),
                 )
                 .child(actions::hover(ui, entry, selected)),
         );
@@ -366,23 +388,43 @@ fn sent_row(ui: &Ui, item: &Dispatch) -> El {
                         .color(ink),
                 ),
         );
+    let id = item.id;
     match &item.status {
         Delivery::Sent(path) => {
             let path = path.clone();
-            line = line.child(glyph_button(
-                ui,
-                format!("copy-sent-{}", item.id),
-                tr!(ui, "upload.copyPath"),
-                &COPY,
-                move |s, tx| {
-                    tx.copy(path.clone());
-                    s.acknowledge(tr!("file.copiedPath"));
-                },
-            ));
+            line = line
+                .child(glyph_button(
+                    ui,
+                    format!("copy-sent-{id}"),
+                    tr!(ui, "upload.copyPath"),
+                    &COPY,
+                    move |s, tx| {
+                        tx.copy(path.clone());
+                        s.acknowledge(tr!("file.copiedPath"));
+                    },
+                ))
+                .child(glyph_button(
+                    ui,
+                    format!("remove-sent-{id}"),
+                    tr!(ui, "upload.removeRecord"),
+                    &TRASH,
+                    move |s, _| {
+                        s.inbox.remove_sent(id);
+                    },
+                ));
         }
         Delivery::Failed(error) => {
             line = line
                 .child(symbol(&ALERT, 15., ui.warning))
+                .child(glyph_button(
+                    ui,
+                    format!("remove-sent-{id}"),
+                    tr!(ui, "upload.removeRecord"),
+                    &TRASH,
+                    move |s, _| {
+                        s.inbox.remove_sent(id);
+                    },
+                ))
                 .help(error.clone())
         }
         Delivery::Sending => {}
@@ -413,6 +455,7 @@ fn search(ui: &Ui, state: &AppState) -> El {
                 .h(30.)
                 .py(5.)
                 .color(ui.foreground)
+                .caret_style(caret_style(ui))
                 .placeholder(tr!(ui, "inbox.searchHint"), ui.faint)
                 .help(tr!(ui, "inbox.searchEnter"))
                 .on_submit(|s: &mut AppState, _: &mut Tx| {
@@ -426,7 +469,7 @@ fn search(ui: &Ui, state: &AppState) -> El {
                     }
                 })
                 .on_edit(|s: &mut AppState| {
-                    s.inbox.confirm_remove = None;
+                    s.inbox.clear_confirmations();
                     s.inbox.limit = crate::inbox::PAGE_SIZE;
                     &mut s.inbox.query
                 })
@@ -495,26 +538,45 @@ fn filters(ui: &Ui, state: &AppState) -> El {
         ),
     ] {
         let selected = inbox.filter == choice;
+        let mut tab = button(ui, row())
+            .key(id)
+            .role("button")
+            .label(label.clone())
+            .checked(selected)
+            .h(30.)
+            .flex_basis(0.)
+            .grow(1.)
+            .min_w(0.)
+            .center()
+            .radius(7.)
+            .fill(if selected && ui.reduce_motion {
+                ui.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut AppState| s.inbox.select(choice));
+        if selected && !ui.reduce_motion {
+            tab = tab.child(
+                el().key(format!("{id}-pill"))
+                    .inert()
+                    .absolute(0., 0.)
+                    .w_full()
+                    .h_full()
+                    .radius(7.)
+                    .fill(ui.raised)
+                    .matched("inbox-filter-pill")
+                    .matched_in_place()
+                    .matched_motion(Spring::snappy(0.22, 0.04)),
+            );
+        }
         group = group.child(
-            button(ui, row())
-                .key(id)
-                .role("button")
-                .label(label.clone())
-                .checked(selected)
-                .h(30.)
-                .flex_basis(0.)
-                .grow(1.)
-                .min_w(0.)
-                .center()
-                .radius(7.)
-                .fill(if selected { ui.raised } else { ui.field_bg })
-                .on_press(move |s: &mut AppState| s.inbox.select(choice))
-                .child(
-                    text(label)
-                        .font(label_font(12., if selected { 650. } else { 500. }))
-                        .color(if selected { ui.foreground } else { ui.muted })
-                        .truncate_fade(),
-                ),
+            tab.child(
+                text(label)
+                    .key(format!("{id}-label"))
+                    .font(label_font(12., if selected { 650. } else { 500. }))
+                    .color(if selected { ui.foreground } else { ui.muted })
+                    .truncate_fade(),
+            ),
         );
     }
     group
@@ -815,7 +877,38 @@ pub(super) fn view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     ),
             )
             .child(el().grow(1.));
-        if inbox.unread() > 0 {
+        type ClearAction = (&'static str, fn(&mut AppState));
+        let clear_action: Option<ClearAction> = match inbox.filter {
+            Filter::All | Filter::Unread if inbox.clearable_received() > 0 => {
+                Some((tr!(ui, "inbox.clear"), |s| s.inbox.request_clear_received()))
+            }
+            Filter::Sent if inbox.clearable_sent() > 0 => {
+                Some((tr!(ui, "inbox.clearSent"), |s| s.inbox.request_clear_sent()))
+            }
+            Filter::Pending if inbox.clearable_pending() > 0 => {
+                Some((tr!(ui, "inbox.clear"), |s| s.inbox.request_clear_pending()))
+            }
+            _ => None,
+        };
+        if let Some((label, action)) = clear_action {
+            footer = footer.child(
+                button(ui, row())
+                    .key("inbox-clear")
+                    .role("button")
+                    .label(label)
+                    .focusable(true)
+                    .preserve_focus_on_press(false)
+                    .h(34.)
+                    .px(9.)
+                    .gap(6.)
+                    .center_y()
+                    .radius(8.)
+                    .on_press(move |s: &mut AppState| action(s))
+                    .child(symbol(&TRASH, 15., ui.muted))
+                    .child(text(label).font(label_font(12., 600.)).color(ui.body)),
+            );
+        }
+        if inbox.unread() > 0 && inbox.filter != Filter::Sent {
             footer = footer.child(
                 button(ui, row())
                     .key("inbox-read")

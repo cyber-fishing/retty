@@ -200,4 +200,36 @@ impl Inbox {
                     || record.machine.to_lowercase().contains(&query))
         })
     }
+
+    pub fn clearable_sent(&self) -> usize {
+        self.matching_sent()
+            .filter(|record| !matches!(record.status, Delivery::Sending))
+            .count()
+    }
+
+    pub fn remove_sent(&mut self, id: TransferId) -> bool {
+        let before = self.sent.len();
+        self.sent
+            .retain(|record| record.id != id || matches!(record.status, Delivery::Sending));
+        if self.sent.len() == before {
+            return false;
+        }
+        self.save_dispatches();
+        true
+    }
+
+    pub fn remove_sent_ids(&mut self, ids: &[TransferId]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let before = self.sent.len();
+        self.sent.retain(|record| {
+            matches!(record.status, Delivery::Sending) || !ids.contains(&record.id)
+        });
+        let removed = before.saturating_sub(self.sent.len());
+        if removed > 0 {
+            self.save_dispatches();
+        }
+        removed
+    }
 }

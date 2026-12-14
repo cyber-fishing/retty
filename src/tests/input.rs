@@ -1436,3 +1436,89 @@ fn copy_soft_wrapped_url_preserves_the_next_hard_break() {
     assert!(rt.state.selected_text().unwrap().starts_with(&expected));
     assert_eq!(rt.state.recent_output(2).unwrap(), expected);
 }
+
+#[test]
+fn drag_selection_auto_scrolls_up_and_down_across_multiple_pages() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    rt.frame(0.05);
+    rt.frame(0.05);
+    let rows = usize::from(rt.state.focused_session().unwrap().size().0);
+    // Print > 3 pages of numbered lines so we have plenty of scrollback history.
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("i=1; while [ $i -le 140 ]; do printf 'LINE_%03d\\n' $i; i=$((i+1)); done\r");
+    assert!(
+        wait(&mut rt, |s| screen(s).contains("LINE_140")),
+        "screen={}",
+        screen(&rt.state)
+    );
+    let history = rt.state.focused_session().unwrap().history_len();
+    assert!(
+        history > rows,
+        "expected >1 page of scrollback, got {history} vs {rows}"
+    );
+
+    let (pane, _) = rt.presented(app::PRIMARY_PANE).unwrap();
+    let start_x = pane[0] + 40.0;
+    let start_y = pane[1] + pane[3] - 40.0;
+
+    // 1. Drag above the top edge and hold still: must auto-scroll smoothly and select >1 page.
+    rt.pointer_down(start_x, start_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(start_x, pane[1] - 40.0);
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+    }
+    let scrolled_up = rt.state.focused_session().unwrap().scroll_offset();
+    assert!(
+        scrolled_up > rows / 2,
+        "expected upward auto-scroll while held above pane, got offset={scrolled_up} (rows={rows})"
+    );
+    let selected = rt.state.selected_text().unwrap_or_default();
+    let selected_lines = selected.lines().count();
+    assert!(
+        selected_lines > rows,
+        "expected multi-page selection (> {rows} lines), got {selected_lines} lines"
+    );
+
+    // 2. Drag farther above the top edge: speed must increase.
+    let before_fast = rt.state.focused_session().unwrap().scroll_offset();
+    rt.pointer_move(start_x, pane[1] - 120.0);
+    for _ in 0..15 {
+        rt.frame(1.0 / 60.0);
+    }
+    let fast_delta = rt
+        .state
+        .focused_session()
+        .unwrap()
+        .scroll_offset()
+        .saturating_sub(before_fast);
+    assert!(
+        fast_delta > 4 || rt.state.focused_session().unwrap().scroll_offset() == history,
+        "expected faster scroll with deeper overshoot, delta={fast_delta}"
+    );
+
+    // 3. Drag below the bottom edge and hold still: must auto-scroll back down toward live bottom.
+    let before_down = rt.state.focused_session().unwrap().scroll_offset();
+    rt.pointer_move(start_x, pane[1] + pane[3] + 60.0);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let after_down = rt.state.focused_session().unwrap().scroll_offset();
+    assert!(
+        after_down < before_down,
+        "expected downward auto-scroll when held below pane: before={before_down}, after={after_down}"
+    );
+
+    // 4. Releasing pointer stops auto-scroll cleanly and leaves no active scroll state.
+    rt.pointer_up(start_x, pane[1] + pane[3] + 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.selection_scroll.is_none());
+    let settled = rt.state.focused_session().unwrap().scroll_offset();
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), settled);
+}

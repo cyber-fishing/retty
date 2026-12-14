@@ -143,3 +143,73 @@ fn sidebar_connecting_dot_does_not_stretch_across_machine_row() {
         check(&snap, "connected", step);
     }
 }
+
+#[test]
+fn terminal_cursor_glides_with_spring_and_respects_reduce_motion() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    rt.frame(0.1);
+    rt.frame(0.1);
+    let before = rt
+        .presented("terminal-cursor-0")
+        .expect("animated cursor")
+        .0;
+    let session = rt.state.focused_session().unwrap();
+    session.send("printf '1234567890'\r");
+    assert!(wait(&mut rt, |s| screen(s).contains("1234567890")));
+    let mut saw_in_flight = false;
+    let mut settled = before;
+    for _ in 0..18 {
+        rt.frame(1.0 / 60.0);
+        if let Some((rect, _)) = rt.presented("terminal-cursor-0") {
+            settled = rect;
+            if rect[0] > before[0] + 2.0 && rect[0] < before[0] + 60.0 {
+                saw_in_flight = true;
+            }
+        }
+    }
+    assert!(
+        settled[0] > before[0] || saw_in_flight,
+        "expected cursor to move from {before:?}, settled={settled:?}"
+    );
+
+    // Under reduce_motion, the live block cursor layer is disabled and bell pulses stay suppressed.
+    rt.update(|s, _| s.config.reduce_motion = true);
+    rt.frame(0.1);
+    assert!(rt.presented("terminal-cursor-0").is_none());
+}
+
+#[test]
+fn focused_terminal_bell_triggers_inner_pulse_and_tab_switch_flies_pill() {
+    let mut rt = runtime(state_with_terminal());
+    let first = rt.state.focused_id().unwrap();
+    rt.state.add_terminal();
+    let second = rt.state.focused_id().unwrap();
+    rt.frame(0.0);
+    rt.frame(0.4);
+    assert!(rt.presented(&format!("tab-active-bg-{second}")).is_some());
+
+    // Switching tabs triggers Rune's matched-flight transition for the active tab pill.
+    press_button(&mut rt, &format!("terminal-tab-{first}"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.focused_id(), Some(first));
+    assert!(rt.presented(&format!("tab-active-bg-{first}")).is_some());
+
+    // Sending BEL to the focused terminal triggers the inner bell glow pulse and expires cleanly.
+    rt.state.focused_session().unwrap().send("printf '\\007'\r");
+    assert!(wait(&mut rt, |s| !s.bell_flash.is_empty()));
+    let bells = rt.state.bell_flash[&first].0;
+    let key = format!("bell-pulse-{first}-{bells}");
+    rt.frame(1.0 / 60.0);
+    let (pulse, _) = rt.presented(&key).expect("bell pulse overlay drawn");
+    let (pane, _) = rt.presented(app::PRIMARY_PANE).unwrap();
+    assert!(
+        pulse[0] >= pane[0] - 0.5
+            && pulse[1] >= pane[1] - 0.5
+            && pulse[0] + pulse[2] <= pane[0] + pane[2] + 0.5
+            && pulse[1] + pulse[3] <= pane[1] + pane[3] + 0.5,
+        "bell pulse must stay strictly inside terminal pane: pulse={pulse:?} pane={pane:?}"
+    );
+    rt.frame(0.6);
+    assert!(rt.state.bell_flash.is_empty());
+}

@@ -33,6 +33,7 @@ pub(super) fn search_bar(ui: &Ui, state: &AppState) -> Option<El> {
                 .fill(ui.field_bg)
                 .border(1.0, ui.border)
                 .color(ui.foreground)
+                .caret_style(caret_style(ui))
                 .placeholder(tr!(ui, "search.hint"), ui.faint)
                 .on_edit(|s: &mut AppState| -> &mut TextEdit {
                     match &mut s.search {
@@ -77,8 +78,13 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     };
     let focused = state.focused_id() == Some(id) && state.terminal_active();
     let cursor_style = session.screen().cursor_style();
+    let cursor_on = state.cursor_visible(cursor_style);
+    let animate_cursor = !ui.reduce_motion;
+    let command_flash = state.command_flash_in_view(id);
     let overlay = Overlay {
-        cursor: focused && state.cursor_visible(cursor_style),
+        cursor: focused && (animate_cursor || cursor_on),
+        cursor_layer: animate_cursor,
+        cursor_invert: cursor_on,
         cursor_style,
         preedit: if focused && session.alive() {
             state.preedit.as_str()
@@ -86,13 +92,103 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             ""
         },
         selection: state.selection_in_view(id),
-        command: state.command_flash_in_view(id),
+        command: if ui.reduce_motion {
+            command_flash
+        } else {
+            None
+        },
         search: state.search_query(id),
     };
     let rendered = session.render(&ui.terminal, overlay);
     let (cursor_row, cursor_col) = crate::render::cursor_cell(session.screen());
     let cell = state.cell_width;
     let line_height = state.line_height();
+    let session_grid = session.size();
+    let scroll_offset = session.scroll_offset();
+
+    let scroll_live = {
+        let mut tracks = state.scroll_tracks.borrow_mut();
+        let track = tracks
+            .entry(slot)
+            .or_insert_with(|| crate::app::ScrollTrack {
+                offset: rune::Live::new([0.0, 0.0]),
+                session_id: id,
+                last_scroll: scroll_offset,
+                last_grid: session_grid,
+            });
+        let same_context = track.session_id == id && track.last_grid == session_grid;
+        if ui.reduce_motion || !same_context || state.selection_scroll.is_some() {
+            track.offset.snap([0.0, 0.0]);
+        } else if track.last_scroll != scroll_offset {
+            let delta_scroll = scroll_offset as isize - track.last_scroll as isize;
+            let max_impulse = (line_height * 3.5).max(16.0);
+            let impulse_y = (-(delta_scroll as f32) * line_height).clamp(-max_impulse, max_impulse);
+            track
+                .offset
+                .pulse([0.0, impulse_y], [0.0, 0.0], std::time::Duration::ZERO);
+        }
+        track.session_id = id;
+        track.last_scroll = scroll_offset;
+        track.last_grid = session_grid;
+        track.offset.clone()
+    };
+
+    let animated_cursor = if animate_cursor {
+        let mut tracks = state.cursor_tracks.borrow_mut();
+        if let Some(cursor) = rendered.cursor {
+            let target = cursor.rect(cell, line_height);
+            let target_opacity = if cursor_on { 1.0 } else { 0.14 };
+            let track = tracks
+                .entry(slot)
+                .or_insert_with(|| crate::app::CursorTrack {
+                    rect: rune::Live::new(target),
+                    opacity: rune::Live::new(target_opacity),
+                    session_id: id,
+                    grid: session_grid,
+                    scroll: scroll_offset,
+                    last_rect: target,
+                    last_opacity: target_opacity,
+                    was_visible: false,
+                });
+            let snap = !track.was_visible
+                || track.session_id != id
+                || track.grid != session_grid
+                || track.scroll != scroll_offset;
+            if snap {
+                track.rect.snap(target);
+                track.opacity.snap(target_opacity);
+            } else {
+                if track.last_rect != target {
+                    track.rect.set(target);
+                }
+                if (track.last_opacity - target_opacity).abs() > f32::EPSILON {
+                    track.opacity.set(target_opacity);
+                }
+            }
+            track.session_id = id;
+            track.grid = session_grid;
+            track.scroll = scroll_offset;
+            track.last_rect = target;
+            track.last_opacity = target_opacity;
+            track.was_visible = true;
+            Some((
+                cursor.shape(),
+                target,
+                track.rect.clone(),
+                track.opacity.clone(),
+            ))
+        } else {
+            if let Some(track) = tracks.get_mut(&slot) {
+                track.was_visible = false;
+            }
+            None
+        }
+    } else {
+        if let Some(track) = state.cursor_tracks.borrow_mut().get_mut(&slot) {
+            track.was_visible = false;
+        }
+        None
+    };
 
     // Zero-height rows that take no space: one measures the font's cell advance, the other
     // anchors the input method's candidate window at the cursor.
@@ -153,9 +249,19 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let blank = rendered.text.trim().is_empty();
     if !blank || session.alive() {
         let (rows, cols) = session.screen().size();
-        let mut output = col().w_full().min_h(0.0).shrink().clip_rounded(0.0);
+        let mut content = col()
+            .key(format!("terminal-content-{slot}"))
+            .w_full()
+            .min_h(0.0);
+        if !ui.reduce_motion {
+            content = content.live_offset(
+                scroll_live
+                    .smooth_with(rune::Anim::INSTANT)
+                    .rest(Spring::smooth(0.14, 0.0)),
+            );
+        }
         if !rendered.backgrounds.is_empty() {
-            output = output.child(
+            content = content.child(
                 rune::canvas(rendered.background_shape(cell, line_height))
                     .key(format!("terminal-background-{slot}"))
                     .motion(Spring::NONE)
@@ -166,8 +272,34 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     ),
             );
         }
-        body = body.child(
-            output.child(
+        if let Some((shape, target, rect_live, op_live)) = animated_cursor {
+            let is_block = shape == crate::render::CursorShape::Block;
+            content = content.child(
+                el().key(format!("terminal-cursor-{slot}"))
+                    .inert()
+                    .absolute(target[0], target[1])
+                    .size(target[2], target[3])
+                    .radius(if is_block { 2.5 } else { 1.0 })
+                    .fill(c(ui.terminal.cursor))
+                    .box_shadow(rune::Shadow {
+                        blur: if is_block { 8.0 } else { 6.0 },
+                        color: c(ui.terminal.cursor).alpha(0.32),
+                        ..Default::default()
+                    })
+                    .live_rect(rect_live.smooth(Spring::snappy(0.11, 0.0)))
+                    .live_opacity(
+                        op_live.smooth_with(rune::Curve::tween(0.18, rune::Easing::EASE_IN_OUT)),
+                    )
+                    .motion_blur(
+                        rune::MotionBlur::auto()
+                            .with_shutter_angle(135.0)
+                            .with_max_radius(16.0)
+                            .with_smooth_shutter(true),
+                    ),
+            );
+        }
+        let output = col().w_full().min_h(0.0).shrink().clip_rounded(0.0).child(
+            content.child(
                 text(rendered.text)
                     .key(format!("terminal-output-{slot}"))
                     .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
@@ -182,6 +314,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     .color(ui.foreground),
             ),
         );
+        body = body.child(output);
     }
     #[cfg(unix)]
     {
@@ -200,20 +333,31 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 .is_some_and(vt100::Cell::underline)
         });
         let underline = if underlined { 0. } else { 1. };
-        body = body.cursor(rune::Cursor::Pointer).child(
-            el().key(format!("link-feedback-{slot}"))
-                .motion(Spring::NONE)
-                .absolute(
-                    f32::from(hit.cols.start) * cell,
-                    f32::from(hit.row) * line_height,
-                )
-                .size(f32::from(hit.cols.end - hit.cols.start) * cell, line_height)
-                .radius(3.)
-                .fill(ui.accent.alpha(if active { 0.27 } else { 0.10 }))
-                .border_sides([0., 0., underline, 0.], ui.accent),
-        );
+        let mut feedback = el()
+            .key(format!("link-feedback-{slot}"))
+            .motion(Spring::NONE)
+            .transition(Transition::none())
+            .absolute(
+                f32::from(hit.cols.start) * cell,
+                f32::from(hit.row) * line_height,
+            )
+            .size(f32::from(hit.cols.end - hit.cols.start) * cell, line_height)
+            .radius(3.)
+            .fill(ui.accent.alpha(if active { 0.27 } else { 0.10 }))
+            .border_sides([0., 0., underline, 0.], ui.accent);
+        if hit.flash_until.is_some() && !ui.reduce_motion {
+            feedback = feedback
+                .box_shadow(rune::Shadow {
+                    blur: 10.,
+                    color: ui.accent.alpha(0.35),
+                    ..Default::default()
+                })
+                .sequence(rune::Sequence::new(LINK_FLASH));
+        }
+        body = body.cursor(rune::Cursor::Pointer).child(feedback);
     }
-    if let Some(cursor) = rendered.cursor
+    if ui.reduce_motion
+        && let Some(cursor) = rendered.cursor
         && cursor.shape() != crate::render::CursorShape::Block
     {
         let [x, y, width, height] = cursor.rect(cell, line_height);
@@ -223,6 +367,47 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 .absolute(x, y)
                 .size(width, height)
                 .fill(c(ui.terminal.cursor)),
+        );
+    }
+    if !ui.reduce_motion
+        && let Some((start, end)) = command_flash
+    {
+        let rows = i32::from(session_grid.0);
+        let top = start.0.clamp(0, rows.saturating_sub(1));
+        let bottom = end.0.clamp(top, rows.saturating_sub(1));
+        let span_rows = (bottom - top + 1) as f32;
+        let flash_key = state
+            .command_flash
+            .map_or(0u64, |f| (f.until * 1000.0) as u64);
+        body = body.child(
+            el().key(format!("command-flash-{id}-{top}-{bottom}-{flash_key}"))
+                .inert()
+                .absolute(0., top as f32 * line_height)
+                .h(span_rows * line_height)
+                .w_full()
+                .radius(3.)
+                .fill(ui.accent.alpha(0.12))
+                .border_sides([0., 0., 0., 2.5], ui.accent)
+                .sequence(rune::Sequence::new(COMMAND_PULSE)),
+        );
+    }
+    if !ui.reduce_motion
+        && let Some(&(bells, _)) = state.bell_flash.get(&id)
+    {
+        body = body.child(
+            el().key(format!("bell-pulse-{id}-{bells}"))
+                .inert()
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .box_shadow(rune::Shadow {
+                    inset: true,
+                    blur: 24.,
+                    spread: 1.,
+                    color: ui.accent.alpha(0.28),
+                    ..Default::default()
+                })
+                .sequence(rune::Sequence::new(BELL_PULSE)),
         );
     }
     if !ui.reduce_motion
@@ -275,11 +460,11 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .radius(8.)
             .fill(ui.raised)
             .help(label.clone())
-            .child(symbol(
-                if connecting { &ACTIVITY } else { &INFO },
-                14.,
-                if connecting { ui.accent } else { ui.warning },
-            ))
+            .child(if connecting {
+                spinner(ui, 14., ui.accent)
+            } else {
+                symbol(&INFO, 14., ui.warning)
+            })
             .child(
                 text(short.to_owned())
                     .font(label_font(12., 550.))
@@ -355,31 +540,38 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         let offset = session.scroll_offset();
         let hint = tr!(ui, "terminal.scroll", lines = offset);
         let width = 33. + 7. * offset.to_string().len() as f32;
-        body = body.child(
-            button(ui, row())
-                .key(format!("scroll-bottom-{slot}"))
-                .absolute((w - width - 7.).max(0.), 7.)
-                .size(width, 24.)
-                .gap(4.)
-                .radius(7.)
-                .fill(ui.raised)
-                .center()
-                .role("button")
-                .label(hint.clone())
-                .help(hint)
-                .on_press(move |s: &mut AppState| {
-                    if let Some(session) = s.session_mut(id) {
-                        session.scroll_to(0);
-                    }
-                    s.activate_terminal(id);
-                })
-                .child(symbol(&DOWN, 13., ui.accent))
-                .child(
-                    text(offset.to_string())
-                        .color(ui.muted)
-                        .font(label_font(11., 550.)),
-                ),
-        );
+        let mut pill = button(ui, row())
+            .key(format!("scroll-bottom-{slot}"))
+            .absolute((w - width - 7.).max(0.), 7.)
+            .size(width, 24.)
+            .gap(4.)
+            .radius(7.)
+            .fill(if ui.reduce_motion {
+                ui.raised
+            } else {
+                ui.raised.alpha(0.88)
+            })
+            .border(1., ui.foreground.alpha(0.08))
+            .center()
+            .role("button")
+            .label(hint.clone())
+            .help(hint)
+            .on_press(move |s: &mut AppState| {
+                if let Some(session) = s.session_mut(id) {
+                    session.scroll_to(0);
+                }
+                s.activate_terminal(id);
+            })
+            .child(symbol(&DOWN, 13., ui.accent))
+            .child(
+                text(offset.to_string())
+                    .color(ui.muted)
+                    .font(label_font(11., 550.)),
+            );
+        if !ui.reduce_motion {
+            pill = pill.backdrop_blur(rune::BackdropBlur::new(10.0).saturate(1.25));
+        }
+        body = body.child(present(state, pill, 0., -8.));
     }
     body
 }
@@ -411,6 +603,22 @@ pub(super) fn empty_page(ui: &Ui) -> El {
 const LOCATE: &[rune::Beat] = &[
     rune::Beat::new(0.).opacity(0.95),
     rune::Beat::new(0.26).opacity(0.),
+];
+const COMMAND_PULSE: &[rune::Beat] = &[
+    rune::Beat::new(0.).opacity(0.0),
+    rune::Beat::new(0.09).opacity(1.0),
+    rune::Beat::new(0.32).opacity(0.85),
+    rune::Beat::new(0.66).opacity(0.0),
+];
+const BELL_PULSE: &[rune::Beat] = &[
+    rune::Beat::new(0.).opacity(0.0),
+    rune::Beat::new(0.07).opacity(1.0),
+    rune::Beat::new(0.45).opacity(0.0),
+];
+const LINK_FLASH: &[rune::Beat] = &[
+    rune::Beat::new(0.).opacity(1.0),
+    rune::Beat::new(0.10).scale(1.03).opacity(1.0),
+    rune::Beat::new(0.28).scale(1.0).opacity(0.85),
 ];
 const FOCUS: &[rune::Beat] = &[
     rune::Beat::new(0.).scale(0.65).opacity(0.5),
@@ -522,14 +730,26 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             );
         }
         if focused && !ui.reduce_motion {
-            header = header.child(
-                el().key(format!("split-location-{id}-{}", group.members.len()))
-                    .absolute(0., 0.)
-                    .h_full()
-                    .w_full()
-                    .fill(ui.accent.alpha(0.10))
-                    .sequence(rune::Sequence::new(LOCATE)),
-            );
+            header = header
+                .child(
+                    el().key(format!("pane-focus-bar-{id}"))
+                        .inert()
+                        .absolute(0., 32.)
+                        .h(2.)
+                        .w_full()
+                        .fill(ui.accent)
+                        .matched("pane-focus-bar")
+                        .matched_in_place()
+                        .matched_motion(Spring::snappy(0.22, 0.04)),
+                )
+                .child(
+                    el().key(format!("split-location-{id}-{}", group.members.len()))
+                        .absolute(0., 0.)
+                        .h_full()
+                        .w_full()
+                        .fill(ui.accent.alpha(0.10))
+                        .sequence(rune::Sequence::new(LOCATE)),
+                );
         }
         wrap = wrap.child(header);
     }
@@ -537,14 +757,20 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     // The VT grid consumes all remaining space, including on wide screens.
     #[cfg(unix)]
     if state.file_drop_hover == Some(id) {
-        wrap = wrap.child(
-            el().key(format!("file-drop-{id}"))
-                .motion(Spring::NONE)
-                .absolute(0., 0.)
-                .w_full()
-                .h_full()
-                .border(2., ui.accent),
-        );
+        let mut drop_ring = el()
+            .key(format!("file-drop-{id}"))
+            .motion(Spring::NONE)
+            .transition(Transition::none())
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .fill(ui.accent.alpha(0.06))
+            .border(2., ui.accent)
+            .border_dash(8., 5.);
+        if !ui.reduce_motion {
+            drop_ring = drop_ring.looping(rune::LoopSpec::dash_phase(0.75));
+        }
+        wrap = wrap.child(drop_ring);
     }
     wrap.child(
         col()

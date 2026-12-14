@@ -303,6 +303,11 @@ pub type Point = (i32, u16);
 pub struct Overlay<'a> {
     /// Draw the terminal cursor at the screen's cursor position.
     pub cursor: bool,
+    /// When true, the block cursor fill is rendered by Rune's animated cursor layer
+    /// instead of a static grid cell background.
+    pub cursor_layer: bool,
+    /// Invert foreground ink on the block cursor cell while the animated cursor is bright.
+    pub cursor_invert: bool,
     /// DECSCUSR style requested by the program.
     pub cursor_style: vt100::CursorStyle,
     /// Uncommitted input-method text, drawn at the cursor.
@@ -476,8 +481,12 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
                     style: overlay.cursor_style,
                 });
                 if shape == CursorShape::Block {
-                    style.fg = Some(palette.background);
-                    style.bg = Some(palette.cursor);
+                    if !overlay.cursor_layer {
+                        style.fg = Some(palette.background);
+                        style.bg = Some(palette.cursor);
+                    } else if overlay.cursor_invert {
+                        style.fg = Some(palette.background);
+                    }
                 }
             }
             let width = if cell.is_wide() && col + 1 < cols {

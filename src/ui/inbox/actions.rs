@@ -16,7 +16,7 @@ pub(super) fn more(ui: &Ui, id: TransferId) -> El {
         tr!(ui, "file.menu"),
         &MORE,
         move |s, _| {
-            s.inbox.confirm_remove = None;
+            s.inbox.clear_confirmations();
             s.inbox.actions = Some(id);
         },
     )
@@ -27,7 +27,7 @@ pub(super) fn hover(ui: &Ui, entry: &Entry, selected: bool) -> El {
     let id = entry.record.file.id;
     row()
         .h(32.)
-        .w(62.)
+        .w(94.)
         .gap(2.)
         .center()
         .group_opacity(if selected { 1. } else { 0. }, 1.)
@@ -37,6 +37,13 @@ pub(super) fn hover(ui: &Ui, entry: &Entry, selected: bool) -> El {
             reveal_label(ui),
             &FOLDER_OPEN,
             move |s, _| s.inbox.request_path(id, rune::PathAction::Reveal),
+        ))
+        .child(glyph_button(
+            ui,
+            format!("quick-remove-file-{id}"),
+            tr!(ui, "file.removeLocal"),
+            &TRASH,
+            move |s, _| s.inbox.request_remove(id),
         ))
         .child(more(ui, id))
 }
@@ -60,7 +67,7 @@ fn item(
         .radius(6.)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.inbox.actions = None;
-            s.inbox.confirm_remove = None;
+            s.inbox.clear_confirmations();
             action(s, tx)
         })
         .child(symbol(icon, 15., ui.muted))
@@ -89,7 +96,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
         )
         .modal(true, |s: &mut AppState| {
             s.inbox.actions = None;
-            s.inbox.confirm_remove = None
+            s.inbox.clear_confirmations();
         });
     body = body
         .child(item(

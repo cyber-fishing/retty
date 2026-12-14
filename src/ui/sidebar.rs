@@ -54,7 +54,7 @@ fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
     let id = page.id.clone();
     let rename_id = id.clone();
     let title = page.display_name(ui.messages).to_owned();
-    row()
+    let mut line = row()
         .key(key)
         .role("button")
         .label(title.clone())
@@ -74,43 +74,67 @@ fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
         .hover(ui.foreground.alpha(0.052))
         .cursor(rune::Cursor::Pointer)
         .radius(8.)
-        .fill(if active {
+        .fill(if active && ui.reduce_motion {
             ui.accent.alpha(0.15)
         } else {
             rune::Color::TRANSPARENT
         })
         .on_press(move |s: &mut AppState| s.select_page(&id))
-        .on_double_press(move |s: &mut AppState, tx: &mut Tx| s.start_rename(&rename_id, tx))
-        .child(symbol(
+        .on_double_press(move |s: &mut AppState, tx: &mut Tx| s.start_rename(&rename_id, tx));
+    if active && !ui.reduce_motion {
+        line = line.child(
+            el().key(format!("page-active-bg-{}", page.id))
+                .inert()
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .radius(8.)
+                .fill(ui.accent.alpha(0.15))
+                .matched("sidebar-active-pill")
+                .matched_in_place()
+                .matched_motion(Spring::snappy(0.24, 0.03))
+                .child(
+                    el().absolute(0., 7.)
+                        .size(2.5, 20.)
+                        .radius(1.25)
+                        .fill(ui.accent),
+                ),
+        );
+    }
+    line.child(
+        symbol(
             if active { &FOLDER_OPEN } else { &PAGE },
             16.,
             if active { ui.accent } else { ui.muted },
-        ))
-        .child(
-            text(title)
-                .min_w(0.)
-                .grow(1.)
-                .truncate_fade()
-                .font(label_font(13., if active { 650. } else { 500. }))
-                .color(if active { ui.foreground } else { ui.body }),
         )
-        .children(
-            (!active)
-                .then(|| {
-                    tabs::signal(
-                        ui,
-                        state,
-                        state
-                            .pages
-                            .get(&page.id)
-                            .into_iter()
-                            .flat_map(|v| v.tabs.iter().copied()),
-                        format!("page-signal-{}", page.id),
-                    )
-                })
-                .flatten(),
-        )
-        .child(more(ui, page.id.clone(), false))
+        .key(format!("page-icon-{}", page.id)),
+    )
+    .child(
+        text(title)
+            .key(format!("page-title-{}", page.id))
+            .min_w(0.)
+            .grow(1.)
+            .truncate_fade()
+            .font(label_font(13., if active { 650. } else { 500. }))
+            .color(if active { ui.foreground } else { ui.body }),
+    )
+    .children(
+        (!active)
+            .then(|| {
+                tabs::signal(
+                    ui,
+                    state,
+                    state
+                        .pages
+                        .get(&page.id)
+                        .into_iter()
+                        .flat_map(|v| v.tabs.iter().copied()),
+                    format!("page-signal-{}", page.id),
+                )
+            })
+            .flatten(),
+    )
+    .child(more(ui, page.id.clone(), false))
 }
 
 fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
@@ -144,20 +168,41 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         .center_y()
         .radius(8.)
         .hover_group()
-        .fill(if selected {
+        .fill(if selected && ui.reduce_motion {
             ui.accent.alpha(0.12)
         } else {
             rune::Color::TRANSPARENT
         })
-        .on_press(move |s: &mut AppState| s.connect_machine(&id))
-        .child(
-            text(name)
-                .min_w(0.)
-                .shrink()
-                .truncate_fade()
-                .font(label_font(13., 650.))
-                .color(ui.foreground),
+        .on_press(move |s: &mut AppState| s.connect_machine(&id));
+    if selected && !ui.reduce_motion {
+        header = header.child(
+            el().key(format!("machine-active-bg-{}", machine.id))
+                .inert()
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .radius(8.)
+                .fill(ui.accent.alpha(0.12))
+                .matched("sidebar-active-pill")
+                .matched_in_place()
+                .matched_motion(Spring::snappy(0.24, 0.03))
+                .child(
+                    el().absolute(0., 7.)
+                        .size(2.5, 20.)
+                        .radius(1.25)
+                        .fill(ui.accent),
+                ),
         );
+    }
+    header = header.child(
+        text(name)
+            .key(format!("machine-name-{}", machine.id))
+            .min_w(0.)
+            .shrink()
+            .truncate_fade()
+            .font(label_font(13., 650.))
+            .color(ui.foreground),
+    );
     let background = state
         .config
         .pages_of(&machine.id)
@@ -172,11 +217,13 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
     ) {
         header = header.child(signal);
     } else if pending {
-        header = header.child(
-            dot(ui.warning)
-                .key(format!("machine-connecting-{}", machine.id))
-                .help(tr!(ui, "session.connecting")),
-        );
+        let mut connecting = dot(ui.warning)
+            .key(format!("machine-connecting-{}", machine.id))
+            .help(tr!(ui, "session.connecting"));
+        if !ui.reduce_motion {
+            connecting = connecting.cycle(BREATHE_CYCLE);
+        }
+        header = header.child(connecting);
     }
     header = header
         .child(el().key(format!("machine-spacer-{}", machine.id)).grow(1.))
@@ -202,7 +249,11 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
                     }
                     s.save();
                 })
-                .child(symbol(if hidden { &RIGHT } else { &DOWN }, 14., ui.muted)),
+                .child(symbol(&RIGHT, 14., ui.muted).icon_rotation(if hidden {
+                    0.0
+                } else {
+                    std::f32::consts::FRAC_PI_2
+                })),
         );
     }
     let mut group = col()
@@ -211,8 +262,12 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         .gap(2.)
         .child(header);
     if !hidden {
-        for page in pages {
-            group = group.child(present(state, page_row(ui, state, page), 0., -3.));
+        for (index, page) in pages.enumerate() {
+            let mut row_el = present(state, page_row(ui, state, page), 0., -3.);
+            if !ui.reduce_motion {
+                row_el = row_el.enter_delay((index as f32 * 0.022).min(0.12));
+            }
+            group = group.child(row_el);
         }
     }
     group
@@ -227,7 +282,8 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
         .grow(1.)
         .min_h(0.)
         .w_full()
-        .scroll(rune::ScrollSpec::default());
+        .scroll(rune::ScrollSpec::default())
+        .scroll_fade(rune::ScrollFade::feather(14.0));
     let heading = row()
         .key("machines-heading")
         .w_full()

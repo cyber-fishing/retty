@@ -409,3 +409,94 @@ fn file_removal_is_safe_by_default_and_only_removes_the_bound_receipt() {
     rt.state.confirm_removal();
     assert!(wait(&mut rt, |_| !file.exists()));
 }
+
+#[cfg(unix)]
+#[test]
+fn inbox_bulk_clear_works_for_received_and_sent_views() {
+    use crate::inbox::{Delivery, Dispatch, Entry, Filter, Phase, Record};
+    use retty_daemon::{Transfer, TransferId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let make_record = |name: &str| {
+        let id = TransferId::new_v4();
+        let record = Record {
+            host: "local".into(),
+            machine: "Local".into(),
+            file: Transfer {
+                id,
+                name: name.into(),
+                bytes: 3,
+                sha256: "0".repeat(64),
+                created_at: 1,
+            },
+            received_at: Some(1),
+        };
+        let file = record.path(dir.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "abc").unwrap();
+        (record, file)
+    };
+    let (r1, f1) = make_record("one.txt");
+    let (r2, f2) = make_record("two.txt");
+    let sent_id = TransferId::new_v4();
+    let sending_id = TransferId::new_v4();
+
+    let mut state = state_with_terminal();
+    state.inbox.root = dir.path().to_owned();
+    state.inbox.entries.push(Entry {
+        record: r1,
+        phase: Phase::Received,
+        unread: false,
+    });
+    state.inbox.entries.push(Entry {
+        record: r2,
+        phase: Phase::Received,
+        unread: true,
+    });
+    state.inbox.sent.push(Dispatch {
+        id: sent_id,
+        name: "sent.txt".into(),
+        machine: "srv".into(),
+        status: Delivery::Sent("/tmp/sent.txt".into()),
+        time: 2,
+    });
+    state.inbox.sent.push(Dispatch {
+        id: sending_id,
+        name: "sending.txt".into(),
+        machine: "srv".into(),
+        status: Delivery::Sending,
+        time: 3,
+    });
+    state.open_inbox();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(0.3);
+
+    // Clear received files via footer button + confirmation.
+    press_button(&mut rt, "inbox-clear");
+    rt.frame(0.05);
+    assert!(rt.state.inbox.confirm_clear.is_some());
+    assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
+    rt.key(Key::Escape.into());
+    rt.frame(0.05);
+    assert!(rt.state.inbox.confirm_clear.is_none());
+    assert_eq!(focused_key(&rt).as_deref(), Some("inbox-clear"));
+
+    press_button(&mut rt, "inbox-clear");
+    rt.frame(0.05);
+    press_button(&mut rt, "confirm-remove");
+    assert!(wait(&mut rt, |s| s.inbox.entries.is_empty()
+        && !f1.exists()
+        && !f2.exists()));
+
+    // Switch to Sent view and clear completed history while keeping in-flight sends.
+    rt.update(|s, _| s.inbox.select(Filter::Sent));
+    rt.frame(0.05);
+    press_button(&mut rt, "inbox-clear");
+    rt.frame(0.05);
+    assert!(rt.state.inbox.confirm_clear.is_some());
+    press_button(&mut rt, "confirm-remove");
+    rt.frame(0.05);
+    assert_eq!(rt.state.inbox.sent.len(), 1);
+    assert_eq!(rt.state.inbox.sent[0].id, sending_id);
+}
