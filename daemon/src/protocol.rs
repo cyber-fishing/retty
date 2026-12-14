@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        7
+        9
     };
 }
 
@@ -125,6 +125,12 @@ pub struct Frame {
     pub bracketed_paste: bool,
     /// VT escape sequences that reproduce the viewport in a fresh parser of `session.size`.
     pub vt: String,
+    /// OSC 8 destinations omitted by vt100's formatted text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<crate::hyperlinks::Hyperlink>,
+    /// Images intersecting the viewport. The stream reader resolves cached pixels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<crate::graphics::Picture>,
     /// Last directory reported with OSC 7 (`ESC ] 7 ; file://host/path BEL`), percent-decoded.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
@@ -138,6 +144,9 @@ pub struct Frame {
     /// The highest-priority OSC 7501 signal, if the foreground program sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<crate::program::Signal>,
+    /// Recent OSC 133 command boundaries. Command text is deliberately not retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<crate::shell::State>,
 }
 
 impl Frame {
@@ -194,7 +203,13 @@ pub(crate) enum Request {
         id: crate::TransferId,
         sha256: String,
     },
+    Palette {
+        id: SessionId,
+        colors: crate::queries::Colors,
+    },
     Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colors: Option<crate::queries::Colors>,
         cwd: Option<PathBuf>,
         size: Size,
         shell: Option<PathBuf>,
@@ -226,6 +241,8 @@ pub(crate) enum Request {
     History {
         id: SessionId,
         range: Option<TextRange>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        logical: bool,
     },
     ClearHistory {
         id: SessionId,

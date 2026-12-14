@@ -58,7 +58,7 @@ impl AppState {
             if let Some(link) = self.daemon.clone() {
                 target.prepare()?;
                 let launch = target.launch(&cwd, &env, &page.init);
-                let info = link.create(&launch, size)?;
+                let info = link.create(&launch, size, self.terminal_colors())?;
                 break 'spawned TerminalSession::from_daemon(
                     id,
                     page.id.clone(),

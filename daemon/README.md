@@ -9,6 +9,8 @@
 | `src/lib.rs` | 公开接口、默认 socket 路径、`run_service`（原生双进程服务）和 `run_blocking`（单进程嵌入）。默认路径优先用 `$XDG_RUNTIME_DIR/retty/daemon.sock`，其次用 `$HOME/.retty/daemon.sock`。 |
 | `build.rs` | 对 daemon 源码、清单和 workspace 锁文件生成跨架构一致的构建指纹，让同版本代码变化也能触发升级。 |
 | `src/main.rs` | 独立进程入口，支持 `--socket`、`--ensure`、`--version` 和文件命令。 |
+| `src/queries.rs` | 根据 PTY 状态生成设备、光标、键盘、颜色和模式回复，管理同步刷新超时。 |
+| `src/hyperlinks.rs` | 记录 OSC 8 对应的屏幕单元格，限制链接数量和内存，并在重绘后核验内容。 |
 | `src/holder.rs` | 启动或重连私有 PTY 服务，验证协议并转发有序控制请求。 |
 | `src/flow_control.rs` | 根据链路时延和接收速度为数据通道分配发送额度，限制 SSH 中等待发送的文件数据。 |
 | `src/program.rs` | 接收程序主动报告的 OSC 7501 状态，合并子任务信号。 |
@@ -30,8 +32,8 @@ pub use transfer::{Transfer, TransferId, MAX_FILE_SIZE};
 pub use protocol::{DaemonInfo, Frame, SessionId, SessionInfo, Size, Status, TextRange};
 pub use server::serve;          // async fn serve(path: &Path) -> io::Result<()>
 pub use session::CreateSpec;    // { cwd, size, shell, args, env }，实现 Default/Clone/Debug
-pub const PROTOCOL_VERSION: u32; // 当前为 7
-pub fn build_id() -> &'static str; // "0.1.0+protocol.7+<64 个十六进制字符>"
+pub const PROTOCOL_VERSION: u32; // 当前为 9
+pub fn build_id() -> &'static str; // "0.1.0+protocol.9+<64 个十六进制字符>"
 pub fn process_cwd(pid: u32) -> Option<PathBuf>;
 pub fn socket_path() -> io::Result<PathBuf>;
 pub fn run_blocking(path: &Path) -> io::Result<()>;
@@ -103,7 +105,13 @@ impl ShutdownHandle {
 
 ## 协议
 
-每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 7）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
+协议 9 为创建会话增加可选的 `colors`，通过 `palette` 更新后续查询所用的颜色。数组依次包含前景、背景、光标和 16 个 ANSI 色值，均为 RGB 整数。历史查询可选 `logical`，默认仍按物理行返回。旧 PTY 进程继续存活期间跳过这些扩展。见[终端兼容性](../docs/terminal-compatibility.md)。
+
+协议 9 的可选字段 `Frame.shell` 保存 OSC 133 命令边界与退出码，`Frame.pictures` 保存位图位置及像素。每次挂接的首帧和独立快照都携带完整像素。同一订阅中仍可见的位图通过序号复用，客户端在合并显示帧之前补齐像素。GUI 将挂接首帧中的剪贴板序号作为基准，避免重连时再次写入。
+
+协议 8 在 `Frame` 中增加可选的 `links` 字段，用于保留 OSC 8 的 HTTP(S) 地址、可见行号和列区间。旧版本缺少此字段时，客户端仍可从显示文本中识别普通网址。
+
+每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 9）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
 
 | 请求（`op` 字段） | 响应 |
 | --- | --- |
@@ -114,13 +122,14 @@ impl ShutdownHandle {
 | `observe { id }` | 只读完整画面流，最多两帧等待接收确认 |
 | `credit` | 仅用于 observe，每接收一帧归还一个额度 |
 | `list` | `sessions`：会话列表，含已退出但未关闭的会话 |
-| `create { cwd, size, shell, args, env }` | `created`：新会话信息 |
+| `create { cwd, size, shell, args, env, colors? }` | `created`：新会话信息 |
 | `attach { id, interval_ms? }` | 连接转为画面流，持续发送 `frame`，直到 shell 退出或会话关闭。`interval_ms` 省略时为 16 |
 | `interval { ms }` | 仅用于挂接连接，调整帧间隔，无响应；在控制连接上返回 `invalid_input` |
 | `input { id, bytes }` | `ack` |
 | `resize { id, size }` | `ack` |
 | `snapshot { id, offset }` | `frame` |
-| `history { id, range }` | `lines`。按显示顺序返回历史和当前画面，范围可省略。端点含首尾，使用绝对行号和单元格列号，均从 0 开始。 |
+| `palette { id, colors }` | `ack`。更新当前会话的主题。 |
+| `history { id, range, logical? }` | `lines`。按显示顺序返回历史和当前画面，范围可省略。端点含首尾，使用绝对行号和单元格列号，均从 0 开始。 |
 | `clear_history { id }` | `ack`。清空回滚历史，不重启 Shell。 |
 | `close { id }` | `ack` |
 | `offer { name, bytes }` | 服务端预留容量并回复 `ack`。发送端写入恰好 `bytes` 个二进制字节，服务端落盘后返回 `queued` 和文件元数据。 |
@@ -150,7 +159,7 @@ impl ShutdownHandle {
 
 ## 运行时行为
 
-原生程序的公共 socket 由核心进程监听，文件队列也由它管理。单独的 PTY 进程监听同目录的 `.h` 私有 socket，持有 Shell、解析器和历史。核心因崩溃退出或收到 `retire` 后，新核心可以重用原 PTY 进程。升级仅适用于兼容的协议 7 核心。已有 PTY 进程的代码在会话存续期间保留，下次空闲启动时才能替换。显式停服、主机重启和 PTY 进程本身退出会结束原进程。库的 `serve` 和 `run_blocking` 仍支持单进程运行。
+原生程序的公共 socket 由核心进程监听，文件队列也由它管理。单独的 PTY 进程监听同目录的 `.h` 私有 socket，持有 Shell、解析器和历史。核心因崩溃退出或收到 `retire` 后，新核心可以重用原 PTY 进程。有活跃会话时，仅在协议版本相同时主动替换核心。已有 PTY 进程的代码在会话存续期间保留，下次空闲启动时才能替换。显式停服、主机重启和 PTY 进程本身退出会结束原进程。库的 `serve` 和 `run_blocking` 仍支持单进程运行。
 
 - **会话。**无人挂接时仍持续读取并解析输出。每批输出、尺寸变化和状态变化都会递增 `revision`。专用线程等待子进程退出并回收，记录退出码或信号。已退出的会话保留在列表中，最终画面仍可通过 `snapshot` 查询，直到 `close`。
 - **socket。** 运行目录不存在时以 0700 创建，已存在的目录不修改权限。通过相邻的 `.lock` 串行化启动。绑定后先将 socket 设为 0600，再开始监听，并通过 `peer_cred` 丢弃其他用户的连接。路径上已有可连接的 socket 时返回 `AddrInUse`，即另一个 daemon 正在运行。遗留的 socket 会被删除后重新绑定。路径上是普通文件时报错，不删除。

@@ -220,12 +220,17 @@ pub enum SessionStatus {
 /// Collects terminal-to-host notifications from the VT stream.
 #[derive(Default)]
 pub struct Tracker {
+    #[cfg(unix)]
+    pub(crate) graphics: crate::graphics::Graphics,
+    pub(crate) links: crate::hyperlinks::Links,
+    pub(crate) replies: crate::queries::Replies,
     title: Option<String>,
     /// Directory reported by the shell with OSC 7.
     cwd: Option<PathBuf>,
     /// Most recent OSC 52 clipboard write and its sequence number.
     clipboard: Option<(u64, String)>,
     bell: u64,
+    shell: crate::shell::Commands,
     #[cfg(unix)]
     reports: retty_daemon::program::Reports,
     #[cfg(unix)]
@@ -238,7 +243,52 @@ impl vt100::Callbacks for Tracker {
         self.title = (!title.is_empty()).then_some(title);
     }
 
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        a: Option<u8>,
+        b: Option<u8>,
+        params: &[&[u16]],
+        op: char,
+    ) {
+        self.replies.csi(screen, a, b, params, op);
+    }
+
+    fn unhandled_dcs(&mut self, screen: &mut vt100::Screen, kind: u8, data: &[u8]) {
+        self.replies.dcs(screen, kind, data);
+    }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        self.shell.scroll(alternate_screen);
+        #[cfg(unix)]
+        self.graphics.scroll(alternate_screen, 1);
+    }
+
+    #[cfg(unix)]
+    fn clear_display(&mut self, alternate: bool) {
+        self.graphics.clear(alternate);
+    }
+
+    #[cfg(unix)]
+    fn kitty_graphics(&mut self, screen: &mut vt100::Screen, data: &[u8]) {
+        self.graphics.kitty(screen, data, &mut self.replies);
+    }
+
+    #[cfg(unix)]
+    fn sixel(&mut self, screen: &mut vt100::Screen, params: &[u16], data: &[u8]) {
+        self.graphics.sixel(screen, params, data);
+    }
+
+    fn osc_cancelled(&mut self, screen: &mut vt100::Screen) {
+        self.links.cancel(screen);
+    }
+
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        #[cfg(unix)]
+        self.graphics.osc(screen, params);
+        self.links.osc(screen, params);
+        self.replies.osc(params);
+        self.shell.osc(screen, params);
         #[cfg(unix)]
         {
             self.reports.osc(params);
@@ -256,6 +306,10 @@ impl vt100::Callbacks for Tracker {
             let seq = self.clipboard.as_ref().map_or(1, |(seq, _)| seq + 1);
             self.clipboard = Some((seq, text));
         }
+    }
+
+    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8]) {
+        // Clipboard reads are deliberately never answered.
     }
 
     fn audible_bell(&mut self, _: &mut vt100::Screen) {
@@ -333,7 +387,8 @@ enum Event {
 struct DirectPty {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<(Vec<u8>, Option<Arc<()>>)>,
+    reply_slots: Arc<()>,
 }
 
 enum Backend {
@@ -373,7 +428,13 @@ pub struct TerminalSession {
     #[cfg(unix)]
     live_revision: u64,
     clipboard_seen: u64,
+    /// The first daemon frame establishes a baseline instead of replaying an old OSC 52 write.
+    #[cfg(unix)]
+    clipboard_baseline_pending: bool,
     visible: Option<bool>,
+    #[cfg(unix)]
+    pictures: crate::pictures::Cache,
+    last_focus: Option<bool>,
 }
 
 /// One cell of text with its column, wide characters taking a single entry.
@@ -459,7 +520,7 @@ impl TerminalSession {
             .take_writer()
             .map_err(|error| tr!("terminal.write", error = error))?;
         let (event_tx, events) = mpsc::sync_channel::<Event>(EVENT_CHANNEL_CAP);
-        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (input, input_rx) = mpsc::channel::<(Vec<u8>, Option<Arc<()>>)>();
 
         let output_wake = Arc::clone(&wake_slot);
         std::thread::Builder::new()
@@ -490,7 +551,7 @@ impl TerminalSession {
         std::thread::Builder::new()
             .name(format!("retty-pty-write-{id}"))
             .spawn(move || {
-                while let Ok(bytes) = input_rx.recv() {
+                while let Ok((bytes, _slot)) = input_rx.recv() {
                     if writer.write_all(&bytes).is_err() {
                         break;
                     }
@@ -510,6 +571,7 @@ impl TerminalSession {
                 master: pair.master,
                 child,
                 input,
+                reply_slots: Arc::new(()),
             }),
             events,
             input_version: std::cell::Cell::new(next_input_version()),
@@ -523,7 +585,12 @@ impl TerminalSession {
             #[cfg(unix)]
             live_revision: 0,
             clipboard_seen: 0,
+            #[cfg(unix)]
+            clipboard_baseline_pending: false,
             visible: None,
+            #[cfg(unix)]
+            pictures: Default::default(),
+            last_focus: None,
         })
     }
 
@@ -587,7 +654,12 @@ impl TerminalSession {
             #[cfg(unix)]
             live_revision: 0,
             clipboard_seen: 0,
+            #[cfg(unix)]
+            clipboard_baseline_pending: true,
             visible: None,
+            #[cfg(unix)]
+            pictures: Default::default(),
+            last_focus: None,
         })
     }
 
@@ -618,7 +690,12 @@ impl TerminalSession {
             #[cfg(unix)]
             live_revision: 0,
             clipboard_seen: 0,
+            #[cfg(unix)]
+            clipboard_baseline_pending: true,
             visible: None,
+            #[cfg(unix)]
+            pictures: Default::default(),
+            last_focus: None,
         }
     }
 
@@ -688,9 +765,35 @@ impl TerminalSession {
             return;
         }
         self.input_version.set(next_input_version());
+        self.write_input(bytes);
+    }
+
+    pub fn report_focus(&mut self, focused: bool) {
+        let old = self.last_focus.replace(focused);
+        if old.is_some_and(|previous| previous != focused)
+            && self.alive()
+            && self.parser.screen().report_focus()
+        {
+            self.write_input(if focused {
+                b"\x1b[I".to_vec()
+            } else {
+                b"\x1b[O".to_vec()
+            });
+        }
+    }
+
+    pub fn sync_delay(&self) -> Option<std::time::Duration> {
+        self.parser
+            .callbacks()
+            .replies
+            .deadline()
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    fn write_input(&self, bytes: Vec<u8>) {
         match &self.backend {
             Backend::Direct(pty) => {
-                let _ = pty.input.send(bytes);
+                let _ = pty.input.send((bytes, None));
             }
             #[cfg(unix)]
             Backend::Daemon(session) => session.input(bytes),
@@ -731,7 +834,11 @@ impl TerminalSession {
         if resized
             && let (Some(nz_rows), Some(nz_cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols))
         {
-            self.parser.screen_mut().set_size(nz_rows, nz_cols);
+            self.parser.callbacks_mut().replies.release();
+            self.parser.set_size(nz_rows, nz_cols);
+            if matches!(self.backend, Backend::Direct(_)) {
+                self.scroll = self.parser.screen().scrollback();
+            }
             self.last_size = (rows, cols);
         }
     }
@@ -742,7 +849,7 @@ impl TerminalSession {
 
     /// Applies queued output up to [`DRAIN_BYTE_BUDGET`]. Returns `(changed, more_pending)`.
     pub fn drain_output(&mut self) -> (bool, bool) {
-        let mut changed = false;
+        let mut changed = self.parser.callbacks_mut().replies.expire();
         let mut more = false;
         let mut bytes_processed = 0usize;
         #[cfg(unix)]
@@ -753,10 +860,21 @@ impl TerminalSession {
             match event {
                 Event::Output(bytes) => {
                     bytes_processed += bytes.len();
+                    self.parser.callbacks_mut().replies.begin_batch();
                     self.parser.process(&bytes);
+                    let tracker = self.parser.callbacks_mut();
+                    tracker.replies.end_batch();
                     #[cfg(unix)]
-                    if self.parser.callbacks_mut().reports.take_query() {
-                        self.send(retty_daemon::program::REPLY);
+                    if tracker.reports.take_query() {
+                        tracker.replies.status(retty_daemon::program::REPLY);
+                    }
+                    let replies = tracker.replies.take();
+                    if !replies.is_empty()
+                        && let Backend::Direct(pty) = &self.backend
+                        && Arc::strong_count(&pty.reply_slots) <= 16
+                    {
+                        // Preserve ordering with keystrokes without invalidating a pending paste.
+                        let _ = pty.input.send((replies, Some(pty.reply_slots.clone())));
                     }
                     if bytes_processed >= DRAIN_BYTE_BUDGET {
                         more = true;
@@ -784,9 +902,12 @@ impl TerminalSession {
             } else {
                 // Do not jump back to the live viewport while reading history.
                 self.history = frame.history_rows;
-                self.parser.callbacks_mut().bell = frame.bell;
-                self.parser.callbacks_mut().program = frame.program;
-                self.parser.callbacks_mut().clipboard = frame.clipboard;
+                self.note_frame_clipboard(&frame.clipboard);
+                let tracker = self.parser.callbacks_mut();
+                tracker.bell = frame.bell;
+                tracker.program = frame.program;
+                tracker.clipboard = frame.clipboard.clone();
+                tracker.shell = crate::shell::Commands::restore(frame.shell.clone());
             }
         }
         #[cfg(unix)]
@@ -810,7 +931,21 @@ impl TerminalSession {
             self.status = SessionStatus::Exited(Some(exit.exit_code()));
             changed = true;
         }
+        // A long drain can itself cross the deadline; do not leave expired state behind
+        // merely because the timeout elapsed after the initial expiry check.
+        changed |= self.parser.callbacks_mut().replies.expire();
         (changed, more)
+    }
+
+    #[cfg(unix)]
+    fn note_frame_clipboard(&mut self, clipboard: &Option<(u64, String)>) {
+        if !self.clipboard_baseline_pending {
+            return;
+        }
+        self.clipboard_baseline_pending = false;
+        if let Some((seq, _)) = clipboard {
+            self.clipboard_seen = self.clipboard_seen.max(*seq);
+        }
     }
 
     #[cfg(unix)]
@@ -821,13 +956,16 @@ impl TerminalSession {
             }
             self.live_revision = frame.session.revision;
         }
+        self.note_frame_clipboard(&frame.clipboard);
         let size = frame.session.size;
         let mut next = parser(size.rows, size.cols, 0);
         if frame.alternate_screen {
             next.process(b"\x1b[?1049h");
         }
         next.process(frame.vt.as_bytes());
-        let tracker = next.callbacks_mut();
+        let (screen, tracker) = next.screen_and_callbacks_mut();
+        tracker.links.restore_on(screen, &frame.links);
+        self.pictures.remote.clone_from(&frame.pictures);
         tracker.title = (!frame.title.is_empty()).then(|| frame.title.clone());
         tracker.cwd = if self.remote && !self.hosted_remote {
             frame.cwd.clone()
@@ -837,6 +975,7 @@ impl TerminalSession {
         tracker.clipboard = frame.clipboard.clone();
         tracker.bell = frame.bell;
         tracker.program = frame.program;
+        tracker.shell = crate::shell::Commands::restore(frame.shell.clone());
         self.parser = next;
         self.history = frame.history_rows;
         if let retty_daemon::Status::Exited { code, .. } = &frame.session.status {
@@ -889,6 +1028,12 @@ impl TerminalSession {
     #[cfg(unix)]
     pub fn program_signal(&self) -> Option<retty_daemon::program::Signal> {
         self.parser.callbacks().program.filter(|_| self.alive())
+    }
+
+    /// Recent OSC 133 command boundaries, without any captured command text.
+    #[cfg(test)]
+    pub fn shell_state(&self) -> Option<crate::shell::State> {
+        self.parser.callbacks().shell.state()
     }
 
     pub fn bell_count(&self) -> u64 {
@@ -992,21 +1137,62 @@ impl TerminalSession {
             .unwrap_or(&self.shell_name)
     }
 
+    #[cfg(unix)]
+    pub fn display_pictures(&self, body: rune::El, cell: f32, height: f32) -> rune::El {
+        if matches!(self.backend, Backend::Direct(_)) {
+            let images = self.parser.callbacks().graphics.visible(self.screen());
+            self.pictures.draw(body, &images, cell, height)
+        } else {
+            self.pictures
+                .draw(body, &self.pictures.remote, cell, height)
+        }
+    }
+
+    pub fn hyperlink(&self, row: u16, col: u16) -> Option<&str> {
+        if self.parser.callbacks().replies.frozen().is_some() {
+            return None;
+        }
+        self.parser.callbacks().links.at(self.screen(), row, col)
+    }
+
+    pub fn set_palette(&mut self, colors: crate::queries::Colors) {
+        match &mut self.backend {
+            Backend::Direct(pty) => {
+                let (screen, tracker) = self.parser.screen_and_callbacks_mut();
+                tracker.replies.set_colors(screen, colors);
+                let replies = tracker.replies.take();
+                if !replies.is_empty() && Arc::strong_count(&pty.reply_slots) <= 16 {
+                    let _ = pty.input.send((replies, Some(pty.reply_slots.clone())));
+                }
+            }
+            #[cfg(unix)]
+            Backend::Daemon(d) => d.set_palette(colors),
+            #[cfg(unix)]
+            Backend::Pending(_) => {}
+        }
+    }
+
     pub fn screen(&self) -> &vt100::Screen {
-        self.parser.screen()
+        self.parser
+            .callbacks()
+            .replies
+            .frozen()
+            .unwrap_or_else(|| self.parser.screen())
     }
 
     /// Plain text of the visible screen, mainly for tests and copying.
     pub fn contents(&self) -> String {
-        self.parser.screen().contents()
+        self.screen().contents()
     }
 
     pub fn render(&self, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
+        let screen = self.screen();
         let overlay = Overlay {
             cursor: overlay.cursor && self.alive() && self.scroll == 0,
+            cursor_style: screen.cursor_style(),
             ..overlay
         };
-        render::render(self.parser.screen(), palette, overlay)
+        render::render(screen, palette, overlay)
     }
 
     pub fn scroll_offset(&self) -> usize {
@@ -1054,7 +1240,14 @@ impl TerminalSession {
             daemon.clear();
         }
         if let Backend::Direct(_) = &self.backend {
-            self.parser.screen_mut().clear_scrollback();
+            let (screen, tracker) = self.parser.screen_and_callbacks_mut();
+            tracker.shell.clear_history(screen);
+            #[cfg(unix)]
+            tracker
+                .graphics
+                .scroll(false, screen.scrollback_len() as i32);
+            screen.clear_scrollback();
+            tracker.links.clear(screen);
         }
         self.scroll = 0;
     }
@@ -1141,13 +1334,90 @@ pub fn ssh_control_path(machine_id: &str) -> PathBuf {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyModes {
     pub application_cursor: bool,
+    pub disambiguate: bool,
+    pub report_all_keys: bool,
+    pub report_associated_text: bool,
+    pub modify_other_keys: u16,
 }
 
 impl KeyModes {
     pub fn of(screen: &vt100::Screen) -> Self {
+        let flags = screen.keyboard_flags();
         Self {
             application_cursor: screen.application_cursor(),
+            disambiguate: flags & 1 != 0,
+            report_all_keys: flags & 8 != 0,
+            report_associated_text: flags & 16 != 0,
+            modify_other_keys: screen.modify_other_keys(),
         }
+    }
+}
+
+/// Rune can report a C0 character instead of the logical key on some platforms.
+/// CSI-u uses the printable key's codepoint, not the resulting control byte.
+fn kitty_key_code(ch: char, ctrl: bool) -> u32 {
+    if ctrl {
+        let base = match ch {
+            '\0' => Some(' '),
+            '\x01'..='\x1a' => char::from_u32(ch as u32 + 96),
+            '\x1b' => Some('['),
+            '\x1c' => Some('\\'),
+            '\x1d' => Some(']'),
+            '\x1e' => Some('^'),
+            '\x1f' => Some('_'),
+            '\x7f' => Some('?'),
+            _ => None,
+        };
+        if let Some(base) = base {
+            return u32::from(base);
+        }
+    }
+    // Rune supplies the shifted character for ordinary text. Lowercasing
+    // recovers the key code for letters without inventing layout-specific
+    // mappings for shifted punctuation.
+    let mut lowercase = ch.to_lowercase();
+    let first = lowercase.next().unwrap_or(ch);
+    if lowercase.next().is_none() {
+        u32::from(first)
+    } else {
+        u32::from(ch)
+    }
+}
+
+fn encode_kitty_unicode(code: u32, modifier: u8, text: Option<&str>) -> Vec<u8> {
+    let mut out = format!("\x1b[{code}");
+    if modifier != 1 || text.is_some() {
+        out.push(';');
+        out.push_str(&modifier.to_string());
+    }
+    if let Some(text) = text {
+        out.push(';');
+        for (index, ch) in text.chars().enumerate() {
+            if index != 0 {
+                out.push(':');
+            }
+            out.push_str(&u32::from(ch).to_string());
+        }
+    }
+    out.push('u');
+    out.into_bytes()
+}
+
+fn kitty_associated_text(key: &rune::Key, mods: rune::Mods) -> Option<&str> {
+    let rune::Key::Text(text) = key else {
+        return None;
+    };
+    // Ctrl chords (apart from Ctrl+Alt/AltGr text), Super chords and control
+    // characters are key events, not associated text. IME commits bypass key
+    // encoding entirely and remain plain UTF-8.
+    if text.is_empty()
+        || text.chars().any(char::is_control)
+        || mods.logo
+        || (mods.ctrl && !mods.alt)
+    {
+        None
+    } else {
+        Some(text)
     }
 }
 
@@ -1158,6 +1428,71 @@ pub fn encode_key(key: &rune::KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
     // ⌘ shortcuts belong to the app (copy, paste, new tab); Ctrl is the terminal's on macOS.
     if mods.cmd && !mods.ctrl {
         return None;
+    }
+
+    let modifier = 1
+        + u8::from(mods.shift)
+        + 2 * u8::from(mods.alt)
+        + 4 * u8::from(mods.ctrl)
+        + 8 * u8::from(mods.logo);
+
+    // Kitty takes precedence when both enhanced keyboard protocols are on.
+    // Flag 16 only adds a field to sequences enabled by flags 1 or 8.
+    if modes.disambiguate || modes.report_all_keys {
+        let modified_text = mods.ctrl || mods.alt || mods.logo;
+        let code = match &key.key {
+            Key::Enter if modes.report_all_keys || modifier > 1 => Some(13),
+            Key::Backspace if modes.report_all_keys || modifier > 1 => Some(127),
+            Key::Tab if modes.report_all_keys || modifier > 1 => Some(9),
+            Key::Escape => Some(27),
+            Key::Command(_) | Key::Text(_)
+                if modes.report_all_keys || (modes.disambiguate && modified_text) =>
+            {
+                let ch = match &key.key {
+                    Key::Command(ch) => Some(*ch),
+                    Key::Text(text) => text.chars().next(),
+                    _ => None,
+                };
+                ch.map(|ch| kitty_key_code(ch, mods.ctrl))
+            }
+            _ => None,
+        };
+        if let Some(code) = code {
+            let text = modes
+                .report_associated_text
+                .then(|| kitty_associated_text(&key.key, mods))
+                .flatten();
+            return Some(encode_kitty_unicode(code, modifier, text));
+        }
+    }
+
+    // Preserve xterm modifyOtherKeys behavior when Kitty disambiguation did
+    // not claim the event. In particular, level 1 keeps legacy Ctrl chords.
+    if modes.modify_other_keys != 0 {
+        let code = match &key.key {
+            Key::Enter if modifier > 1 => Some(13),
+            Key::Backspace if modifier > 1 => Some(127),
+            Key::Tab if modifier > 1 => Some(9),
+            Key::Escape if modifier > 1 => Some(27),
+            Key::Command(_) | Key::Text(_)
+                if (mods.ctrl || mods.alt) && modes.modify_other_keys == 2 =>
+            {
+                let ch = match &key.key {
+                    Key::Command(ch) => Some(*ch),
+                    Key::Text(text) if text.len() == 1 => text.chars().next(),
+                    _ => None,
+                };
+                ch.filter(char::is_ascii).map(|c| match c {
+                    '\0' => 32,
+                    '\x01'..='\x1a' => c as u32 + 96,
+                    _ => c.to_ascii_lowercase() as u32,
+                })
+            }
+            _ => None,
+        };
+        if let Some(code) = code {
+            return Some(format!("\x1b[27;{modifier};{code}~").into_bytes());
+        }
     }
 
     if mods.ctrl {
@@ -1187,11 +1522,10 @@ pub fn encode_key(key: &rune::KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
         }
     }
 
-    let modifier = 1 + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(mods.ctrl);
     let cursor = |letter: u8| -> Vec<u8> {
         if modifier > 1 {
             format!("\x1b[1;{modifier}{}", letter as char).into_bytes()
-        } else if modes.application_cursor {
+        } else if modes.application_cursor && !modes.report_all_keys {
             vec![0x1b, b'O', letter]
         } else {
             vec![0x1b, b'[', letter]
@@ -1242,6 +1576,8 @@ pub enum MouseKind {
     Press(u8),
     Release(u8),
     Drag(u8),
+    /// Motion with no button held, reported only in DECSET 1003 mode.
+    Motion,
     WheelUp,
     WheelDown,
 }
@@ -1264,6 +1600,7 @@ pub fn encode_mouse(
             Mode::PressRelease | Mode::ButtonMotion | Mode::AnyMotion
         ),
         MouseKind::Drag(_) => matches!(mode, Mode::ButtonMotion | Mode::AnyMotion),
+        MouseKind::Motion => mode == Mode::AnyMotion,
     };
     if !wanted {
         return None;
@@ -1271,6 +1608,7 @@ pub fn encode_mouse(
     let mut code: u32 = match kind {
         MouseKind::Press(button) | MouseKind::Release(button) => u32::from(button.min(2)),
         MouseKind::Drag(button) => 32 + u32::from(button.min(2)),
+        MouseKind::Motion => 35,
         MouseKind::WheelUp => 64,
         MouseKind::WheelDown => 65,
     };
@@ -1325,14 +1663,51 @@ mod tests {
         encode_key(&event(key, mods), KeyModes::default())
     }
 
+    fn kitty(flags: u16) -> KeyModes {
+        KeyModes {
+            disambiguate: flags & 1 != 0,
+            report_all_keys: flags & 8 != 0,
+            report_associated_text: flags & 16 != 0,
+            ..Default::default()
+        }
+    }
+
+    fn assert_keys(modes: KeyModes, cases: Vec<(Key, Mods, &[u8])>) {
+        for (key, mods, expected) in cases {
+            assert_eq!(
+                encode_key(&event(key.clone(), mods), modes),
+                Some(expected.to_vec()),
+                "unexpected encoding for {key:?} with {mods:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_delayed_snapshot_cannot_replace_more_recent_live_output() {
-        use retty_daemon::{Frame, SessionId, SessionInfo, Size, Status};
-        let id = SessionId::new_v4();
-        let mut term =
-            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(id));
-        let mut frame = Frame {
+    fn unclosed_synchronized_output_expires_without_more_events() {
+        let mut term = TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), None);
+        term.status = SessionStatus::Running;
+        let (output, events) = mpsc::sync_channel(1);
+        term.events = events;
+        output
+            .send(Event::Output(
+                b"before\x1b[?2026h\x1b[H\x1b[Kafter".to_vec(),
+            ))
+            .unwrap();
+
+        assert!(term.drain_output().0);
+        assert_eq!(term.contents(), "before");
+        assert!(term.sync_delay().is_some());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(term.drain_output().0);
+        assert_eq!(term.contents(), "after");
+        assert!(term.sync_delay().is_none());
+    }
+
+    #[cfg(unix)]
+    fn daemon_frame(id: retty_daemon::SessionId, revision: u64) -> retty_daemon::Frame {
+        use retty_daemon::{SessionInfo, Size, Status};
+        retty_daemon::Frame {
             session: SessionInfo {
                 id,
                 pid: 1,
@@ -1341,7 +1716,7 @@ mod tests {
                 initial_cwd: "/".into(),
                 size: Size::default(),
                 status: Status::Running,
-                revision: 42,
+                revision,
                 cwd: None,
             },
             offset: 0,
@@ -1350,20 +1725,119 @@ mod tests {
             title: "new".into(),
             application_cursor: false,
             bracketed_paste: false,
-            vt: "latest output".into(),
+            vt: String::new(),
+            links: vec![],
+            pictures: vec![],
             cwd: None,
-            clipboard: Some((2, "recent".into())),
+            clipboard: None,
             bell: 2,
             program: None,
-        };
+            shell: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_delayed_snapshot_cannot_replace_more_recent_live_output() {
+        let id = retty_daemon::SessionId::new_v4();
+        let mut term =
+            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(id));
+        let mut frame = daemon_frame(id, 42);
+        frame.vt = "baseline".into();
+        frame.clipboard = Some((1, "before attachment".into()));
+        term.apply_frame(&frame);
+        assert!(term.take_clipboard().is_none());
+
+        frame.session.revision = 43;
+        frame.vt = "latest output".into();
+        frame.clipboard = Some((2, "recent".into()));
         term.apply_frame(&frame);
         assert_eq!(term.take_clipboard().as_deref(), Some("recent"));
-        frame.session.revision -= 1;
+        frame.session.revision = 42;
         frame.vt = "stale".into();
         frame.clipboard = Some((1, "old".into()));
         term.apply_frame(&frame);
         assert!(term.contents().contains("latest output"));
         assert!(term.take_clipboard().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_and_reconnect_do_not_replay_clipboard_writes() {
+        use crate::shell::{Command, Position, State};
+        let id = retty_daemon::SessionId::new_v4();
+        let mut term =
+            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(id));
+        let state = State {
+            first_line: 4,
+            commands: vec![Command {
+                prompt: Position { line: 4, column: 0 },
+                input: Some(Position { line: 4, column: 2 }),
+                output: Some(Position { line: 5, column: 0 }),
+                end: Some(Position { line: 6, column: 0 }),
+                exit_code: Some(9),
+            }],
+        };
+        let mut frame = daemon_frame(id, 1);
+        frame.clipboard = Some((8, "before attachment".into()));
+        frame.shell = Some(state.clone());
+        term.apply_frame(&frame);
+        assert!(term.take_clipboard().is_none());
+        assert_eq!(term.shell_state(), Some(state));
+
+        // Frames from an older daemon omit the optional shell field entirely.
+        let mut json = serde_json::to_value(&frame).unwrap();
+        json.as_object_mut().unwrap().remove("shell");
+        let old: retty_daemon::Frame = serde_json::from_value(json).unwrap();
+        assert!(old.shell.is_none());
+
+        frame.session.revision = 2;
+        frame.clipboard = Some((9, "new write".into()));
+        term.apply_frame(&frame);
+        assert_eq!(term.take_clipboard().as_deref(), Some("new write"));
+
+        let fresh = TerminalSession::pending(2, "test".into(), "/".into(), "sh".into(), Some(id));
+        term.reattach(fresh);
+        frame.session.revision = 3;
+        frame.clipboard = Some((10, "while disconnected".into()));
+        term.apply_frame(&frame);
+        assert!(term.take_clipboard().is_none());
+        frame.session.revision = 4;
+        frame.clipboard = Some((11, "after reconnect".into()));
+        term.apply_frame(&frame);
+        assert_eq!(term.take_clipboard().as_deref(), Some("after reconnect"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_frame_restores_decscusr_for_rendering() {
+        use retty_daemon::SessionId;
+        let id = SessionId::new_v4();
+        let mut source = parser(10, 40, 0);
+        source.process(b"\x1b[3 q");
+        let mut frame = daemon_frame(id, 1);
+        frame.vt = source.screen().state_formatted();
+        assert!(frame.vt.contains("\x1b[3 q"));
+
+        let mut term =
+            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(id));
+        term.apply_frame(&frame);
+        term.status = SessionStatus::Running;
+        assert_eq!(
+            term.screen().cursor_style(),
+            vt100::CursorStyle::BlinkUnderline
+        );
+        let rendered = term.render(
+            &Palette::default(),
+            Overlay {
+                cursor: true,
+                ..Overlay::default()
+            },
+        );
+        assert_eq!(
+            rendered.cursor.unwrap().style,
+            vt100::CursorStyle::BlinkUnderline
+        );
     }
 
     #[test]
@@ -1385,6 +1859,33 @@ mod tests {
         assert_eq!(tracker.clipboard, Some((1, "hello".to_owned())));
         assert_eq!(tracker.bell, 1);
         assert_eq!(base64_decode(b"5Lit5paH"), Some("中文".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn direct_parser_records_shell_commands_and_ignores_clipboard_reads() {
+        let mut parser = parser(4, 20, 10);
+        parser.process(b"\x1b]52;c;?\x07");
+        assert!(parser.callbacks_mut().replies.take().is_empty());
+        parser.process(
+            b"\x1b]133;A\x07prompt$ \x1b]133;B\x07secret\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;17\x07",
+        );
+        let state = parser.callbacks().shell.state().unwrap();
+        assert_eq!(state.commands.len(), 1);
+        let command = state.commands[0];
+        assert_eq!(
+            command.prompt,
+            crate::shell::Position { line: 0, column: 0 }
+        );
+        assert_eq!(
+            command.input,
+            Some(crate::shell::Position { line: 0, column: 8 })
+        );
+        assert_eq!(command.exit_code, Some(17));
+        assert_eq!(
+            command.end,
+            Some(crate::shell::Position { line: 2, column: 0 })
+        );
+        assert!(!serde_json::to_string(&state).unwrap().contains("secret"));
     }
 
     #[test]
@@ -1472,6 +1973,7 @@ mod tests {
     fn application_cursor_mode_changes_arrow_keys() {
         let modes = KeyModes {
             application_cursor: true,
+            ..Default::default()
         };
         assert_eq!(
             encode_key(&event(Key::Up, Mods::NONE), modes),
@@ -1485,6 +1987,144 @@ mod tests {
         assert_eq!(encode(Key::Text("\u{3}".into()), Mods::CTRL), Some(vec![3]));
         assert_eq!(encode(Key::Command('c'), Mods::CTRL), Some(vec![3]));
         assert_eq!(encode(Key::Text("[".into()), Mods::CTRL), Some(vec![0x1b]));
+    }
+
+    #[test]
+    fn kitty_disambiguation_separates_modified_special_keys_and_ctrl_j() {
+        assert_keys(
+            kitty(1),
+            vec![
+                (Key::Enter, Mods::NONE, b"\r"),
+                (Key::Enter, Mods::SHIFT, b"\x1b[13;2u"),
+                (Key::Enter, Mods::ALT, b"\x1b[13;3u"),
+                (Key::Enter, Mods::CTRL, b"\x1b[13;5u"),
+                (Key::Tab, Mods::NONE, b"\t"),
+                (Key::Tab, Mods::SHIFT, b"\x1b[9;2u"),
+                (Key::Backspace, Mods::NONE, b"\x7f"),
+                (Key::Backspace, Mods::ALT, b"\x1b[127;3u"),
+                (Key::Escape, Mods::NONE, b"\x1b[27u"),
+                (Key::Text("a".into()), Mods::NONE, b"a"),
+                (Key::Text("A".into()), Mods::SHIFT, b"A"),
+                (Key::Text("j".into()), Mods::CTRL, b"\x1b[106;5u"),
+                (Key::Text("\n".into()), Mods::CTRL, b"\x1b[106;5u"),
+                (Key::Text("[".into()), Mods::CTRL, b"\x1b[91;5u"),
+                (Key::Text("\u{1b}".into()), Mods::CTRL, b"\x1b[91;5u"),
+                (Key::Text("λ".into()), Mods::ALT, b"\x1b[955;3u"),
+                (Key::Text("a".into()), Mods::LOGO, b"\x1b[97;9u"),
+            ],
+        );
+    }
+
+    #[test]
+    fn kitty_report_all_covers_plain_text_and_legacy_special_keys() {
+        assert_keys(
+            kitty(8),
+            vec![
+                (Key::Text("a".into()), Mods::NONE, b"\x1b[97u"),
+                (Key::Text("λ".into()), Mods::NONE, b"\x1b[955u"),
+                (Key::Enter, Mods::NONE, b"\x1b[13u"),
+                (Key::Enter, Mods::SHIFT, b"\x1b[13;2u"),
+                (Key::Tab, Mods::NONE, b"\x1b[9u"),
+                (Key::Tab, Mods::SHIFT, b"\x1b[9;2u"),
+                (Key::Backspace, Mods::NONE, b"\x1b[127u"),
+                (Key::Escape, Mods::NONE, b"\x1b[27u"),
+                (Key::Text("j".into()), Mods::CTRL, b"\x1b[106;5u"),
+                (Key::Up, Mods::SHIFT, b"\x1b[1;2A"),
+                (Key::Function(5), Mods::NONE, b"\x1b[15~"),
+            ],
+        );
+        let modes = KeyModes {
+            application_cursor: true,
+            ..kitty(8)
+        };
+        assert_eq!(
+            encode_key(&event(Key::Up, Mods::NONE), modes),
+            Some(b"\x1b[A".to_vec())
+        );
+    }
+
+    #[test]
+    fn kitty_associated_text_contains_codepoints_not_control_chord_text() {
+        assert_keys(
+            kitty(25),
+            vec![
+                (Key::Text("a".into()), Mods::NONE, b"\x1b[97;1;97u"),
+                (Key::Text("A".into()), Mods::SHIFT, b"\x1b[97;2;65u"),
+                (Key::Text("Λ".into()), Mods::SHIFT, b"\x1b[955;2;923u"),
+                (
+                    Key::Text("a\u{301}".into()),
+                    Mods::NONE,
+                    b"\x1b[97;1;97:769u",
+                ),
+                (Key::Text("j".into()), Mods::CTRL, b"\x1b[106;5u"),
+                (Key::Text("\n".into()), Mods::CTRL, b"\x1b[106;5u"),
+                (
+                    Key::Text("A".into()),
+                    Mods::CTRL | Mods::SHIFT,
+                    b"\x1b[97;6u",
+                ),
+                (Key::Enter, Mods::NONE, b"\x1b[13u"),
+                (Key::Backspace, Mods::NONE, b"\x1b[127u"),
+            ],
+        );
+    }
+
+    #[test]
+    fn legacy_ctrl_and_modify_other_keys_survive_kitty_negotiation() {
+        assert_eq!(encode(Key::Text("j".into()), Mods::CTRL), Some(vec![10]));
+        assert_eq!(encode(Key::Text("\n".into()), Mods::CTRL), Some(vec![10]));
+        assert_eq!(
+            encode(
+                Key::Command('c'),
+                Mods {
+                    cmd: true,
+                    ctrl: true,
+                    ..Mods::NONE
+                },
+            ),
+            Some(vec![3])
+        );
+
+        let modify = KeyModes {
+            modify_other_keys: 2,
+            ..Default::default()
+        };
+        assert_keys(
+            modify,
+            vec![
+                (Key::Text("c".into()), Mods::CTRL, b"\x1b[27;5;99~"),
+                (Key::Enter, Mods::NONE, b"\r"),
+                (Key::Enter, Mods::SHIFT, b"\x1b[27;2;13~"),
+                (Key::Text("λ".into()), Mods::ALT, b"\x1b\xce\xbb"),
+            ],
+        );
+        let both = KeyModes {
+            modify_other_keys: 2,
+            ..kitty(1)
+        };
+        assert_eq!(
+            encode_key(&event(Key::Text("c".into()), Mods::CTRL), both),
+            Some(b"\x1b[99;5u".to_vec())
+        );
+    }
+
+    #[test]
+    fn report_all_does_not_invent_modifier_key_events() {
+        for pressed in [false, true] {
+            assert_eq!(
+                encode_key(
+                    &event(
+                        Key::Modifier {
+                            modifier: rune::Modifier::ShiftLeft,
+                            pressed
+                        },
+                        Mods::NONE,
+                    ),
+                    kitty(8),
+                ),
+                None
+            );
+        }
     }
 
     #[test]
@@ -1505,12 +2145,51 @@ mod tests {
         );
         parser.process(b"\x1b[?1002h\x1b[?1006h");
         assert_eq!(
+            encode_mouse(parser.screen(), MouseKind::Drag(0), 2, 4, Mods::NONE),
+            Some(b"\x1b[<32;5;3M".to_vec())
+        );
+        assert_eq!(
             encode_mouse(parser.screen(), MouseKind::Release(0), 2, 4, Mods::NONE),
             Some(b"\x1b[<0;5;3m".to_vec())
         );
         assert_eq!(
             encode_mouse(parser.screen(), MouseKind::WheelUp, 0, 0, Mods::SHIFT),
             Some(b"\x1b[<68;1;1M".to_vec())
+        );
+    }
+
+    #[test]
+    fn no_button_motion_requires_any_motion_and_keeps_modifiers() {
+        let mut parser = parser(10, 40, 0);
+        assert_eq!(
+            encode_mouse(parser.screen(), MouseKind::Motion, 2, 4, Mods::NONE),
+            None
+        );
+        parser.process(b"\x1b[?1000h");
+        assert_eq!(
+            encode_mouse(parser.screen(), MouseKind::Motion, 2, 4, Mods::NONE),
+            None
+        );
+        parser.process(b"\x1b[?1002h");
+        assert_eq!(
+            encode_mouse(parser.screen(), MouseKind::Motion, 2, 4, Mods::NONE),
+            None
+        );
+        parser.process(b"\x1b[?1003h");
+        assert_eq!(
+            encode_mouse(parser.screen(), MouseKind::Motion, 2, 4, Mods::NONE),
+            Some(b"\x1b[MC%#".to_vec())
+        );
+        parser.process(b"\x1b[?1006h");
+        assert_eq!(
+            encode_mouse(
+                parser.screen(),
+                MouseKind::Motion,
+                2,
+                4,
+                Mods::ALT | Mods::CTRL,
+            ),
+            Some(b"\x1b[<59;5;3M".to_vec())
         );
     }
 

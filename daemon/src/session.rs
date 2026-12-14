@@ -25,6 +25,25 @@ pub struct CreateSpec {
     pub env: Vec<(String, String)>,
 }
 
+/// Linux can expose the holder's executable briefly while the child is
+/// completing exec. Recording that path makes an idle shell look replaced
+/// for its entire lifetime. Retry only that transient state on the spawn
+/// worker, with a bound even if the requested executable is the holder.
+#[cfg(target_os = "linux")]
+fn initial_shell_image(pid: u32) -> Option<PathBuf> {
+    let path = format!("/proc/{pid}/exe");
+    let holder = std::fs::read_link("/proc/self/exe").ok();
+    let mut image = std::fs::read_link(&path).ok()?;
+    for _ in 0..10 {
+        if holder.as_ref() != Some(&image) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        image = std::fs::read_link(&path).ok()?;
+    }
+    Some(image)
+}
+
 /// The live working directory of a process, or `None` if it cannot be determined. On macOS this
 /// runs `lsof`, which takes tens of milliseconds; call it off latency-sensitive paths.
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
@@ -86,6 +105,7 @@ impl Term {
 pub(crate) struct Session {
     term: Mutex<Term>,
     writer: Mutex<Box<dyn Write + Send>>,
+    reply: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     #[cfg(target_os = "linux")]
     shell_image: Option<PathBuf>,
@@ -109,7 +129,17 @@ fn nonzero(size: Size) -> (std::num::NonZeroU16, std::num::NonZeroU16) {
 }
 
 impl Session {
-    pub(crate) fn spawn(spec: CreateSpec) -> io::Result<Arc<Self>> {
+    #[cfg(test)]
+    fn spawn(spec: CreateSpec) -> io::Result<Arc<Self>> {
+        Self::spawn_with_colors(spec, None)
+    }
+
+    pub(crate) fn spawn_with_colors(
+        spec: CreateSpec,
+        colors: Option<crate::queries::Colors>,
+    ) -> io::Result<Arc<Self>> {
+        let mut events = Events::default();
+        events.replies.colors = colors;
         let size = spec.size.validate()?;
         let shell = spec
             .shell
@@ -172,19 +202,15 @@ impl Session {
         };
         let session = Arc::new(Self {
             term: Mutex::new(Term {
-                parser: vt100::Parser::new_with_callbacks(
-                    rows,
-                    cols,
-                    SCROLLBACK,
-                    Events::default(),
-                ),
+                parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, events),
                 info,
                 process_cwd: Some(cwd),
             }),
             writer: Mutex::new(writer),
+            reply: Mutex::new(None),
             master: Mutex::new(pair.master),
             #[cfg(target_os = "linux")]
-            shell_image: std::fs::read_link(format!("/proc/{pid}/exe")).ok(),
+            shell_image: initial_shell_image(pid),
             reaped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             readers_waiting: AtomicUsize::new(0),
@@ -202,32 +228,50 @@ impl Session {
         Ok(session)
     }
 
+    fn queue_replies(self: &Arc<Self>, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Only allocate a worker for a shell that actually queries us or asks
+        // for theme notifications. Slow consumers fill a bounded queue, never
+        // block the reader or a daemon request.
+        let mut reply = lock(&self.reply);
+        let sender = reply.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
+            let session = Arc::downgrade(self);
+            let _ = std::thread::Builder::new()
+                .name("retty-tty-replies".into())
+                .spawn(move || {
+                    while let Ok(data) = rx.recv() {
+                        let Some(pty) = session.upgrade() else { break };
+                        if pty.input(&data).is_err() {
+                            break;
+                        }
+                    }
+                });
+            tx
+        });
+        let _ = sender.try_send(bytes);
+    }
+
     fn read_output(self: &Arc<Self>, mut reader: Box<dyn Read + Send>, done: mpsc::Sender<()>) {
-        let mut reply: Option<std::thread::JoinHandle<()>> = None;
         let mut buf = vec![0; 64 * 1024];
         // EOF or EIO once every holder of the slave side is gone.
         while let Ok(n @ 1..) = reader.read(&mut buf) {
             // Short critical sections, so frames and requests get in between during a flood.
             for chunk in buf[..n].chunks(PARSE_CHUNK) {
-                let mut query = false;
+                let mut bytes = Vec::new();
                 self.update(|term| {
+                    term.parser.callbacks_mut().replies.begin_batch();
                     term.parser.process(chunk);
-                    query = term.parser.callbacks_mut().program.take_query();
+                    let events = term.parser.callbacks_mut();
+                    events.replies.end_batch();
+                    if events.program.take_query() {
+                        events.replies.status(crate::program::REPLY);
+                    }
+                    bytes = events.replies.take();
                 });
-                // The output reader must keep draining even if the application
-                // is temporarily not reading its PTY. Never queue stale replies.
-                if query && reply.as_ref().is_none_or(|job| job.is_finished()) {
-                    let session = self.clone();
-                    reply = std::thread::Builder::new()
-                        .name("retty-status".into())
-                        .spawn(move || {
-                            if let Ok(mut writer) = session.writer.try_lock() {
-                                let _ = writer.write_all(crate::program::REPLY);
-                                let _ = writer.flush();
-                            }
-                        })
-                        .ok();
-                }
+                self.queue_replies(bytes);
             }
         }
         let _ = done.send(());
@@ -307,61 +351,48 @@ impl Session {
     }
 
     pub(crate) fn clear_history(&self) {
-        self.update(|term| term.parser.screen_mut().clear_scrollback());
+        self.update(|term| {
+            let (screen, events) = term.parser.screen_and_callbacks_mut();
+            events.shell.clear_history(screen);
+            events
+                .graphics
+                .scroll(false, screen.scrollback_len() as i32);
+            screen.clear_scrollback();
+            events.links.clear(screen);
+        });
     }
 
-    pub(crate) fn history(&self, range: Option<crate::TextRange>) -> Vec<String> {
-        let mut term = self.term();
-        let screen = term.parser.screen_mut();
-        let (rows, cols) = screen.size();
-        let height = usize::from(rows.get());
-        let history = screen.scrollback_len();
-        let ((start, first), (end, last)) = range.unwrap_or(((0, 0), (usize::MAX, u16::MAX)));
-        let mut result = Vec::new();
-        let mut offset = history.saturating_sub(start);
-        let mut next = start;
-        loop {
-            screen.set_scrollback(offset);
-            let top = history.saturating_sub(screen.scrollback());
-            let skip = next.saturating_sub(top);
-            for (row, line) in screen.rows(0, cols.get()).enumerate().skip(skip) {
-                let index = top + row;
-                if index > end {
-                    break;
-                }
-                let from = if index == start { first } else { 0 };
-                let to = if index == end { last } else { u16::MAX };
-                let line = if from == 0 && to >= cols.get() - 1 {
-                    line
-                } else {
-                    (from..=to.min(cols.get() - 1))
-                        .filter_map(|col| screen.cell(row as u16, col))
-                        .filter(|c| !c.is_wide_continuation())
-                        .map(|c| if c.has_contents() { c.contents() } else { " " })
-                        .collect()
-                };
-                result.push(line.trim_end().to_owned());
-            }
-            if offset == 0 || top + height > end {
-                break;
-            }
-            // The last page can overlap the preceding one. Start it after the
-            // last emitted row by advancing the absolute lower bound.
-            next = top + height;
-            offset = offset.saturating_sub(height);
-        }
-        screen.set_scrollback(0);
-        result
+    pub(crate) fn history(&self, range: Option<crate::TextRange>, logical: bool) -> Vec<String> {
+        self.term().parser.screen().history_text(range, logical)
+    }
+
+    pub(crate) fn set_palette(self: &Arc<Self>, colors: crate::queries::Colors) {
+        let replies = {
+            let mut term = self.term();
+            let (screen, events) = term.parser.screen_and_callbacks_mut();
+            events.replies.set_colors(screen, colors);
+            events.replies.take()
+        };
+        self.queue_replies(replies);
+    }
+
+    pub(crate) fn sync_deadline(&self) -> Option<Instant> {
+        self.term().parser.callbacks().replies.deadline()
     }
 
     pub(crate) fn frame(&self, offset: usize) -> Frame {
         let mut term = self.term();
         let session = term.info();
         let parser = &mut term.parser;
+        parser.callbacks_mut().replies.expire();
         let history_rows = parser.screen().scrollback_len();
         parser.screen_mut().set_scrollback(offset);
-        let screen = parser.screen();
         let events = parser.callbacks();
+        let frozen = events
+            .replies
+            .frozen()
+            .filter(|_| offset == 0 && session.status == Status::Running);
+        let screen = frozen.unwrap_or_else(|| parser.screen());
         let frame = Frame {
             session,
             offset: screen.scrollback(),
@@ -371,10 +402,21 @@ impl Session {
             application_cursor: screen.application_cursor(),
             bracketed_paste: screen.bracketed_paste(),
             vt: screen.state_formatted(),
+            pictures: if frozen.is_some() {
+                Vec::new()
+            } else {
+                events.graphics.visible(screen)
+            },
+            links: if frozen.is_some() {
+                Vec::new()
+            } else {
+                events.links.visible(screen)
+            },
             cwd: events.cwd.clone(),
             clipboard: events.clipboard.clone(),
             bell: events.bell,
             program: events.program.current(),
+            shell: events.shell.state(),
         };
         parser.screen_mut().set_scrollback(0);
         frame
@@ -424,7 +466,8 @@ impl Session {
             .map_err(io::Error::other)?;
         self.update(|term| {
             let (rows, cols) = nonzero(size);
-            term.parser.screen_mut().set_size(rows, cols);
+            term.parser.callbacks_mut().replies.release();
+            term.parser.set_size(rows, cols);
             term.info.size = size;
         });
         Ok(())
@@ -507,6 +550,32 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reveals_unclosed_synchronized_update_after_idle_timeout() {
+        let session = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 30".into()],
+            size: Size { rows: 5, cols: 20 },
+            ..CreateSpec::default()
+        })
+        .unwrap();
+        session.update(|term| {
+            term.parser.callbacks_mut().replies.begin_batch();
+            term.parser.process(b"before\x1b[?2026h\x1b[H\x1b[Kafter");
+            term.parser.callbacks_mut().replies.end_batch();
+        });
+        let frozen = session.frame(0);
+        assert_eq!(frozen.screen().unwrap().contents(), "before");
+        assert!(session.sync_deadline().is_some());
+
+        // No more PTY output arrives: the snapshot itself must observe the deadline.
+        std::thread::sleep(Duration::from_millis(300));
+        let frame = session.frame(0);
+        assert_eq!(frame.screen().unwrap().contents(), "after");
+        assert!(session.sync_deadline().is_none());
+        session.close();
+    }
+
+    #[test]
     fn frames_carry_cwd_clipboard_and_bell() {
         let dir = tempfile::tempdir().unwrap();
         let script = r"printf '\033]52;c;Zmlyc3Q=\007\033]52;c;c2Vjb25k\007\a\a'; sleep 1; printf '\033]7;file://host/tmp/a%%20b\007'; sleep 30";
@@ -566,6 +635,45 @@ sleep 30"#,
         assert_eq!(done.bell, 0);
         assert_eq!(session.frame(0).program, done.program);
         session.close();
+    }
+
+    #[test]
+    fn frames_carry_shell_commands_without_changing_process_status() {
+        let script = r"printf '\033]133;A\007prompt$ \033]133;B\007secret\r\n\033]133;C\007ok\r\n\033]133;D;23\007'; exit 7";
+        let session = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), script.into()],
+            ..CreateSpec::default()
+        })
+        .unwrap();
+        let frame = wait(&session, "OSC 133", |f| {
+            f.shell.as_ref().is_some_and(|state| {
+                state
+                    .commands
+                    .last()
+                    .is_some_and(|c| c.exit_code == Some(23))
+            })
+        });
+        let state = frame.shell.unwrap();
+        assert_eq!(state.commands.len(), 1);
+        assert_eq!(state.commands[0].exit_code, Some(23));
+        assert!(!serde_json::to_string(&state).unwrap().contains("secret"));
+
+        let exited = wait(&session, "process exit", |f| {
+            matches!(f.session.status, Status::Exited { .. })
+        });
+        assert_eq!(
+            exited.session.status,
+            Status::Exited {
+                code: 7,
+                signal: None
+            }
+        );
+        assert_eq!(
+            exited.shell.unwrap().commands[0].exit_code,
+            Some(23),
+            "shell integration must not replace the child exit status"
+        );
     }
 
     #[test]

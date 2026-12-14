@@ -1,4 +1,5 @@
-//! Terminal requests that `vt100` reports through callbacks: title, OSC 7 cwd, OSC 52, bell.
+//! Terminal requests that `vt100` reports through callbacks: title, OSC 7 cwd, OSC 52,
+//! OSC 133 command boundaries, bell.
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -8,11 +9,16 @@ pub(crate) const CLIPBOARD_LIMIT: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Events {
+    #[cfg(unix)]
+    pub(crate) graphics: crate::graphics::Graphics,
+    pub(crate) links: crate::hyperlinks::Links,
+    pub(crate) replies: crate::queries::Replies,
     pub(crate) title: String,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) clipboard: Option<(u64, String)>,
     pub(crate) bell: u64,
     pub(crate) program: crate::program::Reports,
+    pub(crate) shell: crate::shell::Commands,
 }
 
 impl vt100::Callbacks for Events {
@@ -35,8 +41,57 @@ impl vt100::Callbacks for Events {
         self.clipboard = Some((seq, String::from_utf8_lossy(&bytes).into_owned()));
     }
 
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8]) {
+        // Clipboard reads are deliberately never answered.
+    }
+
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        a: Option<u8>,
+        b: Option<u8>,
+        params: &[&[u16]],
+        op: char,
+    ) {
+        self.replies.csi(screen, a, b, params, op);
+    }
+
+    fn unhandled_dcs(&mut self, screen: &mut vt100::Screen, kind: u8, data: &[u8]) {
+        self.replies.dcs(screen, kind, data);
+    }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        self.shell.scroll(alternate_screen);
+        #[cfg(unix)]
+        self.graphics.scroll(alternate_screen, 1);
+    }
+
+    #[cfg(unix)]
+    fn clear_display(&mut self, alternate: bool) {
+        self.graphics.clear(alternate);
+    }
+
+    #[cfg(unix)]
+    fn kitty_graphics(&mut self, screen: &mut vt100::Screen, data: &[u8]) {
+        self.graphics.kitty(screen, data, &mut self.replies);
+    }
+
+    #[cfg(unix)]
+    fn sixel(&mut self, screen: &mut vt100::Screen, params: &[u16], data: &[u8]) {
+        self.graphics.sixel(screen, params, data);
+    }
+
+    fn osc_cancelled(&mut self, screen: &mut vt100::Screen) {
+        self.links.cancel(screen);
+    }
+
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        #[cfg(unix)]
+        self.graphics.osc(screen, params);
+        self.links.osc(screen, params);
+        self.replies.osc(params);
         self.program.osc(params);
+        self.shell.osc(screen, params);
         if let [b"7", rest @ ..] = params
             && let Some(path) = osc7_path(&rest.join(&b';'))
         {
@@ -157,5 +212,33 @@ mod tests {
         assert_eq!(events.clipboard, Some((2, "world".into())));
         assert_eq!(events.bell, 2, "BEL that ends an OSC is not a bell");
         assert_eq!(events.title, "T");
+    }
+
+    #[test]
+    fn callbacks_record_shell_commands_and_ignore_clipboard_reads() {
+        let mut parser = Parser::new_with_callbacks(
+            5.try_into().unwrap(),
+            20.try_into().unwrap(),
+            10,
+            Events::default(),
+        );
+        parser.process(b"\x1b]52;c;?\x07");
+        assert!(parser.callbacks_mut().replies.take().is_empty());
+        parser.process(
+            b"\x1b]133;A\x07prompt$ \x1b]133;B\x07secret\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;17\x07",
+        );
+        let state = parser.callbacks().shell.state().unwrap();
+        assert_eq!(state.commands.len(), 1);
+        let command = state.commands[0];
+        assert_eq!(
+            command.prompt,
+            crate::shell::Position { line: 0, column: 0 }
+        );
+        assert_eq!(command.exit_code, Some(17));
+        assert_eq!(
+            command.end,
+            Some(crate::shell::Position { line: 2, column: 0 })
+        );
+        assert!(!serde_json::to_string(&state).unwrap().contains("secret"));
     }
 }

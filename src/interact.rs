@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use retty_net::forward::{Connector, SshConnector, TcpConnector};
 use retty_net::links::{self, Target};
-use rune::{Drag, Phase, TextEdit, Tx, WheelEvent};
+use rune::{Drag, Phase, PointerEvent, TextEdit, Tx, WheelEvent};
 
 use crate::app::{AppState, Search, SelectUnit, Selection};
 use crate::terminal::KeyModes;
@@ -58,7 +58,12 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Lin
     for r in first..rows.get() {
         for c in 0..cols.get() {
             let cell = screen.cell(r, c)?;
-            if cell.is_wide_continuation() {
+            if cell.is_wide_continuation()
+                || (c + 1 == cols.get()
+                    && !cell.has_contents()
+                    && screen.row_wrapped(r)
+                    && screen.cell(r + 1, 0).is_some_and(vt100::Cell::is_wide))
+            {
                 continue;
             }
             let value = if cell.has_contents() {
@@ -89,6 +94,15 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Lin
         .then_some(link)
 }
 
+/// Explicit OSC 8 destinations survive hard-wrapped TUI labels. Never infer a
+/// target by joining separate lines when the program did not supply one.
+fn link_url(session: &crate::terminal::TerminalSession, row: u16, col: u16) -> Option<String> {
+    session
+        .hyperlink(row, col)
+        .map(str::to_owned)
+        .or_else(|| link_at_cell(session.screen(), row, col).map(|link| link.url))
+}
+
 impl AppState {
     fn pane_terminal(&self, slot: usize) -> Option<usize> {
         self.visible_ids().get(slot).copied()
@@ -104,6 +118,40 @@ impl AppState {
             .floor()
             .clamp(0.0, f32::from(rows.saturating_sub(1)));
         (row as u16, col as u16)
+    }
+
+    /// No-button pointer motion: report cell changes in DECSET 1003 mode only.
+    pub fn pane_hover(&mut self, slot: usize, event: &PointerEvent, mods: rune::Mods) {
+        // Shift retains terminal selection, and held buttons are handled by pane_drag.
+        if event.pressing || event.touch() || mods.shift {
+            return;
+        }
+        let Some(id) = self.pane_terminal(slot) else {
+            return;
+        };
+        let (row, col) = self.cell_at(slot, event.x, event.y);
+        if self.mouse_hover == Some((id, row, col)) {
+            return;
+        }
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        if let Some(bytes) = encode_mouse(session.screen(), MouseKind::Motion, row, col, mods) {
+            session.send(bytes);
+            self.mouse_hover = Some((id, row, col));
+        }
+    }
+
+    /// A later entry into the same cell is a new hover, not a duplicate pixel move.
+    pub fn pane_hover_leave(&mut self, slot: usize) {
+        let id = self.pane_terminal(slot);
+        if id.is_none()
+            || self
+                .mouse_hover
+                .is_some_and(|(hover_id, _, _)| Some(hover_id) == id)
+        {
+            self.mouse_hover = None;
+        }
     }
 
     /// Mouse presses and drags in a pane: focus, links, mouse reporting, selection.
@@ -133,14 +181,15 @@ impl AppState {
                         encode_mouse(session.screen(), MouseKind::Press(0), row, col, mods)
                 {
                     session.send(bytes);
+                    self.mouse_hover = None;
                     self.mouse_report = Some((slot, 0));
                     return;
                 }
                 if drag.clicks == 1 && (mods == rune::Mods::NONE || shortcut) {
                     self.pressed_link = self
                         .session(id)
-                        .and_then(|session| link_at_cell(session.screen(), row, col))
-                        .map(|link| (id, link.url));
+                        .and_then(|session| link_url(session, row, col))
+                        .map(|url| (id, url));
                 }
                 if !shortcut {
                     self.start_selection(id, row, col, drag.clicks);
@@ -184,7 +233,7 @@ impl AppState {
                 if let Some((pressed_id, url)) = self.pressed_link.take()
                     && pressed_id == id
                     && let Some(session) = self.session(id)
-                    && link_at_cell(session.screen(), row, col).is_some_and(|link| link.url == url)
+                    && link_url(session, row, col).is_some_and(|current| current == url)
                 {
                     self.open_link(id, &url, tx);
                 }
@@ -255,30 +304,14 @@ impl AppState {
         let selection = self.selections.get(&id).filter(|s| !s.is_empty())?;
         let ((l0, c0), (l1, c1)) = selection.range();
         let session = self.session_mut(id)?;
-        let top = session.top_line();
-        let rows = usize::from(session.size().0);
-        // Visible selections read the screen; others page through history.
-        let lines: Vec<Vec<CellText>> = if l0 >= top && l1 < top + rows {
-            (l0..=l1)
-                .map(|line| row_cells(session.screen(), (line - top) as u16))
-                .collect()
-        } else {
-            session
-                .all_lines()
-                .get(l0..=l1.min(l0.max(1) + 100_000))?
-                .to_vec()
-        };
-        let last = lines.len().saturating_sub(1);
-        let text: Vec<String> = lines
-            .iter()
-            .enumerate()
-            .map(|(i, cells)| {
-                let from = if i == 0 { c0 } else { 0 };
-                let to = if i == last { c1 } else { u16::MAX };
-                cells_text(cells, from, to).trim_end().to_owned()
-            })
-            .collect();
-        Some(text.join("\n"))
+        // Direct terminals own their history. A daemon snapshot begins at
+        // the viewport's top; offscreen selections use the history RPC.
+        let base = session
+            .top_line()
+            .saturating_sub(session.screen().scrollback_len() - session.screen().scrollback());
+        let range = ((l0.checked_sub(base)?, c0), (l1.checked_sub(base)?, c1));
+        let lines = session.screen().history_text(Some(range), true);
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Selects the whole visible screen of the focused terminal.
@@ -303,11 +336,7 @@ impl AppState {
     /// The last `count` non-empty lines of the focused terminal, history included.
     pub fn recent_output(&mut self, count: usize) -> Option<String> {
         let id = self.focused_id()?;
-        let lines = self.session_mut(id)?.all_lines();
-        let mut text: Vec<String> = lines
-            .iter()
-            .map(|cells| cells_text(cells, 0, u16::MAX).trim_end().to_owned())
-            .collect();
+        let mut text = self.session(id)?.screen().history_text(None, true);
         while text.last().is_some_and(String::is_empty) {
             text.pop();
         }
@@ -356,6 +385,9 @@ impl AppState {
                 }
             }
         } else if session.screen().alternate_screen() {
+            if !session.screen().alternate_scroll() {
+                return true;
+            }
             let key = rune::KeyEvent::from(if up { rune::Key::Up } else { rune::Key::Down });
             if let Some(bytes) = encode_key(&key, KeyModes::of(session.screen())) {
                 for _ in 0..lines.unsigned_abs() {

@@ -121,7 +121,16 @@ impl DaemonLink {
             .map_err(|error| tr!("daemon.list", error = error))
     }
 
-    pub fn create(&self, launch: &LaunchCommand, size: (u16, u16)) -> Result<SessionInfo, String> {
+    pub fn modern(&self) -> bool {
+        self.info.as_ref().is_some_and(|info| info.protocol >= 9)
+    }
+
+    pub fn create(
+        &self,
+        launch: &LaunchCommand,
+        size: (u16, u16),
+        colors: crate::queries::Colors,
+    ) -> Result<SessionInfo, String> {
         let mut env = vec![("TERM_PROGRAM".into(), "Retty".into())];
         env.extend(launch.env.iter().cloned());
         let spec = CreateSpec {
@@ -135,7 +144,7 @@ impl DaemonLink {
             env,
         };
         self.client()?
-            .create(spec)
+            .create_with_colors(spec, self.modern().then_some(colors))
             .map_err(|error| tr!("daemon.create", error = error))
     }
 
@@ -218,6 +227,7 @@ impl DaemonLink {
                             }
                             Ok(())
                         }
+                        Command::Palette(colors) => client.set_palette(id, colors),
                         Command::Clear => client.clear_history(id),
                         Command::Close => {
                             let _ = client.close(id);
@@ -259,6 +269,8 @@ impl DaemonLink {
             .map_err(|error| tr!("daemon.attachThread", error = error))?;
 
         Ok(DaemonSession {
+            modern: self.modern(),
+            palette: None,
             id,
             socket: self.socket.clone(),
             commands,
@@ -281,6 +293,7 @@ fn ended_status(last: &Status, error: &io::Error) -> SessionStatus {
 }
 
 enum Command {
+    Palette(crate::queries::Colors),
     Input(Vec<u8>),
     Resize(Size),
     Interval(Duration),
@@ -290,6 +303,8 @@ enum Command {
 
 /// The GUI's handle on one daemon session.
 pub struct DaemonSession {
+    pub modern: bool,
+    palette: Option<Box<crate::queries::Colors>>,
     id: SessionId,
     pub socket: PathBuf,
     pub viewport: Option<crate::history::Viewport>,
@@ -308,6 +323,12 @@ impl Drop for DaemonSession {
 }
 
 impl DaemonSession {
+    pub fn set_palette(&mut self, colors: crate::queries::Colors) {
+        if self.modern && self.palette.as_deref() != Some(&colors) {
+            self.palette = Some(Box::new(colors));
+            let _ = self.commands.send(Command::Palette(colors));
+        }
+    }
     pub fn id(&self) -> SessionId {
         self.id
     }

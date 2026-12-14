@@ -104,6 +104,14 @@ impl Client {
     }
 
     pub fn create(&mut self, spec: CreateSpec) -> io::Result<SessionInfo> {
+        self.create_with_colors(spec, None)
+    }
+
+    pub fn create_with_colors(
+        &mut self,
+        spec: CreateSpec,
+        colors: Option<crate::queries::Colors>,
+    ) -> io::Result<SessionInfo> {
         let CreateSpec {
             cwd,
             size,
@@ -112,6 +120,7 @@ impl Client {
             env,
         } = spec;
         match self.call(&Request::Create {
+            colors,
             cwd,
             size,
             shell,
@@ -136,13 +145,20 @@ impl Client {
         })
     }
 
+    /// Change the palette used for subsequent color queries.
+    pub fn set_palette(&mut self, id: SessionId, colors: crate::queries::Colors) -> io::Result<()> {
+        self.ack(&Request::Palette { id, colors })
+    }
+
     pub fn resize(&mut self, id: SessionId, size: Size) -> io::Result<()> {
         self.ack(&Request::Resize { id, size })
     }
 
     /// `offset` is the number of scrollback rows to scroll the viewport up by.
     pub fn snapshot(&mut self, id: SessionId, offset: usize) -> io::Result<Frame> {
-        checked_frame(self.call(&Request::Snapshot { id, offset })?, id)
+        let mut frame = checked_frame(self.call(&Request::Snapshot { id, offset })?, id)?;
+        crate::graphics::hydrate(&mut frame.pictures, &[])?;
+        Ok(frame)
     }
 
     /// Read text in display order, including scrollback, with optional inclusive endpoints.
@@ -151,7 +167,16 @@ impl Client {
         id: SessionId,
         range: Option<crate::TextRange>,
     ) -> io::Result<Vec<String>> {
-        match self.call(&Request::History { id, range })? {
+        self.history_text(id, range, false)
+    }
+
+    pub fn history_text(
+        &mut self,
+        id: SessionId,
+        range: Option<crate::TextRange>,
+        logical: bool,
+    ) -> io::Result<Vec<String>> {
+        match self.call(&Request::History { id, range, logical })? {
             Response::Lines(lines) => Ok(lines),
             other => Err(unexpected(other)),
         }
@@ -217,6 +242,7 @@ impl Client {
         Ok(Attachment {
             id,
             stream,
+            pictures: Vec::new(),
             pending: Some(first),
             paced,
             writes: Default::default(),
@@ -255,6 +281,7 @@ fn checked_frame(response: Response, id: SessionId) -> io::Result<Frame> {
 pub struct Attachment {
     id: SessionId,
     stream: UnixStream,
+    pictures: Vec<crate::graphics::Picture>,
     pending: Option<Frame>,
     paced: bool,
     writes: Arc<Mutex<()>>,
@@ -269,10 +296,12 @@ impl Attachment {
     /// after a change. After the final `Status::Exited` frame, or a `Close`, this returns
     /// `UnexpectedEof`.
     pub fn recv(&mut self) -> io::Result<Frame> {
-        let frame = match self.pending.take() {
+        let mut frame = match self.pending.take() {
             Some(frame) => frame,
             None => read_frame(&mut self.stream, self.id)?,
         };
+        crate::graphics::hydrate(&mut frame.pictures, &self.pictures)?;
+        self.pictures.clone_from(&frame.pictures);
         if self.paced && frame.session.status == crate::Status::Running {
             let _guard = self.writes.lock().unwrap();
             // The last frame can already be in flight after the peer closed.
@@ -517,6 +546,9 @@ impl Pipeline {
     }
     pub fn clear_history(&mut self, id: SessionId) -> io::Result<()> {
         self.submit(Request::ClearHistory { id })
+    }
+    pub fn set_palette(&mut self, id: SessionId, colors: crate::queries::Colors) -> io::Result<()> {
+        self.submit(Request::Palette { id, colors })
     }
     pub fn finish(self) -> io::Result<()> {
         drop(self.pending);

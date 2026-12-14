@@ -97,7 +97,8 @@ impl AppState {
         {
             return false;
         }
-        // History scrolling stays in the app.
+        // Enhanced-input TUIs use Shift+Up/Down to navigate or select.
+        // Keep Shift+PageUp/PageDown available for scrollback.
         if mods.shift && !mods.cmd && !mods.ctrl {
             let page = i32::from(
                 self.grid
@@ -117,6 +118,9 @@ impl AppState {
             if let Some(delta) = delta
                 && let Some(session) = self.session_mut(id)
                 && !session.screen().alternate_screen()
+                && (matches!(event.key, Key::PageUp | Key::PageDown)
+                    || (session.screen().keyboard_flags() == 0
+                        && session.screen().modify_other_keys() == 0))
             {
                 session.scroll_by(delta as isize);
                 return true;

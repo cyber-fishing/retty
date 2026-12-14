@@ -89,6 +89,161 @@ fn mouse_reporting_keeps_plain_clicks_and_shortcut_opens_the_link() {
 
 #[cfg(unix)]
 #[test]
+fn no_button_motion_stays_out_of_press_and_button_motion_modes() {
+    use vt100::MouseProtocolMode;
+
+    for (mode, expected, drag_reports) in [
+        (1000, MouseProtocolMode::PressRelease, false),
+        (1002, MouseProtocolMode::ButtonMotion, true),
+    ] {
+        let mut rt = runtime(state_with_terminal());
+        rt.frame(0.0);
+        rt.state
+            .focused_session()
+            .unwrap()
+            .send(format!("printf '\\033[?{mode}h\\033[?1006h'\r"));
+        assert!(wait(&mut rt, |s| {
+            s.focused_session().is_some_and(|session| {
+                session.screen().mouse_protocol_mode() == expected
+                    && session.screen().mouse_protocol_encoding()
+                        == vt100::MouseProtocolEncoding::Sgr
+            })
+        }));
+
+        let (x, y) = cell_point(&rt, 2, 3);
+        let before = rt.state.focused_session().unwrap().input_version();
+        rt.pointer_move(x, y);
+        rt.frame(1.0);
+        assert_eq!(
+            rt.state.focused_session().unwrap().input_version(),
+            before,
+            "DECSET {mode} must not report no-button motion"
+        );
+        assert!(rt.state.mouse_hover.is_none());
+
+        rt.pointer_down(x, y);
+        rt.frame(1.1);
+        let pressed = rt.state.focused_session().unwrap().input_version();
+        assert_ne!(pressed, before, "DECSET {mode} lost a mouse press");
+        let (drag_x, _) = cell_point(&rt, 2, 5);
+        rt.pointer_move(drag_x, y);
+        rt.frame(1.2);
+        let dragged = rt.state.focused_session().unwrap().input_version();
+        if drag_reports {
+            assert_ne!(dragged, pressed, "DECSET {mode} lost a mouse drag");
+        } else {
+            assert_eq!(dragged, pressed, "DECSET {mode} reported a drag");
+        }
+        rt.pointer_up(drag_x, y);
+        rt.frame(1.3);
+        assert_ne!(
+            rt.state.focused_session().unwrap().input_version(),
+            dragged,
+            "DECSET {mode} lost a mouse release"
+        );
+        assert!(rt.state.mouse_report.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn any_motion_hover_deduplicates_cells_and_preserves_shift_and_links() {
+    use rune::{Mods, PhysicalInput};
+
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let id = rt.state.focused_id().unwrap();
+    let url = "https://example.org/hover";
+    type_text(
+        &mut rt,
+        &format!("printf '\\033[?1003h\\033[?1006h%s\\n' '{url}'"),
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| row_of(s, url).is_some()));
+    let link_row = row_of(&rt.state, url).unwrap();
+
+    let (x, y) = cell_point(&rt, 0, 0);
+    let before = rt.state.focused_session().unwrap().input_version();
+    rt.pointer_move(x, y);
+    rt.frame(2.0);
+    let mut last_report = rt.state.focused_session().unwrap().input_version();
+    assert_ne!(last_report, before);
+    assert_eq!(rt.state.mouse_hover, Some((id, 0, 0)));
+
+    // Pixel motion in the same cell must not flood the program with duplicates.
+    rt.pointer_move(
+        x + rt.state.cell_width * 0.1,
+        y + rt.state.line_height() * 0.1,
+    );
+    rt.frame(2.1);
+    assert_eq!(
+        rt.state.focused_session().unwrap().input_version(),
+        last_report
+    );
+
+    // Leaving and re-entering the cell is a new hover, not a duplicate pixel move.
+    rt.pointer_leave();
+    rt.frame(2.2);
+    assert!(rt.state.mouse_hover.is_none());
+    rt.pointer_move(x, y);
+    rt.frame(2.3);
+    let current = rt.state.focused_session().unwrap().input_version();
+    assert_ne!(current, last_report);
+    last_report = current;
+
+    let (modified_x, _) = cell_point(&rt, 0, 1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::ALT | Mods::CTRL));
+    rt.pointer_move(modified_x, y);
+    rt.frame(2.4);
+    let current = rt.state.focused_session().unwrap().input_version();
+    assert_ne!(current, last_report);
+    last_report = current;
+    assert_eq!(rt.state.mouse_hover, Some((id, 0, 1)));
+
+    let (shift_x, _) = cell_point(&rt, 0, 2);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+    rt.pointer_move(shift_x, y);
+    rt.frame(2.5);
+    assert_eq!(
+        rt.state.focused_session().unwrap().input_version(),
+        last_report,
+        "Shift retains terminal mouse selection instead of reporting motion"
+    );
+
+    let (link_x, link_y) = cell_point(&rt, link_row, 6);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+    rt.pointer_move(link_x, link_y);
+    rt.frame(2.6);
+    let current = rt.state.focused_session().unwrap().input_version();
+    assert_ne!(current, last_report);
+    last_report = current;
+
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+    rt.pointer_down(link_x, link_y);
+    rt.pointer_up(link_x, link_y);
+    rt.frame(2.7);
+    assert_eq!(
+        rt.state.focused_session().unwrap().input_version(),
+        last_report
+    );
+    assert!(rt.take_url_requests().is_empty());
+
+    // Let the Shift-click leave Rune's multi-click window before opening the link.
+    rt.frame(5.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::CMD));
+    rt.pointer_down(link_x, link_y);
+    rt.pointer_up(link_x, link_y);
+    rt.frame(5.1);
+    assert_eq!(
+        rt.state.focused_session().unwrap().input_version(),
+        last_report,
+        "the link shortcut must not also send mouse clicks to the program"
+    );
+    assert_eq!(rt.take_url_requests(), [url]);
+}
+
+#[cfg(unix)]
+#[test]
 fn clicking_terminal_then_typing_runs_a_shell_command() {
     let mut runtime = runtime(state_with_terminal());
     runtime.frame(0.0);
@@ -496,4 +651,72 @@ fn typing_during_upload_defers_the_path_for_explicit_insertion() {
         "typed_saved_path"
     )));
     assert!(rt.find("insert-path").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn osc8_login_opens_the_full_target_on_each_hard_line_and_the_label() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let url = format!(
+        "https://example.org/authorize?redirect_uri=https%3A%2F%2Fexample.org%2Fcallback&state={}",
+        "abcdef".repeat(30)
+    );
+    let chunks = url
+        .as_bytes()
+        .chunks(72)
+        .map(|s| std::str::from_utf8(s).unwrap())
+        .collect::<Vec<_>>();
+    let label = "→ Click here to authenticate";
+    let mut output = String::from("\x1b[?1049h\x1b[H\x1b[2J");
+    for text in chunks.iter().copied().chain([label]) {
+        output.push_str(&format!(
+            " \x1b[34;4m\x1b]8;id=sign-in;{url}\x07{text}\x1b[m\x1b]8;;\x07\r\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("login");
+    std::fs::write(&file, output).unwrap();
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send(format!("cat '{}'; sleep 5\r", file.display()));
+    assert!(wait(&mut rt, |s| row_of(s, label).is_some()));
+    for row in 0..=chunks.len() as u16 {
+        let (x, y) = cell_point(&rt, row, 5);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(20.0 + f64::from(row));
+        assert_eq!(rt.take_url_requests(), std::slice::from_ref(&url));
+    }
+    let (x, y) = cell_point(&rt, chunks.len() as u16, 0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(30.);
+    assert!(rt.take_url_requests().is_empty());
+}
+
+#[test]
+fn copy_soft_wrapped_url_preserves_the_next_hard_break() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let session = rt.state.focused_session().unwrap();
+    let url = format!(
+        "https://example.org/{}",
+        "a".repeat(420.max(usize::from(session.size().1)))
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("output");
+    std::fs::write(&file, format!("\x1b[2J\x1b[H{url}\r\nnextline")).unwrap();
+    session.send(format!("cat '{}'; sleep 10\r", file.display()));
+    assert!(
+        wait(&mut rt, |s| row_of(s, "nextline").is_some()),
+        "{}",
+        screen(&rt.state)
+    );
+    assert!(rt.state.focused_session().unwrap().screen().row_wrapped(0));
+    rt.state.select_all();
+    let expected = format!("{url}\nnextline");
+    assert!(rt.state.selected_text().unwrap().starts_with(&expected));
+    assert_eq!(rt.state.recent_output(2).unwrap(), expected);
 }

@@ -9,11 +9,15 @@ mod client;
 pub use cli::{FILE_HELP, file_cli};
 mod events;
 mod flow_control;
+pub mod graphics;
 mod holder;
+pub mod hyperlinks;
 pub mod program;
 mod protocol;
+pub mod queries;
 mod server;
 mod session;
+pub mod shell;
 mod transfer;
 
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};

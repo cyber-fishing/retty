@@ -22,18 +22,18 @@ pub(crate) fn path(socket: &Path) -> PathBuf {
 
 /// Called under the public socket's single-listener lock. A stale connection
 /// or a failed handshake is never a reason to kill an unknown process.
-pub(crate) fn ensure(socket: &Path) -> io::Result<PathBuf> {
+pub(crate) fn ensure(socket: &Path) -> io::Result<(PathBuf, u32)> {
     let private = path(socket);
     match Client::connect(&private) {
         Ok(mut peer) => {
             let hello = peer.hello()?;
-            if hello.protocol != PROTOCOL_VERSION {
+            if !(7..=PROTOCOL_VERSION).contains(&hello.protocol) {
                 return Err(io::Error::other(
                     "incompatible PTY holder, sessions left untouched",
                 ));
             }
             if hello.sessions > 0 || hello.build == crate::build_id() {
-                return Ok(private);
+                return Ok((private, hello.protocol));
             }
             peer.shutdown(false)?;
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -78,7 +78,7 @@ pub(crate) fn ensure(socket: &Path) -> io::Result<PathBuf> {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            return Ok(private);
+            return Ok((private, PROTOCOL_VERSION));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -94,6 +94,7 @@ pub(crate) fn terminal(request: &Request) -> bool {
         request,
         Request::List
             | Request::Create { .. }
+            | Request::Palette { .. }
             | Request::Input { .. }
             | Request::Resize { .. }
             | Request::Snapshot { .. }

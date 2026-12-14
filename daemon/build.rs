@@ -23,6 +23,8 @@ fn main() -> io::Result<()> {
     let workspace = manifest.parent().unwrap();
     let mut files = vec![manifest.join("Cargo.toml"), manifest.join("build.rs")];
     sources(&manifest.join("src"), &mut files)?;
+    sources(&workspace.join("vendor/vt100/src"), &mut files)?;
+    files.push(workspace.join("vendor/vt100/Cargo.toml"));
     let lock = workspace.join("Cargo.lock");
     if lock.is_file() {
         files.push(lock);

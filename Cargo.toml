@@ -7,6 +7,7 @@ description = "Native SSH terminal workspace with automatic daemon deployment, p
 repository = "https://github.com/cyber-fishing/retty"
 
 [workspace]
+exclude = ["vendor/vt100"]
 members = [".", "daemon", "net"]
 default-members = [".", "daemon"]
 
@@ -41,6 +42,7 @@ nix = { version = "0.28", features = ["user", "fs"] }
 # Rune documents that crates.io patches do not flow through a git dependency.
 # Keep these pins at the same immutable revision as the Rune dependency.
 [patch.crates-io]
+vt100 = { path = "vendor/vt100" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }

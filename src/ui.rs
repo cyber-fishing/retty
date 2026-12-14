@@ -318,7 +318,9 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         short: height - chrome.top < 520.,
     };
     let mut theme = Ui::new(state, cx.system_dark(), panel_layout);
-    theme.reduce_motion |= cx.system_reduced_motion();
+    let system_reduced_motion = cx.system_reduced_motion();
+    state.system_reduced_motion.set(system_reduced_motion);
+    theme.reduce_motion |= system_reduced_motion;
     cx.reduced_motion(theme.reduce_motion);
     let ui = &theme;
     let sidebar_visible = state.sidebar_open;

@@ -65,6 +65,53 @@ impl std::ops::Deref for Toast {
     }
 }
 
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Discrete caret timing lives in the app because block cursors invert terminal text spans.
+/// Its deadline is absolute, so ordinary output polls do not postpone the next blink.
+#[derive(Debug)]
+struct CursorBlink {
+    visible: bool,
+    deadline: Option<f64>,
+}
+
+impl Default for CursorBlink {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            deadline: None,
+        }
+    }
+}
+
+impl CursorBlink {
+    fn advance(&mut self, clock: f64, active: bool) -> (bool, Option<Duration>) {
+        if !active || !clock.is_finite() {
+            *self = Self::default();
+            return (false, None);
+        }
+        let Some(deadline) = self.deadline else {
+            self.deadline = Some(clock + CURSOR_BLINK_INTERVAL.as_secs_f64());
+            return (true, Some(CURSOR_BLINK_INTERVAL));
+        };
+        if clock < deadline {
+            return (false, Some(Duration::from_secs_f64(deadline - clock)));
+        }
+        let interval = CURSOR_BLINK_INTERVAL.as_secs_f64();
+        let steps = ((clock - deadline) / interval).floor() as u64 + 1;
+        let was_visible = self.visible;
+        if steps % 2 == 1 {
+            self.visible = !self.visible;
+        }
+        let next = deadline + steps as f64 * interval;
+        self.deadline = Some(next);
+        (
+            was_visible != self.visible,
+            Some(Duration::from_secs_f64(next - clock)),
+        )
+    }
+}
+
 pub struct AppState {
     pub config: AppConfig,
     pub tray: crate::tray::StatusMenu,
@@ -75,6 +122,9 @@ pub struct AppState {
     pub font_pickers: [rune_kit_core::ComboboxState; 2],
     persistence: Option<Storage>,
     pub sessions: Vec<TerminalSession>,
+    pub(crate) window_focused: bool,
+    pub(crate) system_dark: std::cell::Cell<bool>,
+    pub(crate) system_reduced_motion: std::cell::Cell<bool>,
     pub pages: HashMap<String, PageView>,
     next_id: usize,
     pub wake: SharedWaker,
@@ -102,6 +152,7 @@ pub struct AppState {
     pub cell_width: f32,
     /// Input-method composition in progress.
     pub preedit: String,
+    cursor_blink: CursorBlink,
     pub pending_paste: Option<PendingPaste>,
     pub(crate) parked: Vec<usize>,
     pub(crate) closing: Option<usize>,
@@ -122,6 +173,8 @@ pub struct AppState {
     pub selections: HashMap<usize, Selection>,
     /// A mouse button held down while the program receives mouse reports.
     pub(crate) mouse_report: Option<(usize, u8)>,
+    /// Terminal and cell of the last no-button motion report, used to deduplicate pixels.
+    pub(crate) mouse_hover: Option<(usize, u16, u16)>,
     /// Terminal and URL under the initial press, invalidated by dragging.
     pub(crate) pressed_link: Option<(usize, String)>,
     pub(crate) wheel_accum: f32,
@@ -326,6 +379,9 @@ impl AppState {
             font_pickers: Default::default(),
             persistence: None,
             sessions: Vec::new(),
+            window_focused: true,
+            system_dark: std::cell::Cell::new(true),
+            system_reduced_motion: std::cell::Cell::new(false),
             pages: HashMap::new(),
             next_id: 1,
             wake: Arc::new(Mutex::new(None)),
@@ -350,6 +406,7 @@ impl AppState {
             pane_rects: vec![None; 2],
             cell_width: 7.8,
             preedit: String::new(),
+            cursor_blink: CursorBlink::default(),
             pending_paste: None,
             parked: Vec::new(),
             closing: None,
@@ -367,6 +424,7 @@ impl AppState {
             focus_requested: true,
             selections: HashMap::new(),
             mouse_report: None,
+            mouse_hover: None,
             pressed_link: None,
             wheel_accum: 0.0,
             search: None,
@@ -386,6 +444,12 @@ impl AppState {
             scratch: TextEdit::new(""),
             last_tools_tick: -1.0,
         }
+    }
+
+    pub(crate) fn terminal_colors(&self) -> crate::queries::Colors {
+        crate::render::Palette::from_appearance(self.appearance(), self.system_dark.get())
+            .1
+            .colors()
     }
 
     pub fn appearance(&self) -> &crate::appearance::Appearance {
@@ -620,6 +684,27 @@ impl AppState {
         });
     }
 
+    /// Whether the focused pane, rather than a form or an unfocused window, owns the caret.
+    pub(crate) fn terminal_active(&self) -> bool {
+        self.window_focused
+            && matches!(self.panel, Panel::None)
+            && self.search.is_none()
+            && self.closing.is_none()
+            && !self.tools_open
+            && self.pending_paste.is_none()
+            && self.renaming.is_none()
+    }
+
+    fn cursor_reduce_motion(&self) -> bool {
+        self.reduce_motion() || self.system_reduced_motion.get()
+    }
+
+    pub(crate) fn cursor_visible(&self, style: vt100::CursorStyle) -> bool {
+        !crate::render::cursor_blinks(style)
+            || self.cursor_reduce_motion()
+            || self.cursor_blink.visible
+    }
+
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = self.font_catalog.poll();
         #[cfg(unix)]
@@ -692,8 +777,15 @@ impl AppState {
             changed = true;
         }
         let mut more = false;
+        let terminal_active = self.terminal_active();
+        let colors = self.terminal_colors();
         for session in &mut self.sessions {
+            session.set_palette(colors);
             let (session_changed, session_more) = session.drain_output();
+            session.report_focus(terminal_active && Some(session.id) == focused);
+            if let Some(delay) = session.sync_delay() {
+                tx.wake_after(delay);
+            }
             changed |= session_changed;
             more |= session_more;
             // Programs may set the clipboard (OSC 52), as in other terminals.
@@ -702,6 +794,20 @@ impl AppState {
             {
                 tx.copy(text);
             }
+        }
+        let blink_active = terminal_active
+            && self.preedit.is_empty()
+            && !self.cursor_reduce_motion()
+            && self.focused_session().is_some_and(|session| {
+                session.alive()
+                    && session.scroll_offset() == 0
+                    && !session.screen().hide_cursor()
+                    && crate::render::cursor_blinks(session.screen().cursor_style())
+            });
+        let (blink_changed, blink_delay) = self.cursor_blink.advance(clock, blink_active);
+        changed |= blink_changed;
+        if let Some(delay) = blink_delay {
+            tx.wake_after(delay);
         }
         // An SSH exit can be the last event before the window sleeps.
         #[cfg(unix)]
@@ -818,5 +924,63 @@ impl AppState {
             SessionStatus::Missing => Some(tr!("host.missing").into()),
             SessionStatus::Lost(reason) => Some(reason.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_blink_is_quiet_when_inactive_and_between_deadlines() {
+        let mut blink = CursorBlink::default();
+        assert_eq!(blink.advance(1.0, false), (false, None));
+
+        let (changed, wake) = blink.advance(1.0, true);
+        assert!(changed && blink.visible);
+        assert_eq!(wake, Some(Duration::from_millis(500)));
+        for _ in 0..10 {
+            let (changed, wake) = blink.advance(1.1, true);
+            assert!(!changed);
+            assert_eq!(wake, Some(Duration::from_millis(400)));
+        }
+
+        assert_eq!(
+            blink.advance(1.5, true),
+            (true, Some(Duration::from_millis(500)))
+        );
+        assert!(!blink.visible);
+        assert_eq!(
+            blink.advance(2.0, true),
+            (true, Some(Duration::from_millis(500)))
+        );
+        assert!(blink.visible);
+
+        assert_eq!(blink.advance(2.1, false), (false, None));
+        assert!(blink.visible);
+        assert_eq!(blink.advance(100.0, false), (false, None));
+    }
+
+    #[test]
+    fn reduced_motion_keeps_a_blinking_cursor_steady() {
+        let mut state = AppState::with_config(AppConfig::default());
+        state.cursor_blink.visible = false;
+        assert!(!state.cursor_visible(vt100::CursorStyle::BlinkBlock));
+        assert!(state.cursor_visible(vt100::CursorStyle::SteadyBlock));
+        state.system_reduced_motion.set(true);
+        assert!(state.cursor_visible(vt100::CursorStyle::BlinkBlock));
+    }
+
+    #[test]
+    fn cursor_blink_catches_up_without_moving_its_deadline() {
+        let mut blink = CursorBlink::default();
+        blink.advance(1.0, true);
+        let (changed, wake) = blink.advance(2.2, true);
+        assert!(
+            !changed,
+            "two elapsed half-periods leave the cursor visible"
+        );
+        assert!(blink.visible);
+        assert_eq!(wake, Some(Duration::from_millis(300)));
     }
 }

@@ -75,18 +75,18 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let Some(session) = state.session(id) else {
         return el().key(key).grow(1.0);
     };
-    let focused = state.focused_id() == Some(id)
-        && matches!(state.panel, Panel::None)
-        && !state.tools_open
-        && state.renaming.is_none();
+    let focused = state.focused_id() == Some(id) && state.terminal_active();
+    let cursor_style = session.screen().cursor_style();
     let overlay = Overlay {
-        cursor: focused,
+        cursor: focused && state.cursor_visible(cursor_style),
+        cursor_style,
         preedit: if focused { state.preedit.as_str() } else { "" },
         selection: state.selection_in_view(id),
         search: state.search_query(id),
     };
     let rendered = session.render(&ui.terminal, overlay);
     let (cursor_row, cursor_col) = session.screen().cursor_position();
+    let cursor_col = cursor_col.min(session.screen().size().1.get().saturating_sub(1));
     let cell = state.cell_width;
     let line_height = state.line_height();
 
@@ -121,6 +121,15 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         .fill(c(ui.terminal.background))
         .focusable(true)
         .cursor(rune::Cursor::Text)
+        .on_pointer_move_local(move |s: &mut AppState, event, tx: &mut Tx| {
+            let mods = tx.mods();
+            s.pane_hover(slot, &event, mods);
+        })
+        .on_hover_change(move |s: &mut AppState, inside, _: &mut Tx| {
+            if !inside {
+                s.pane_hover_leave(slot);
+            }
+        })
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| s.pane_drag(slot, drag, tx))
         .on_wheel(move |s: &mut AppState, event: WheelEvent, _: &mut Tx| s.pane_wheel(slot, &event))
         .on_key(move |s: &mut AppState, event: &KeyEvent, _| s.pane_key(event))
@@ -134,10 +143,27 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 text(rendered.text)
                     .key(format!("terminal-output-{slot}"))
                     .spans(rendered.spans)
+                    .text_decorations(rendered.decorations)
                     .font(terminal_font(state))
                     .nowrap()
                     .color(ui.foreground),
             ),
+        );
+    }
+    #[cfg(unix)]
+    {
+        body = session.display_pictures(body, cell, line_height);
+    }
+    if let Some(cursor) = rendered.cursor
+        && cursor.shape() != crate::render::CursorShape::Block
+    {
+        let [x, y, width, height] = cursor.rect(cell, line_height);
+        body = body.child(
+            el().key(format!("terminal-cursor-{slot}"))
+                .motion(Spring::NONE)
+                .absolute(x, y)
+                .size(width, height)
+                .fill(c(ui.terminal.cursor)),
         );
     }
     if !ui.reduce_motion

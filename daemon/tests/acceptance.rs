@@ -777,6 +777,34 @@ fn clipboard_cache_and_agent_inbox_have_separate_lifetimes() {
     assert!(!run(&["inbox", "--invalid"]).status.success());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_shells_close_without_confirmation_but_exec_still_requires_it() {
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        let id = client.create(spec(cwd.path())).unwrap().id;
+        client.input(id, b"echo ready_$((20+22))\r").unwrap();
+        ids.push(id);
+    }
+    for &id in &ids {
+        wait_snapshot(&mut client, id, "ready_42");
+        assert!(!client.busy(id).unwrap(), "idle shell {id}");
+    }
+    let id = ids[0];
+    client.input(id, b"exec sleep 30\r").unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !client.busy(id).unwrap() {
+        assert!(Instant::now() < deadline, "exec replaced the shell");
+        sleep(Duration::from_millis(20));
+    }
+    for id in ids {
+        client.close(id).unwrap();
+    }
+}
+
 #[test]
 fn holder_survives_crash_and_upgrade_without_replaying_commands() {
     let mut daemon = Daemon::start();
@@ -841,4 +869,342 @@ fn slow_observer_catches_up_without_resizing_or_losing_history() {
         assert!(output.contains(&format!("result{n}_36")));
     }
     client.shutdown(true).unwrap();
+}
+
+#[test]
+fn osc8_destinations_survive_the_holder_and_snapshot_transport() {
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let id = client.create(spec(cwd.path())).unwrap().id;
+    let url = "https://example.org/authorize?state=demo&redirect_uri=https%3A%2F%2Fexample.org";
+    let login = format!("\x1b[?1049h\x1b[H\x1b[2J \x1b]8;id=1;{url}\x07Click here\x1b]8;;\x07\r\n");
+    std::fs::write(cwd.path().join("display"), login).unwrap();
+    client.input(id, b"cat display\r").unwrap();
+    let frame = wait_snapshot(&mut client, id, "Click here");
+    assert!(!frame.vt.contains(url));
+    assert!(!format!("{:?}", frame.links).contains(url));
+    let mut screen = frame.screen().unwrap();
+    let mut links = retty_daemon::hyperlinks::Links::default();
+    links.restore_on(&mut screen, &frame.links);
+    assert_eq!(links.at(&screen, 0, 2), Some(url));
+    assert_eq!(links.at(&screen, 0, 0), None);
+    client.close(id).unwrap();
+}
+
+#[test]
+fn ordinary_grid_reflows_without_losing_text_or_the_cursor() {
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let mut spec = spec(cwd.path());
+    spec.size = Size { rows: 6, cols: 32 };
+    spec.args = vec![
+        "-c".into(),
+        "stty raw -echo; printf '0123456789ABCDEFGHIJ'; read line; printf '!'; sleep 15".into(),
+    ];
+    let id = client.create(spec).unwrap().id;
+    wait_snapshot(&mut client, id, "ABCDEFGHIJ");
+    for _ in 0..3 {
+        client.resize(id, Size { rows: 6, cols: 10 }).unwrap();
+        assert_eq!(
+            client.history_text(id, None, true).unwrap()[0],
+            "0123456789ABCDEFGHIJ"
+        );
+        assert_eq!(
+            &client.history(id, None).unwrap()[..2],
+            ["0123456789", "ABCDEFGHIJ"]
+        );
+        client.resize(id, Size { rows: 6, cols: 32 }).unwrap();
+        assert_eq!(client.history(id, None).unwrap()[0], "0123456789ABCDEFGHIJ");
+    }
+    client.input(id, b"\n").unwrap();
+    wait_snapshot(&mut client, id, "ABCDEFGHIJ!");
+    client.close(id).unwrap();
+}
+
+#[test]
+fn terminal_queries_are_answered_once_with_two_observers() {
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let mut spec = spec(cwd.path());
+    spec.args = vec![
+        "-c".into(),
+        r#"stty raw -echo; printf ready; read line
+printf '\033[3;7H\033[6n\033[5n\033[?6n'
+reply=$(dd bs=1 count=17 2>/dev/null)
+if [ "$reply" = "$(printf '\033[3;7R\033[0n\033[?3;7R')" ]; then printf accepted; fi
+test "$(dd bs=1 count=1 2>/dev/null)" = x && printf unique
+sleep 15"#
+            .into(),
+    ];
+    let id = client.create(spec).unwrap().id;
+    wait_snapshot(&mut client, id, "ready");
+    let _first = Client::observe(&daemon.socket, id).unwrap();
+    let _second = Client::observe(&daemon.socket, id).unwrap();
+    client.input(id, b"\n").unwrap();
+    wait_snapshot(&mut client, id, "accepted");
+    client.input(id, b"x").unwrap();
+    wait_snapshot(&mut client, id, "unique");
+    client.close(id).unwrap();
+}
+
+#[test]
+fn graphic_pixels_survive_frames_and_reconnect_then_clear() {
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let mut cmd = spec(cwd.path());
+    cmd.args = vec![
+        "-c".into(),
+        r#"stty raw -echo
+printf '\033[3;7H\033_Ga=T,f=24,s=1,v=1,i=8,C=1,q=2;/wAA\033\134\033[Hdrawn'
+read line
+printf '\033[Hnext'
+read line
+printf '\033[2J\033[Hcleared'
+sleep 15"#
+            .into(),
+    ];
+    let id = client.create(cmd).unwrap().id;
+    let snapshot = wait_snapshot(&mut client, id, "drawn");
+    assert_eq!(snapshot.pictures.len(), 1);
+    let picture = &snapshot.pictures[0];
+    assert_eq!((picture.row, picture.col), (2, 6));
+    assert_eq!(picture.bitmap.as_ref().unwrap().rgba, [255, 0, 0, 255]);
+    let rx = frames(Client::attach(&daemon.socket, id).unwrap());
+    let first = wait_frame(&rx, "first image", |f| !f.pictures.is_empty());
+    client.input(id, b"\n").unwrap();
+    let second = wait_frame(&rx, "changed text", |f| text(f).contains("next"));
+    assert!(std::sync::Arc::ptr_eq(
+        first.pictures[0].bitmap.as_ref().unwrap(),
+        second.pictures[0].bitmap.as_ref().unwrap(),
+    ));
+    let mut other = Client::observe(&daemon.socket, id).unwrap();
+    let restored = other.recv().unwrap();
+    assert_eq!(
+        restored.pictures[0].bitmap.as_ref().unwrap().rgba,
+        [255, 0, 0, 255]
+    );
+    client.input(id, b"\n").unwrap();
+    assert!(
+        wait_snapshot(&mut client, id, "cleared")
+            .pictures
+            .is_empty()
+    );
+    client.close(id).unwrap();
+}
+
+fn mode_spec(cwd: &Path, size: Size, script: &str) -> CreateSpec {
+    CreateSpec {
+        cwd: Some(cwd.to_owned()),
+        size,
+        shell: Some("/bin/sh".into()),
+        args: vec!["-c".into(), script.into()],
+        env: Vec::new(),
+    }
+}
+
+#[test]
+fn negotiated_modes_and_replies_survive_snapshot_restore() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let script = r#"
+stty raw -echo
+check() {
+    expected=$(printf '%b' "$1")
+    actual=$(dd bs=1 count="${#expected}" 2>/dev/null)
+    if [ "$actual" != "$expected" ]; then
+        printf 'REPLY_MISMATCH: '
+        printf %s "$actual" | od -An -tx1
+        exit 1
+    fi
+}
+printf '\033[>7u\033[>4;2m\033[?2004h\033[?1004h\033[?1007lMODES_ON'
+read line
+printf '\033[?2004$p\033[?1004$p\033[?1007$p\033[?u\033[?4m'
+check '\033[?2004;1$y\033[?1004;1$y\033[?1007;2$y\033[?1u\033[>4;2m'
+printf 'REPLIES_ON'
+read line
+printf '\033[?2004l\033[?1004l\033[?1007h\033[<u\033[>4;0m'
+printf '\033[?2004$p\033[?1004$p\033[?1007$p\033[?2027h\033[?2027$p\033[?u\033[?4m'
+check '\033[?2004;2$y\033[?1004;2$y\033[?1007;1$y\033[?2027;1$y\033[?0u\033[>4;0m'
+printf 'MODES_OFF'
+sleep 20
+"#;
+    let id = client
+        .create(mode_spec(
+            daemon._dir.path(),
+            Size { rows: 8, cols: 100 },
+            script,
+        ))
+        .unwrap()
+        .id;
+
+    let enabled = wait_snapshot(&mut client, id, "MODES_ON");
+    assert!(enabled.bracketed_paste);
+    let screen = enabled.screen().unwrap();
+    assert_eq!(screen.keyboard_flags(), 1, "unsupported flags are masked");
+    assert_eq!(screen.modify_other_keys(), 2);
+    assert!(screen.bracketed_paste());
+    assert!(screen.report_focus());
+    assert!(!screen.alternate_scroll());
+
+    client.input(id, b"\n").unwrap();
+    wait_snapshot(&mut client, id, "REPLIES_ON");
+    client.input(id, b"\n").unwrap();
+    let restored = wait_snapshot(&mut client, id, "MODES_OFF");
+    assert!(!restored.bracketed_paste);
+    let screen = restored.screen().unwrap();
+    assert_eq!(screen.keyboard_flags(), 0);
+    assert_eq!(screen.modify_other_keys(), 0);
+    assert!(!screen.bracketed_paste());
+    assert!(!screen.report_focus());
+    assert!(screen.alternate_scroll());
+    client.close(id).unwrap();
+}
+
+#[test]
+fn color_queries_follow_foreground_and_background_palette_updates() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let script = r#"
+stty raw -echo
+check() {
+    expected=$(printf '%b' "$1")
+    actual=$(dd bs=1 count="${#expected}" 2>/dev/null)
+    if [ "$actual" != "$expected" ]; then
+        printf 'REPLY_MISMATCH: '
+        printf %s "$actual" | od -An -tx1
+        exit 1
+    fi
+}
+printf '\033]10;?\033\\\033]11;?\007'
+check '\033]10;rgb:0101/0202/0303\033\\\033]11;rgb:0404/0505/0606\033\\'
+printf 'COLORS_BEFORE'
+read line
+printf '\033]10;?\007\033]11;?\033\\'
+check '\033]10;rgb:fefe/dcdc/baba\033\\\033]11;rgb:1212/3434/5656\033\\'
+printf 'COLORS_AFTER'
+sleep 20
+"#;
+    let mut colors = retty_daemon::queries::DARK;
+    colors[0] = 0x010203;
+    colors[1] = 0x040506;
+    let id = client
+        .create_with_colors(
+            mode_spec(daemon._dir.path(), Size { rows: 8, cols: 100 }, script),
+            Some(colors),
+        )
+        .unwrap()
+        .id;
+    wait_snapshot(&mut client, id, "COLORS_BEFORE");
+
+    colors[0] = 0xfedcba;
+    colors[1] = 0x123456;
+    client.set_palette(id, colors).unwrap();
+    client.input(id, b"\n").unwrap();
+    wait_snapshot(&mut client, id, "COLORS_AFTER");
+    client.close(id).unwrap();
+}
+
+#[test]
+fn ordinary_scrollback_reflow_joins_soft_wraps_but_not_hard_lines() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let soft = "abcdefghijklmnopqrstuvwxyz";
+    let script = r#"stty raw -echo; printf 'hard-a\r\nabcdefghijklmnopqrstuvwxyz\r\nhard-b\r\nhard-c\r\ntail'; sleep 20"#;
+    let id = client
+        .create(mode_spec(
+            daemon._dir.path(),
+            Size { rows: 3, cols: 12 },
+            script,
+        ))
+        .unwrap()
+        .id;
+    let initial = wait_snapshot(&mut client, id, "tail");
+    assert!(
+        initial.history_rows > 0,
+        "the soft-wrapped line must scroll"
+    );
+
+    let physical = |width: usize| {
+        let mut rows = vec!["hard-a".to_owned()];
+        rows.extend(
+            soft.as_bytes()
+                .chunks(width)
+                .map(|chunk| std::str::from_utf8(chunk).unwrap().to_owned()),
+        );
+        rows.extend(["hard-b", "hard-c", "tail"].map(str::to_owned));
+        rows
+    };
+    for cols in [12, 10, 30, 10, 30] {
+        client.resize(id, Size { rows: 3, cols }).unwrap();
+        assert_eq!(
+            client.history_text(id, None, true).unwrap(),
+            ["hard-a", soft, "hard-b", "hard-c", "tail"],
+            "logical history at {cols} columns"
+        );
+        let rows = physical(usize::from(cols));
+        assert_eq!(
+            client.history(id, None).unwrap(),
+            rows,
+            "physical history at {cols} columns"
+        );
+        let frame = client.snapshot(id, 0).unwrap();
+        assert_eq!(frame.history_rows, rows.len() - 3);
+        assert!(!frame.alternate_screen);
+    }
+    client.close(id).unwrap();
+}
+
+#[test]
+fn color_scheme_queries_and_changes_reach_only_the_real_pty() {
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let mut spec = spec(cwd.path());
+    spec.args = vec![
+        "-c".into(),
+        r#"stty raw -echo
+printf '\033[?2031h\033[?2031$p\033[?996n'
+reply=$(dd bs=1 count=20 2>/dev/null)
+if [ "$reply" = "$(printf '\033[?2031;1$y\033[?997;1n')" ]; then printf ready; fi
+reply=$(dd bs=1 count=9 2>/dev/null)
+if [ "$reply" = "$(printf '\033[?997;2n')" ]; then printf light; fi
+reply=$(dd bs=1 count=9 2>/dev/null)
+if [ "$reply" = "$(printf '\033[?997;1n')" ]; then printf dark; fi
+printf '\033[?996n'
+reply=$(dd bs=1 count=9 2>/dev/null)
+if [ "$reply" = "$(printf '\033[?997;1n')" ]; then printf done; fi
+test "$(dd bs=1 count=1 2>/dev/null)" = x && printf unique
+sleep 15"#
+            .into(),
+    ];
+    let id = client.create(spec).unwrap().id;
+    wait_snapshot(&mut client, id, "ready");
+    let _first = Client::observe(&daemon.socket, id).unwrap();
+    let _second = Client::observe(&daemon.socket, id).unwrap();
+
+    let mut light = retty_daemon::queries::DARK;
+    light[1] = 0xfcfcff;
+    let mut palette = daemon.client().pipeline(None).unwrap();
+    palette.set_palette(id, light).unwrap();
+    wait_snapshot(&mut client, id, "light");
+
+    // Reapplying a palette or changing colors within one brightness must not
+    // enqueue a notification ahead of the real dark transition.
+    palette.set_palette(id, light).unwrap();
+    light[1] = 0xf0f0f0;
+    palette.set_palette(id, light).unwrap();
+    let mut dark = retty_daemon::queries::DARK;
+    dark[1] = 0x101010;
+    palette.set_palette(id, dark).unwrap();
+    palette.finish().unwrap();
+    wait_snapshot(&mut client, id, "dark");
+    wait_snapshot(&mut client, id, "done");
+    client.input(id, b"x").unwrap();
+    wait_snapshot(&mut client, id, "unique");
+    client.close(id).unwrap();
 }

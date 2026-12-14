@@ -39,11 +39,8 @@ pub(super) struct Ui {
 impl Ui {
     pub fn new(state: &AppState, system_dark: bool, panel: PanelLayout) -> Self {
         let appearance = state.appearance();
-        let dark = match appearance.theme {
-            Theme::System => system_dark,
-            Theme::Light => false,
-            Theme::Dark | Theme::Forest => true,
-        };
+        state.system_dark.set(system_dark);
+        let (dark, terminal) = Palette::from_appearance(appearance, system_dark);
         let forest = appearance.theme == Theme::Forest;
         let color = |night, day, pine| {
             c(if forest {
@@ -55,7 +52,6 @@ impl Ui {
             })
         };
         let accent = appearance.accent.color(dark);
-        let terminal = Palette::theme(dark, forest, accent);
         Self {
             panel,
             titles: super::tabs::titles(state),

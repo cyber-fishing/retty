@@ -305,6 +305,7 @@ impl Hosts {
 }
 
 struct Request {
+    colors: crate::queries::Colors,
     id: usize,
     page: WorkPage,
     machine: Machine,
@@ -364,15 +365,18 @@ impl Request {
             env.push(("TERM_PROGRAM".into(), "Retty".into()));
             env.extend(self.page.env.iter().map(|(k, v)| (k.clone(), v.clone())));
             client
-                .create(CreateSpec {
-                    cwd: Some(cwd),
-                    size: Size {
-                        rows: self.size.0.clamp(2, 200),
-                        cols: self.size.1.clamp(10, 400),
+                .create_with_colors(
+                    CreateSpec {
+                        cwd: Some(cwd),
+                        size: Size {
+                            rows: self.size.0.clamp(2, 200),
+                            cols: self.size.1.clamp(10, 400),
+                        },
+                        env,
+                        ..Default::default()
                     },
-                    env,
-                    ..Default::default()
-                })
+                    link.modern().then_some(self.colors),
+                )
                 .map_err(|e| tr!("host.create", error = e))?
         };
         let session = TerminalSession::from_daemon(
@@ -432,6 +436,7 @@ impl AppState {
         let host = machine.id.clone();
         let pending = Arc::new(());
         let request = Request {
+            colors: self.terminal_colors(),
             pending: Arc::downgrade(&pending),
             id,
             page,

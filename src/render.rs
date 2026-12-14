@@ -3,7 +3,7 @@
 //! Each terminal row becomes one line of a single monospace text element. Colors, bold, italic,
 //! underline, inverse video and the cursor are expressed as byte-range [`Span`]s over that text.
 
-use rune::{Color, Span};
+use rune::{Color, DecorationStyle, Span, TextDecoration};
 
 /// Colors the renderer needs from the surrounding theme.
 #[derive(Clone, Copy, Debug)]
@@ -24,6 +24,33 @@ impl Default for Palette {
 }
 
 impl Palette {
+    pub fn from_appearance(
+        appearance: &crate::appearance::Appearance,
+        system_dark: bool,
+    ) -> (bool, Self) {
+        use crate::appearance::Theme;
+        let dark = match appearance.theme {
+            Theme::System => system_dark,
+            Theme::Light => false,
+            Theme::Dark | Theme::Forest => true,
+        };
+        (
+            dark,
+            Self::theme(
+                dark,
+                appearance.theme == Theme::Forest,
+                appearance.accent.color(dark),
+            ),
+        )
+    }
+
+    pub fn colors(self) -> crate::queries::Colors {
+        let mut output = [0; 19];
+        output[..3].copy_from_slice(&[self.foreground, self.background, self.cursor]);
+        output[3..].copy_from_slice(self.ansi);
+        output
+    }
+
     pub fn theme(dark: bool, forest: bool, cursor: u32) -> Self {
         let color = |night, day, pine| {
             if forest {
@@ -57,21 +84,7 @@ const LIGHT_ANSI: [u32; 16] = [
     0xc7343a, 0x278348, 0x986007, 0x2e66cf, 0x924bbd, 0x127888, 0x333a48,
 ];
 
-/// Only the first 16 indexed colors depend on the theme.
-fn indexed(index: u8, ansi: &[u32; 16]) -> u32 {
-    match index {
-        0..=15 => ansi[index as usize],
-        16..=231 => {
-            let i = index - 16;
-            let level = |v: u8| if v == 0 { 0 } else { 55 + u32::from(v) * 40 };
-            (level(i / 36) << 16) | (level((i / 6) % 6) << 8) | level(i % 6)
-        }
-        232..=255 => {
-            let v = 8 + u32::from(index - 232) * 10;
-            (v << 16) | (v << 8) | v
-        }
-    }
-}
+use crate::queries::indexed;
 
 fn resolve(color: vt100::Color, palette: &Palette) -> Option<u32> {
     match color {
@@ -89,15 +102,28 @@ struct Style {
     bg: Option<u32>,
     bold: bool,
     italic: bool,
-    underline: bool,
+    underline: u8,
+    strikethrough: bool,
+    concealed: bool,
 }
 
 impl Style {
-    fn is_plain(&self) -> bool {
-        *self == Style::default()
+    fn has_decoration(&self) -> bool {
+        !self.concealed && (self.underline != 0 || self.strikethrough)
     }
 
-    fn span(&self, start: usize, end: usize, palette: &Palette) -> Span {
+    fn span(&self, start: usize, end: usize, palette: &Palette) -> Option<Span> {
+        let solid_underline = self.underline == 1 && !self.concealed;
+        if self.fg.is_none()
+            && self.bg.is_none()
+            && !self.bold
+            && !self.italic
+            && !solid_underline
+            && !self.concealed
+        {
+            return None;
+        }
+
         let mut span = Span::new(start, end);
         if let Some(fg) = self.fg {
             span = span.color(Color::srgb(fg));
@@ -111,18 +137,108 @@ impl Style {
         if self.italic {
             span = span.italic();
         }
-        if self.underline {
+        if solid_underline {
             span = span.underline(Color::srgb(self.fg.unwrap_or(palette.foreground)));
         }
-        span
+        if self.concealed {
+            // Preserve glyph advances and copyable text without painting ink.
+            span = span.color(Color::srgba(0));
+        }
+        Some(span)
+    }
+
+    fn write_decorations(
+        &self,
+        start: usize,
+        end: usize,
+        palette: &Palette,
+        decorations: &mut Vec<TextDecoration>,
+    ) {
+        if self.concealed {
+            return;
+        }
+        let color = Color::srgb(self.fg.unwrap_or(palette.foreground));
+        let underline = match self.underline {
+            0 | 1 => None,
+            2 => Some(DecorationStyle::Double),
+            3 => Some(DecorationStyle::Wavy),
+            4 => Some(DecorationStyle::Dotted),
+            5 => Some(DecorationStyle::Dashed),
+            _ => None,
+        };
+        if let Some(style) = underline {
+            decorations.push(
+                TextDecoration::underline(start..end)
+                    .style(style)
+                    .color(color),
+            );
+        }
+        if self.strikethrough {
+            decorations.push(TextDecoration::strikethrough(start..end).color(color));
+        }
     }
 }
 
-/// Styled text ready for `text(..).spans(..)`.
+/// Styled text ready for `text(..).spans(..).text_decorations(..)`.
 #[derive(Clone, Debug, Default)]
 pub struct Rendered {
     pub text: String,
     pub spans: Vec<Span>,
+    pub decorations: Vec<TextDecoration>,
+    /// Geometry for cursor shapes that cannot be represented by a text span.
+    pub cursor: Option<Cursor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Underline,
+    Bar,
+}
+
+pub fn cursor_shape(style: vt100::CursorStyle) -> CursorShape {
+    use vt100::CursorStyle as Style;
+    match style {
+        Style::Default | Style::BlinkBlock | Style::SteadyBlock => CursorShape::Block,
+        Style::BlinkUnderline | Style::SteadyUnderline => CursorShape::Underline,
+        Style::BlinkVerticalBar | Style::SteadyVerticalBar => CursorShape::Bar,
+    }
+}
+
+pub fn cursor_blinks(style: vt100::CursorStyle) -> bool {
+    use vt100::CursorStyle as Style;
+    matches!(
+        style,
+        Style::Default | Style::BlinkBlock | Style::BlinkUnderline | Style::BlinkVerticalBar
+    )
+}
+
+/// The visible terminal cursor's cell geometry and requested DECSCUSR style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub row: u16,
+    pub col: u16,
+    /// Width in terminal cells (two for a wide character).
+    pub cells: u16,
+    pub style: vt100::CursorStyle,
+}
+
+impl Cursor {
+    pub fn shape(self) -> CursorShape {
+        cursor_shape(self.style)
+    }
+
+    /// Rectangle in Rune points for a non-block cursor overlay.
+    pub fn rect(self, cell_width: f32, line_height: f32) -> [f32; 4] {
+        let x = f32::from(self.col) * cell_width;
+        let y = f32::from(self.row) * line_height;
+        let width = f32::from(self.cells) * cell_width;
+        match self.shape() {
+            CursorShape::Block => [x, y, width, line_height],
+            CursorShape::Underline => [x, y + line_height - 2.0, width, 2.0],
+            CursorShape::Bar => [x, y, 2.0, line_height],
+        }
+    }
 }
 
 /// A cell position in the viewport. Rows may lie outside it for selections that scroll away.
@@ -131,8 +247,10 @@ pub type Point = (i32, u16);
 /// What to draw besides the screen itself.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Overlay<'a> {
-    /// Draw a block cursor at the screen's cursor position.
+    /// Draw the terminal cursor at the screen's cursor position.
     pub cursor: bool,
+    /// DECSCUSR style requested by the program.
+    pub cursor_style: vt100::CursorStyle,
     /// Uncommitted input-method text, drawn at the cursor.
     pub preedit: &'a str,
     /// Selected cells from start to end inclusive, in reading order.
@@ -189,7 +307,19 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
     let (rows, cols) = screen.size();
     let (rows, cols) = (rows.get(), cols.get());
     let (cursor_row, cursor_col) = screen.cursor_position();
+    // A pending wrap keeps the cursor in the last visible cell.
+    let cursor_col = cursor_col.min(cols - 1);
+    let cursor_col = if screen
+        .cell(cursor_row, cursor_col)
+        .is_some_and(vt100::Cell::is_wide_continuation)
+    {
+        cursor_col.saturating_sub(1)
+    } else {
+        cursor_col
+    };
     let show_cursor = overlay.cursor && !screen.hide_cursor() && screen.scrollback() == 0;
+    let shape = cursor_shape(overlay.cursor_style);
+    let mut cursor = None;
     let mut out = Rendered::default();
     let mut cells: Vec<(&str, Style)> = Vec::with_capacity(cols as usize);
     let needle: Vec<_> = overlay
@@ -250,24 +380,38 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
                 bg,
                 bold: cell.bold(),
                 italic: cell.italic(),
-                underline: cell.underline(),
+                underline: cell.underline_style(),
+                strikethrough: cell.strikethrough(),
+                concealed: cell.concealed(),
             };
             let at_cursor = row == cursor_row && col == cursor_col;
-            if at_cursor && show_cursor && !overlay.preedit.is_empty() {
+            if at_cursor && show_cursor {
                 cursor_index = Some(cells.len());
-                cells.push((
-                    overlay.preedit,
-                    Style {
-                        fg: Some(palette.preedit),
-                        underline: true,
-                        ..Style::default()
-                    },
-                ));
-            }
-            if at_cursor && show_cursor && overlay.preedit.is_empty() {
-                cursor_index = Some(cells.len());
-                style.fg = Some(palette.background);
-                style.bg = Some(palette.cursor);
+                if !overlay.preedit.is_empty() {
+                    cells.push((
+                        overlay.preedit,
+                        Style {
+                            fg: Some(palette.preedit),
+                            underline: 1,
+                            ..Style::default()
+                        },
+                    ));
+                } else {
+                    cursor = Some(Cursor {
+                        row,
+                        col,
+                        cells: if cell.is_wide() && col + 1 < cols {
+                            2
+                        } else {
+                            1
+                        },
+                        style: overlay.cursor_style,
+                    });
+                    if shape == CursorShape::Block {
+                        style.fg = Some(palette.background);
+                        style.bg = Some(palette.cursor);
+                    }
+                }
             }
             let contents = if cell.has_contents() {
                 cell.contents()
@@ -276,22 +420,10 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
             };
             cells.push((contents, style));
         }
-        if row == cursor_row && show_cursor && cursor_col >= cols {
-            cursor_index = Some(cells.len());
-            cells.push((
-                " ",
-                Style {
-                    fg: Some(palette.background),
-                    bg: Some(palette.cursor),
-                    ..Style::default()
-                },
-            ));
-        }
-
-        // Trailing blanks without a background carry no information.
+        // Trailing blanks without a background or decoration carry no information.
         let keep = cells
             .iter()
-            .rposition(|(text, style)| *text != " " || style.bg.is_some())
+            .rposition(|(text, style)| *text != " " || style.bg.is_some() || style.has_decoration())
             .map_or(0, |index| index + 1)
             .max(cursor_index.map_or(0, |index| index + 1));
 
@@ -303,22 +435,30 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
             match run {
                 Some((_, current)) if current == *style => {}
                 _ => {
-                    if let Some((start, current)) = run.take()
-                        && !current.is_plain()
-                    {
-                        out.spans.push(current.span(start, out.text.len(), palette));
+                    if let Some((start, current)) = run.take() {
+                        if let Some(span) = current.span(start, out.text.len(), palette) {
+                            out.spans.push(span);
+                        }
+                        current.write_decorations(
+                            start,
+                            out.text.len(),
+                            palette,
+                            &mut out.decorations,
+                        );
                     }
                     run = Some((out.text.len(), *style));
                 }
             }
             out.text.push_str(text);
         }
-        if let Some((start, current)) = run
-            && !current.is_plain()
-        {
-            out.spans.push(current.span(start, out.text.len(), palette));
+        if let Some((start, current)) = run {
+            if let Some(span) = current.span(start, out.text.len(), palette) {
+                out.spans.push(span);
+            }
+            current.write_decorations(start, out.text.len(), palette, &mut out.decorations);
         }
     }
+    out.cursor = cursor;
     out
 }
 
@@ -351,6 +491,62 @@ mod tests {
     }
 
     #[test]
+    fn strike_and_conceal_render_and_clear_independently() {
+        let parser = screen(b"a\x1b[9mb\x1b[8;4:3mc\x1b[29;28;24md");
+        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
+        assert!(rendered.text.starts_with("abcd"));
+
+        assert_eq!(rendered.decorations.len(), 1);
+        let strike = rendered.decorations[0];
+        assert_eq!(strike.range(), 1..2);
+        assert_eq!(
+            strike.decoration_line(),
+            rune::DecorationLine::Strikethrough
+        );
+        assert_eq!(strike.decoration_style(), DecorationStyle::Solid);
+
+        assert_eq!(rendered.spans.len(), 1);
+        let concealed = &rendered.spans[0];
+        assert_eq!((concealed.start, concealed.end), (2, 3));
+        assert_eq!(concealed.color, Some(Color::srgba(0)));
+        assert!(concealed.underline.is_none());
+    }
+
+    #[test]
+    fn underline_variants_render_with_their_exact_styles() {
+        let parser = screen(b"\x1b[4mx");
+        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
+        assert_eq!(rendered.spans.len(), 1);
+        assert!(rendered.spans[0].underline.is_some());
+        assert!(rendered.decorations.is_empty());
+
+        for (params, expected) in [
+            ("4:2", DecorationStyle::Double),
+            ("4:3", DecorationStyle::Wavy),
+            ("4:4", DecorationStyle::Dotted),
+            ("4:5", DecorationStyle::Dashed),
+        ] {
+            let parser = screen(format!("\x1b[{params}mx").as_bytes());
+            let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
+            assert!(rendered.spans.is_empty(), "SGR {params}");
+            assert_eq!(rendered.decorations.len(), 1, "SGR {params}");
+            let underline = rendered.decorations[0];
+            assert_eq!(underline.range(), 0..1, "SGR {params}");
+            assert_eq!(underline.decoration_line(), rune::DecorationLine::Underline);
+            assert_eq!(underline.decoration_style(), expected, "SGR {params}");
+        }
+    }
+
+    #[test]
+    fn decorated_trailing_blanks_are_retained() {
+        let parser = screen(b"x\x1b[4:5m ");
+        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
+        assert!(rendered.text.starts_with("x "));
+        assert_eq!(rendered.decorations.len(), 1);
+        assert_eq!(rendered.decorations[0].range(), 1..2);
+    }
+
+    #[test]
     fn cursor_is_drawn_after_the_prompt() {
         let parser = screen(b"$ ");
         let overlay = Overlay {
@@ -365,6 +561,89 @@ mod tests {
     }
 
     #[test]
+    fn decscusr_styles_select_shape_and_blinking() {
+        use vt100::CursorStyle as Style;
+        let cases = [
+            (0, Style::Default, CursorShape::Block, true),
+            (1, Style::BlinkBlock, CursorShape::Block, true),
+            (2, Style::SteadyBlock, CursorShape::Block, false),
+            (3, Style::BlinkUnderline, CursorShape::Underline, true),
+            (4, Style::SteadyUnderline, CursorShape::Underline, false),
+            (5, Style::BlinkVerticalBar, CursorShape::Bar, true),
+            (6, Style::SteadyVerticalBar, CursorShape::Bar, false),
+        ];
+        for (parameter, style, shape, blinking) in cases {
+            let parser = screen(format!("\x1b[{parameter} q").as_bytes());
+            assert_eq!(parser.screen().cursor_style(), style);
+            assert_eq!(cursor_shape(style), shape);
+            assert_eq!(cursor_blinks(style), blinking);
+        }
+    }
+
+    #[test]
+    fn beam_and_underline_have_rune_geometry_without_block_inversion() {
+        let parser = screen(b"x\x1b[4 q");
+        let rendered = render(
+            parser.screen(),
+            &Palette::default(),
+            Overlay {
+                cursor: true,
+                cursor_style: parser.screen().cursor_style(),
+                ..Overlay::default()
+            },
+        );
+        assert!(rendered.spans.is_empty());
+        let cursor = rendered.cursor.unwrap();
+        assert_eq!(cursor.shape(), CursorShape::Underline);
+        assert_eq!(cursor.rect(10.0, 20.0), [10.0, 18.0, 10.0, 2.0]);
+
+        let parser = screen(b"x\x1b[6 q");
+        let rendered = render(
+            parser.screen(),
+            &Palette::default(),
+            Overlay {
+                cursor: true,
+                cursor_style: parser.screen().cursor_style(),
+                ..Overlay::default()
+            },
+        );
+        assert!(rendered.spans.is_empty());
+        assert_eq!(
+            rendered.cursor.unwrap().rect(10.0, 20.0),
+            [10.0, 0.0, 2.0, 20.0]
+        );
+    }
+
+    #[test]
+    fn underline_covers_a_wide_character_and_stays_inside_the_right_edge() {
+        let parser = screen("你\x1b[H\x1b[4 q".as_bytes());
+        let rendered = render(
+            parser.screen(),
+            &Palette::default(),
+            Overlay {
+                cursor: true,
+                cursor_style: parser.screen().cursor_style(),
+                ..Overlay::default()
+            },
+        );
+        let cursor = rendered.cursor.unwrap();
+        assert_eq!(cursor.cells, 2);
+        assert_eq!(cursor.rect(10.0, 20.0), [0.0, 18.0, 20.0, 2.0]);
+
+        let parser = screen(b"                    \x1b[6 q");
+        let rendered = render(
+            parser.screen(),
+            &Palette::default(),
+            Overlay {
+                cursor: true,
+                cursor_style: parser.screen().cursor_style(),
+                ..Overlay::default()
+            },
+        );
+        assert_eq!(rendered.cursor.unwrap().col, 19);
+    }
+
+    #[test]
     fn preedit_is_inserted_at_the_cursor() {
         let parser = screen(b"$ ");
         let overlay = Overlay {
@@ -375,6 +654,7 @@ mod tests {
         let rendered = render(parser.screen(), &Palette::default(), overlay);
         assert!(rendered.text.starts_with("$ 中文"));
         assert!(rendered.spans[0].underline.is_some());
+        assert!(rendered.cursor.is_none());
     }
 
     #[test]

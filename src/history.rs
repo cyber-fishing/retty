@@ -66,6 +66,7 @@ impl AppState {
         let Some(daemon) = self.session(id).and_then(|s| s.daemon()) else {
             return false;
         };
+        let logical = daemon.modern && !matches!(action, Action::Find(..));
         let socket = daemon.socket.clone();
         let session = daemon.id();
         let range = match action {
@@ -75,7 +76,8 @@ impl AppState {
         let (tx, result) = mpsc::channel();
         let waker = self.wake.clone();
         std::thread::spawn(move || {
-            let lines = Client::connect(&socket).and_then(|mut c| c.history(session, range));
+            let lines =
+                Client::connect(&socket).and_then(|mut c| c.history_text(session, range, logical));
             let _ = tx.send(lines);
             wake(&waker);
         });

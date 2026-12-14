@@ -1006,3 +1006,72 @@ fn loopback_ssh_lost_core_rejoins_original_shell_and_never_replays_init() {
     assert!(client.list().unwrap().is_empty());
     client.shutdown(false).unwrap();
 }
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_terminal_negotiation_preserves_newlines_and_palette() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    cfg.appearance.theme = crate::appearance::Theme::Light;
+    let machine = config::Machine::ssh("测试终端", "retty-test");
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let mut page = config::WorkPage::new("终端", &machine);
+    page.cwd = base.clone();
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
+    rt.frame(0.0);
+    assert!(wait(&mut rt, |s| s.focused_session().unwrap().alive()));
+    std::fs::write(
+        base.join("probe.sh"),
+        r#"
+set -e
+trap 'printf "\033[?2004l\033[<u"; stty sane' EXIT
+stty raw -echo
+printf '\033[?2004h\033[>7u\033[?u\033]11;?\007'
+check() {
+    expected=$(printf "$1")
+    actual=$(dd bs=1 count="${#expected}" 2>/dev/null)
+    if [ "$actual" != "$expected" ]; then
+        printf "%s" "$actual" | od -An -tx1
+        exit 1
+    fi
+}
+check '\033[?1u'
+check '\033]11;rgb:fcfc/fcfc/ffff\033\\'
+printf '\r\nTUI_READY\r\n'
+check '\033[13;2u'
+check '\r'
+check '\033[200~one\ntwo\033[201~'
+printf '\r\nTUI_ACCEPTED\r\n'
+"#,
+    )
+    .unwrap();
+    rt.state.focused_session().unwrap().send("sh probe.sh\r");
+    assert!(
+        wait(&mut rt, |s| has_result_line(&screen(s), "TUI_READY")),
+        "{}",
+        screen(&rt.state)
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: rune::Mods::SHIFT,
+    });
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(
+        rt.state
+            .focused_session()
+            .unwrap()
+            .screen()
+            .bracketed_paste()
+    );
+    rt.paste("one\ntwo");
+    assert!(
+        wait(&mut rt, |s| has_result_line(&screen(s), "TUI_ACCEPTED")),
+        "{}",
+        screen(&rt.state)
+    );
+}

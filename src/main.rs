@@ -9,6 +9,11 @@ mod deploy;
 mod history;
 #[cfg(unix)]
 mod hosts;
+#[cfg(unix)]
+use retty_daemon::{graphics, hyperlinks};
+#[cfg(not(unix))]
+#[path = "../daemon/src/hyperlinks.rs"]
+mod hyperlinks;
 mod import;
 #[cfg(unix)]
 mod inbox;
@@ -17,8 +22,20 @@ mod manage;
 #[cfg(unix)]
 mod paste;
 #[cfg(unix)]
+mod pictures;
+#[cfg(unix)]
 mod remote;
+#[cfg(unix)]
+use retty_daemon::queries;
+#[cfg(not(unix))]
+#[path = "../daemon/src/queries.rs"]
+mod queries;
 mod render;
+#[cfg(unix)]
+use retty_daemon::shell;
+#[cfg(not(unix))]
+#[path = "../daemon/src/shell.rs"]
+mod shell;
 mod split;
 mod storage;
 mod terminal;
@@ -50,7 +67,10 @@ fn on_ime(state: &mut AppState, event: &rune::Ime, _: &mut Tx) -> bool {
 }
 
 fn app(spec: AppSpec<AppState>) -> App<AppState> {
-    App::new(spec).chrome(ui::CHROME).on_ime(on_ime)
+    App::new(spec)
+        .chrome(ui::CHROME)
+        .on_ime(on_ime)
+        .on_focus(|state, focused, _| state.window_focused = focused)
 }
 
 fn init() -> AppState {

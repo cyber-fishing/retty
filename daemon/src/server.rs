@@ -21,6 +21,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 
 struct Shared {
+    legacy_holder: bool,
     holder: Option<std::path::PathBuf>,
     private: bool,
     exe: Option<std::path::PathBuf>,
@@ -65,6 +66,8 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
     } else {
         None
     };
+    let legacy_holder = holder.as_ref().is_some_and(|(_, v)| *v < 9);
+    let holder = holder.map(|(path, _)| path);
     // Detect holder death even for a completely idle service. A dead
     // holder must not leave a listening core that cannot create a new PTY.
     let holder_watch = if let Some(path) = &holder {
@@ -82,6 +85,7 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
     };
     tokio::pin!(monitor);
     let state = Arc::new(Shared {
+        legacy_holder,
         holder,
         private,
         exe: std::env::current_exe().ok(),
@@ -273,7 +277,16 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
             return Err(protocol::invalid("invalid holder request"));
         }
         let response = match request {
-            Ok(req) if state.holder.is_some() && crate::holder::terminal(&req) => {
+            Ok(Request::Palette { .. }) if state.legacy_holder => Ok(Response::Ack),
+            Ok(mut req) if state.holder.is_some() && crate::holder::terminal(&req) => {
+                // A pre-9 holder can outlive its public core after a crash.
+                if state.legacy_holder {
+                    match &mut req {
+                        Request::Create { colors, .. } => *colors = None,
+                        Request::History { logical, .. } => *logical = false,
+                        _ => {}
+                    }
+                }
                 if pipe.is_none() {
                     pipe = Some(UnixStream::connect(state.holder.as_ref().unwrap()).await?);
                 }
@@ -425,7 +438,12 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             list.sort_by_key(|info| info.pid);
             Response::Sessions(list)
         }
+        Request::Palette { id, colors } => {
+            find(state, id)?.set_palette(colors);
+            Response::Ack
+        }
         Request::Create {
+            colors,
             cwd,
             size,
             shell,
@@ -457,13 +475,16 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                 }
             }
             let session = blocking(move || {
-                Session::spawn(CreateSpec {
-                    cwd,
-                    size,
-                    shell,
-                    args,
-                    env,
-                })
+                Session::spawn_with_colors(
+                    CreateSpec {
+                        cwd,
+                        size,
+                        shell,
+                        args,
+                        env,
+                    },
+                    colors,
+                )
             })
             .await?;
             let info = session.info();
@@ -485,9 +506,9 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             find(state, id)?.resize(size)?;
             Response::Ack
         }
-        Request::History { id, range } => {
+        Request::History { id, range, logical } => {
             let session = find(state, id)?;
-            let lines = blocking(move || Ok(session.history(range))).await?;
+            let lines = blocking(move || Ok(session.history(range, logical))).await?;
             Response::Lines(lines)
         }
         Request::ClearHistory { id } => {
@@ -577,6 +598,7 @@ async fn send_frames(
     credits: Option<Arc<tokio::sync::Semaphore>>,
     mut writer: OwnedWriteHalf,
 ) -> io::Result<()> {
+    let mut visible = Vec::new();
     let mut changes = session.subscribe();
     // The first frame reports a fresh process cwd; later frames reuse it (lsof is slow).
     let refreshed = Arc::clone(&session);
@@ -592,7 +614,18 @@ async fn send_frames(
             };
             permit.forget();
         }
-        changes.mark_unchanged();
+        // Hold one credit until the end of a synchronized update. Observe
+        // changes without holding the parser lock or polling on idle PTYs.
+        loop {
+            changes.mark_unchanged();
+            let Some(until) = session.sync_deadline() else {
+                break;
+            };
+            tokio::select! {
+                _ = sleep_until(until.into()) => break,
+                changed = changes.changed() => if changed.is_err() { return Ok(()) },
+            }
+        }
         if session.is_closed() {
             return Ok(());
         }
@@ -600,7 +633,16 @@ async fn send_frames(
         // plus OSC 7 avoids spawning lsof on each update.
         #[cfg(target_os = "linux")]
         session.refresh_cwd();
-        let frame = session.frame(0);
+        let mut frame = session.frame(0);
+        // Every attachment starts with pixels. Only consecutive frames of
+        // this reliable stream may refer to already delivered bitmaps.
+        for image in &mut frame.pictures {
+            if visible.contains(&image.serial) {
+                image.bitmap = None;
+            }
+        }
+        visible.clear();
+        visible.extend(frame.pictures.iter().map(|p| p.serial));
         let exited = frame.session.status != Status::Running;
         let sent = Instant::now();
         write_response(&mut writer, &Response::Frame(Box::new(frame))).await?;
