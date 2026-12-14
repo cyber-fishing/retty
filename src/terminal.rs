@@ -104,18 +104,20 @@ impl TerminalTarget {
                 extra_args,
                 remote_env,
             } => {
-                let mut args = vec![
-                    "-tt".to_owned(),
-                    retty_net::compression_option().to_owned(),
-                    "-o".to_owned(),
-                    "ControlMaster=auto".to_owned(),
-                    "-o".to_owned(),
-                    "ControlPersist=10m".to_owned(),
-                    "-o".to_owned(),
-                    format!("ControlPath={}", control_path.display()),
-                    "-o".to_owned(),
-                    "ServerAliveInterval=30".to_owned(),
-                ];
+                let mut args = vec!["-tt".to_owned(), retty_net::compression_option().to_owned()];
+                // Windows OpenSSH has no Unix control socket. Start a normal
+                // interactive session there, preserving the user's SSH config.
+                if cfg!(unix) {
+                    args.extend([
+                        "-o".into(),
+                        "ControlMaster=auto".into(),
+                        "-o".into(),
+                        "ControlPersist=10m".into(),
+                        "-o".into(),
+                        format!("ControlPath={}", control_path.display()),
+                    ]);
+                }
+                args.extend(["-o".into(), "ServerAliveInterval=30".into()]);
                 if let Some(port) = port {
                     args.push("-p".into());
                     args.push(port.to_string());
@@ -217,6 +219,26 @@ impl TerminalTarget {
     }
 }
 
+#[cfg(windows)]
+pub fn default_shell() -> String {
+    if let Some(shell) = std::env::var("RETTY_SHELL")
+        .ok()
+        .filter(|shell| !shell.trim().is_empty())
+    {
+        return shell;
+    }
+    // Resolve a native shell even when launched from Explorer without SHELL.
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .filter(|path| path.is_file())
+        .or_else(|| std::env::var_os("ComSpec").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(not(windows))]
 pub fn default_shell() -> String {
     std::env::var("SHELL")
         .ok()

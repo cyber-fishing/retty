@@ -200,10 +200,15 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         })
         .child(leading);
     if grouped {
-        tab = tab.child(symbol(&SPLIT, 14., ui.accent).mr(2.))
+        tab = tab.child(
+            symbol(&SPLIT, 14., ui.accent)
+                .key(format!("tab-split-{id}"))
+                .mr(2.),
+        )
     }
     tab = tab.child(
         text(label)
+            .key(format!("tab-label-{id}"))
             .help(help)
             .shrink()
             .min_w(0.)
@@ -235,14 +240,14 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     ) {
         tab = tab.child(indicator);
     } else if members.iter().any(|&member| state.tab_has_bell(member)) {
-        tab = tab.child(dot(ui.online));
+        tab = tab.child(dot(ui.online).key(format!("tab-bell-{id}")));
     } else if !session.alive()
         && !matches!(
             session.status(),
             crate::terminal::SessionStatus::Connecting(_)
         )
     {
-        tab = tab.child(dot(ui.warning));
+        tab = tab.child(dot(ui.warning).key(format!("tab-status-{id}")));
     }
     Some(tab)
 }
@@ -427,6 +432,26 @@ pub(super) fn tab_bar(
             |s, _| s.add_terminal(),
         ))
         .child(el().grow(1.));
+    if let Some(update) = state.updater.available() {
+        let label = format!("v{}", update.version);
+        let hint = tr!(ui, "update.badge", version = update.version);
+        bar = bar.child(
+            button(ui, row())
+                .key("update-available")
+                .role("button")
+                .label(hint.clone())
+                .help(hint)
+                .h(26.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(7.)
+                .fill(ui.accent.alpha(0.14))
+                .on_press(|s: &mut AppState| s.open_update_settings())
+                .child(symbol(&IMPORT, 13., ui.accent))
+                .child(text(label).font(label_font(11.5, 600.)).color(ui.accent)),
+        );
+    }
     if let Some(id) = state.last_parked() {
         bar = bar.child(glyph_button(
             ui,

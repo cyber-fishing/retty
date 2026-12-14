@@ -115,6 +115,7 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
             "Ctrl Shift D",
             AppState::open_split,
         ),
+        #[cfg(unix)]
         (
             &INBOX,
             tr!(ui, "inbox.title"),
@@ -266,10 +267,15 @@ fn card(
     }
     let mut title = row().w_full().h(22.).gap(6.).center_y();
     if current {
-        title = title.child(dot(ui.accent).help(tr!(ui, "switch.current")));
+        title = title.child(
+            dot(ui.accent)
+                .key(format!("overview-current-{id}"))
+                .help(tr!(ui, "switch.current")),
+        );
     }
     title = title.child(
         text(item.title.clone())
+            .key(format!("overview-title-{id}"))
             .min_w(0.)
             .grow(1.)
             .truncate_fade()

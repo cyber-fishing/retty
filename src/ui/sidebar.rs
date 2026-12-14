@@ -172,10 +172,14 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
     ) {
         header = header.child(signal);
     } else if pending {
-        header = header.child(dot(ui.warning).help(tr!(ui, "session.connecting")));
+        header = header.child(
+            dot(ui.warning)
+                .key(format!("machine-connecting-{}", machine.id))
+                .help(tr!(ui, "session.connecting")),
+        );
     }
     header = header
-        .child(el().grow(1.))
+        .child(el().key(format!("machine-spacer-{}", machine.id)).grow(1.))
         .child(more(ui, machine.id.clone(), true))
         .children(tools::network_badges(ui, state, &machine.id, true));
     if has_pages {
@@ -366,7 +370,7 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
             .mt(9.)
             .child(hint("⌘ K", "Ctrl ⇧ K")),
         )
-        .child(inbox)
+        .children(cfg!(unix).then_some(inbox))
         .child(el().w_full().h(1.).mt(16.).fill(ui.foreground.alpha(0.09)))
         .child(machine_list(ui, state))
         .child(el().w_full().h(1.).mb(7.).fill(ui.foreground.alpha(0.09)))

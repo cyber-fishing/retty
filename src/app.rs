@@ -223,6 +223,7 @@ pub struct AppState {
     pub(crate) signals_seen: HashMap<usize, u64>,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
+    pub updater: crate::update::Manager,
     last_tools_tick: f64,
 }
 
@@ -328,7 +329,7 @@ pub enum Panel {
 impl AppState {
     /// Loads saved pages, reconnects to the daemon and restores live terminals.
     pub fn init() -> Self {
-        Self::open(config_dir(), || {
+        let mut state = Self::open(config_dir(), || {
             #[cfg(unix)]
             {
                 DaemonLink::connect_or_start().map(Some)
@@ -337,7 +338,9 @@ impl AppState {
             {
                 Ok(None)
             }
-        })
+        });
+        state.updater = crate::update::Manager::new(true);
+        state
     }
 
     /// Opens the app state stored in `dir`, hosting terminals in the daemon `connect` returns.
@@ -382,6 +385,13 @@ impl AppState {
         }
         #[cfg(unix)]
         state.restore();
+        #[cfg(not(unix))]
+        if let Some(storage) = &state.persistence {
+            state.sidebar_open = storage.initial.sidebar_open.unwrap_or(true);
+            state
+                .collapsed
+                .extend(storage.initial.collapsed.iter().cloned());
+        }
         #[cfg(unix)]
         if let Some(link) = &state.daemon
             && link.info.as_ref().is_some_and(|info| info.compatible())
@@ -491,6 +501,7 @@ impl AppState {
             #[cfg(unix)]
             signals_seen: HashMap::new(),
             scratch: TextEdit::new(""),
+            updater: crate::update::Manager::new(false),
             last_tools_tick: -1.0,
         }
     }
@@ -853,6 +864,21 @@ impl AppState {
         if let Some(error) = self.persistence.as_ref().and_then(Storage::error) {
             self.warn(error);
             changed = true;
+        }
+        let (update_changed, effect) = self
+            .updater
+            .poll(self.config.auto_check_updates, Arc::clone(&self.wake));
+        changed |= update_changed;
+        match effect {
+            crate::update::PollEffect::None => {}
+            crate::update::PollEffect::Notice(message) => self.acknowledge(message),
+            crate::update::PollEffect::Warn(message) => self.warn(message),
+            crate::update::PollEffect::QuitForRestart => {
+                self.save();
+                if let Some(handle) = &self.tray.handle {
+                    handle.quit();
+                }
+            }
         }
         #[cfg(unix)]
         {

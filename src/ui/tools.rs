@@ -769,7 +769,7 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                 .pb(18.)
                 .gap(17.)
                 .child(connection)
-                .child(sharing)
+                .children(cfg!(unix).then_some(sharing))
                 .children(show_forwards.then_some(forwards)),
         )
 }

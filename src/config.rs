@@ -67,7 +67,7 @@ impl Machine {
             id: unique_id("machine"),
             name: name.to_owned(),
             host: Some(host.to_owned()),
-            remote_daemon: true,
+            remote_daemon: cfg!(unix),
             ..Self::local()
         }
     }
@@ -128,7 +128,7 @@ impl Machine {
 
     /// The reverse SOCKS entry remote programs use when network sharing is on.
     pub fn network_share(&self) -> Option<NetworkShare> {
-        (self.share_network && !self.is_local()).then(|| NetworkShare {
+        (cfg!(unix) && self.share_network && !self.is_local()).then(|| NetworkShare {
             remote_port: default_share_port(&self.id),
         })
     }
@@ -225,6 +225,7 @@ pub struct AppConfig {
     pub allow_clipboard: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
+    pub auto_check_updates: bool,
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -238,7 +239,7 @@ impl Default for AppConfig {
                 ..WorkPage::default_for(&Machine::local())
             }],
             active_page_id: "page-1".into(),
-            persist_sessions: true,
+            persist_sessions: cfg!(unix),
             appearance: Default::default(),
             font_size: DEFAULT_FONT_SIZE,
             forward_idle_minutes: 15,
@@ -247,6 +248,7 @@ impl Default for AppConfig {
             allow_clipboard: true,
             confirm_paste: true,
             auto_receive: true,
+            auto_check_updates: true,
         }
     }
 }
@@ -523,6 +525,10 @@ pub fn home_dir() -> PathBuf {
 pub fn config_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("RETTY_CONFIG_DIR") {
         return PathBuf::from(path);
+    }
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(path).join("Retty");
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

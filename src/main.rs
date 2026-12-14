@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[macro_use]
 mod i18n;
 mod app;
@@ -48,6 +50,7 @@ mod tab_title;
 mod terminal;
 mod tray;
 mod ui;
+mod update;
 #[cfg(unix)]
 mod upload;
 
@@ -130,6 +133,7 @@ const SCENES: &[Scene] = &[
     }),
     ("machine", |state| state.open_machine_form(None)),
     ("settings", |state| state.open_settings()),
+    #[cfg(unix)]
     ("inbox", |state| state.open_inbox()),
     ("import", |state| {
         let mut form = import::ImportForm {
@@ -183,6 +187,20 @@ fn main() {
             eprintln!("The Retty daemon requires a Unix platform.");
             return;
         }
+        if first == "--check-update" {
+            if let Err(error) = update::run_check_cli() {
+                eprintln!("retty: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if first == "--update" {
+            if let Err(error) = update::run_update_cli() {
+                eprintln!("retty: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if first == "--version" || first == "-V" {
             println!("retty {}", env!("CARGO_PKG_VERSION"));
             #[cfg(unix)]
@@ -191,11 +209,22 @@ fn main() {
         }
         if first == "--help" || first == "-h" {
             println!("Usage: retty            open the terminal window");
+            println!("       retty --check-update             check GitHub Releases for updates");
+            println!("       retty --update                   download, verify and apply updates");
+            #[cfg(unix)]
             println!("       retty --daemon [--socket PATH]   run the session daemon");
+            #[cfg(not(unix))]
+            println!(
+                "       retty --snap out.png --scene split|pages|tools|settings|machine|import"
+            );
+            #[cfg(unix)]
             println!(
                 "       retty --snap out.png --scene split|pages|tools|settings|machine|import|inbox"
             );
+            #[cfg(unix)]
             println!("Environment: RETTY_CONFIG_DIR, RETTY_DAEMON_DIR, RETTY_NO_DAEMON=1");
+            #[cfg(not(unix))]
+            println!("Environment: RETTY_CONFIG_DIR");
             #[cfg(unix)]
             println!("{}", retty_daemon::FILE_HELP);
             return;

@@ -29,6 +29,7 @@ pub struct SettingsForm {
     pub allow_clipboard: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
+    pub auto_check_updates: bool,
     pub error: Option<String>,
 }
 use crate::terminal::is_env_name;
@@ -393,6 +394,9 @@ impl AppState {
         }
     }
     pub fn open_inbox(&mut self) {
+        if !cfg!(unix) {
+            return;
+        }
         self.begin_panel();
         self.focus_form = false;
         self.panel = Panel::Inbox;
@@ -429,8 +433,27 @@ impl AppState {
             allow_clipboard: self.config.allow_clipboard,
             confirm_paste: self.config.confirm_paste,
             auto_receive: self.config.auto_receive,
+            auto_check_updates: self.config.auto_check_updates,
             error: None,
         }));
+    }
+
+    pub fn open_update_settings(&mut self) {
+        self.open_settings();
+        self.focus_form = false;
+        if let Panel::Settings(form) = &mut self.panel {
+            form.tab = SettingsTab::General;
+        }
+    }
+
+    pub fn check_for_updates(&mut self) {
+        self.updater
+            .check_now(true, std::sync::Arc::clone(&self.wake));
+    }
+
+    pub fn install_available_update(&mut self) {
+        self.updater
+            .start_install(std::sync::Arc::clone(&self.wake));
     }
 
     pub fn open_servers_settings(&mut self) {
@@ -454,6 +477,7 @@ impl AppState {
             || form.allow_clipboard != self.config.allow_clipboard
             || form.confirm_paste != self.config.confirm_paste
             || form.auto_receive != self.config.auto_receive
+            || form.auto_check_updates != self.config.auto_check_updates
             || form.fields[0].text != self.config.font_size.to_string()
             || form.fields[1].text != self.config.forward_idle_minutes.to_string();
         let draft = std::mem::replace(&mut self.panel, Panel::None);
@@ -505,6 +529,7 @@ impl AppState {
         self.config.allow_clipboard = form.allow_clipboard;
         self.config.confirm_paste = form.confirm_paste;
         self.config.auto_receive = form.auto_receive;
+        self.config.auto_check_updates = form.auto_check_updates;
         self.forwards
             .set_idle_lease(std::time::Duration::from_secs(lease * 60));
         self.dismiss_panel();
@@ -562,7 +587,7 @@ impl AppState {
         }
         for row in form.rows.drain(..).filter(|row| row.selected) {
             let mut machine = row.machine;
-            machine.remote_daemon = !form.direct;
+            machine.remote_daemon = cfg!(unix) && !form.direct;
             self.config.upsert_machine(machine);
         }
         self.dismiss_panel();
@@ -605,7 +630,7 @@ impl AppState {
                 id: None,
                 fields: std::array::from_fn(|_| edit("")),
                 advanced: false,
-                remote_daemon: true,
+                remote_daemon: cfg!(unix),
                 share_network: false,
                 error: None,
             },

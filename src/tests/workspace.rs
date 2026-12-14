@@ -756,3 +756,48 @@ fn latency_preview_follows_the_draft_and_picker_without_starting_a_shell() {
     assert_eq!(rt.state.sessions.len(), 1);
     assert!(rt.state.focused_session().is_some_and(|s| !s.is_remote()));
 }
+
+#[test]
+fn update_badge_opens_behavior_settings_and_persists_auto_check_toggle() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    assert!(rt.find("update-available").is_none());
+
+    rt.state.updater.status = crate::update::Status::Available(crate::update::AvailableUpdate {
+        version: crate::update::Version::parse("0.2.0").unwrap(),
+        tag: "v0.2.0".into(),
+        html_url: "https://github.com/cyber-fishing/retty/releases/tag/v0.2.0".into(),
+        notes: "Auto-update support".into(),
+        asset: Some(crate::update::ReleaseAsset {
+            name: "retty-linux-x86_64.tar.gz".into(),
+            download_url:
+                "https://github.com/cyber-fishing/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz"
+                    .into(),
+            checksum_url:
+                "https://github.com/cyber-fishing/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz.sha256"
+                    .into(),
+            size: 1024,
+        }),
+        install_mode: crate::update::InstallMode::UnixPortable {
+            dir: std::path::PathBuf::from("/tmp/retty"),
+        },
+    });
+    rt.frame(0.5);
+    assert!(rt.find("update-available").is_some());
+
+    press_button(&mut rt, "update-available");
+    rt.frame(1.0);
+    assert!(matches!(
+        &rt.state.panel,
+        app::Panel::Settings(form) if form.tab == crate::manage::SettingsTab::General
+    ));
+    assert!(rt.find("update-card").is_some());
+    assert!(rt.find("update-install").is_some());
+    assert!(rt.find("update-release-page").is_some());
+    assert!(rt.state.config.auto_check_updates);
+
+    press_button(&mut rt, "setting-updates");
+    rt.frame(1.4);
+    assert!(rt.state.save_settings());
+    assert!(!rt.state.config.auto_check_updates);
+}

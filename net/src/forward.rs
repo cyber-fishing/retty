@@ -344,6 +344,12 @@ impl SshConnector {
     /// on whitespace). IPv6 hosts are bracketed.
     pub fn command(&self, host: &str, port: u16) -> Command {
         let mut command = Command::new("ssh");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW for background forwards
+        }
+        #[cfg(unix)]
         command
             .arg("-o")
             .arg("ControlMaster=auto")
@@ -382,6 +388,7 @@ impl SshConnector {
     }
 }
 
+#[cfg(any(unix, test))]
 fn ssh_option_path(path: &Path) -> String {
     let escaped = path.to_string_lossy().replace('%', "%%");
     if escaped.chars().any(char::is_whitespace) {

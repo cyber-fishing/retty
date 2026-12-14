@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Retty" Manufacturer="Retty" Language="1033"
+           Version="$(var.Version)" UpgradeCode="D5A533FC-2236-4300-AEBE-095823A6CC81">
+    <Package InstallerVersion="500" InstallScope="perUser" InstallPrivileges="limited" Compressed="yes"/>
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer Retty is already installed."/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Icon Id="Retty.ico" SourceFile="$(var.Source)\retty.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="Retty.ico"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder"/>
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Retty">
+            <Component Id="Desktop" Guid="3A150932-64DB-4199-A55E-75E63DEF0A81" Win64="yes">
+              <File Id="RettyExe" Source="$(var.Source)\retty.exe"/>
+              <File Id="Readme" Source="$(var.Source)\README.md"/>
+              <File Id="Manrope" Source="$(var.Source)\Manrope-OFL.txt"/>
+              <File Id="JetBrains" Source="$(var.Source)\JetBrainsMono-OFL.txt"/>
+              <File Id="Lucide" Source="$(var.Source)\Lucide-LICENSE.txt"/>
+              <Shortcut Id="StartRetty" Directory="ProgramMenuFolder" Name="Retty"
+                        Target="[#RettyExe]" WorkingDirectory="INSTALLFOLDER" Icon="Retty.ico"/>
+              <RegistryValue Root="HKCU" Key="Software\Retty" Name="Version"
+                             Type="string" Value="[ProductVersion]" KeyPath="yes"/>
+              <RemoveFolder Id="RemoveRetty" On="uninstall"/>
+              <RemoveFolder Id="RemovePrograms" Directory="UserPrograms" On="uninstall"/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Terminal" Title="Retty" Level="1">
+      <ComponentRef Id="Desktop"/>
+    </Feature>
+  </Product>
+</Wix>

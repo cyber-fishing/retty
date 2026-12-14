@@ -21,6 +21,25 @@ Linux 原生窗口示例　[轻提示与状态图标](docs/screenshots/toast.png
 
 ## 运行
 
+### 从 GitHub Releases / Actions 下载与自动更新
+
+已发布的正式版本可在 [GitHub Releases](https://github.com/cyber-fishing/retty/releases) 下载；开发期产物也可在 [Desktop installers](https://github.com/cyber-fishing/retty/actions/workflows/desktop-packages.yml) 的运行页底部 Artifacts 下载。每个平台均附带安装包、便携包和 SHA-256 校验文件。
+
+| 平台 | Actions 产物 | 安装包 | 便携包 |
+| --- | --- | --- | --- |
+| Mac，Apple Silicon | `retty-macos-arm64` | DMG | tar.gz |
+| Mac，Intel | `retty-macos-x86_64` | DMG | tar.gz |
+| Linux，x86_64 | `retty-linux-x86_64` | DEB，amd64 | tar.gz |
+| Linux，ARM64 | `retty-linux-arm64` | DEB，arm64 | tar.gz |
+| Windows，x64 | `retty-windows-x86_64` | 当前用户 MSI | ZIP |
+
+- **自动更新**：Retty 默认在后台检查 GitHub Releases 新版本（可在「设置 → 行为」中关闭或手动检查），下载前强制校验 SHA-256 摘要，并校验解压后的版本与签名。
+  - 可写的 macOS `Retty.app` 与便携目录支持一键原子替换并重启；Windows MSI 安装版会启动新版安装包完成升级；Debian/APT 安装版或只读目录会下载校验好的安装包并提示安装命令，不覆盖系统包管理器目录。
+  - 命令行支持 `retty --check-update` 检查更新、`retty --update` 执行校验并更新。
+- **发布流水线**：推送 `v*` 标签或在 GitHub Actions 手动勾选 `publish_release` 运行 `Desktop installers` 工作流，会在五个平台全部构建校验通过后自动发布 GitHub Release 与 `SHA256SUMS.txt`。
+
+Windows 版使用 ConPTY、本机 PowerShell 和系统 OpenSSH，支持本地终端与普通 SSH。终端持久化、自动部署 daemon、收发箱、远端图片粘贴和反向共享目前仅在 macOS 和 Linux 桌面端可用。macOS 使用本机临时签名，Windows 安装包未做发布者签名。
+
 ### 在 Mac 上构建
 
 准备稳定版 Rust 和 Xcode 命令行工具。在仓库根目录运行以下命令。
@@ -37,6 +56,8 @@ open target/release/Retty.app
 ### 发布包
 
 macOS 解压后打开 `Retty.app`，Linux 运行 `./retty`。主程序内嵌 Linux x86_64 和 ARM64 静态 daemon，可以单独复制。包内也保留原生 daemon 和独立的 Linux 载荷。
+
+在 Linux 上运行 `./scripts/build-linux.sh` 生成 DEB 及归档，需要 `dpkg-dev` 和 `desktop-file-utils`。在 Windows x64 的 PowerShell 7 中运行 `./scripts/build-windows.ps1` 生成 MSI 和 ZIP，需要 Rust MSVC、Windows SDK 和 WiX 3。默认输出目录分别为 `target/release` 和 `target/installers`。
 
 ### 从源码运行
 

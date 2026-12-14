@@ -7,13 +7,13 @@ use rune_kit_core::{Combobox, ComboboxOption, Kit};
 pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec<El>) -> El {
     match form.tab {
         SettingsTab::Appearance => appearance(ui, state, form, overlays),
-        SettingsTab::General => general(ui, form),
+        SettingsTab::General => general(ui, state, form),
         SettingsTab::Shortcuts => shortcuts(ui),
         SettingsTab::Servers => servers(ui, state),
     }
 }
 
-fn general(ui: &Ui, form: &SettingsForm) -> El {
+fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
     col()
         .w_full()
         .gap(9.)
@@ -25,7 +25,7 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
             false,
             "15",
         ))
-        .child(switch(
+        .children(cfg!(unix).then_some(switch(
             ui,
             "setting-persist",
             tr!(ui, "settings.persist"),
@@ -36,7 +36,7 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
                     f.persist = !f.persist
                 }
             },
-        ))
+        )))
         .child(switch(
             ui,
             "setting-clipboard",
@@ -61,7 +61,7 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
                 }
             },
         ))
-        .child(switch(
+        .children(cfg!(unix).then_some(switch(
             ui,
             "setting-receive",
             tr!(ui, "settings.receive"),
@@ -72,7 +72,7 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
                     f.auto_receive = !f.auto_receive;
                 }
             },
-        ))
+        )))
         .child(motion(ui, form))
         .child(switch(
             ui,
@@ -86,6 +86,180 @@ fn general(ui: &Ui, form: &SettingsForm) -> El {
                 }
             },
         ))
+        .child(switch(
+            ui,
+            "setting-updates",
+            tr!(ui, "settings.autoUpdates"),
+            tr!(ui, "settings.autoUpdatesHelp"),
+            form.auto_check_updates,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.auto_check_updates = !f.auto_check_updates;
+                }
+            },
+        ))
+        .child(update_card(ui, state))
+}
+
+fn update_card(ui: &Ui, state: &AppState) -> El {
+    use crate::update::Status;
+
+    let current = tr!(ui, "update.current", version = env!("CARGO_PKG_VERSION"));
+    let (detail, detail_color) = match &state.updater.status {
+        Status::Idle => (current, ui.muted),
+        Status::Checking { .. } => (tr!(ui, "update.checking").into(), ui.muted),
+        Status::UpToDate => (
+            format!("{current} · {}", tr!(ui, "update.upToDate")),
+            ui.muted,
+        ),
+        Status::Available(update) => (
+            tr!(ui, "update.available", version = update.version),
+            ui.accent,
+        ),
+        Status::Installing(_) => (tr!(ui, "update.installing").into(), ui.accent),
+        Status::Restarting(version) => (tr!(ui, "update.restarting", version = version), ui.accent),
+        Status::Downloaded {
+            path, command_hint, ..
+        } => {
+            let text = command_hint
+                .clone()
+                .unwrap_or_else(|| tr!(ui, "update.downloaded", path = path.display().to_string()));
+            (text, ui.accent)
+        }
+        Status::Error { message, .. } => (tr!(ui, "update.failed", error = message), ui.warning),
+    };
+
+    let mut actions = row().gap(8.).center_y();
+    match &state.updater.status {
+        Status::Available(update) => {
+            if update.asset.is_some() {
+                let label = if update.install_mode.can_self_replace() {
+                    tr!(ui, "update.install")
+                } else {
+                    tr!(ui, "update.download")
+                };
+                actions = actions.child(
+                    text_button(ui, "update-install", label, true, |s, _| {
+                        s.install_available_update();
+                    })
+                    .h(30.)
+                    .px(12.),
+                );
+            }
+            let url = update.html_url.clone();
+            actions = actions.child(
+                text_button(
+                    ui,
+                    "update-release-page",
+                    tr!(ui, "update.openRelease"),
+                    false,
+                    move |s, tx| {
+                        if let Err(error) = tx.open_url(&url) {
+                            s.warn(tr!("links.open", error = error));
+                        }
+                    },
+                )
+                .h(30.)
+                .px(10.),
+            );
+        }
+        Status::Downloaded {
+            path, command_hint, ..
+        } => {
+            if let Some(command) = command_hint.clone() {
+                actions = actions.child(
+                    text_button(
+                        ui,
+                        "update-copy-command",
+                        tr!(ui, "update.copyCommand"),
+                        true,
+                        move |s, tx| {
+                            tx.copy(command.clone());
+                            s.acknowledge(tr!("update.copied"));
+                        },
+                    )
+                    .h(30.)
+                    .px(12.),
+                );
+                let folder = path.parent().unwrap_or(path).to_path_buf();
+                actions = actions.child(
+                    text_button(
+                        ui,
+                        "update-open-folder",
+                        tr!(ui, "update.openFolder"),
+                        false,
+                        move |s, tx| {
+                            if let Err(error) = tx.open_path(&folder) {
+                                s.warn(tr!("file.openError", error = format_args!("{error:?}")));
+                            }
+                        },
+                    )
+                    .h(30.)
+                    .px(10.),
+                );
+            } else {
+                let file = path.clone();
+                actions = actions.child(
+                    text_button(
+                        ui,
+                        "update-open-file",
+                        tr!(ui, "update.openFile"),
+                        true,
+                        move |s, tx| {
+                            if let Err(error) = tx.open_path(&file) {
+                                s.warn(tr!("file.openError", error = format_args!("{error:?}")));
+                            }
+                        },
+                    )
+                    .h(30.)
+                    .px(12.),
+                );
+            }
+        }
+        Status::Checking { .. } | Status::Installing(_) | Status::Restarting(_) => {}
+        Status::Idle | Status::UpToDate | Status::Error { .. } => {
+            actions = actions.child(
+                text_button(
+                    ui,
+                    "update-check",
+                    tr!(ui, "update.check"),
+                    false,
+                    |s, _| s.check_for_updates(),
+                )
+                .h(30.)
+                .px(12.),
+            );
+        }
+    }
+
+    row()
+        .key("update-card")
+        .w_full()
+        .px(12.)
+        .py(11.)
+        .gap(12.)
+        .center_y()
+        .radius(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(3.)
+                .child(
+                    text(tr!(ui, "update.title"))
+                        .font(label_font(12.5, 600.))
+                        .color(ui.foreground),
+                )
+                .child(
+                    text(detail)
+                        .font(label_font(11.5, 500.))
+                        .color(detail_color)
+                        .wrap_anywhere(),
+                ),
+        )
+        .child(actions)
 }
 
 pub(super) fn open_config(ui: &Ui) -> El {
@@ -174,9 +348,10 @@ fn servers(ui: &Ui, state: &AppState) -> El {
         }
         let mut main = main.child(detail);
         if !machine.is_local() && connected {
-            main = main.child(dot(ui.online))
+            main = main.child(dot(ui.online).key(format!("machine-online-{}", machine.id)));
         }
-        main = main.child(symbol(&RIGHT, 15., ui.muted));
+        main = main
+            .child(symbol(&RIGHT, 15., ui.muted).key(format!("machine-open-icon-{}", machine.id)));
         let mut row = row().w_full().h(54.).center_y().gap(6.).child(main);
         if !connected {
             let connect_id = machine.id.clone();
@@ -577,6 +752,7 @@ fn shortcuts(ui: &Ui) -> El {
         ),
         (tr!(ui, "sidebar.toggle"), "⌘ B", "Ctrl Shift B"),
         (tr!(ui, "tools.toggle"), "⇧ ⌘ B", "Ctrl Shift Alt B"),
+        #[cfg(unix)]
         (tr!(ui, "inbox.title"), "⇧ ⌘ I", "Ctrl Shift I"),
         (
             tr!(ui, "terminal.zoom"),
