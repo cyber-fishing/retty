@@ -123,7 +123,7 @@ fn run_daemon(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Re
             ));
         }
     };
-    retty_daemon::run_blocking(&path)
+    retty_daemon::run_service(&path, false)
 }
 
 fn main() {

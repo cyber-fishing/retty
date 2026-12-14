@@ -776,3 +776,69 @@ fn clipboard_cache_and_agent_inbox_have_separate_lifetimes() {
     assert_eq!(std::fs::read(target).unwrap(), b"rich clipboard\0test");
     assert!(!run(&["inbox", "--invalid"]).status.success());
 }
+
+#[test]
+fn holder_survives_crash_and_upgrade_without_replaying_commands() {
+    let mut daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let original = client.create(spec(cwd.path())).unwrap();
+    let id = original.id;
+    client
+        .input(id, b"export RETTY_TEST=42; echo ready_$RETTY_TEST\r")
+        .unwrap();
+    wait_snapshot(&mut client, id, "ready_42");
+    assert!(!client.busy(id).unwrap());
+    daemon.child.kill().unwrap();
+    let daemon = Daemon::start_in(daemon.into_dir());
+    let mut client = daemon.client();
+    assert_eq!(client.list().unwrap()[0].pid, original.pid);
+    wait_snapshot(&mut client, id, "ready_42");
+    client.retire().unwrap();
+    let mut daemon = Daemon::start_in(daemon.into_dir());
+    let mut client = daemon.client();
+    assert_eq!(client.list().unwrap()[0].pid, original.pid);
+    client
+        .input(id, b"echo recovered_$RETTY_TEST; sleep 10\r")
+        .unwrap();
+    wait_snapshot(&mut client, id, "recovered_42");
+    let deadline = Instant::now() + TIMEOUT;
+    while !client.busy(id).unwrap() {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(20));
+    }
+    client.shutdown(true).unwrap();
+    daemon.wait_exit();
+    wait_dead(original.pid, "explicit shutdown did not end holder session");
+}
+
+#[test]
+fn slow_observer_catches_up_without_resizing_or_losing_history() {
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let info = client.create(spec(cwd.path())).unwrap();
+    let mut viewer = Client::observe(&daemon.socket, info.id).unwrap();
+    let mut live = Client::observe(&daemon.socket, info.id).unwrap();
+    let mut commands = daemon.client().pipeline(None).unwrap();
+    for n in 0..18 {
+        commands
+            .input(info.id, format!("echo result{n}_$((4*9))\r").as_bytes())
+            .unwrap();
+        sleep(Duration::from_millis(22));
+    }
+    commands.finish().unwrap();
+    wait_snapshot(&mut client, info.id, "result17_36");
+    for view in [&mut viewer, &mut live] {
+        assert!((0..3).any(|_| {
+            let frame = view.recv().unwrap();
+            assert_eq!(frame.session.size, info.size);
+            frame.screen().unwrap().contents().contains("result17_36")
+        }));
+    }
+    let output = client.history(info.id, None).unwrap().join("\n");
+    for n in 0..18 {
+        assert!(output.contains(&format!("result{n}_36")));
+    }
+    client.shutdown(true).unwrap();
+}

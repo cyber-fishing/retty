@@ -1,4 +1,4 @@
-//! Grouping changes only the view. Each PTY has exactly one owner in PageView::tabs.
+//! Grouping changes only the view. Parked terminals live outside the visible tab order.
 use super::*;
 use crate::split::{Axis, Choice, Divider, Draft, Group, Layout};
 

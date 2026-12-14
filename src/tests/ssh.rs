@@ -515,7 +515,7 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
                     env: Vec::new(),
                 })
                 .unwrap();
-            (child, session.id)
+            (child, session.id, hello.protocol, session.pid)
         });
     let mut page = config::WorkPage::new("下载", &machine);
     page.cwd = base.clone();
@@ -532,19 +532,30 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     let source = base.join(name);
     {
         let mut file = File::create(&source).unwrap();
-        for n in 0..64 {
-            file.write_all(&vec![n; 1024 * 1024]).unwrap();
+        // Keep a full transfer in flight even with SSH compression. All-zero
+        // blocks would exercise the compressor rather than link scheduling.
+        let mut random = File::open("/dev/urandom").unwrap();
+        let mut block = vec![0; 1024 * 1024];
+        for _ in 0..64 {
+            random.read_exact(&mut block).unwrap();
+            file.write_all(&block).unwrap();
         }
     }
     let mut client = retty_daemon::Client::connect(&socket).unwrap();
-    if let Some((old, id)) = &previous {
-        assert_eq!(client.hello().unwrap().pid, old.id());
+    if let Some((old, id, protocol, pid)) = &previous {
+        let current = client.hello().unwrap();
+        if *protocol == retty_daemon::PROTOCOL_VERSION {
+            assert_ne!(current.pid, old.id(), "upgrade only the public core");
+            assert_eq!(current.build, retty_daemon::build_id());
+        } else {
+            assert_eq!(current.pid, old.id(), "defer legacy upgrades");
+        }
         assert!(
             client
                 .list()
                 .unwrap()
                 .iter()
-                .any(|s| s.id == *id && s.status == retty_daemon::Status::Running)
+                .any(|s| s.id == *id && s.pid == *pid && s.status == retty_daemon::Status::Running)
         );
         client.close(*id).unwrap();
     }
@@ -657,25 +668,43 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     assert!(!partial.exists());
     let mut data = File::open(&local).unwrap();
     let mut block = vec![0; 1024 * 1024];
-    for n in 0..64 {
+    let mut original = File::open(&source).unwrap();
+    let mut check = vec![0; block.len()];
+    for _ in 0..64 {
         data.read_exact(&mut block).unwrap();
-        assert!(block.iter().all(|byte| *byte == n));
+        original.read_exact(&mut check).unwrap();
+        assert!(block == check);
     }
     assert_eq!(data.read(&mut block).unwrap(), 0);
     assert!(wait(&mut rt, |_| client.outbox().unwrap().is_empty()));
     assert_eq!(source.metadata().unwrap().len(), item.bytes);
     rt.state.close_focused();
+    if previous
+        .as_ref()
+        .is_some_and(|(_, _, protocol, _)| *protocol < 7)
+    {
+        // Legacy daemons cannot inspect foreground jobs. The user must
+        // explicitly confirm before we can close even an idle shell.
+        assert!(wait(&mut rt, |s| s.closing.is_some()));
+        assert!(client.list().unwrap().iter().any(|s| s.id == shell));
+        rt.frame(0.6);
+        rt.frame(1.);
+        press_button(&mut rt, "confirm-remove");
+    }
     assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
-    if let Some((mut old, _)) = previous {
-        // The live v4 daemon survived the binary replacement above. Once its
-        // last shell is gone, the next connection must finish the upgrade itself.
+    if let Some((mut old, _, protocol, _)) = previous {
+        // With the last shell gone, a deferred upgrade can now proceed.
         let machine = rt.state.config.machine(&host).unwrap().clone();
         let old_pid = client.hello().unwrap().pid;
         drop(rt);
         let upgraded = crate::deploy::Connection::connect(&machine, |_| {}).unwrap();
         let mut current = upgraded.link.client().unwrap();
         let hello = current.hello().unwrap();
-        assert_ne!(hello.pid, old_pid);
+        if protocol == retty_daemon::PROTOCOL_VERSION {
+            assert_eq!(hello.pid, old_pid);
+        } else {
+            assert_ne!(hello.pid, old_pid);
+        }
         assert_eq!(hello.build, retty_daemon::build_id());
         assert_eq!(hello.protocol, retty_daemon::PROTOCOL_VERSION);
         current.shutdown(false).unwrap();
@@ -924,4 +953,56 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
     assert!(wait(&mut rt, |s| !s.inbox.loading()));
     assert_eq!(rt.state.inbox.sent.len(), 1);
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_lost_core_rejoins_original_shell_and_never_replays_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    let machine = config::Machine::ssh("recovery", "retty-test");
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let mut page = config::WorkPage::new("test", &machine);
+    page.cwd = base.clone();
+    page.init
+        .push("echo started >> start-count; export RUN_ID=73".into());
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
+    rt.frame(0.);
+    assert!(wait(&mut rt, |_| base.join("start-count").exists()));
+    let socket = base.join("daemon.sock");
+    let mut client = retty_daemon::Client::connect(&socket).unwrap();
+    let original = client.list().unwrap()[0].clone();
+    client.retire().unwrap();
+    assert!(wait(&mut rt, |s| !s.focused_session().unwrap().alive()));
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().alive()),
+        "{:?}",
+        rt.state.focused_session().unwrap().status()
+    );
+    let mut client = retty_daemon::Client::connect(&socket).unwrap();
+    assert_eq!(client.list().unwrap()[0].pid, original.pid);
+    let tab = rt.state.focused_session().unwrap();
+    assert_eq!(tab.daemon_id(), Some(original.id));
+    tab.send("echo restored_$RUN_ID\r");
+    assert!(wait(&mut rt, |s| has_result_line(
+        &screen(s),
+        "restored_73"
+    )));
+    client.shutdown(true).unwrap();
+    assert!(wait(&mut rt, |s| matches!(
+        s.focused_session().unwrap().status(),
+        terminal::SessionStatus::Missing
+    )));
+    assert_eq!(
+        std::fs::read_to_string(base.join("start-count")).unwrap(),
+        "started\n"
+    );
+    let mut client = retty_daemon::Client::connect(&socket).unwrap();
+    assert!(client.list().unwrap().is_empty());
+    client.shutdown(false).unwrap();
 }

@@ -1,4 +1,5 @@
-//! A machine owns one foreground OpenSSH master. Its stdin is a lifetime lease:
+//! A machine owns an OpenSSH master for trusted terminal and file traffic,
+//! plus a lazy one for network forwarding. Their stdin is a lifetime lease:
 //! even if the GUI dies, EOF ends the remote cat and releases our forwards.
 //! Only the remote, per-user daemon and its PTYs are meant to survive.
 use crate::config::Machine;
@@ -132,6 +133,22 @@ fn err(e: io::Error) -> String {
     e.to_string()
 }
 
+/// Authentication and host identity failures need an explicit user action.
+/// Do not keep reconnecting a failed login on a short transport timer.
+pub(crate) fn needs_login(error: &str) -> bool {
+    let text = error.to_ascii_lowercase();
+    [
+        "permission denied",
+        "host key verification failed",
+        "remote host identification has changed",
+        "too many authentication failures",
+        "sign_and_send_pubkey",
+        "no supported authentication methods",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+}
+
 fn ssh(machine: &Machine, control: &Path) -> Command {
     let mut cmd = Command::new("ssh");
     #[cfg(test)]
@@ -140,6 +157,7 @@ fn ssh(machine: &Machine, control: &Path) -> Command {
     }
     cmd.arg("-S").arg(control).args([
         "-T",
+        retty_net::compression_option(),
         "-oBatchMode=yes",
         "-oConnectTimeout=12",
         "-oServerAliveInterval=15",
@@ -205,6 +223,7 @@ struct Master {
     dir: tempfile::TempDir,
     machine: Machine,
     destination: String,
+    logout_risk: bool,
 }
 
 impl Drop for Master {
@@ -241,7 +260,16 @@ impl Master {
         let mut errors = tempfile::tempfile().map_err(err)?;
         let mut probe = tempfile::tempfile().map_err(err)?;
         let mut cmd = ssh(machine, &dir.path().join("cm"));
-        let script = r#"printf '\nRETTY\t%s\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME"; exec cat >/dev/null"#;
+        // This is an SSH session scope, not a systemd user service. Linger
+        // alone cannot protect it from logind killing the session on logout.
+        // Missing D-Bus, a different init system or a timeout stays unknown.
+        let script = r#"risk=unknown
+if test -r /proc/self/cgroup && grep -q '/session-[^/]*[.]scope' /proc/self/cgroup &&
+    command -v busctl >/dev/null 2>&1 &&
+    test "$(busctl --timeout=1s get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)" = 'b true'; then
+    risk=logout
+fi
+printf '\nRETTY\t%s\t%s\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME" "$risk"; exec cat >/dev/null"#;
         let child = cmd
             .args(["-M", "-oClearAllForwardings=yes", "--", &destination])
             .arg(format!("sh -c {}", shell_quote(script)))
@@ -254,6 +282,7 @@ impl Master {
             child,
             dir,
             destination,
+            logout_risk: false,
             machine: machine.clone(),
         };
         let deadline = Instant::now() + TIMEOUT;
@@ -270,8 +299,9 @@ impl Master {
                     .map_err(err)?;
                 if let Some((_, tail)) = text.split_once("\nRETTY\t")
                     && let Some((line, _)) = tail.split_once('\n')
-                    && let [os, arch, home] = line.split('\t').collect::<Vec<_>>().as_slice()
+                    && let [os, arch, home, risk] = line.split('\t').collect::<Vec<_>>().as_slice()
                 {
+                    master.logout_risk = *risk == "logout";
                     let platform = Platform::parse(os, arch)?;
                     let base = PathBuf::from(home).join(".retty/remote");
                     return Ok((master, platform, base));
@@ -420,6 +450,7 @@ pub(crate) fn test_install_dir(machine: &Machine) -> Option<PathBuf> {
 
 pub struct Connection {
     master: Master,
+    network: Option<Master>,
     pub link: DaemonLink,
     pub home: PathBuf,
     pub description: String,
@@ -438,9 +469,12 @@ impl Connection {
         #[cfg(test)]
         let base = test_install_dir(machine).unwrap_or(base);
         let socket = base.join("daemon.sock");
+        // Reserve two bytes for the private PTY socket suffix (.h).
         let remote = socket
             .to_str()
-            .filter(|p| p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() < 104)
+            .filter(|p| {
+                p.starts_with('/') && !p.contains([':', '%', '\n', '\r']) && p.len() + 2 < 104
+            })
             .ok_or(tr!("deploy.socket"))?;
         progress(tr!("deploy.version"));
         let local = master.dir.path().join("daemon.sock");
@@ -468,6 +502,7 @@ impl Connection {
         );
         let mut connection = Self {
             master,
+            network: None,
             link,
             home,
             description,
@@ -475,6 +510,59 @@ impl Connection {
         };
         connection.share(machine.network_share())?;
         Ok(connection)
+    }
+
+    pub fn logout_risk(&self) -> bool {
+        self.master.logout_risk
+    }
+
+    /// OpenSSH compression dictionaries span channels. Do not mix web
+    /// responses and reverse SOCKS traffic with terminal/clipboard bytes.
+    /// This is called only on a connection worker, never from the UI.
+    fn network(&mut self) -> Result<&Master> {
+        self.check_network();
+        if self.network.is_none() {
+            let (network, _, _) = Master::start(&self.master.machine)?;
+            self.network = Some(network);
+        }
+        Ok(self.network.as_ref().unwrap())
+    }
+
+    pub fn check_network(&mut self) {
+        if self
+            .network
+            .as_mut()
+            .is_some_and(|m| !matches!(m.child.try_wait(), Ok(None)))
+        {
+            self.network = None;
+            self.shared = None;
+        }
+    }
+
+    pub fn forward_stream(&mut self, host: &str, port: u16) -> io::Result<retty_net::RemoteStream> {
+        let master = self.network().map_err(io::Error::other)?;
+        let mut cmd = master.command();
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let target = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        // Never let a dead control socket fall back to a fresh login.
+        let child = cmd
+            .args([
+                "-oProxyCommand=false",
+                "-oExitOnForwardFailure=yes",
+                "-W",
+                &target,
+                "--",
+                &master.destination,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        retty_net::RemoteStream::from_child(child)
     }
 
     pub fn alive(&mut self) -> bool {
@@ -488,15 +576,16 @@ impl Connection {
         self.shared.map(|s| s.remote_port)
     }
     pub fn share(&mut self, next: Option<NetworkShare>) -> Result<()> {
+        self.check_network();
         if next == self.shared {
             return Ok(());
         }
         if let Some(previous) = self.shared {
-            self.master.forward(&previous.control_args(false))?;
+            self.network()?.forward(&previous.control_args(false))?;
             self.shared = None;
         }
         if let Some(share) = next {
-            self.master
+            self.network()?
                 .forward(&share.control_args(true))
                 .map_err(|e| tr!("deploy.share", error = e))?;
             self.shared = next;
@@ -508,6 +597,13 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_transport_failures_auto_retry() {
+        assert!(needs_login("user@box: Permission denied (publickey)."));
+        assert!(needs_login("Host key verification failed."));
+        assert!(!needs_login("Connection reset by peer"));
+    }
+
     #[test]
     fn selects_only_compatible_binaries() {
         assert_eq!(Platform::parse("Darwin", "arm64").unwrap().arch, "aarch64");
@@ -619,7 +715,9 @@ mod ssh_tests {
             .local_addr()
             .unwrap()
             .port();
+        assert!(second.network.is_none());
         second.share(Some(NetworkShare::new(port))).unwrap();
+        assert_ne!(second.control(), second.network.as_ref().unwrap().control());
         let mut socks = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         socks
             .set_read_timeout(Some(Duration::from_secs(3)))

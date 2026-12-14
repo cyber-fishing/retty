@@ -50,11 +50,11 @@ impl DaemonLink {
     }
 
     /// Connects to the user's daemon, starting `retty --daemon` in the background when needed.
-    /// A daemon from another build is replaced when it has no running shells.
+    /// Protocol 7 can keep live PTYs in the holder across core upgrades.
     pub fn connect_or_start() -> Result<Self, String> {
         let socket = retty_daemon::socket_path().map_err(|error| error.to_string())?;
         if let Ok(link) = Self::connect(socket.clone())
-            && (link.mismatch.is_none() || !link.replace_if_idle())
+            && (link.mismatch.is_none() || !link.prepare_upgrade())
         {
             return Ok(link);
         }
@@ -69,8 +69,8 @@ impl DaemonLink {
         }
     }
 
-    /// Stops a mismatched daemon that runs no shells. Returns whether it is gone.
-    fn replace_if_idle(&self) -> bool {
+    /// Never force-stop a legacy daemon with a running shell.
+    fn prepare_upgrade(&self) -> bool {
         let Ok(mut client) = Client::connect(&self.socket) else {
             return true;
         };
@@ -78,7 +78,19 @@ impl DaemonLink {
             .list()
             .map(|list| list.iter().any(|info| info.status == Status::Running))
             .unwrap_or(true);
-        if running || client.shutdown(false).is_err() {
+        let result = if running
+            && self
+                .info
+                .as_ref()
+                .is_some_and(|i| i.protocol == retty_daemon::PROTOCOL_VERSION)
+        {
+            client.retire()
+        } else if running {
+            return false;
+        } else {
+            client.shutdown(false)
+        };
+        if result.is_err() {
             return false;
         }
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -153,33 +165,20 @@ impl DaemonLink {
         lease: impl Send + 'static,
     ) -> Result<DaemonSession, String> {
         let id = info.id;
-        let mut attachment = Client::attach(&self.socket, id)
-            .map_err(|error| tr!("daemon.attach", error = error))?;
+        let mut attachment = if self.info.as_ref().is_some_and(|i| i.protocol >= 7) {
+            Client::observe(&self.socket, id)
+        } else {
+            Client::attach(&self.socket, id)
+        }
+        .map_err(|error| tr!("daemon.attach", error = error))?;
         let detach = attachment.shutdown_handle().ok();
         let abort = attachment.shutdown_handle().ok();
         let visibility = attachment.shutdown_handle().ok();
-        std::thread::Builder::new()
-            .name(format!("retty-attach-{id}"))
-            .spawn(move || {
-                let mut last_status = Status::Running;
-                let status = loop {
-                    match attachment.recv() {
-                        Ok(frame) => {
-                            last_status = frame.session.status.clone();
-                            if frames.send(Box::new(frame)).is_err() {
-                                return;
-                            }
-                        }
-                        Err(error) => break ended_status(&last_status, &error),
-                    }
-                };
-                drop(frames);
-                let _ = ended.send(status);
-            })
-            .map_err(|error| tr!("daemon.attachThread", error = error))?;
-
         let (commands, command_rx) = mpsc::channel::<Command>();
-        let mut client = self.client()?;
+        let mut client = self
+            .client()?
+            .pipeline(abort)
+            .map_err(|e| tr!("daemon.controlThread", error = e))?;
         std::thread::Builder::new()
             .name(format!("retty-control-{id}"))
             .spawn(move || {
@@ -202,32 +201,62 @@ impl DaemonLink {
                             }
                             client.input(id, &bytes)
                         }
-                        Command::Resize(size) => client.resize(id, size),
+                        Command::Resize(mut size) => {
+                            while let Ok(following) = command_rx.try_recv() {
+                                if let Command::Resize(newer) = following {
+                                    size = newer;
+                                } else {
+                                    next = Some(following);
+                                    break;
+                                }
+                            }
+                            client.resize(id, size)
+                        }
                         Command::Interval(duration) => {
                             if let Some(visibility) = &visibility {
                                 let _ = visibility.set_interval(duration);
                             }
                             Ok(())
                         }
-                        Command::Clear => {
-                            let _ = client.clear_history(id);
-                            Ok(())
-                        }
+                        Command::Clear => client.clear_history(id),
                         Command::Close => {
                             let _ = client.close(id);
-                            return;
+                            break;
                         }
                     };
                     if result.is_err() {
                         // A broken control path must be visible even for a quiet shell.
-                        if let Some(handle) = abort {
+                        if let Some(handle) = &visibility {
                             let _ = handle.shutdown();
                         }
                         return;
                     }
                 }
+                let _ = client.finish();
             })
             .map_err(|error| tr!("daemon.controlThread", error = error))?;
+
+        // Start reading frames only after the control channel is ready. If this
+        // spawn fails, dropping commands also releases the idle control worker.
+        std::thread::Builder::new()
+            .name(format!("retty-attach-{id}"))
+            .spawn(move || {
+                let mut last_status = Status::Running;
+                let status = loop {
+                    match attachment.recv() {
+                        Ok(frame) => {
+                            last_status = frame.session.status.clone();
+                            if frames.send(Box::new(frame)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(error) => break ended_status(&last_status, &error),
+                    }
+                };
+                drop(frames);
+                let _ = ended.send(status);
+            })
+            .map_err(|error| tr!("daemon.attachThread", error = error))?;
 
         Ok(DaemonSession {
             id,

@@ -6,7 +6,9 @@ use std::io::{self, Error, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub const FILE_HELP: &str = "  retty send [--json] [--] FILE...   queue files for the desktop inbox
+pub const FILE_HELP: &str = "  retty sessions                   list hosted terminals
+  retty observe SESSION_ID         follow a read-only screen, Ctrl+C to leave
+  retty send [--json] [--] FILE...   queue files for the desktop inbox
   retty inbox [--json]              list files received from the desktop
   retty outbox [--json]             list undelivered files
   retty cancel [--json] TRANSFER_ID  withdraw one queued copy
@@ -118,6 +120,44 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
         return Ok(false);
     };
     let command = match cmd.to_str() {
+        Some("--pty-holder") if explicit.is_none() => {
+            let path = args.next().ok_or_else(|| invalid("missing service path"))?;
+            crate::run_service(Path::new(&path), true)?;
+            return Ok(true);
+        }
+        Some("sessions") if args.peek().is_none() => {
+            let path = explicit.map(Ok).unwrap_or_else(socket)?;
+            for session in Client::connect(&path)?.list()? {
+                println!(
+                    "{}  {}x{}  {:?}",
+                    session.id, session.size.cols, session.size.rows, session.status
+                );
+            }
+            return Ok(true);
+        }
+        Some("observe") => {
+            use std::io::Write;
+            let id = args
+                .next()
+                .and_then(|arg| arg.to_str()?.parse().ok())
+                .filter(|_| args.next().is_none())
+                .ok_or_else(|| invalid("usage: retty observe SESSION_ID"))?;
+            let path = explicit.map(Ok).unwrap_or_else(socket)?;
+            let mut view = Client::observe(&path, id)?;
+            let mut stdout = io::stdout().lock();
+            loop {
+                let frame = view.recv()?;
+                // Do not forward OSCs, terminal queries or keyboard input.
+                let text = frame.screen()?.contents();
+                write!(stdout, "\x1b[H\x1b[2J{}", text)?;
+                stdout.flush()?;
+                if frame.session.status != crate::Status::Running {
+                    break;
+                }
+            }
+            writeln!(stdout)?;
+            return Ok(true);
+        }
         Some(command @ ("send" | "outbox" | "cancel")) => command,
         Some("inbox") => {
             let json = match args.next() {

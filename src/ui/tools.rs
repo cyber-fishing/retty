@@ -175,6 +175,17 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
     connection = connection
         .child(detail(ui, tr!(ui, "tools.connection"), status))
         .child(detail(ui, tr!(ui, "tools.terminals"), running.to_string()));
+    #[cfg(unix)]
+    if state.hosts.logout_risk(machine_id) {
+        connection = connection.child(
+            text(tr!(ui, "host.logout"))
+                .key("logout-risk")
+                .font(type_::LABEL)
+                .w_full()
+                .wrap_anywhere()
+                .color(ui.warning),
+        );
+    }
     if current && let Some(session) = state.focused_session() {
         connection = connection.child(detail(
             ui,

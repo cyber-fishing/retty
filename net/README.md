@@ -15,6 +15,7 @@ Retty 的链接识别、按需端口转发与本地网络共享（对应 `docs/d
 ### `forward`：按需转发与自动回收
 
 - `ForwardManager::ensure(machine_id, connector, host, port)`：点击链接时调用。以 (Machine, 主机, 端口) 为身份复用映射；新建时在 `127.0.0.1` 上监听，优先直接绑定远端同号端口，若已占用则由系统分配，避免向占用端口的其他服务发起探测连接。并发调用同一目标只会创建一个监听。重复调用会刷新使用时间，并替换 connector（例如 SSH 重连后）。
+- 托管机器按需建立独立的网络 ControlMaster，端口转发和反向 SOCKS 共用它。终端和文件走另一条连接。普通 SSH 保留一次交互登录。新建连接默认请求 OpenSSH 压缩，启动时可用 `RETTY_SSH_COMPRESSION=0` 关闭。
 - 每个被接受的本地连接都会通过 `Connector` 单独打开一条到远程服务的字节流。`SshConnector` 使用 `ssh -W host:port`，经由 OpenSSH ControlMaster（`ControlMaster=auto`、`ControlPersist=10m`）多路复用，因此 Retty 能看到每一条 TCP/WebSocket 连接。`TcpConnector` 直接连接（本机与测试使用）。
 - 失败处理：连接打不开时记录 `last_error`（例如 “remote service refused the connection (…stdio forwarding failed)” 或 ssh 的 stderr），并关闭浏览器一侧的 socket。下一条收到数据的连接会清除该错误。`probe(id, wait)` 可主动检查远端是否可达。
 - 关闭：`close(id)`、`close_machine(machine_id)`（SSH 断线或移除 Machine 时）、`shutdown()`（最后一个句柄 Drop 时也会执行）都会停止监听，并中断活动连接（关闭 socket，kill 并回收 ssh 子进程）。

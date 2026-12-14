@@ -2,6 +2,8 @@
 
 mod groups;
 mod input;
+#[cfg(unix)]
+mod recovery;
 mod restore;
 mod workspace;
 
@@ -79,15 +81,17 @@ pub struct AppState {
     #[cfg(unix)]
     daemon: Option<DaemonLink>,
     #[cfg(unix)]
+    recovery: recovery::Recovery,
+    #[cfg(unix)]
     pub hosts: crate::hosts::Hosts,
     #[cfg(unix)]
     pub history_job: Option<crate::history::Task>,
     #[cfg(unix)]
     pub inbox: crate::inbox::Inbox,
     #[cfg(unix)]
-    pub(crate) paste_tx: std::sync::mpsc::Sender<(usize, Result<String, String>)>,
+    pub(crate) paste_tx: std::sync::mpsc::Sender<(usize, u64, Result<String, String>)>,
     #[cfg(unix)]
-    paste_rx: std::sync::mpsc::Receiver<(usize, Result<String, String>)>,
+    paste_rx: std::sync::mpsc::Receiver<(usize, u64, Result<String, String>)>,
     #[cfg(unix)]
     pub(crate) uploading: HashSet<usize>,
     pub notice: Option<Toast>,
@@ -99,6 +103,12 @@ pub struct AppState {
     /// Input-method composition in progress.
     pub preedit: String,
     pub pending_paste: Option<PendingPaste>,
+    pub(crate) parked: Vec<usize>,
+    pub(crate) closing: Option<usize>,
+    #[cfg(unix)]
+    pub(crate) close_probe: Option<(usize, u64, std::sync::mpsc::Receiver<bool>)>,
+    #[cfg(unix)]
+    pub(crate) deferred: HashMap<usize, String>,
     pub sidebar_open: bool,
     pub collapsed: HashSet<String>,
     pub window_width: f32,
@@ -322,6 +332,8 @@ impl AppState {
             #[cfg(unix)]
             daemon: None,
             #[cfg(unix)]
+            recovery: Default::default(),
+            #[cfg(unix)]
             hosts: Default::default(),
             #[cfg(unix)]
             history_job: None,
@@ -339,6 +351,12 @@ impl AppState {
             cell_width: 7.8,
             preedit: String::new(),
             pending_paste: None,
+            parked: Vec::new(),
+            closing: None,
+            #[cfg(unix)]
+            close_probe: None,
+            #[cfg(unix)]
+            deferred: HashMap::new(),
             sidebar_open: true,
             collapsed: HashSet::new(),
             window_width: 1280.0,
@@ -454,7 +472,7 @@ impl AppState {
             if let Some(session) = self.focused_session().filter(|s| s.hosted_remote) {
                 return match session.status() {
                     SessionStatus::Connecting(_) => tr!("session.connecting").into(),
-                    SessionStatus::Lost(_) | SessionStatus::Dormant => {
+                    SessionStatus::Lost(_) | SessionStatus::Missing | SessionStatus::Dormant => {
                         tr!("session.disconnected").into()
                     }
                     SessionStatus::Exited(_) => tr!("session.ended").into(),
@@ -605,7 +623,7 @@ impl AppState {
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = self.font_catalog.poll();
         #[cfg(unix)]
-        while let Ok((id, result)) = self.paste_rx.try_recv() {
+        while let Ok((id, version, result)) = self.paste_rx.try_recv() {
             self.uploading.remove(&id);
             changed = true;
             if !self.can_paste(id) {
@@ -615,6 +633,15 @@ impl AppState {
                 continue;
             }
             match result {
+                Ok(text)
+                    if self
+                        .session(id)
+                        .is_some_and(|s| s.input_version() != version)
+                        || !self.preedit.is_empty() =>
+                {
+                    self.deferred.insert(id, text);
+                    self.acknowledge(tr!("paste.deferred"));
+                }
                 Ok(text) => self.paste_for(id, &text),
                 Err(error) => self.warn(tr!("paste.cacheFailed", error = error)),
             }
@@ -641,6 +668,7 @@ impl AppState {
         #[cfg(unix)]
         {
             changed |= self.poll_hosts();
+            changed |= self.poll_close();
             changed |= self.poll_history(tx);
             self.inbox.set_visible(matches!(self.panel, Panel::Inbox));
             let mut issue = None;
@@ -679,6 +707,7 @@ impl AppState {
         #[cfg(unix)]
         {
             changed |= self.poll_direct_shares();
+            changed |= self.poll_recovery(tx);
         }
         if self
             .pending_paste
@@ -785,6 +814,8 @@ impl AppState {
             }
             SessionStatus::Exited(Some(code)) => Some(tr!("session.exitCode", code = code)),
             SessionStatus::Exited(None) => Some(tr!("session.exited").into()),
+            #[cfg(unix)]
+            SessionStatus::Missing => Some(tr!("host.missing").into()),
             SessionStatus::Lost(reason) => Some(reason.clone()),
         }
     }

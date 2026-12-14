@@ -8,6 +8,7 @@ use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 /// Options for [`Client::attach_with`].
@@ -73,6 +74,19 @@ impl Client {
     fn ack(&mut self, request: &Request) -> io::Result<()> {
         match self.call(request)? {
             Response::Ack => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Request a core upgrade, preserving the private holder.
+    pub fn retire(&mut self) -> io::Result<()> {
+        self.ack(&Request::Retire)
+    }
+
+    /// Query the foreground process group at close time (protocol 7).
+    pub fn busy(&mut self, id: SessionId) -> io::Result<bool> {
+        match self.call(&Request::Inspect { id })? {
+            Response::Busy(value) => Ok(value),
             other => Err(unexpected(other)),
         }
     }
@@ -178,15 +192,25 @@ impl Client {
         id: SessionId,
         options: AttachOptions,
     ) -> io::Result<Attachment> {
-        let mut stream = Self::connect(path)?.stream;
-        // The default is left implicit so that the request also works with older daemons.
         let interval_ms =
             (options != AttachOptions::default()).then(|| interval_ms(options.min_interval));
-        write_message(
-            &mut stream,
-            &Request::Attach { id, interval_ms },
-            REQUEST_LIMIT,
-        )?;
+        Self::subscribe(path, id, Request::Attach { id, interval_ms }, false)
+    }
+
+    /// Protocol 7 paced read-only stream. Consuming a viewport returns one
+    /// unit of credit. No resize or input is implicit in following a session.
+    pub fn observe(path: &Path, id: SessionId) -> io::Result<Attachment> {
+        Self::subscribe(path, id, Request::Observe { id }, true)
+    }
+
+    fn subscribe(
+        path: &Path,
+        id: SessionId,
+        request: Request,
+        paced: bool,
+    ) -> io::Result<Attachment> {
+        let mut stream = Self::connect(path)?.stream;
+        write_message(&mut stream, &request, REQUEST_LIMIT)?;
         let first = read_frame(&mut stream, id)?;
         // An idle terminal can legitimately produce no frames for hours.
         stream.set_read_timeout(None)?;
@@ -194,6 +218,8 @@ impl Client {
             id,
             stream,
             pending: Some(first),
+            paced,
+            writes: Default::default(),
         })
     }
 }
@@ -230,6 +256,8 @@ pub struct Attachment {
     id: SessionId,
     stream: UnixStream,
     pending: Option<Frame>,
+    paced: bool,
+    writes: Arc<Mutex<()>>,
 }
 
 impl Attachment {
@@ -241,10 +269,16 @@ impl Attachment {
     /// after a change. After the final `Status::Exited` frame, or a `Close`, this returns
     /// `UnexpectedEof`.
     pub fn recv(&mut self) -> io::Result<Frame> {
-        match self.pending.take() {
-            Some(frame) => Ok(frame),
-            None => read_frame(&mut self.stream, self.id),
+        let frame = match self.pending.take() {
+            Some(frame) => frame,
+            None => read_frame(&mut self.stream, self.id)?,
+        };
+        if self.paced && frame.session.status == crate::Status::Running {
+            let _guard = self.writes.lock().unwrap();
+            // The last frame can already be in flight after the peer closed.
+            let _ = write_message(&mut self.stream, &Request::Credit, REQUEST_LIMIT);
         }
+        Ok(frame)
     }
 
     /// Unblocks a pending or future `recv` on this attachment.
@@ -254,19 +288,23 @@ impl Attachment {
 
     /// A handle another thread can use to unblock `recv` while this attachment is borrowed.
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
-        Ok(ShutdownHandle(self.stream.try_clone()?))
+        Ok(ShutdownHandle(
+            self.stream.try_clone()?,
+            self.writes.clone(),
+        ))
     }
 
     /// Changes the minimum frame interval (clamped by the daemon to 16 ms ..= 5 s) without
     /// re-attaching. Daemons older than protocol 2 end the stream instead.
     pub fn set_interval(&mut self, interval: Duration) -> io::Result<()> {
+        let _guard = self.writes.lock().unwrap();
         send_interval(&self.stream, interval)
     }
 }
 
 /// Controls an [`Attachment`] from another thread, e.g. while `recv` blocks.
 #[derive(Debug)]
-pub struct ShutdownHandle(UnixStream);
+pub struct ShutdownHandle(UnixStream, Arc<Mutex<()>>);
 
 impl ShutdownHandle {
     pub fn shutdown(&self) -> io::Result<()> {
@@ -275,6 +313,7 @@ impl ShutdownHandle {
 
     /// Same as [`Attachment::set_interval`].
     pub fn set_interval(&self, interval: Duration) -> io::Result<()> {
+        let _guard = self.1.lock().unwrap();
         send_interval(&self.0, interval)
     }
 }
@@ -303,7 +342,7 @@ impl FileSubscription {
         files(check(read_message(&mut self.0, RESPONSE_LIMIT)?)?)
     }
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
-        Ok(ShutdownHandle(self.0.try_clone()?))
+        Ok(ShutdownHandle(self.0.try_clone()?, Default::default()))
     }
 }
 
@@ -370,7 +409,7 @@ impl Client {
     /// Allows a view to interrupt a stalled download, independent of the
     /// terminal or outbox subscription on the same machine.
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
-        Ok(ShutdownHandle(self.stream.try_clone()?))
+        Ok(ShutdownHandle(self.stream.try_clone()?, Default::default()))
     }
 
     /// A transfer consumes this connection. Other requests remain independent.
@@ -410,5 +449,79 @@ impl Client {
             id: item.id,
             sha256: item.sha256.clone(),
         })
+    }
+}
+
+/// One ordered control stream, up to four requests awaiting ACK. The writer
+/// runs off the window thread and the reader never replays failed input.
+pub struct Pipeline {
+    stream: UnixStream,
+    pending: mpsc::SyncSender<()>,
+    reader: std::thread::JoinHandle<io::Result<()>>,
+}
+
+impl Client {
+    pub fn pipeline(self, abort: Option<ShutdownHandle>) -> io::Result<Pipeline> {
+        let mut rx = self.stream.try_clone()?;
+        let (pending, tasks) = mpsc::sync_channel(3);
+        let reader = std::thread::Builder::new()
+            .name("retty-control-acks".into())
+            .spawn(move || {
+                for () in tasks {
+                    let ack = read_message(&mut rx, RESPONSE_LIMIT).and_then(check);
+                    if !matches!(ack, Ok(Response::Ack)) {
+                        let _ = rx.shutdown(Shutdown::Both);
+                        if let Some(handle) = abort {
+                            let _ = handle.shutdown();
+                        }
+                        return Err(match ack {
+                            Ok(other) => unexpected(other),
+                            Err(error) => error,
+                        });
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(Pipeline {
+            stream: self.stream,
+            pending,
+            reader,
+        })
+    }
+}
+
+impl Pipeline {
+    fn submit(&mut self, request: Request) -> io::Result<()> {
+        self.pending
+            .send(())
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if let Err(error) = write_message(&mut self.stream, &request, REQUEST_LIMIT) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub fn input(&mut self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
+        bytes.chunks(INPUT_LIMIT).try_for_each(|chunk| {
+            self.submit(Request::Input {
+                id,
+                bytes: chunk.to_vec(),
+            })
+        })
+    }
+    pub fn resize(&mut self, id: SessionId, size: Size) -> io::Result<()> {
+        self.submit(Request::Resize { id, size })
+    }
+    pub fn close(&mut self, id: SessionId) -> io::Result<()> {
+        self.submit(Request::Close { id })
+    }
+    pub fn clear_history(&mut self, id: SessionId) -> io::Result<()> {
+        self.submit(Request::ClearHistory { id })
+    }
+    pub fn finish(self) -> io::Result<()> {
+        drop(self.pending);
+        self.reader
+            .join()
+            .map_err(|_| io::Error::other("control reader failed"))?
     }
 }

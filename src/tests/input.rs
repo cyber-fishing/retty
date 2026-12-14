@@ -466,3 +466,34 @@ fn linux_shift_shortcut_opens_tab_and_ctrl_alone_reaches_pty() {
     rt.frame(1.0);
     assert_eq!(rt.state.sessions.len(), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn typing_during_upload_defers_the_path_for_explicit_insertion() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    let s = rt.state.focused_session().unwrap();
+    let original = (s.id, s.input_version());
+    type_text(&mut rt, "echo typed_");
+    rt.frame(0.06);
+    assert_ne!(
+        rt.state.focused_session().unwrap().input_version(),
+        original.1
+    );
+    rt.state
+        .paste_tx
+        .send((original.0, original.1, Ok("saved_path".into())))
+        .unwrap();
+    rt.frame(0.1);
+    rt.frame(0.4);
+    assert!(rt.find("insert-path").is_some());
+    assert!(!screen(&rt.state).contains("saved_path"));
+    press_button(&mut rt, "insert-path");
+    rt.frame(0.5);
+    rt.key(Key::Enter.into());
+    assert!(wait(&mut rt, |s| has_result_line(
+        &screen(s),
+        "typed_saved_path"
+    )));
+    assert!(rt.find("insert-path").is_none());
+}

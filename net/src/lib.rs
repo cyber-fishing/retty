@@ -44,3 +44,12 @@ pub use forward::{
 };
 pub use links::{Link, Target};
 pub use share::NetworkShare;
+
+/// Negotiate compression once, when OpenSSH opens the transport. Multiplexed
+/// clients inherit that choice, including scp, rsync and socket forwards.
+pub fn compression_option() -> &'static str {
+    match std::env::var("RETTY_SSH_COMPRESSION").as_deref() {
+        Ok("0" | "no" | "off") => "-oCompression=no",
+        _ => "-oCompression=yes",
+    }
+}

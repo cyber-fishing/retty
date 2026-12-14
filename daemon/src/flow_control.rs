@@ -5,8 +5,8 @@
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-const BLOCK: u64 = 32 * 1024;
-pub(crate) const INITIAL: u64 = 4 * BLOCK;
+const BLOCK: u64 = 16 * 1024;
+pub(crate) const INITIAL: u64 = 8 * BLOCK;
 const MAX: u64 = 2 * 1024 * 1024;
 
 pub(crate) fn send(
@@ -45,7 +45,7 @@ pub(crate) fn send(
 // integral blocks. Limit growth so a single buffered burst cannot open the
 // entire window on a low-bandwidth link.
 fn window(previous: u64, rtt: Duration, elapsed: Duration, bytes: u64) -> u64 {
-    let span = rtt.min(Duration::from_secs(1)) + Duration::from_millis(50);
+    let span = rtt.min(Duration::from_secs(1)) + Duration::from_millis(15);
     let target = (bytes as f64 * span.as_secs_f64() / elapsed.as_secs_f64()) as u64;
     target
         .clamp(2 * BLOCK, MAX.min(previous * 2))
@@ -74,7 +74,7 @@ pub(crate) fn receive(
             let grant = limit.min(remaining).saturating_sub(outstanding);
             // Batch control messages on fast links. Never wait for bytes
             // that the server has not been granted permission to send.
-            if outstanding == 0 || grant >= limit / 8 {
+            if outstanding == 0 || grant >= limit / 16 {
                 stream.write_all(&(grant as u32).to_be_bytes())?;
                 outstanding += grant;
             }

@@ -406,15 +406,17 @@ impl AppState {
             .machine(&page.machine_id)
             .ok_or(tr!("machine.missing"))?
             .clone();
-        let control_path = machine.control_path();
-        #[cfg(unix)]
-        let control_path = self.hosts.control(&machine.id).unwrap_or(control_path);
         let connector: Arc<dyn Connector> = match machine.destination() {
+            #[cfg(unix)]
+            Some(_) if session.hosted_remote => self
+                .hosts
+                .network(&machine.id)
+                .ok_or(tr!("session.disconnected"))?,
             Some(destination) => Arc::new(SshConnector {
                 destination,
                 port: machine.port,
                 identity_file: machine.identity_file.clone(),
-                control_path,
+                control_path: machine.control_path(),
             }),
             None => Arc::new(TcpConnector),
         };

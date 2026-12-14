@@ -50,7 +50,18 @@ impl AppState {
                     sessions: view
                         .tabs
                         .iter()
+                        .chain(
+                            self.parked.iter().filter(|&&id| {
+                                self.session(id).is_some_and(|t| &t.page_id == page_id)
+                            }),
+                        )
                         .filter_map(|id| daemon_id(Some(*id)))
+                        .collect(),
+                    parked: self
+                        .parked
+                        .iter()
+                        .filter(|&&id| self.session(id).is_some_and(|t| &t.page_id == page_id))
+                        .filter_map(|&id| daemon_id(Some(id)))
                         .collect(),
                     active: daemon_id(view.active),
                     groups: view
@@ -184,6 +195,10 @@ impl AppState {
                         if !claimed.insert(daemon_id.clone()) {
                             continue;
                         }
+                        // Never start a hidden job when a parked PTY has disappeared.
+                        if runtime.parked.contains(daemon_id) {
+                            continue;
+                        }
                         // The daemon restarted (or the machine rebooted): rebuild the terminal
                         // from the page definition in the same place.
                         lost += 1;
@@ -199,13 +214,23 @@ impl AppState {
             let view = self.pages.entry(page_id.clone()).or_default();
             let lookup =
                 |key: &Option<String>| key.as_ref().and_then(|key| by_daemon_id.get(key)).copied();
-            view.active = lookup(&runtime.active).or_else(|| view.tabs.first().copied());
+            for saved in &runtime.parked {
+                if let Some(&id) = by_daemon_id.get(saved)
+                    && view.tabs.contains(&id)
+                {
+                    view.tabs.retain(|&t| t != id);
+                    self.parked.push(id);
+                }
+            }
+            view.active = lookup(&runtime.active)
+                .filter(|id| view.tabs.contains(id))
+                .or_else(|| view.tabs.first().copied());
             for saved in &runtime.groups {
                 if let Some(group) = saved.translate(|key| {
                     by_daemon_id
                         .get(key)
                         .copied()
-                        .filter(|id| view.group_of(*id).is_none())
+                        .filter(|id| view.tabs.contains(id) && view.group_of(*id).is_none())
                 }) {
                     view.groups.push(group);
                 }

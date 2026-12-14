@@ -126,10 +126,14 @@ impl AppState {
         if matches!(self.panel, Panel::Inbox) && self.inbox.confirm_remove.is_some() {
             return true;
         }
-        self.confirm_delete
+        self.confirm_delete || self.closing.is_some()
     }
 
     pub(crate) fn confirm_removal(&mut self) {
+        if let Some(id) = self.closing.take() {
+            self.close_terminal(id);
+            return;
+        }
         #[cfg(unix)]
         if matches!(self.panel, Panel::Inbox) {
             self.inbox.finish_remove();
@@ -155,6 +159,10 @@ impl AppState {
 
     /// Escape backs out of a nested menu or remove confirmation before closing its drawer.
     pub fn back(&mut self) {
+        if self.closing.take().is_some() {
+            self.focus_requested = true;
+            return;
+        }
         if std::mem::take(&mut self.confirm_delete) {
             return;
         }
@@ -261,6 +269,11 @@ impl AppState {
     }
 
     pub(crate) fn begin_panel(&mut self) {
+        self.closing = None;
+        #[cfg(unix)]
+        {
+            self.close_probe = None;
+        }
         self.tools_open = false;
         self.tools_machine = None;
         #[cfg(unix)]
@@ -694,7 +707,7 @@ impl AppState {
             .map(|page| page.id.clone())
             .collect();
         for page in &pages {
-            for terminal in self.page_view(page).tabs {
+            for terminal in self.page_sessions(page) {
                 self.close_terminal(terminal);
             }
             self.pages.remove(page);
@@ -852,6 +865,11 @@ impl AppState {
 
     /// Starts a fresh terminal in place of an exited or lost one (same page, tab and side).
     pub fn restart_terminal(&mut self, id: usize) {
+        #[cfg(unix)]
+        {
+            self.cancel_recovery(id);
+            self.deferred.remove(&id);
+        }
         let Some(old) = self.session(id) else { return };
         #[cfg(unix)]
         if old.hosted_remote && !matches!(old.status(), crate::terminal::SessionStatus::Exited(_)) {

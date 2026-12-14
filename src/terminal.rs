@@ -87,6 +87,7 @@ impl TerminalTarget {
             } => {
                 let mut args = vec![
                     "-tt".to_owned(),
+                    retty_net::compression_option().to_owned(),
                     "-o".to_owned(),
                     "ControlMaster=auto".to_owned(),
                     "-o".to_owned(),
@@ -212,6 +213,8 @@ pub enum SessionStatus {
     Dormant,
     Exited(Option<u32>),
     Lost(String),
+    #[cfg(unix)]
+    Missing,
 }
 
 /// Collects terminal-to-host notifications from the VT stream.
@@ -341,6 +344,12 @@ enum Backend {
     Pending(Option<retty_daemon::SessionId>),
 }
 
+fn next_input_version() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// One terminal: a PTY-backed program plus the parsed screen the UI draws.
 pub struct TerminalSession {
     pub id: usize,
@@ -350,6 +359,7 @@ pub struct TerminalSession {
     parser: vt100::Parser<Tracker>,
     backend: Backend,
     events: mpsc::Receiver<Event>,
+    input_version: std::cell::Cell<u64>,
     status: SessionStatus,
     last_size: (u16, u16),
     scroll: usize,
@@ -502,6 +512,7 @@ impl TerminalSession {
                 input,
             }),
             events,
+            input_version: std::cell::Cell::new(next_input_version()),
             status: SessionStatus::Running,
             last_size: (INITIAL_ROWS, INITIAL_COLS),
             scroll: 0,
@@ -565,6 +576,7 @@ impl TerminalSession {
             parser: parser(size.0, size.1, 0),
             backend: Backend::Daemon(session),
             events,
+            input_version: std::cell::Cell::new(next_input_version()),
             status: SessionStatus::Running,
             last_size: size,
             scroll: 0,
@@ -594,6 +606,7 @@ impl TerminalSession {
             shell_name,
             backend: Backend::Pending(previous),
             events: mpsc::channel().1,
+            input_version: std::cell::Cell::new(next_input_version()),
             status: SessionStatus::Dormant,
             remote: true,
             hosted_remote: true,
@@ -607,6 +620,14 @@ impl TerminalSession {
             clipboard_seen: 0,
             visible: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn reattach(&mut self, mut fresh: Self) {
+        if self.daemon_id() == fresh.daemon_id() {
+            fresh.clipboard_seen = self.clipboard_seen;
+        }
+        *self = fresh;
     }
 
     #[cfg(unix)]
@@ -640,11 +661,33 @@ impl TerminalSession {
         None
     }
 
+    pub(crate) fn input_version(&self) -> u64 {
+        self.input_version.get()
+    }
+
+    pub(crate) fn needs_confirmation(&self) -> bool {
+        if !self.alive() {
+            return false;
+        }
+        if self.remote || self.screen().alternate_screen() {
+            return true;
+        }
+        #[cfg(unix)]
+        if let Backend::Direct(pty) = &self.backend {
+            return pty
+                .master
+                .process_group_leader()
+                .is_none_or(|pid| pid <= 0 || Some(pid as u32) != self.pid);
+        }
+        true
+    }
+
     pub fn send(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         if bytes.is_empty() || !matches!(self.status, SessionStatus::Running) {
             return;
         }
+        self.input_version.set(next_input_version());
         match &self.backend {
             Backend::Direct(pty) => {
                 let _ = pty.input.send(bytes);
@@ -1383,6 +1426,11 @@ mod tests {
         let env = vec![("APP_ENV".to_owned(), "dev's".to_owned())];
         let launch = target.launch(Path::new("/srv/my app"), &env, &[]);
         assert_eq!(launch.program, "ssh");
+        assert!(
+            launch
+                .args
+                .contains(&retty_net::compression_option().to_string())
+        );
         assert!(launch.args.contains(&"ControlMaster=auto".to_owned()));
         assert!(
             launch

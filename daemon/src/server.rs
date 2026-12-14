@@ -21,6 +21,10 @@ use tokio::time::{Instant, sleep, sleep_until};
 const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 
 struct Shared {
+    holder: Option<std::path::PathBuf>,
+    private: bool,
+    exe: Option<std::path::PathBuf>,
+    stopping: std::sync::atomic::AtomicBool,
     outbox: crate::transfer::Outbox,
     socket: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
@@ -33,13 +37,57 @@ type State = Arc<Shared>;
 /// Serves until SIGTERM, SIGINT or an accepted `shutdown` request, then ends all sessions and
 /// removes the socket. SIGHUP is ignored.
 pub async fn serve(path: &Path) -> io::Result<()> {
+    run(path, path, false, false).await
+}
+
+pub(crate) async fn native(path: &Path, private: bool) -> io::Result<()> {
+    if private {
+        run(&crate::holder::path(path), path, true, false).await
+    } else {
+        run(path, path, false, true).await
+    }
+}
+
+async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Result<()> {
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = bind(path).await?;
+    let holder = if split {
+        let socket = path.to_owned();
+        match blocking(move || crate::holder::ensure(&socket)).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    // Detect holder death even for a completely idle service. A dead
+    // holder must not leave a listening core that cannot create a new PTY.
+    let holder_watch = if let Some(path) = &holder {
+        Some(UnixStream::connect(path).await?)
+    } else {
+        None
+    };
+    let monitor = async move {
+        match holder_watch {
+            None => std::future::pending::<()>().await,
+            Some(mut stream) => {
+                let _ = stream.read_u8().await;
+            }
+        }
+    };
+    tokio::pin!(monitor);
     let state = Arc::new(Shared {
+        holder,
+        private,
+        exe: std::env::current_exe().ok(),
+        stopping: Default::default(),
         outbox: crate::transfer::Outbox::open(path),
-        socket: std::path::absolute(path)?,
+        socket: std::path::absolute(public)?,
         sessions: Mutex::default(),
         shutdown: Notify::new(),
     });
@@ -54,11 +102,29 @@ pub async fn serve(path: &Path) -> io::Result<()> {
                 let state = Arc::clone(&state);
                 tokio::spawn(async move { let _ = handle(stream, state).await; });
             }
+            // A deleted runtime directory cannot be reattached. Avoid
+            // orphaning PTYs after cleanup of an isolated runtime.
+            _ = sleep(Duration::from_secs(2)), if private => {
+                if !path.exists() { break; }
+            }
+            _ = &mut monitor => {
+                // An intentional shutdown sends the client its ACK first.
+                if state.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = tokio::time::timeout(TEARDOWN_GRACE,state.shutdown.notified()).await;
+                }
+                state.stopping.store(true,std::sync::atomic::Ordering::Release);
+                break;
+            }
             _ = hangup.recv() => {}
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             _ = state.shutdown.notified() => break,
         }
+    }
+    if !state.stopping.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(holder) = state.holder.clone()
+    {
+        let _ = blocking(move || crate::Client::connect(&holder)?.shutdown(true)).await;
     }
     let _ = state.outbox.shutdown(true);
     drop(listener);
@@ -197,8 +263,32 @@ fn clamp_interval(ms: Option<u64>) -> Duration {
 
 async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
+    let mut pipe = None;
     while let Some(request) = read_request(&mut reader).await? {
+        if state.private
+            && let Ok(req) = &request
+            && !crate::holder::terminal(req)
+            && !matches!(req, Request::Hello | Request::Shutdown { .. })
+        {
+            return Err(protocol::invalid("invalid holder request"));
+        }
         let response = match request {
+            Ok(req) if state.holder.is_some() && crate::holder::terminal(&req) => {
+                if pipe.is_none() {
+                    pipe = Some(UnixStream::connect(state.holder.as_ref().unwrap()).await?);
+                }
+                let upstream = pipe.as_mut().unwrap();
+                if matches!(req, Request::Attach { .. } | Request::Observe { .. }) {
+                    upstream
+                        .write_all(&protocol::encode(&req, REQUEST_LIMIT)?)
+                        .await?;
+                    let mut socket = reader.reunite(writer).map_err(io::Error::other)?;
+                    // Forward the frame stream verbatim, including credits.
+                    tokio::io::copy_bidirectional(&mut socket, upstream).await?;
+                    return Ok(());
+                }
+                Ok(crate::holder::request(upstream, &req).await?)
+            }
             Ok(req @ (Request::Offer { .. } | Request::Fetch { .. })) => {
                 let socket = reader
                     .reunite(writer)
@@ -219,14 +309,22 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     }
                 }
             }
-            Ok(Request::Attach { id, interval_ms }) => match find(&state, id) {
-                Ok(session) => {
-                    let interval = clamp_interval(interval_ms);
-                    return stream_frames(session, interval, reader, writer).await;
+            Ok(req @ (Request::Attach { id, .. } | Request::Observe { id })) => {
+                match find(&state, id) {
+                    Ok(session) => {
+                        let (interval, paced) = match req {
+                            Request::Attach { interval_ms, .. } => {
+                                (clamp_interval(interval_ms), false)
+                            }
+                            _ => (clamp_interval(None), true),
+                        };
+                        return stream_frames(session, interval, paced, reader, writer).await;
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
-            },
-            Ok(Request::Shutdown { force }) => match prepare_shutdown(&state, force) {
+            }
+            Ok(req @ (Request::Shutdown { .. } | Request::Retire)) => match stop(&state, req).await
+            {
                 Ok(()) => {
                     // Acknowledge first: the runtime and this task end once `serve` returns.
                     let result = write_response(&mut writer, &Response::Ack).await;
@@ -245,6 +343,32 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
         .await?;
     }
     Ok(())
+}
+
+async fn stop(state: &Shared, request: Request) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    if state.stopping.swap(true, Ordering::AcqRel) {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
+    let result = match (state.holder.clone(), request) {
+        (Some(_), Request::Retire) => state.outbox.shutdown(false),
+        (Some(path), Request::Shutdown { force }) => match state.outbox.shutdown(force) {
+            Err(e) => Err(e),
+            Ok(()) => {
+                let result = blocking(move || crate::Client::connect(&path)?.shutdown(force)).await;
+                if result.is_err() {
+                    state.outbox.resume();
+                }
+                result
+            }
+        },
+        (None, Request::Shutdown { force }) => prepare_shutdown(state, force),
+        _ => Err(io::ErrorKind::ResourceBusy.into()),
+    };
+    if result.is_err() {
+        state.stopping.store(false, Ordering::Release);
+    }
+    result
 }
 
 /// Refuses while any shell is still running, unless forced. Sessions are ended by `serve`.
@@ -267,7 +391,17 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             protocol: PROTOCOL_VERSION,
             build: protocol::build_id().to_owned(),
             pid: std::process::id(),
-            sessions: state.sessions.lock().unwrap().len(),
+            sessions: if let Some(path) = &state.holder {
+                let mut stream = UnixStream::connect(path).await?;
+                let Response::Hello(info) =
+                    crate::holder::request(&mut stream, &Request::Hello).await?
+                else {
+                    return Err(protocol::invalid("holder handshake failed"));
+                };
+                info.sessions
+            } else {
+                state.sessions.lock().unwrap().len()
+            },
         }),
         Request::Outbox { watch: false } => Response::Files(state.outbox.list()),
         Request::Received { id, sha256 } => {
@@ -275,6 +409,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             blocking(move || state.outbox.received(id, &sha256)).await?;
             Response::Ack
         }
+        Request::Inspect { id } => Response::Busy(find(state, id)?.busy()),
         Request::List => {
             let all: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
             let mut list = blocking(move || {
@@ -303,7 +438,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                 "RETTY_SOCKET".into(),
                 state.socket.to_string_lossy().into_owned(),
             ));
-            if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe) = state.exe.as_ref() {
                 env.push(("RETTY_CLI".into(), exe.to_string_lossy().into_owned()));
                 if exe.file_name().is_some_and(|name| name == "daemon")
                     && let Some(dir) = exe.parent()
@@ -374,13 +509,15 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             session.close();
             Response::Ack
         }
-        Request::Interval { .. } => {
+        Request::Interval { .. } | Request::Credit => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "interval is only valid on an attach connection",
             ));
         }
         Request::Attach { .. }
+        | Request::Retire
+        | Request::Observe { .. }
         | Request::Shutdown { .. }
         | Request::Offer { .. }
         | Request::Fetch { .. }
@@ -390,11 +527,29 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
     })
 }
 
-/// Reads `interval` messages from an attach connection. The sender is dropped, ending the
-/// stream, on EOF or on anything else the client sends.
-async fn read_controls(mut reader: OwnedReadHalf, interval: watch::Sender<Duration>) {
-    while let Ok(Some(Ok(Request::Interval { ms }))) = read_request(&mut reader).await {
-        interval.send_replace(clamp_interval(Some(ms)));
+/// Keep a bounded count of outstanding *complete* screens. No deltas
+/// depend on an intermediate revision and PTY reads never wait for credit.
+async fn read_controls(
+    mut reader: OwnedReadHalf,
+    interval: watch::Sender<Duration>,
+    credits: Option<Arc<tokio::sync::Semaphore>>,
+) {
+    while let Ok(Some(Ok(request))) = read_request(&mut reader).await {
+        match request {
+            Request::Interval { ms } => {
+                interval.send_replace(clamp_interval(Some(ms)));
+            }
+            Request::Credit
+                if let Some(window) = &credits
+                    && window.available_permits() < 2 =>
+            {
+                window.add_permits(1)
+            }
+            _ => break,
+        }
+    }
+    if let Some(window) = credits {
+        window.close();
     }
 }
 
@@ -404,12 +559,14 @@ async fn read_controls(mut reader: OwnedReadHalf, interval: watch::Sender<Durati
 async fn stream_frames(
     session: Arc<Session>,
     interval: Duration,
+    paced: bool,
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
 ) -> io::Result<()> {
     let (interval_tx, interval_rx) = watch::channel(interval);
-    let controls = tokio::spawn(read_controls(reader, interval_tx));
-    let result = send_frames(session, interval_rx, writer).await;
+    let credits = paced.then(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    let controls = tokio::spawn(read_controls(reader, interval_tx, credits.clone()));
+    let result = send_frames(session, interval_rx, credits, writer).await;
     controls.abort();
     result
 }
@@ -417,6 +574,7 @@ async fn stream_frames(
 async fn send_frames(
     session: Arc<Session>,
     mut interval: watch::Receiver<Duration>,
+    credits: Option<Arc<tokio::sync::Semaphore>>,
     mut writer: OwnedWriteHalf,
 ) -> io::Result<()> {
     let mut changes = session.subscribe();
@@ -428,6 +586,12 @@ async fn send_frames(
     })
     .await?;
     loop {
+        if let Some(window) = &credits {
+            let Ok(permit) = window.acquire().await else {
+                return Ok(());
+            };
+            permit.forget();
+        }
         changes.mark_unchanged();
         if session.is_closed() {
             return Ok(());

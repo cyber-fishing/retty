@@ -3,8 +3,9 @@ use super::*;
 use rune::ClipboardContent;
 
 impl AppState {
-    pub(super) fn can_paste(&self, id: usize) -> bool {
-        matches!(self.panel, Panel::None)
+    pub(crate) fn can_paste(&self, id: usize) -> bool {
+        self.closing.is_none()
+            && matches!(self.panel, Panel::None)
             && !self.tools_open
             && self.search.is_none()
             && self.renaming.is_none()
@@ -48,13 +49,15 @@ impl AppState {
             } else {
                 None
             };
+            let version = session.input_version();
+            self.deferred.remove(&id);
             let sender = self.paste_tx.clone();
             let wake = self.wake.clone();
             self.uploading.insert(id);
             if let Err(e) = std::thread::Builder::new()
                 .name("retty-paste".into())
                 .spawn(move || {
-                    let _ = sender.send((id, payload.prepare(target)));
+                    let _ = sender.send((id, version, payload.prepare(target)));
                     crate::terminal::wake(&wake);
                 })
             {
@@ -68,6 +71,9 @@ impl AppState {
 
     /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
     pub fn pane_key(&mut self, event: &KeyEvent) -> bool {
+        if self.closing.is_some() {
+            return true;
+        }
         if self.paste_key(event) {
             return true;
         }
@@ -218,7 +224,7 @@ impl AppState {
 
     /// Input-method events for the focused terminal.
     pub fn ime(&mut self, event: &rune::Ime) -> bool {
-        if self.pending_paste.is_some() {
+        if self.pending_paste.is_some() || self.closing.is_some() {
             return true;
         }
         if self.tools_open

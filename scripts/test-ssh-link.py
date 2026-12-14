@@ -37,7 +37,16 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as conn:
         relay(lambda size: os.read(0, size), conn.sendall)
         conn.shutdown(socket.SHUT_WR)
 
+    counter = os.getenv("RETTY_TEST_WIRE")
+    total = 0
+
     def deliver(data):
+        global total
+        if counter:
+            total += len(data)
+            # Count encrypted bytes without retaining the traffic.
+            with open(counter, "ab") as count:
+                count.truncate(total)
         while data:
             data = data[os.write(1, data):]
 

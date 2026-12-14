@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        6
+        7
     };
 }
 
@@ -163,6 +163,17 @@ pub(crate) enum Request {
         #[serde(default)]
         force: bool,
     },
+    /// Upgrade the public core, leaving the private PTY holder running.
+    Retire,
+    Inspect {
+        id: SessionId,
+    },
+    /// Only two full frames may be outstanding. The stream only accepts
+    /// credit and interval updates, never keyboard input or size changes.
+    Observe {
+        id: SessionId,
+    },
+    Credit,
     List,
     /// Only metadata uses JSON. A successful offer or fetch reserves this
     /// socket for exactly the declared number of binary bytes.
@@ -270,6 +281,7 @@ impl From<ErrorCode> for io::ErrorKind {
 pub(crate) enum Response {
     Hello(DaemonInfo),
     Sessions(Vec<SessionInfo>),
+    Busy(bool),
     Lines(Vec<String>),
     Queued(crate::Transfer),
     Files(Vec<crate::Transfer>),

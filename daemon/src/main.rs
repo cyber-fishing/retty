@@ -26,7 +26,7 @@ fn main() -> std::io::Result<()> {
             ));
         }
     };
-    retty_daemon::run_blocking(&path)
+    retty_daemon::run_service(&path, false)
 }
 
 /// Invoked through SSH. Never replace a live or unknown server behind a user's back.
@@ -57,7 +57,15 @@ fn ensure(socket: &std::path::Path) -> std::io::Result<()> {
             {
                 return Ok(());
             }
-            if let Err(e) = client.shutdown(false) {
+            let stop = if info
+                .as_ref()
+                .is_some_and(|i| i.protocol == PROTOCOL_VERSION && i.sessions > 0)
+            {
+                client.retire()
+            } else {
+                client.shutdown(false)
+            };
+            if let Err(e) = stop {
                 if e.kind() == ErrorKind::ResourceBusy
                     && info.as_ref().is_some_and(|info| info.compatible())
                 {

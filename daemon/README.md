@@ -6,9 +6,10 @@
 
 | 文件 | 内容 |
 | --- | --- |
-| `src/lib.rs` | 公开接口、默认 socket 路径、`run_blocking`（供 `retty --daemon` 使用）。默认路径优先用 `$XDG_RUNTIME_DIR/retty/daemon.sock`，其次用 `$HOME/.retty/daemon.sock`。 |
+| `src/lib.rs` | 公开接口、默认 socket 路径、`run_service`（原生双进程服务）和 `run_blocking`（单进程嵌入）。默认路径优先用 `$XDG_RUNTIME_DIR/retty/daemon.sock`，其次用 `$HOME/.retty/daemon.sock`。 |
 | `build.rs` | 对 daemon 源码、清单和 workspace 锁文件生成跨架构一致的构建指纹，让同版本代码变化也能触发升级。 |
 | `src/main.rs` | 独立进程入口，支持 `--socket`、`--ensure`、`--version` 和文件命令。 |
+| `src/holder.rs` | 启动或重连私有 PTY 服务，验证协议并转发有序控制请求。 |
 | `src/flow_control.rs` | 根据链路时延和接收速度为数据通道分配发送额度，限制 SSH 中等待发送的文件数据。 |
 | `src/program.rs` | 接收程序主动报告的 OSC 7501 状态，合并子任务信号。 |
 | `src/cache.rs` | 管理临时粘贴、桌面发来的文件、入站暂存和路径校验。 |
@@ -29,8 +30,8 @@ pub use transfer::{Transfer, TransferId, MAX_FILE_SIZE};
 pub use protocol::{DaemonInfo, Frame, SessionId, SessionInfo, Size, Status, TextRange};
 pub use server::serve;          // async fn serve(path: &Path) -> io::Result<()>
 pub use session::CreateSpec;    // { cwd, size, shell, args, env }，实现 Default/Clone/Debug
-pub const PROTOCOL_VERSION: u32; // 当前为 6
-pub fn build_id() -> &'static str; // "0.1.0+protocol.6+<64 个十六进制字符>"
+pub const PROTOCOL_VERSION: u32; // 当前为 7
+pub fn build_id() -> &'static str; // "0.1.0+protocol.7+<64 个十六进制字符>"
 pub fn process_cwd(pid: u32) -> Option<PathBuf>;
 pub fn socket_path() -> io::Result<PathBuf>;
 pub fn run_blocking(path: &Path) -> io::Result<()>;
@@ -40,6 +41,9 @@ pub struct AttachOptions { pub min_interval: Duration } // Default 为 16 ms
 
 impl Client {
     pub fn connect(path: &Path) -> io::Result<Client>;
+    pub fn retire(&mut self) -> io::Result<()>;
+    pub fn busy(&mut self, id: SessionId) -> io::Result<bool>;
+    pub fn observe(path: &Path, id: SessionId) -> io::Result<Attachment>;
     pub fn hello(&mut self) -> io::Result<DaemonInfo>;
     pub fn shutdown(&mut self, force: bool) -> io::Result<()>;
     pub fn list(&mut self) -> io::Result<Vec<SessionInfo>>;
@@ -99,12 +103,16 @@ impl ShutdownHandle {
 
 ## 协议
 
-每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 6）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
+每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 7）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
 
 | 请求（`op` 字段） | 响应 |
 | --- | --- |
 | `hello` | `hello { protocol, build, pid, sessions }` |
 | `shutdown { force }` | `ack` 后 daemon 退出；有运行中的会话且未强制时返回 `busy` 错误 |
+| `retire` | 仅退出核心进程，保留 PTY 进程。活跃文件传输或嵌入模式下返回忙碌 |
+| `inspect { id }` | `busy` 表示是否可能有前台任务，用于关闭确认 |
+| `observe { id }` | 只读完整画面流，最多两帧等待接收确认 |
+| `credit` | 仅用于 observe，每接收一帧归还一个额度 |
 | `list` | `sessions`：会话列表，含已退出但未关闭的会话 |
 | `create { cwd, size, shell, args, env }` | `created`：新会话信息 |
 | `attach { id, interval_ms? }` | 连接转为画面流，持续发送 `frame`，直到 shell 退出或会话关闭。`interval_ms` 省略时为 16 |
@@ -120,13 +128,13 @@ impl ShutdownHandle {
 | `fetch { id, offset, paced? }` | 返回 `queued` 和元数据，随后传输从 `offset` 到文件末尾的字节。设置 `paced` 时按接收端授予的字节数发送。 |
 | `received { id, sha256 }` | 摘要匹配时移除队列副本并返回 `ack`。重复确认已经移除的 ID 仍返回 `ack`。 |
 
-任何请求失败时返回 `error { code, message }`，`code` 为 `not_found`、`invalid_input`、`invalid_data`、`broken_pipe`、`busy` 或 `other`。控制连接按顺序一问一答，JSON 无法解析时返回错误并保留连接，版本或长度不合法时断开连接。挂接连接上客户端只能发送 `interval`，EOF 或其他任何消息都会结束订阅。
+任何请求失败时返回 `error { code, message }`，`code` 为 `not_found`、`invalid_input`、`invalid_data`、`broken_pipe`、`busy` 或 `other`。桌面控制连接可按顺序发送最多四个尚未确认的请求，响应与请求保持相同顺序，JSON 无法解析时返回错误并保留连接，版本或长度不合法时断开连接。挂接连接上客户端只能发送 `interval`，EOF 或其他任何消息都会结束订阅。
 
 ### 文件交付约定
 
 发送端打开一个普通文件并提交单个文件名和长度。服务端按 ID 存储快照，接收端只能按 ID 请求已排队的文件。两端都校验名称、类型和大小。入口拒绝路径分隔符、控制字符、双向覆盖字符、`.` 和 `..`。单文件最大 4 GiB，进行中的上传也计入总共 8 GiB 和 256 项的限额。
 
-`offer` 和 `fetch` 各占用独立连接。仅元数据使用 JSON，文件分块传递。协议 5 在剩余数据超过 128 KiB 时启用流量控制，桌面先确认元数据，再按 4 字节大端无符号整数授予发送字节数。每次授予的数量必须大于零，且不超过 2 MiB 与剩余长度。桌面每读完 32 KiB 检查可用额度，根据本次请求的往返时间和接收速度调整窗口。初始窗口 128 KiB，范围 64 KiB 至 2 MiB。小文件和兼容协议 4 的连接省略 `paced`，直接传输约定的长度。接收端检查返回的 `id`、`sha256`、`bytes`、`name` 和 `created_at`。暂停时单独关闭当前文件的数据连接，保留临时文件和暂停标记。恢复时先计算已有片段的摘要，再接续剩余字节。校验失败清空临时文件，保留队列副本。接收完成后在同一文件系统内通过硬链接发布文件，避免覆盖已有目标。桌面写入收据后发回确认。确认通道暂时中断时会短暂退避再重试。补发确认前会重新检查本地文件内容，重启桌面后的未确认文件也会经过同样的检查。
+`offer` 和 `fetch` 各占用独立连接。仅元数据使用 JSON，文件分块传递。协议 5 在剩余数据超过 128 KiB 时启用流量控制，桌面先确认元数据，再按 4 字节大端无符号整数授予发送字节数。每次授予的数量必须大于零，且不超过 2 MiB 与剩余长度。桌面每读完 16 KiB 检查可用额度，按实测接收速度乘以往返时间加 15 ms 的结果调整窗口。初始窗口 128 KiB，范围 32 KiB 至 2 MiB。小文件和兼容协议 4 的连接省略 `paced`，直接传输约定的长度。接收端检查返回的 `id`、`sha256`、`bytes`、`name` 和 `created_at`。暂停时单独关闭当前文件的数据连接，保留临时文件和暂停标记。恢复时先计算已有片段的摘要，再接续剩余字节。校验失败清空临时文件，保留队列副本。接收完成后在同一文件系统内通过硬链接发布文件，避免覆盖已有目标。桌面写入收据后发回确认。确认通道暂时中断时会短暂退避再重试。补发确认前会重新检查本地文件内容，重启桌面后的未确认文件也会经过同样的检查。
 
 队列位于 socket 路径追加 `.outbox` 的目录，文件目录使用 `0700` 权限，文件使用 `0600`。在支持查询卷空间的文件系统上，接收前会按进行中的上传预留容量，并保留 16 MiB 可用空间。服务器默认在持久化的用户主目录，重启后 daemon 可读取队列。本机若使用 `XDG_RUNTIME_DIR`，系统清理运行目录时也会清掉本机待发队列。删除桌面收件副本不影响原始文件。对同一账号拥有完整访问权的进程也可以操作该账号的 daemon。
 
@@ -142,11 +150,13 @@ impl ShutdownHandle {
 
 ## 运行时行为
 
-- **会话。** daemon 持有 PTY 和解析状态。无人挂接时仍持续读取并解析输出。每批输出、尺寸变化和状态变化都会递增 `revision`。专用线程等待子进程退出并回收，记录退出码或信号。已退出的会话保留在列表中，最终画面仍可通过 `snapshot` 查询，直到 `close`。
+原生程序的公共 socket 由核心进程监听，文件队列也由它管理。单独的 PTY 进程监听同目录的 `.h` 私有 socket，持有 Shell、解析器和历史。核心因崩溃退出或收到 `retire` 后，新核心可以重用原 PTY 进程。升级仅适用于兼容的协议 7 核心。已有 PTY 进程的代码在会话存续期间保留，下次空闲启动时才能替换。显式停服、主机重启和 PTY 进程本身退出会结束原进程。库的 `serve` 和 `run_blocking` 仍支持单进程运行。
+
+- **会话。**无人挂接时仍持续读取并解析输出。每批输出、尺寸变化和状态变化都会递增 `revision`。专用线程等待子进程退出并回收，记录退出码或信号。已退出的会话保留在列表中，最终画面仍可通过 `snapshot` 查询，直到 `close`。
 - **socket。** 运行目录不存在时以 0700 创建，已存在的目录不修改权限。通过相邻的 `.lock` 串行化启动。绑定后先将 socket 设为 0600，再开始监听，并通过 `peer_cred` 丢弃其他用户的连接。路径上已有可连接的 socket 时返回 `AddrInUse`，即另一个 daemon 正在运行。遗留的 socket 会被删除后重新绑定。路径上是普通文件时报错，不删除。
 - **背压。** 每个订阅只通过 `tokio::sync::watch` 得知“画面已变化”，发送时才生成最新画面，不会为慢客户端积压帧。输入写入在阻塞线程中进行，只影响发出请求的连接。
 - **持续刷屏。** 输出按 8 KiB 分段解析，每段之间若有请求或订阅在等待读取画面，解析线程最多让出 5 ms。否则 `Mutex` 不公平，`yes` 之类的程序会让画面和快照卡住数百毫秒以上。
-- **信号与退出。** 忽略 SIGHUP，关闭启动它的终端不会结束 daemon。收到 SIGTERM、SIGINT 或被接受的 `shutdown` 时，先删除 socket，再向所有会话发送 SIGHUP，最多等待 2 秒，仍未退出的发送 SIGKILL，然后正常退出。非强制停服会在文件传输期间返回忙碌。强制停服会一并关闭数据连接，释放仍在等待数据的工作线程。
+- **信号与退出。** 忽略 SIGHUP，关闭启动它的终端不会结束 daemon。收到 SIGTERM、SIGINT 或被接受的 `shutdown` 时，关闭监听并向所有会话发送 SIGHUP，最多等待 2 秒，仍未退出的发送 SIGKILL，然后正常退出。非强制停服会在文件传输期间返回忙碌。强制停服会一并关闭数据连接，释放仍在等待数据的工作线程。
 
 ## 运行与测试
 

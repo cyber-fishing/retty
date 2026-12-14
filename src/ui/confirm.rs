@@ -3,22 +3,52 @@ use super::*;
 
 struct Prompt {
     title: String,
-    message: &'static str,
+    message: String,
     action: &'static str,
 }
 
 fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
     let delete = tr!(ui, "form.delete");
+    if let Some(id) = state.closing {
+        let session = state.session(id)?;
+        return Some(Prompt {
+            title: tr!(
+                ui,
+                "terminal.endTitle",
+                name = ui.titles.get(&id).unwrap_or(&session.shell_name)
+            ),
+            message: tr!(ui, "terminal.endHelp").into(),
+            action: tr!(ui, "terminal.end"),
+        });
+    }
+    if !state.confirm_delete {
+        return None;
+    }
+    let count = state
+        .sessions
+        .iter()
+        .filter(|s| {
+            s.alive()
+                && match &state.panel {
+                    Panel::Page(f) => s.page_id == f.page_id,
+                    Panel::Machine(f) => state
+                        .config
+                        .page(&s.page_id)
+                        .is_some_and(|p| Some(&p.machine_id) == f.id.as_ref()),
+                    _ => false,
+                }
+        })
+        .count();
     match &state.panel {
-        Panel::Page(form) if state.confirm_delete => {
+        Panel::Page(form) => {
             let page = state.config.page(&form.page_id)?;
             Some(Prompt {
                 title: tr!(ui, "form.deletePage", name = page.display_name(ui.messages)),
-                message: tr!(ui, "form.deleteHelp"),
+                message: plural!(ui, "form.endPage", count),
                 action: delete,
             })
         }
-        Panel::Machine(form) if state.confirm_delete => {
+        Panel::Machine(form) => {
             let host = state.config.machine(form.id.as_deref()?)?;
             Some(Prompt {
                 title: tr!(
@@ -26,7 +56,7 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
                     "form.deleteMachine",
                     name = host.display_name(ui.messages)
                 ),
-                message: tr!(ui, "form.deleteMachineHelp"),
+                message: plural!(ui, "form.endMachine", count),
                 action: delete,
             })
         }
@@ -42,7 +72,7 @@ fn cancel(s: &mut AppState) {
     }
 }
 
-fn card(ui: &Ui, prompt: Prompt, preview: Option<El>) -> El {
+fn card(ui: &Ui, prompt: Prompt, preview: Option<El>, keep: bool) -> El {
     let pasting = preview.is_some();
     let (key, cancel_key, accept_key) = if pasting {
         ("paste-prompt", "paste-cancel", "paste-confirm")
@@ -66,6 +96,16 @@ fn card(ui: &Ui, prompt: Prompt, preview: Option<El>) -> El {
         .center_y()
         .gap(8.)
         .pt(5.)
+        .children(keep.then(|| {
+            text_button(
+                ui,
+                "keep-terminal",
+                tr!(ui, "terminal.keep"),
+                false,
+                |s, _| s.keep_terminal(),
+            )
+            .focusable(true)
+        }))
         .child(el().grow(1.))
         .child(
             text_button(ui, cancel_key, tr!(ui, "form.cancel"), false, |s, _| {
@@ -128,7 +168,7 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
             format!("more-file-{id}"),
             Prompt {
                 title: tr!(ui, "file.confirmRemove", name = name),
-                message: tr!(ui, "file.removeHelp"),
+                message: tr!(ui, "file.removeHelp").into(),
                 action: tr!(ui, "form.delete"),
             },
         )
@@ -137,12 +177,12 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
             format!("discard-{id}"),
             Prompt {
                 title: tr!(ui, "file.confirmDiscard", name = name),
-                message: tr!(ui, "file.discardHelp"),
+                message: tr!(ui, "file.discardHelp").into(),
                 action: tr!(ui, "file.discard"),
             },
         )
     };
-    let body = card(ui, prompt, None).w(326.).anchored_fit(
+    let body = card(ui, prompt, None, false).w(326.).anchored_fit(
         anchor,
         rune::Side::Bottom,
         rune::Align::End,
@@ -176,16 +216,25 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> Option<El> {
         }
         let prompt = Prompt {
             title: plural!(ui, "paste.title", paste.lines),
-            message: tr!(ui, "paste.warning"),
+            message: tr!(ui, "paste.warning").into(),
             action: if cfg!(target_os = "macos") {
                 tr!(ui, "paste.confirmMac")
             } else {
                 tr!(ui, "paste.confirm")
             },
         };
-        card(ui, prompt, Some(preview)).w(440.)
+        card(ui, prompt, Some(preview), false).w(440.)
     } else {
-        card(ui, removal(ui, state)?, None).w(384.)
+        card(
+            ui,
+            removal(ui, state)?,
+            None,
+            state
+                .closing
+                .and_then(|id| state.session(id))
+                .is_some_and(|s| s.daemon_id().is_some()),
+        )
+        .w(384.)
     };
     Some(
         col()

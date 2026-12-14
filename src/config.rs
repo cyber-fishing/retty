@@ -96,11 +96,12 @@ impl Machine {
     pub fn control_path(&self) -> PathBuf {
         // A changed account must never reuse the previous destination's master.
         ssh_control_path(&format!(
-            "{}:{:?}:{:?}:{:?}",
+            "{}:{:?}:{:?}:{:?}:{}",
             self.id,
             self.destination(),
             self.port,
-            self.identity_file
+            self.identity_file,
+            retty_net::compression_option()
         ))
     }
 
@@ -437,6 +438,8 @@ impl AppConfig {
 pub struct PageRuntime {
     /// Daemon session ids in tab order.
     pub sessions: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parked: Vec<String>,
     pub active: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::split::Group<String>>,

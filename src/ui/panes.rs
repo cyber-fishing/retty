@@ -163,7 +163,18 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         let connecting = matches!(session.status(), SessionStatus::Connecting(_));
         let remote = session.hosted_remote && !matches!(session.status(), SessionStatus::Exited(_));
         let host = state.config.active_page().machine_id.clone();
-        let short = if remote && !connecting {
+        #[cfg(unix)]
+        let needs_login = matches!(session.status(),SessionStatus::Lost(reason) if crate::deploy::needs_login(reason));
+        #[cfg(not(unix))]
+        let needs_login = false;
+        let short = if remote && needs_login {
+            tr!(ui, "host.login")
+        } else if remote
+            && matches!(
+                session.status(),
+                SessionStatus::Lost(_) | SessionStatus::Dormant
+            )
+        {
             tr!(ui, "session.disconnected")
         } else {
             &label

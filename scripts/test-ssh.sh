@@ -20,7 +20,7 @@ Host retty-test
     StrictHostKeyChecking yes
 EOF
 filter=loopback_ssh
-if test "${RETTY_TEST_SLOW_LINK:-0}" = 1; then
+if test "${RETTY_TEST_SLOW_LINK:-0}" = 1 || test "${RETTY_TEST_COMPRESSION:-0}" = 1; then
     cp scripts/test-ssh-link.py "$tmp/link.py"
     printf '    ProxyCommand python3 -u %s/link.py %s\n' "$tmp" "$port" >> "$tmp/client"
     filter=loopback_ssh_interrupted_transfer
@@ -51,6 +51,10 @@ for i in $(seq 1 40); do
 done
 ssh -F "$tmp/client" -o BatchMode=yes retty-test true || { cat "$tmp/log";exit 1; }
 export RETTY_TEST_SSH_CONFIG=$tmp/client RETTY_TEST_REMOTE_DIR="$tmp/remote dir"
+if test "${RETTY_TEST_COMPRESSION:-0}" = 1; then
+    python3 -u scripts/test-ssh-compression.py
+    exit
+fi
 if test "${RETTY_TEST_NATIVE_SSH:-0}" = 1; then
     # A production desktop infers the install path from the SSH account's
     # home. Verify the test-only value first, before launching the client.

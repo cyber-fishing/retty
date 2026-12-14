@@ -96,7 +96,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
             if grouped {
                 s.dissolve(id)
             } else {
-                s.close_terminal(id)
+                s.request_close(id)
             }
         });
     if active {
@@ -283,6 +283,15 @@ pub(super) fn tab_bar(
             |s, _| s.add_terminal(),
         ))
         .child(el().grow(1.));
+    if let Some(id) = state.last_parked() {
+        bar = bar.child(glyph_button(
+            ui,
+            "restore-tab",
+            tr!(ui, "terminal.restore"),
+            &RESTORE_TAB,
+            move |s, _| s.restore_tab(id),
+        ));
+    }
     if width - chrome.leading - chrome.trailing > 404. {
         bar = bar.child(glyph_button(
             ui,
@@ -403,6 +412,27 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
                 symbol(&SEND, 14., ui.accent)
                     .key("paste-progress")
                     .help(tr!(ui, "paste.uploading")),
+            );
+        }
+        #[cfg(unix)]
+        if state.deferred.contains_key(&session.id) {
+            let id = session.id;
+            bar = bar.child(
+                glyph_button(
+                    ui,
+                    "insert-path",
+                    tr!(ui, "paste.insert"),
+                    &SEND,
+                    move |s, _| {
+                        if s.can_paste(id)
+                            && s.preedit.is_empty()
+                            && let Some(text) = s.deferred.remove(&id)
+                        {
+                            s.paste_for(id, &text);
+                        }
+                    },
+                )
+                .size(24., 24.),
             );
         }
         let (rows, cols) = session.size();

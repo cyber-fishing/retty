@@ -371,6 +371,7 @@ impl SshConnector {
         command
             .arg("-o")
             .arg("ExitOnForwardFailure=yes")
+            .arg(crate::compression_option())
             .arg("-W")
             .arg(target)
             .arg(&self.destination)
@@ -1168,6 +1169,7 @@ mod tests {
                 "ControlPath=/tmp/retty-cm-devbox",
                 "-o",
                 "ExitOnForwardFailure=yes",
+                crate::compression_option(),
                 "-W",
                 "localhost:8888",
                 "devbox",
@@ -1198,12 +1200,13 @@ mod tests {
                 "/home/me/.ssh/id_ed25519",
                 "-o",
                 "ExitOnForwardFailure=yes",
+                crate::compression_option(),
                 "-W",
                 "[::1]:3000",
                 "me@host.example",
             ]
         );
-        assert_eq!(args(&ssh.command("[::1]", 1))[13], "[::1]:1");
+        assert_eq!(args(&ssh.command("[::1]", 1))[14], "[::1]:1");
     }
 
     #[test]

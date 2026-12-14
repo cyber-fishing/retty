@@ -9,6 +9,7 @@ mod client;
 pub use cli::{FILE_HELP, file_cli};
 mod events;
 mod flow_control;
+mod holder;
 pub mod program;
 mod protocol;
 mod server;
@@ -49,4 +50,14 @@ pub fn run_blocking(path: &Path) -> io::Result<()> {
         .enable_all()
         .build()?
         .block_on(serve(path))
+}
+
+/// Native launchers support a second process. Library embedders can still
+/// use run_blocking without having to implement a private argv contract.
+pub fn run_service(path: &Path, holder: bool) -> io::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(server::native(path, holder))
 }

@@ -153,6 +153,11 @@ impl AppState {
         };
         #[cfg(unix)]
         self.hosts.cancel(id);
+        #[cfg(unix)]
+        self.cancel_recovery(id);
+        self.parked.retain(|&tab| tab != id);
+        #[cfg(unix)]
+        self.deferred.remove(&id);
         self.selections.remove(&id);
         self.bells_seen.remove(&id);
         #[cfg(unix)]
@@ -170,7 +175,7 @@ impl AppState {
 
     pub fn close_focused(&mut self) {
         if let Some(id) = self.focused_id() {
-            self.close_terminal(id);
+            self.request_close(id);
         }
     }
 
@@ -178,7 +183,7 @@ impl AppState {
     pub fn ensure_terminal(&mut self) {
         #[cfg(unix)]
         self.resume_page();
-        if self.current_view().is_none_or(|v| v.tabs.is_empty()) {
+        if self.current_view().is_none_or(|v| v.tabs.is_empty()) && self.last_parked().is_none() {
             self.add_terminal();
         }
     }
@@ -250,7 +255,7 @@ impl AppState {
             self.warn(tr!("workspace.required"));
             return;
         }
-        let ids = self.page_view(page_id).tabs;
+        let ids = self.page_sessions(page_id);
         for id in ids {
             self.close_terminal(id);
         }
@@ -258,5 +263,123 @@ impl AppState {
         self.config.remove_page(page_id);
         let active = self.active_page_id();
         self.select_page(&active);
+    }
+}
+
+impl AppState {
+    pub(crate) fn page_sessions(&self, page: &str) -> Vec<usize> {
+        self.sessions
+            .iter()
+            .filter(|s| s.page_id == page)
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// A query may cross SSH. Never wait for it on the event thread and
+    /// never close a replacement shell or a terminal that has new input.
+    pub(crate) fn request_close(&mut self, id: usize) {
+        #[cfg(unix)]
+        {
+            self.close_probe = None;
+        }
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        if !session.alive() {
+            self.close_terminal(id);
+            return;
+        }
+        #[cfg(unix)]
+        if (!session.is_remote() || session.hosted_remote)
+            && let Some(link) = session.daemon()
+        {
+            let socket = link.socket.clone();
+            let uuid = link.id();
+            let version = session.input_version();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waker = self.wake.clone();
+            self.close_probe = Some((id, version, rx));
+            std::thread::spawn(move || {
+                let busy = retty_daemon::Client::connect(&socket)
+                    .and_then(|mut c| c.busy(uuid))
+                    .unwrap_or(true);
+                let _ = tx.send(busy);
+                crate::terminal::wake(&waker);
+            });
+            return;
+        }
+        if session.needs_confirmation() {
+            self.closing = Some(id);
+        } else {
+            self.close_terminal(id);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn poll_close(&mut self) -> bool {
+        let Some((id, version, rx)) = self.close_probe.take() else {
+            return false;
+        };
+        let busy = match rx.try_recv() {
+            Ok(busy) => busy,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.close_probe = Some((id, version, rx));
+                return false;
+            }
+            Err(_) => true,
+        };
+        if !matches!(self.panel, Panel::None)
+            || self.tools_open
+            || self.search.is_some()
+            || self.renaming.is_some()
+            || self.pending_paste.is_some()
+            || !self.current_view().is_some_and(|v| v.tabs.contains(&id))
+            || !self
+                .session(id)
+                .is_some_and(|t| t.input_version() == version)
+        {
+            return false;
+        }
+        if busy {
+            self.closing = Some(id);
+        } else {
+            self.close_terminal(id);
+        }
+        true
+    }
+
+    pub(crate) fn keep_terminal(&mut self) {
+        if let Some(id) = self.closing.take()
+            && let Some(session) = self.session(id)
+            && session.daemon_id().is_some()
+            && let Some(view) = self.pages.get_mut(&session.page_id.clone())
+        {
+            view.remove_terminal(id);
+            self.parked.push(id);
+            self.focus_requested = true;
+            self.save();
+        }
+    }
+
+    pub(crate) fn last_parked(&self) -> Option<usize> {
+        self.parked.iter().rev().copied().find(|&id| {
+            self.session(id)
+                .is_some_and(|s| s.page_id == self.config.active_page_id)
+        })
+    }
+
+    pub(crate) fn restore_tab(&mut self, id: usize) {
+        if self.last_parked() != Some(id) {
+            return;
+        }
+        self.parked.retain(|&t| t != id);
+        self.pages
+            .entry(self.active_page_id())
+            .or_default()
+            .tabs
+            .push(id);
+        self.activate_terminal(id);
+        #[cfg(unix)]
+        self.resume_page();
     }
 }

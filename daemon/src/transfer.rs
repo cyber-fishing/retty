@@ -207,6 +207,10 @@ impl Outbox {
 
     /// A service upgrade may stop an idle daemon, but must not cut off an
     /// independent CLI upload or an inbox-only connection mid-file.
+    pub(crate) fn resume(&self) {
+        self.queue.lock().unwrap().closing = false;
+    }
+
     pub fn shutdown(&self, force: bool) -> io::Result<()> {
         let mut queue = self.queue.lock().unwrap();
         if !force && !queue.streams.is_empty() {

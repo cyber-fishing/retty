@@ -87,6 +87,8 @@ pub(crate) struct Session {
     term: Mutex<Term>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
+    #[cfg(target_os = "linux")]
+    shell_image: Option<PathBuf>,
     /// Set as soon as the child has been waited for, so its pid is no longer ours to signal.
     reaped: AtomicBool,
     closed: AtomicBool,
@@ -181,6 +183,8 @@ impl Session {
             }),
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
+            #[cfg(target_os = "linux")]
+            shell_image: std::fs::read_link(format!("/proc/{pid}/exe")).ok(),
             reaped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             readers_waiting: AtomicUsize::new(0),
@@ -376,7 +380,26 @@ impl Session {
         frame
     }
 
-    /// Blocking: the PTY may stop accepting input while the shell is busy.
+    pub(crate) fn busy(&self) -> bool {
+        let info = self.info();
+        if info.status != Status::Running {
+            return false;
+        }
+        // A shell replaced via exec keeps its pid and foreground group.
+        #[cfg(target_os = "linux")]
+        if let Some(image) = &self.shell_image
+            && std::fs::read_link(format!("/proc/{}/exe", info.pid))
+                .as_ref()
+                .ok()
+                != Some(image)
+        {
+            return true;
+        }
+        let leader = lock(&self.master).process_group_leader();
+        leader.is_none_or(|p| p <= 0 || p as u32 != info.pid)
+            || self.term().parser.screen().alternate_screen()
+    }
+
     pub(crate) fn input(&self, bytes: &[u8]) -> io::Result<()> {
         if self.info().status != Status::Running {
             return Err(io::Error::new(

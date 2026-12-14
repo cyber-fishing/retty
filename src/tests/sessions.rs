@@ -448,3 +448,71 @@ fn missing_page_directory_cannot_run_setup_in_the_wrong_directory() {
     assert!(state.notice.as_deref().unwrap().contains("moved"));
     assert!(state.sessions.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn closing_busy_tab_can_cancel_keep_and_restore_the_same_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let path = socket.clone();
+    let server = thread::spawn(move || retty_daemon::run_blocking(&path));
+    let mut config = local_config();
+    config.persist_sessions = true;
+    config.save(&dir.path().join("config.json")).unwrap();
+    let connect = || {
+        for _ in 0..200 {
+            if let Ok(link) = remote::DaemonLink::connect(socket.clone()) {
+                return Ok(Some(link));
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        Err("daemon did not start".into())
+    };
+    let mut rt = runtime(AppState::open(dir.path().into(), connect));
+    rt.frame(0.);
+    let tab = rt.state.focused_session().unwrap();
+    let original = tab.daemon_id().unwrap();
+    tab.send("sleep 30\r");
+    let mut client = retty_daemon::Client::connect(&socket).unwrap();
+    assert!(wait(&mut rt, |_| client.busy(original).unwrap()));
+    rt.state.close_focused();
+    assert!(wait(&mut rt, |s| s.closing.is_some()));
+    rt.key(Key::Escape.into());
+    rt.frame(0.5);
+    assert!(rt.state.closing.is_none());
+    assert!(rt.state.focused_session().unwrap().alive());
+    rt.state.close_focused();
+    assert!(wait(&mut rt, |s| s.closing.is_some()));
+    rt.frame(0.7);
+    rt.frame(1.);
+    press_button(&mut rt, "keep-terminal");
+    rt.frame(1.3);
+    assert!(rt.state.active_view().tabs.is_empty());
+    assert!(client.busy(original).unwrap());
+    drop(rt);
+    let mut rt = runtime(AppState::open(dir.path().into(), connect));
+    rt.frame(0.);
+    rt.frame(0.4);
+    assert_eq!(client.list().unwrap().len(), 1);
+    press_button(&mut rt, "restore-tab");
+    rt.frame(0.55);
+    assert_eq!(
+        rt.state.focused_session().unwrap().daemon_id(),
+        Some(original)
+    );
+    rt.state.close_focused();
+    assert!(wait(&mut rt, |s| s.closing.is_some()));
+    rt.frame(0.6);
+    rt.frame(1.);
+    press_button(&mut rt, "confirm-remove");
+    assert!(wait(&mut rt, |_| client
+        .list()
+        .unwrap()
+        .iter()
+        .all(|s| s.id != original)));
+    rt.state.add_terminal();
+    rt.state.close_focused();
+    assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
+    client.shutdown(false).unwrap();
+    server.join().unwrap().unwrap();
+}

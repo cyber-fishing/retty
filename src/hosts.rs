@@ -36,6 +36,8 @@ struct Host {
     share: Mutex<ShareRequest>,
     shared_port: AtomicU16,
     syncing: AtomicBool,
+    logout_risk: AtomicBool,
+    warn_logout: AtomicBool,
 }
 
 type Shared = Arc<Host>;
@@ -51,6 +53,8 @@ impl Host {
             }),
             shared_port: AtomicU16::new(0),
             syncing: AtomicBool::new(false),
+            logout_risk: Default::default(),
+            warn_logout: Default::default(),
         })
     }
 
@@ -84,6 +88,9 @@ impl Host {
             *slot = None;
             check()?;
             let connection = Connection::connect(&machine, &progress)?;
+            let risk = connection.logout_risk();
+            self.logout_risk.store(risk, Ordering::Release);
+            self.warn_logout.store(risk, Ordering::Release);
             *self.published.lock().unwrap() =
                 Some((connection.control(), connection.description.clone()));
             *slot = Some(connection);
@@ -123,6 +130,7 @@ impl Drop for Opened {
 enum Event {
     Progress(String),
     Ready(Opened),
+    Missing,
     Inbox(Result<PathBuf, String>),
     Failed(String),
     Share {
@@ -161,7 +169,34 @@ impl Default for Hosts {
     }
 }
 
+struct Network(Weak<Host>);
+
+impl retty_net::Connector for Network {
+    fn connect(&self, host: &str, port: u16) -> std::io::Result<retty_net::RemoteStream> {
+        let offline = || std::io::Error::from(std::io::ErrorKind::NotConnected);
+        let machine = self.0.upgrade().ok_or_else(offline)?;
+        let mut guard = machine.connection.lock().map_err(|_| offline())?;
+        let connection = guard.as_mut().ok_or_else(offline)?;
+        if !connection.alive() {
+            return Err(offline());
+        }
+        connection.forward_stream(host, port)
+    }
+}
+
 impl Hosts {
+    pub fn network(&self, host: &str) -> Option<Arc<dyn retty_net::Connector>> {
+        self.entries
+            .get(host)
+            .map(|h| Arc::new(Network(Arc::downgrade(h))) as Arc<dyn retty_net::Connector>)
+    }
+
+    pub fn logout_risk(&self, host: &str) -> bool {
+        self.entries
+            .get(host)
+            .is_some_and(|h| h.logout_risk.load(Ordering::Acquire))
+    }
+
     pub fn connected(&self, host: &str) -> bool {
         self.entries
             .get(host)
@@ -215,10 +250,14 @@ impl Hosts {
         for source in self.entries.values() {
             if let Ok(mut lock) = source.connection.try_lock()
                 && let Some(connection) = lock.as_mut()
-                && !connection.alive()
             {
-                source.shared_port.store(0, Ordering::Release);
-                changed |= source.published.lock().unwrap().take().is_some();
+                connection.check_network();
+                if !connection.alive() {
+                    source.shared_port.store(0, Ordering::Release);
+                    changed |= source.published.lock().unwrap().take().is_some();
+                } else if connection.shared_port().is_none() {
+                    changed |= source.shared_port.swap(0, Ordering::AcqRel) != 0;
+                }
             }
         }
         changed
@@ -272,13 +311,14 @@ struct Request {
     size: (u16, u16),
     cwd: PathBuf,
     previous: Option<SessionId>,
+    recovering: bool,
     inherit: Option<SessionId>,
     pending: Weak<()>,
     waker: SharedWaker,
 }
 
 impl Request {
-    fn open(&self, source: &Shared, progress: impl Fn(&str)) -> Result<Opened, String> {
+    fn open(&self, source: &Shared, progress: impl Fn(&str)) -> Result<Option<Opened>, String> {
         let check_pending = || {
             self.pending
                 .upgrade()
@@ -296,6 +336,9 @@ impl Request {
         } else {
             None
         };
+        if self.recovering && existing.is_none() {
+            return Ok(None);
+        }
         let created = existing.is_none();
         let info = if let Some(info) = existing {
             info
@@ -353,10 +396,10 @@ impl Request {
             }
         };
         session.hosted_remote = true;
-        Ok(Opened {
+        Ok(Some(Opened {
             session: Some(Box::new(session)),
             created,
-        })
+        }))
     }
 }
 
@@ -366,6 +409,14 @@ impl AppState {
     }
 
     pub(crate) fn connect_remote_from(&mut self, id: usize, inherit: Option<SessionId>) {
+        self.connect_mode(id, inherit, false);
+    }
+
+    pub(crate) fn recover_remote(&mut self, id: usize) {
+        self.connect_mode(id, None, true);
+    }
+
+    fn connect_mode(&mut self, id: usize, inherit: Option<SessionId>, recovering: bool) {
         let Some(session) = self.session(id) else {
             return;
         };
@@ -388,6 +439,7 @@ impl AppState {
             size: session.size(),
             cwd: session.cwd.clone(),
             previous: session.daemon_id(),
+            recovering,
             inherit,
             waker: self.wake.clone(),
         };
@@ -415,7 +467,8 @@ impl AppState {
                     wake(&request.waker);
                 };
                 match request.open(&source, |message| send(Event::Progress(message.into()))) {
-                    Ok(opened) => send(Event::Ready(opened)),
+                    Ok(Some(opened)) => send(Event::Ready(opened)),
+                    Ok(None) => send(Event::Missing),
                     Err(error) => send(Event::Failed(error)),
                 }
             });
@@ -577,12 +630,14 @@ impl AppState {
             };
             match event {
                 Event::Progress(message) => slot.disconnect(SessionStatus::Connecting(message)),
+                Event::Missing => slot.disconnect(SessionStatus::Missing),
                 Event::Failed(e) => slot.disconnect(SessionStatus::Lost(e)),
                 Event::Ready(mut opened) => {
                     let rebuilt = opened.created && slot.daemon_id().is_some();
-                    *slot = *opened.session.take().unwrap();
+                    slot.reattach(*opened.session.take().unwrap());
                     let socket = slot.daemon().map(|s| s.socket.clone());
                     if rebuilt {
+                        self.deferred.remove(&id);
                         self.selections.remove(&id);
                         self.bells_seen.remove(&id);
                         #[cfg(unix)]
@@ -603,6 +658,9 @@ impl AppState {
                     }
                     if rebuilt {
                         self.acknowledge(tr!("host.recreated"));
+                    }
+                    if source.warn_logout.swap(false, Ordering::AcqRel) {
+                        self.warn(tr!("host.logout"));
                     }
                     if self.focused_id() == Some(id) {
                         self.focus_requested = true;
