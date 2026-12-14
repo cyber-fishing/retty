@@ -37,7 +37,7 @@ try {
     Invoke-BuildTool "$wix\light.exe" @('-nologo','-out',"$work\$base.msi","$work\Retty.wixobj")
     foreach ($file in "$base.msi", "$base.zip") {
         $hash = (Get-FileHash "$work\$file" -Algorithm SHA256).Hash.ToLowerInvariant()
-        "$hash  $file" | Set-Content "$work\$file.sha256" -Encoding ascii
+        [IO.File]::WriteAllText("$work\$file.sha256", "$hash  $file`n", [Text.Encoding]::ASCII)
         Move-Item "$work\$file", "$work\$file.sha256" -Destination $dest -Force
         Write-Output "Packaged $dest\$file"
     }

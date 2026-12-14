@@ -161,6 +161,8 @@ jobs:
           (
             cd dist/release
             for sum in *.sha256; do
+              tr -d '\r' < "$sum" > "$sum.tmp"
+              mv "$sum.tmp" "$sum"
               sha256sum -c "$sum"
             done
             cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
