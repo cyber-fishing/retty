@@ -1,26 +1,31 @@
 use super::*;
 
-/// One label per session across tabs, pane headers and the split picker. Show a
-/// suffix only for repeated titles, independent of which panes are currently visible.
+/// One label per session across tabs, pane headers and the split picker.
+/// Manual names win; automatic duplicates gain only the shortest useful path.
 pub(super) fn titles(state: &AppState) -> std::collections::HashMap<usize, String> {
-    let mut counts = std::collections::HashMap::new();
     let home = crate::config::home_dir();
-    state
+    let entries = state
         .sessions
         .iter()
         .filter(|s| s.page_id == state.config.active_page_id)
-        .map(|s| {
-            let base = s.short_title(&home);
-            let count = counts.entry(base).or_insert(0usize);
-            *count += 1;
-            let title = if *count == 1 {
-                base.to_owned()
-            } else {
-                format!("{base} · {count}")
-            };
-            (s.id, title)
+        .map(|session| {
+            let custom = state
+                .current_view()
+                .and_then(|view| view.tab_meta.get(&session.id))
+                .and_then(|meta| meta.title.as_deref());
+            crate::tab_title::entry(
+                session.id,
+                crate::tab_title::TitleInput {
+                    shell: &session.shell_name,
+                    program: session.program_title(),
+                    cwd: session.display_cwd(),
+                    home: &home,
+                },
+                custom,
+            )
         })
-        .collect()
+        .collect::<Vec<_>>();
+    crate::tab_title::titles(&entries)
 }
 
 // One small cue per destination, including grouped tabs. The program chooses
@@ -71,11 +76,15 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     let help = members
         .iter()
         .filter_map(|id| {
-            Some(format!(
-                "{}   ·   {}",
-                ui.titles.get(id)?,
-                state.session(*id)?.display_cwd().display()
-            ))
+            let session = state.session(*id)?;
+            let title = ui.titles.get(id)?;
+            let full = crate::tab_title::full_title(crate::tab_title::TitleInput {
+                shell: &session.shell_name,
+                program: session.program_title(),
+                cwd: session.display_cwd(),
+                home: &crate::config::home_dir(),
+            });
+            Some(format!("{title}\n{full}"))
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -104,9 +113,17 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     } else {
         let icon = if grouped {
             &SPLIT
-        } else if label.ends_with("top") {
+        } else if label
+            .split(" · ")
+            .next()
+            .is_some_and(|name| name.ends_with("top"))
+        {
             &ACTIVITY
-        } else if label.ends_with(".py") {
+        } else if label
+            .split(" · ")
+            .next()
+            .is_some_and(|name| name.ends_with(".py"))
+        {
             &FILE_CODE
         } else {
             &PROMPT
@@ -151,6 +168,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
             },
         )
         .on_press(move |s: &mut AppState| s.activate_terminal(id))
+        .on_secondary_press(move |s: &mut AppState, _, _| s.open_terminal_menu(id))
         .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
             let [window_x, _] = drag.window_point();
             match drag.phase {
@@ -193,6 +211,15 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
             .font(label_font(13., 600.))
             .color(if active { ui.foreground } else { ui.muted }),
     );
+    if state.tab_group_pinned(id) {
+        let pinned = tr!(ui, "tools.isPinned");
+        tab = tab.child(
+            symbol(&PIN, 12., ui.accent)
+                .key(format!("tab-pin-{id}"))
+                .label(pinned)
+                .help(pinned),
+        );
+    }
     if grouped {
         tab = tab.child(
             text(format!("+{}", members.len() - 1))
@@ -218,6 +245,123 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         tab = tab.child(dot(ui.warning));
     }
     Some(tab)
+}
+
+fn menu_item(
+    ui: &Ui,
+    id: usize,
+    key: String,
+    title: &'static str,
+    icon: &'static rune::Icon,
+    action: impl Fn(&mut AppState, usize, &mut Tx) + 'static,
+) -> El {
+    button(ui, row())
+        .key(key)
+        .role("menuitem")
+        .label(title)
+        .h(34.)
+        .px(9.)
+        .w_full()
+        .radius(6.)
+        .gap(10.)
+        .center_y()
+        .on_press(move |state: &mut AppState, tx: &mut Tx| {
+            state.close_panel();
+            action(state, id, tx);
+        })
+        .child(symbol(icon, 16., ui.muted))
+        .child(text(title).font(field_font()).color(ui.foreground))
+}
+
+/// Mouse and keyboard context-menu entry points both resolve to this one target.
+/// Actions keep their captured id even when the source tab was inactive.
+pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
+    let Panel::TerminalMenu(id) = &state.panel else {
+        return None;
+    };
+    let id = *id;
+    state.session(id)?;
+    if !state
+        .current_view()
+        .is_some_and(|view| view.tabs.contains(&id))
+    {
+        return None;
+    }
+    let grouped = state
+        .current_view()
+        .and_then(|view| view.group_of(id))
+        .is_some();
+    let mut menu = col()
+        .key("tab-context-menu")
+        .role("menu")
+        .w(224.)
+        .px(5.)
+        .py(5.)
+        .gap(2.)
+        .anchored_fit(
+            format!("terminal-tab-{id}"),
+            rune::Side::Bottom,
+            rune::Align::Start,
+            4.,
+        )
+        .modal(true, |state: &mut AppState| state.close_panel())
+        .child(menu_item(
+            ui,
+            id,
+            format!("rename-tab-{id}"),
+            tr!(ui, "terminal.rename"),
+            &EDIT,
+            |state, id, tx| state.start_terminal_rename(id, tx),
+        ))
+        .child(menu_item(
+            ui,
+            id,
+            format!("duplicate-tab-{id}"),
+            tr!(ui, "terminal.duplicate"),
+            &COPY,
+            |state, id, _| state.duplicate_terminal(id),
+        ))
+        .child(menu_item(
+            ui,
+            id,
+            format!("pin-tab-{id}"),
+            if state.tab_group_pinned(id) {
+                tr!(ui, "terminal.unpin")
+            } else {
+                tr!(ui, "terminal.pin")
+            },
+            &PIN,
+            |state, id, _| state.toggle_terminal_pin(id),
+        ));
+    if state.custom_tab_title(id).is_some() {
+        menu = menu.child(menu_item(
+            ui,
+            id,
+            format!("auto-title-tab-{id}"),
+            tr!(ui, "terminal.autoTitle"),
+            &RESTORE_TAB,
+            |state, id, _| state.restore_terminal_title(id),
+        ));
+    }
+    menu = menu.child(menu_item(
+        ui,
+        id,
+        format!("close-menu-tab-{id}"),
+        if grouped {
+            tr!(ui, "split.keep")
+        } else {
+            tr!(ui, "terminal.close")
+        },
+        if grouped { &SPLIT } else { &CLOSE },
+        move |state, id, _| {
+            if grouped {
+                state.dissolve(id);
+            } else {
+                state.request_close(id);
+            }
+        },
+    ));
+    Some(present(state, floating(ui, menu, 11.), 0., -3.))
 }
 
 pub(super) fn tab_bar(
@@ -369,6 +513,20 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
     } else {
         tools::network_badges(ui, state, &machine.id, false)
     };
+    let endpoint = state.status_endpoint();
+    match endpoint.as_ref().and_then(|key| state.probes.get(key)) {
+        Some(crate::latency::Reading::Unreachable | crate::latency::Reading::TimedOut) => {
+            color = ui.danger
+        }
+        Some(crate::latency::Reading::Timed(_))
+            if endpoint
+                .as_ref()
+                .is_some_and(|key| state.probes.service(key) == crate::latency::Service::Other) =>
+        {
+            color = ui.warning;
+        }
+        _ => {}
+    }
     let mut bar = row()
         .key("status-bar")
         .w_full()
@@ -401,18 +559,55 @@ pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
                         .truncate_fade()
                         .font(label_font(11.5, 550.))
                         .color(ui.muted),
-                ),
+                )
+                .children(latency(ui, state, endpoint, "status-latency")),
         )
         .children(network)
         .child(el().grow(1.));
+    if let Some(preview) = state.link_preview() {
+        bar = bar.child(
+            text(preview.to_owned())
+                .key("link-preview")
+                .max_w((state.main_width * 0.32).clamp(120., 360.))
+                .min_w(0.)
+                .shrink()
+                .truncate_fade()
+                .font(label_font(11., 500.).mono())
+                .color(ui.muted),
+        );
+    }
     if let Some(session) = state.focused_session() {
         #[cfg(unix)]
         if state.uploading.contains(&session.id) {
-            bar = bar.child(
-                symbol(&SEND, 14., ui.accent)
-                    .key("paste-progress")
-                    .help(tr!(ui, "paste.uploading")),
-            );
+            let id = session.id;
+            let cancelling = state
+                .upload_jobs
+                .get(&id)
+                .is_some_and(|active| active.cancelled);
+            let help = if cancelling {
+                tr!(ui, "upload.cancelling")
+            } else {
+                tr!(ui, "paste.uploading")
+            };
+            let mut progress = row()
+                .key("paste-progress")
+                .gap(2.)
+                .center_y()
+                .help(help)
+                .child(symbol(&SEND, 14., ui.accent));
+            if !cancelling {
+                progress = progress.child(
+                    glyph_button(
+                        ui,
+                        "cancel-upload",
+                        tr!(ui, "upload.cancel"),
+                        &CLOSE,
+                        move |s, _| s.cancel_upload(id),
+                    )
+                    .size(22., 22.),
+                );
+            }
+            bar = bar.child(progress);
         }
         #[cfg(unix)]
         if state.deferred.contains_key(&session.id) {

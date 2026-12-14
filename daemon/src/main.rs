@@ -59,7 +59,7 @@ fn ensure(socket: &std::path::Path) -> std::io::Result<()> {
             }
             let stop = if info
                 .as_ref()
-                .is_some_and(|i| i.protocol == PROTOCOL_VERSION && i.sessions > 0)
+                .is_some_and(|i| i.supports_retire() && i.sessions > 0)
             {
                 client.retire()
             } else {

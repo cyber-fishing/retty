@@ -97,6 +97,323 @@ fn detail(ui: &Ui, label: &'static str, value: String) -> El {
         )
 }
 
+fn sample_age(ui: &Ui, at: std::time::Instant) -> String {
+    let seconds = at.elapsed().as_secs();
+    match seconds {
+        0..=59 => tr!(ui, "time.now").to_owned(),
+        60..=3599 => tr!(ui, "time.minutes", count = seconds / 60),
+        3600..=86399 if seconds / 3600 == 1 => tr!(ui, "time.hours.one", count = 1),
+        3600..=86399 => tr!(ui, "time.hours.other", count = seconds / 3600),
+        _ if seconds / 86400 == 1 => tr!(ui, "time.days.one", count = 1),
+        _ => tr!(ui, "time.days.other", count = seconds / 86400),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HistoryMark {
+    rect: [f32; 4],
+    reading: crate::latency::Reading,
+}
+
+fn history_marks(
+    history: &[crate::latency::Observation],
+    width: f32,
+    height: f32,
+) -> Vec<HistoryMark> {
+    use crate::latency::Reading;
+    let count = history.len();
+    let slot = width / 24.;
+    let start = width - count as f32 * slot;
+    let plot_height = height - 12.;
+    let maximum = history
+        .iter()
+        .filter_map(|sample| match sample.reading {
+            Reading::Timed(duration) => Some(duration.as_secs_f64()),
+            _ => None,
+        })
+        .fold(0_f64, f64::max);
+    history
+        .iter()
+        .enumerate()
+        .filter_map(|(index, sample)| {
+            let center = start + (index as f32 + 0.5) * slot;
+            let rect = match sample.reading {
+                Reading::Timed(duration) => {
+                    let bar_width = (slot - 2.).clamp(2., 8.);
+                    let bar_height = if maximum > 0. {
+                        ((duration.as_secs_f64() / maximum) as f32 * plot_height)
+                            .clamp(2., plot_height)
+                    } else {
+                        2.
+                    };
+                    [
+                        center - bar_width / 2.,
+                        height - 8. - bar_height,
+                        bar_width,
+                        bar_height,
+                    ]
+                }
+                Reading::TimedOut | Reading::Unreachable | Reading::Unknown => {
+                    // A failure tick is not a zero-height RTT bar.
+                    [center - 2., height - 5., 4., 3.]
+                }
+                Reading::Pending => return None,
+            };
+            Some(HistoryMark {
+                rect,
+                reading: sample.reading,
+            })
+        })
+        .collect()
+}
+
+fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<El> {
+    use crate::latency::Reading;
+    if snapshot.history.is_empty() {
+        return None;
+    }
+    let accessible = snapshot
+        .history
+        .iter()
+        .enumerate()
+        .map(|(index, sample)| {
+            let value = match sample.reading {
+                Reading::Timed(duration) => latency_duration(duration),
+                Reading::TimedOut => tr!(ui, "latency.timeout").to_owned(),
+                Reading::Unreachable => tr!(ui, "latency.unreachable").to_owned(),
+                Reading::Unknown => tr!(ui, "latency.unknown").to_owned(),
+                Reading::Pending => tr!(ui, "latency.pending").to_owned(),
+            };
+            format!("{}: {value}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let history = snapshot.history.clone();
+    let accent = ui.accent;
+    let warning = ui.warning;
+    let danger = ui.danger;
+    let faint = ui.faint;
+    let baseline = ui.hairline;
+    let surface = ui.field_bg;
+    Some(
+        el().key("latency-history")
+            .role("img")
+            .label(format!("{}\n{accessible}", tr!(ui, "latency.history")))
+            .help(accessible)
+            .w_full()
+            .h(44.)
+            .fill(surface)
+            .radius(6.)
+            .shape_with(move |[width, height], _| {
+                let mut shape = rune::Shape::new().rect([0., height - 7., width, 1.], baseline);
+                for mark in history_marks(&history, width, height) {
+                    shape = match mark.reading {
+                        Reading::Timed(_) => {
+                            shape.rounded_rect_corners(mark.rect, [2., 2., 0., 0.], accent)
+                        }
+                        Reading::TimedOut => shape.rect(mark.rect, warning),
+                        Reading::Unreachable => shape.rect(mark.rect, danger),
+                        Reading::Unknown => shape.rect(mark.rect, faint),
+                        Reading::Pending => shape,
+                    };
+                }
+                shape
+            }),
+    )
+}
+
+fn latency_details(
+    ui: &Ui,
+    state: &AppState,
+    endpoint: &crate::latency::Endpoint,
+    snapshot: &crate::latency::Snapshot,
+) -> El {
+    use crate::latency::{Endpoint, Reading, Service};
+    let value = match snapshot.reading {
+        Reading::Timed(duration) => latency_duration(duration),
+        Reading::Pending => tr!(ui, "latency.pending").to_owned(),
+        Reading::TimedOut => tr!(ui, "latency.timeout").to_owned(),
+        Reading::Unreachable => tr!(ui, "latency.unreachable").to_owned(),
+        Reading::Unknown => tr!(ui, "latency.unknown").to_owned(),
+    };
+    let service = if snapshot.reading == Reading::Pending {
+        tr!(ui, "latency.pending").to_owned()
+    } else {
+        match (endpoint, snapshot.service) {
+            (Endpoint::Ssh(..), Service::Ssh) => tr!(ui, "latency.sshService").to_owned(),
+            (Endpoint::Ssh(..), Service::Other) => tr!(ui, "latency.nonSsh").to_owned(),
+            #[cfg(unix)]
+            (Endpoint::Tunnel(_), Service::Tunnel) => tr!(ui, "latency.tunnelService").to_owned(),
+            _ => tr!(ui, "latency.unknown").to_owned(),
+        }
+    };
+    let stats = snapshot.statistics;
+    let jitter = stats.jitter.map_or_else(|| "—".into(), latency_duration);
+    let timeouts = stats.timeout_rate.map_or_else(
+        || "—".into(),
+        |rate| {
+            format!(
+                "{}% · {}/{}",
+                (rate * 100.).round(),
+                stats.timeout_count,
+                stats.sample_count
+            )
+        },
+    );
+    let last = snapshot
+        .history
+        .last()
+        .map_or_else(|| "—".into(), |sample| sample_age(ui, sample.at));
+    let note = match endpoint {
+        Endpoint::Ssh(..) => tr!(ui, "latency.auth"),
+        #[cfg(unix)]
+        Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel"),
+    };
+    let mut details = col()
+        .key("latency-details")
+        .w_full()
+        .gap(9.)
+        .pt(3.)
+        .child(detail(ui, tr!(ui, "latency.title"), value))
+        .child(detail(ui, tr!(ui, "latency.service"), service))
+        .child(detail(ui, tr!(ui, "latency.jitter"), jitter))
+        .child(detail(ui, tr!(ui, "latency.timeoutRate"), timeouts))
+        .child(detail(ui, tr!(ui, "latency.lastSample"), last))
+        .child(
+            text(note)
+                .font(label_font(11.5, 500.))
+                .color(ui.faint)
+                .w_full()
+                .wrap_anywhere(),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(6.)
+                .child(
+                    text_button(
+                        ui,
+                        "latency-retry",
+                        tr!(ui, "latency.retry"),
+                        false,
+                        |s, _| {
+                            s.retry_latency();
+                        },
+                    )
+                    .h(28.)
+                    .px(9.),
+                )
+                .child({
+                    #[cfg(unix)]
+                    if let Some(id) = state
+                        .focused_session()
+                        .filter(|s| s.daemon().is_some() && s.alive())
+                        .map(|s| s.id)
+                    {
+                        glyph_button(
+                            ui,
+                            "copy-link-stats",
+                            tr!(ui, "diagnosis.copy"),
+                            &COPY,
+                            move |state: &mut AppState, tx: &mut Tx| {
+                                if let Some(stats) = state
+                                    .focused_session()
+                                    .filter(|s| s.id == id)
+                                    .and_then(|s| s.daemon())
+                                    .and_then(|d| d.pacing_snapshot())
+                                {
+                                    tx.copy(stats.summary());
+                                    state.acknowledge(tr!("diagnosis.copied"));
+                                }
+                            },
+                        )
+                        .size(24., 24.)
+                    } else {
+                        el()
+                    }
+                    #[cfg(not(unix))]
+                    el()
+                }),
+        );
+    if let Some(history) = latency_history(ui, snapshot) {
+        details = details.child(history);
+    }
+    details
+}
+
+#[cfg(unix)]
+fn session_details(ui: &Ui, session: &crate::terminal::TerminalSession) -> Option<El> {
+    use crate::diagnostics::ConnectionStage;
+    let diagnostic = session.connection_diagnostic();
+    let caps = session.capabilities();
+    let limited = session.daemon().is_some() && caps != retty_daemon::SessionCapabilities::CURRENT;
+    if diagnostic.is_none() && !limited {
+        return None;
+    }
+    let title = match diagnostic.map(|d| d.stage()) {
+        Some(ConnectionStage::AddressResolution) => tr!(ui, "diagnosis.address"),
+        Some(ConnectionStage::PortUnreachable) => tr!(ui, "diagnosis.port"),
+        Some(ConnectionStage::SshAuthentication) => tr!(ui, "diagnosis.auth"),
+        Some(ConnectionStage::ServiceStart) => tr!(ui, "diagnosis.start"),
+        Some(ConnectionStage::VersionMismatch) => tr!(ui, "diagnosis.version"),
+        Some(ConnectionStage::ChannelInterrupted) => tr!(ui, "diagnosis.interrupted"),
+        Some(ConnectionStage::SessionMissing) => tr!(ui, "diagnosis.missing"),
+        Some(ConnectionStage::ProcessExit) => tr!(ui, "diagnosis.exit"),
+        None => tr!(ui, "diagnosis.limited"),
+    };
+    let mut title = title.to_owned();
+    if let Some(exit) = diagnostic.and_then(|d| d.exit()) {
+        if let Some(code) = exit.code {
+            title.push_str(&format!(" · {code}"));
+        }
+        if let Some(signal) = &exit.signal {
+            title.push_str(&format!(" · {signal}"));
+        }
+    }
+    let id = session.id;
+    let diagnostic = diagnostic.cloned();
+    Some(
+        row()
+            .key("session-diagnostic")
+            .center_y()
+            .gap(6.)
+            .w_full()
+            .child(symbol(&INFO, 14., ui.warning))
+            .child(
+                text(title)
+                    .font(label_font(12., 550.))
+                    .color(ui.body)
+                    .grow(1.)
+                    .min_w(0.)
+                    .wrap_anywhere(),
+            )
+            .child(
+                glyph_button(
+                    ui,
+                    "copy-diagnostic",
+                    tr!(ui, "diagnosis.copy"),
+                    &COPY,
+                    move |s, tx| {
+                        if s.focused_id() != Some(id) {
+                            return;
+                        }
+                        let mut summary = format!(
+                            "hyperlinks={} graphics={} logical_history={} palette={}",
+                            caps.hyperlinks, caps.graphics, caps.logical_history, caps.palette
+                        );
+                        if let Some(diagnostic) = &diagnostic {
+                            summary.push('\n');
+                            summary.push_str(&diagnostic.redacted_summary());
+                        }
+                        tx.copy(summary);
+                        s.acknowledge(tr!("diagnosis.copied"));
+                    },
+                )
+                .size(24., 24.),
+            ),
+    )
+}
+
 pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
     let page = state.config.active_page();
     let machine_id = state.tools_machine.as_deref().unwrap_or(&page.machine_id);
@@ -175,6 +492,13 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
     connection = connection
         .child(detail(ui, tr!(ui, "tools.connection"), status))
         .child(detail(ui, tr!(ui, "tools.terminals"), running.to_string()));
+    if current
+        && machine.is_some_and(|machine| !machine.is_local())
+        && let Some(endpoint) = state.status_endpoint()
+        && let Some(snapshot) = state.probes.snapshot(&endpoint)
+    {
+        connection = connection.child(latency_details(ui, state, &endpoint, &snapshot));
+    }
     #[cfg(unix)]
     if state.hosts.logout_risk(machine_id) {
         connection = connection.child(
@@ -192,6 +516,10 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
             tr!(ui, "tools.cwd"),
             session.display_cwd().display().to_string(),
         ));
+        #[cfg(unix)]
+        if let Some(details) = session_details(ui, session) {
+            connection = connection.child(details);
+        }
     }
 
     #[cfg(unix)]
@@ -444,4 +772,42 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                 .child(sharing)
                 .children(show_forwards.then_some(forwards)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::latency::{Observation, Reading};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn history_chart_matches_rtt_ratios_and_keeps_timeout_out_of_rtt_bars() {
+        let now = Instant::now();
+        let history = [
+            Observation {
+                at: now,
+                reading: Reading::Timed(Duration::from_millis(10)),
+            },
+            Observation {
+                at: now,
+                reading: Reading::Timed(Duration::from_millis(20)),
+            },
+            Observation {
+                at: now,
+                reading: Reading::TimedOut,
+            },
+        ];
+        let marks = history_marks(&history, 240., 44.);
+        assert_eq!(marks.len(), 3);
+        assert!((marks[0].rect[3] - 16.).abs() < 0.001);
+        assert!((marks[1].rect[3] - 32.).abs() < 0.001);
+        assert!((marks[0].rect[3] * 2. - marks[1].rect[3]).abs() < 0.001);
+        assert_eq!(marks[2].reading, Reading::TimedOut);
+        assert_eq!(marks[2].rect, [233., 39., 4., 3.]);
+        assert!(marks.iter().all(|mark| {
+            mark.reading != Reading::Timed(Duration::ZERO)
+                && mark.rect[0] >= 0.
+                && mark.rect[0] + mark.rect[2] <= 240.
+        }));
+    }
 }

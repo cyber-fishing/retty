@@ -24,7 +24,8 @@ pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{AttachOptions, Attachment, Client, FileSubscription, ShutdownHandle};
 pub use protocol::{
-    DaemonInfo, Frame, PROTOCOL_VERSION, SessionId, SessionInfo, Size, Status, TextRange, build_id,
+    DaemonInfo, Frame, PROTOCOL_VERSION, SessionCapabilities, SessionId, SessionInfo, Size, Status,
+    TextRange, build_id,
 };
 pub use server::serve;
 pub use session::{CreateSpec, process_cwd};
@@ -59,6 +60,10 @@ pub fn run_blocking(path: &Path) -> io::Result<()> {
 /// Native launchers support a second process. Library embedders can still
 /// use run_blocking without having to implement a private argv contract.
 pub fn run_service(path: &Path, holder: bool) -> io::Result<()> {
+    run_native(path, holder.then_some(0))
+}
+
+fn run_native(path: &Path, holder: Option<usize>) -> io::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

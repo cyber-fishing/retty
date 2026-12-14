@@ -35,6 +35,65 @@ use crate::terminal::is_env_name;
 
 pub const RENAME_FIELD: &str = "rename-field";
 
+/// The object captured when a destructive form action is requested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteTarget {
+    Machine(String),
+    Page(String),
+}
+
+impl DeleteTarget {
+    pub(crate) fn valid(&self, state: &AppState) -> bool {
+        match self {
+            Self::Page(id) => {
+                matches!(&state.panel, Panel::Page(form) if form.page_id == *id)
+                    && state.config.pages.len() > 1
+                    && state.config.page(id).is_some()
+            }
+            Self::Machine(id) => {
+                matches!(&state.panel, Panel::Machine(form) if form.id.as_deref() == Some(id))
+                    && state
+                        .config
+                        .machine(id)
+                        .is_some_and(|machine| !machine.is_local())
+            }
+        }
+    }
+}
+
+/// A close confirmation belongs to one live session and one workspace focus.
+/// Input or focus changes invalidate it instead of closing a changed target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloseRequest {
+    pub(crate) id: usize,
+    input_version: u64,
+    page_id: String,
+    focused: Option<usize>,
+}
+
+impl CloseRequest {
+    pub(crate) fn new(state: &AppState, id: usize) -> Option<Self> {
+        let session = state.session(id).filter(|session| session.alive())?;
+        Some(Self {
+            id,
+            input_version: session.input_version(),
+            page_id: state.config.active_page_id.clone(),
+            focused: state.focused_id(),
+        })
+    }
+
+    pub(crate) fn valid(&self, state: &AppState) -> bool {
+        self.page_id == state.config.active_page_id
+            && self.focused == state.focused_id()
+            && state
+                .current_view()
+                .is_some_and(|view| view.tabs.contains(&self.id))
+            && state.session(self.id).is_some_and(|session| {
+                session.alive() && session.input_version() == self.input_version
+            })
+    }
+}
+
 fn edit(text: impl Into<String>) -> TextEdit {
     let text = text.into();
     let mut edit = TextEdit::new(text.clone());
@@ -103,6 +162,7 @@ impl AppState {
             Panel::Switcher { query, .. } => query,
             Panel::Machine(form) if index < form.fields.len() => &mut form.fields[index],
             Panel::Page(form) if index < form.fields.len() => &mut form.fields[index],
+            Panel::RenameTerminal(form) if index == 0 => &mut form.edit,
             _ => &mut self.scratch,
         }
     }
@@ -112,12 +172,15 @@ impl AppState {
         {
             self.inbox.actions = None;
             self.inbox.confirm_remove = None;
+            self.close_probe = None;
         }
         self.panel = Panel::None;
         self.settings_parent = None;
         self.server_other_tab = None;
         self.focus_form = false;
-        self.confirm_delete = false;
+        self.confirm_delete = None;
+        self.closing = None;
+        self.pending_paste = None;
         self.focus_requested = true;
     }
 
@@ -126,12 +189,29 @@ impl AppState {
         if matches!(self.panel, Panel::Inbox) && self.inbox.confirm_remove.is_some() {
             return true;
         }
-        self.confirm_delete || self.closing.is_some()
+        self.confirm_delete.is_some() || self.closing.is_some()
+    }
+
+    /// Capture the form's object, rather than trusting whichever form is open later.
+    pub(crate) fn request_delete(&mut self) {
+        if self.confirm_delete.is_some() {
+            return;
+        }
+        let target = match &self.panel {
+            Panel::Page(form) => Some(DeleteTarget::Page(form.page_id.clone())),
+            Panel::Machine(form) => form.id.clone().map(DeleteTarget::Machine),
+            _ => None,
+        };
+        self.confirm_delete = target.filter(|target| target.valid(self));
     }
 
     pub(crate) fn confirm_removal(&mut self) {
-        if let Some(id) = self.closing.take() {
-            self.close_terminal(id);
+        if let Some(request) = self.closing.take() {
+            if request.valid(self) {
+                self.close_terminal(request.id);
+            } else {
+                self.focus_requested = true;
+            }
             return;
         }
         #[cfg(unix)]
@@ -139,21 +219,18 @@ impl AppState {
             self.inbox.finish_remove();
             return;
         }
-        if !std::mem::take(&mut self.confirm_delete) {
+        let Some(target) = self.confirm_delete.take() else {
+            return;
+        };
+        if !target.valid(self) {
             return;
         }
-        match &self.panel {
-            Panel::Page(form) => {
-                let id = form.page_id.clone();
+        match target {
+            DeleteTarget::Page(id) => {
                 self.dismiss_panel();
                 self.remove_page(&id);
             }
-            Panel::Machine(form) => {
-                if let Some(id) = form.id.clone() {
-                    self.delete_machine(&id);
-                }
-            }
-            _ => {}
+            DeleteTarget::Machine(id) => self.delete_machine(&id),
         }
     }
 
@@ -163,7 +240,7 @@ impl AppState {
             self.focus_requested = true;
             return;
         }
-        if std::mem::take(&mut self.confirm_delete) {
+        if self.confirm_delete.take().is_some() {
             return;
         }
         #[cfg(unix)]
@@ -259,7 +336,7 @@ impl AppState {
         if let Some(parent) = self.settings_parent.take() {
             self.panel = Panel::Settings(parent);
             self.focus_form = false;
-            self.confirm_delete = false;
+            self.confirm_delete = None;
         } else if matches!(&self.panel, Panel::Settings(form) if form.return_to_inbox) {
             self.panel = Panel::Inbox;
             self.focus_form = false;
@@ -285,8 +362,8 @@ impl AppState {
         self.close_search();
         self.focus_form = true;
         self.renaming = None;
-        self.confirm_delete = false;
-        self.preedit.clear();
+        self.confirm_delete = None;
+        self.cancel_ime();
         self.focus_requested = false;
     }
 
@@ -302,12 +379,17 @@ impl AppState {
                 self.save_machine_form();
             }
             Panel::Split(_) => self.apply_split(),
+            Panel::RenameTerminal(_) => {
+                self.save_terminal_rename();
+            }
             Panel::Import(_) => self.import_selected(),
             Panel::None
             | Panel::Inbox
             | Panel::Switcher { .. }
             | Panel::MachineMenu(_)
-            | Panel::PageMenu(_) => {}
+            | Panel::PageMenu(_)
+            | Panel::CommandMenu { .. }
+            | Panel::TerminalMenu(_) => {}
         }
     }
     pub fn open_inbox(&mut self) {
@@ -869,6 +951,10 @@ impl AppState {
         {
             self.cancel_recovery(id);
             self.deferred.remove(&id);
+            self.abandon_upload(id);
+            if self.file_drop_hover == Some(id) {
+                self.file_drop_hover = None;
+            }
         }
         let Some(old) = self.session(id) else { return };
         #[cfg(unix)]
@@ -903,6 +989,9 @@ impl AppState {
                         group.focus = new_id;
                     }
                 }
+            }
+            if let Some(meta) = view.tab_meta.remove(&id) {
+                view.tab_meta.insert(new_id, meta);
             }
         }
         self.selections.remove(&id);
@@ -1012,6 +1101,77 @@ mod tests {
             Some("hello")
         );
         assert_eq!(page.init, vec!["echo INIT_$((1+1))".to_owned()]);
+    }
+    #[test]
+    fn delete_confirmation_cannot_follow_a_different_form() {
+        let mut state = state();
+        let original = state.config.pages[0].id.clone();
+        let local = state.config.active_page().machine_id.clone();
+        state.new_page(&local);
+        let deleted = state.active_page_id();
+        state.open_page_settings(&deleted);
+        state.request_delete();
+        state.request_delete();
+        let captured = state.confirm_delete.clone();
+        assert_eq!(captured, Some(DeleteTarget::Page(deleted.clone())));
+
+        // Simulate a stale callback after another form has replaced the opener.
+        state.open_page_settings(&original);
+        state.confirm_delete = captured;
+        state.confirm_removal();
+        assert!(state.config.page(&deleted).is_some());
+        assert!(state.config.page(&original).is_some());
+        assert!(state.confirm_delete.is_none());
+        assert!(matches!(&state.panel, Panel::Page(form) if form.page_id == original));
+
+        let machine = crate::config::Machine::ssh("Build", "build.invalid");
+        let machine_id = machine.id.clone();
+        state.config.upsert_machine(machine);
+        state.open_machine_form(Some(&machine_id));
+        state.request_delete();
+        assert_eq!(
+            state.confirm_delete,
+            Some(DeleteTarget::Machine(machine_id.clone()))
+        );
+        state.confirm_removal();
+        assert!(state.config.machine(&machine_id).is_none());
+        state.confirm_removal();
+    }
+
+    #[test]
+    fn close_confirmation_rechecks_focus_and_input_and_runs_only_once() {
+        let mut state = state();
+        state.add_terminal();
+        let first = state.focused_id().unwrap();
+        state.add_terminal();
+        let second = state.focused_id().unwrap();
+        state.activate_terminal(first);
+
+        state.closing = CloseRequest::new(&state, first);
+        state.activate_terminal(second);
+        state.confirm_removal();
+        assert!(state.session(first).is_some());
+        assert!(state.session(second).is_some());
+        assert!(state.closing.is_none());
+
+        state.activate_terminal(first);
+        state.closing = CloseRequest::new(&state, first);
+        state.session(first).unwrap().send("true\r");
+        state.confirm_removal();
+        assert!(
+            state.session(first).is_some(),
+            "new input invalidates the close"
+        );
+
+        state.closing = CloseRequest::new(&state, first);
+        state.confirm_removal();
+        assert!(state.session(first).is_none());
+        assert!(state.session(second).is_some());
+        state.confirm_removal();
+        assert!(
+            state.session(second).is_some(),
+            "a consumed confirmation is inert"
+        );
     }
 }
 

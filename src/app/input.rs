@@ -14,70 +14,166 @@ impl AppState {
             && self.session(id).is_some_and(|s| s.alive())
     }
 
+    #[cfg(unix)]
+    pub(super) fn start_preparation(
+        &mut self,
+        id: usize,
+        prepare: impl FnOnce(
+            Option<crate::upload::Target>,
+            &crate::upload::Cancellation,
+        ) -> Result<String, String>
+        + Send
+        + 'static,
+    ) {
+        if !self.can_paste(id) {
+            return;
+        }
+        if self.uploading.contains(&id) {
+            self.acknowledge(tr!("paste.busy"));
+            return;
+        }
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let target = if session.is_remote() {
+            let Some(machine) = self
+                .config
+                .page(&session.page_id)
+                .and_then(|p| self.config.machine(&p.machine_id))
+            else {
+                return;
+            };
+            if !session.hosted_remote {
+                self.warn(tr!("paste.cacheNeedsDaemon"));
+                return;
+            }
+            match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
+                Ok(target) => Some(target),
+                Err(error) => {
+                    self.warn(error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let version = session.input_version();
+        let instance = session.instance();
+        self.deferred.remove(&id);
+        let active = crate::file_drop::Active::new(instance);
+        let job = active.id;
+        let cancel = active.cancel.clone();
+        let sender = self.paste_tx.clone();
+        let wake = self.wake.clone();
+        self.upload_jobs.insert(id, active);
+        self.uploading.insert(id);
+        if let Err(error) = std::thread::Builder::new()
+            .name("retty-paste".into())
+            .spawn(move || {
+                let result = prepare(target, &cancel);
+                let _ = sender.send(crate::file_drop::Completion {
+                    terminal: id,
+                    input_version: version,
+                    session: instance,
+                    job,
+                    result,
+                });
+                crate::terminal::wake(&wake);
+            })
+        {
+            if self
+                .upload_jobs
+                .get(&id)
+                .is_some_and(|active| active.id == job)
+            {
+                self.upload_jobs.remove(&id);
+                self.uploading.remove(&id);
+            }
+            self.warn(tr!("paste.cacheFailed", error = error));
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn cancel_upload(&mut self, id: usize) {
+        if let Some(active) = self.upload_jobs.get_mut(&id) {
+            active.cancelled = true;
+            active.cancel.cancel();
+            self.acknowledge(tr!("upload.cancelling"));
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn abandon_upload(&mut self, id: usize) {
+        if let Some(active) = self.upload_jobs.remove(&id) {
+            active.cancel.cancel();
+        }
+        self.uploading.remove(&id);
+    }
+
     pub fn paste_clipboard(&mut self, id: usize, content: &ClipboardContent) {
         if !self.can_paste(id) {
             return;
         }
         #[cfg(unix)]
         if let Some(payload) = crate::paste::Payload::from_clipboard(content) {
-            if self.uploading.contains(&id) {
-                self.acknowledge(tr!("paste.busy"));
-                return;
-            }
-            let Some(session) = self.session(id) else {
-                return;
-            };
-            let target = if session.is_remote() {
-                let Some(machine) = self
-                    .config
-                    .page(&session.page_id)
-                    .and_then(|p| self.config.machine(&p.machine_id))
-                else {
-                    return;
-                };
-                if !session.hosted_remote {
-                    self.warn(tr!("paste.cacheNeedsDaemon"));
-                    return;
-                }
-                match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
-                    Ok(target) => Some(target),
-                    Err(error) => {
-                        self.warn(error);
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            let version = session.input_version();
-            self.deferred.remove(&id);
-            let sender = self.paste_tx.clone();
-            let wake = self.wake.clone();
-            self.uploading.insert(id);
-            if let Err(e) = std::thread::Builder::new()
-                .name("retty-paste".into())
-                .spawn(move || {
-                    let _ = sender.send((id, version, payload.prepare(target)));
-                    crate::terminal::wake(&wake);
-                })
-            {
-                self.uploading.remove(&id);
-                self.warn(tr!("paste.cacheFailed", error = e));
-            }
+            self.start_preparation(id, move |target, cancel| {
+                payload.prepare_cancellable(target, cancel)
+            });
             return;
         }
         self.paste_for(id, content.text());
     }
 
+    /// Clears the local marked text and invalidates a delayed OS commit. Rune
+    /// owns cancellation of the platform composition itself.
+    pub(crate) fn cancel_ime(&mut self) {
+        if self.ime_owner.is_some() || !self.preedit.is_empty() {
+            self.ime_cancelled = true;
+        }
+        self.preedit.clear();
+    }
+
     /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
-    pub fn pane_key(&mut self, event: &KeyEvent) -> bool {
+    pub fn pane_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.closing.is_some() {
             return true;
         }
         if self.paste_key(event) {
             return true;
         }
+        // Native hosts normally keep these keys inside an active composition.
+        // Also enforce that boundary here so a platform event race cannot run a
+        // command or erase shell input while the candidate window owns the key.
+        if !self.preedit.is_empty()
+            && event.mods == rune::Mods::NONE
+            && matches!(
+                event.key,
+                Key::Text(_)
+                    | Key::Enter
+                    | Key::Backspace
+                    | Key::Escape
+                    | Key::Tab
+                    | Key::Up
+                    | Key::Down
+                    | Key::Left
+                    | Key::Right
+            )
+        {
+            return true;
+        }
+        // An empty preedit can immediately precede its Commit. Once an ordinary
+        // key arrives instead, that composition has really ended.
+        if self.preedit.is_empty() && !self.ime_cancelled {
+            self.ime_owner = None;
+        }
         if self.tools_open || !matches!(self.panel, Panel::None) {
+            return false;
+        }
+        // Reserve the standard context-menu keys instead of encoding them into
+        // the foreground program. The same tab action handles mouse and keys.
+        if matches!(event.key, Key::ContextMenu)
+            || (event.mods.shift && matches!(event.key, Key::Function(10)))
+        {
             return false;
         }
         // Focus can move several times before the next layout/focus transaction.
@@ -87,6 +183,10 @@ impl AppState {
             return false;
         };
         let mods = event.mods;
+        if let Some(action) = crate::command_blocks::shortcut(event) {
+            self.command_action(id, action, tx);
+            return true;
+        }
         if self.pane_navigation(event) {
             return true;
         }
@@ -168,24 +268,17 @@ impl AppState {
             && text.contains(['\r', '\n'])
             && !session.screen().bracketed_paste()
         {
+            let input_version = session.input_version();
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
-            let preview = text
-                .lines()
-                .take(4)
-                .map(|line| {
-                    line.chars()
-                        .take(100)
-                        .map(|c| if c.is_control() { ' ' } else { c })
-                        .collect::<String>()
-                })
-                .collect();
+            let (preview, lines) = crate::paste::preview(&text);
             self.pending_paste = Some(PendingPaste {
                 id,
+                input_version,
                 preview,
-                lines: text.lines().count(),
+                lines,
                 text,
             });
-            self.preedit.clear();
+            self.cancel_ime();
             return;
         }
         self.paste_into(id, text);
@@ -207,6 +300,9 @@ impl AppState {
     pub fn finish_paste(&mut self, accept: bool) {
         if let Some(paste) = self.pending_paste.take()
             && accept
+            && self.session(paste.id).is_some_and(|session| {
+                session.alive() && session.input_version() == paste.input_version
+            })
         {
             self.paste_into(paste.id, &paste.text);
         }
@@ -226,28 +322,51 @@ impl AppState {
         true
     }
 
-    /// Input-method events for the focused terminal.
+    /// Input-method events for the terminal that opened the composition.
     pub fn ime(&mut self, event: &rune::Ime) -> bool {
         if self.pending_paste.is_some() || self.closing.is_some() {
+            self.cancel_ime();
             return true;
         }
-        if self.tools_open
-            || !matches!(self.panel, Panel::None)
-            || self.search.is_some()
-            || self.renaming.is_some()
-        {
-            return false;
-        }
         match event {
+            rune::Ime::Preedit(text, ..) if text.is_empty() => {
+                // Keep the owner until Commit: several platforms clear marked
+                // text immediately before committing the selected candidate.
+                self.preedit.clear();
+                true
+            }
             rune::Ime::Preedit(text, ..) => {
+                let id = self.focused_id().filter(|id| {
+                    self.terminal_active() && self.session(*id).is_some_and(|s| s.alive())
+                });
+                let Some(id) = id else {
+                    self.cancel_ime();
+                    return true;
+                };
+                if self.ime_owner != Some(id) || self.ime_cancelled {
+                    self.ime_owner = Some(id);
+                    self.ime_cancelled = false;
+                }
                 self.preedit.clone_from(text);
+                if let Some(session) = self.session_mut(id) {
+                    session.scroll_to(0);
+                }
                 true
             }
             rune::Ime::Commit(text) => {
+                let owner = self.ime_owner.take();
+                let cancelled = std::mem::take(&mut self.ime_cancelled);
                 self.preedit.clear();
-                if let Some(id) = self.focused_id() {
+                let focused = self.focused_id();
+                if cancelled
+                    || !self.terminal_active()
+                    || owner.is_some_and(|owner| Some(owner) != focused)
+                {
+                    return true;
+                }
+                if let Some(id) = focused {
                     self.selections.remove(&id);
-                    if let Some(session) = self.session_mut(id) {
+                    if let Some(session) = self.session_mut(id).filter(|s| s.alive()) {
                         session.scroll_to(0);
                         session.send(text.as_bytes().to_vec());
                     }
@@ -256,6 +375,8 @@ impl AppState {
             }
             rune::Ime::Disabled => {
                 self.preedit.clear();
+                self.ime_owner = None;
+                self.ime_cancelled = false;
                 true
             }
             _ => false,
@@ -269,6 +390,17 @@ impl AppState {
         }
         if self.confirming_removal() {
             if event.key == Key::Escape || event.is_command('w') {
+                #[cfg(unix)]
+                if let Some(id) = self.inbox.confirm_remove {
+                    let key = if self.inbox.entries.iter().any(|entry| {
+                        entry.record.file.id == id && entry.phase == crate::inbox::Phase::Received
+                    }) {
+                        format!("more-file-{id}")
+                    } else {
+                        format!("discard-{id}")
+                    };
+                    tx.focus(key, true);
+                }
                 self.back();
             }
             return true;
@@ -327,7 +459,10 @@ impl AppState {
         if !matches!(self.panel, Panel::None) {
             if event.key == Key::Escape || event.is_command(',') || event.is_command('w') {
                 self.dismiss_panel();
-            } else if event.is_command('s') || (event.mods.cmd && event.key == Key::Enter) {
+            } else if event.is_command('s')
+                || (event.mods.cmd && event.key == Key::Enter)
+                || (matches!(self.panel, Panel::RenameTerminal(_)) && event.key == Key::Enter)
+            {
                 self.submit_form();
             } else {
                 return false;
@@ -337,7 +472,24 @@ impl AppState {
         if self.renaming.is_some() || self.search.is_some() && !event.mods.cmd {
             return false;
         }
+        if self.search.is_none()
+            && let Some(action) = crate::command_blocks::shortcut(event)
+        {
+            if let Some(id) = self.focused_id() {
+                self.command_action(id, action, tx);
+                return true;
+            }
+            return false;
+        }
         if self.search.is_none() && self.pane_navigation(event) {
+            return true;
+        }
+        if matches!(event.key, Key::ContextMenu)
+            || (event.mods.shift && matches!(event.key, Key::Function(10)))
+        {
+            if let Some(id) = self.focused_id() {
+                self.open_terminal_menu(id);
+            }
             return true;
         }
         let linux_shortcut = !cfg!(target_os = "macos") && event.mods.ctrl && event.mods.cmd;

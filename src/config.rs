@@ -432,6 +432,23 @@ impl AppConfig {
     }
 }
 
+/// User-owned presentation state for one terminal. Automatic OSC titles and
+/// working directories remain runtime data and are deliberately not persisted.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TabMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+}
+
+impl TabMetadata {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 /// Which daemon sessions belong to which page, and how the page was laid out.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -443,6 +460,9 @@ pub struct PageRuntime {
     pub active: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::split::Group<String>>,
+    /// Custom titles and pin state, keyed like `sessions` by daemon id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tab_meta: BTreeMap<String, TabMetadata>,
     // Fields written by two-pane releases, kept for migration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary: Option<String>,
@@ -666,6 +686,11 @@ mod tests {
         assert_eq!(loaded.pages, config.pages);
         assert_eq!(loaded.active_page_id, config.active_page_id);
 
+        let legacy: RuntimeState =
+            serde_json::from_str(r#"{"pages":{"page-1":{"sessions":["old"],"active":"old"}}}"#)
+                .unwrap();
+        assert!(legacy.pages["page-1"].tab_meta.is_empty());
+
         let state_path = dir.join("state.json");
         let mut state = RuntimeState::default();
         state.pages.insert(
@@ -674,6 +699,13 @@ mod tests {
                 sessions: vec!["a".into(), "b".into()],
                 active: Some("b".into()),
                 secondary: Some("a".into()),
+                tab_meta: BTreeMap::from([(
+                    "a".into(),
+                    TabMetadata {
+                        title: Some("发布 🚀".into()),
+                        pinned: true,
+                    },
+                )]),
                 ..PageRuntime::default()
             },
         );

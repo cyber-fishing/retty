@@ -1,5 +1,7 @@
 //! Application state: machines, work pages, their terminals and the actions the UI triggers.
 
+#[cfg(unix)]
+mod drop;
 mod groups;
 mod input;
 #[cfg(unix)]
@@ -16,11 +18,12 @@ use std::time::Duration;
 use retty_net::forward::ForwardManager;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
-use crate::config::{AppConfig, PageRuntime, RuntimeState, config_dir};
+use crate::config::{AppConfig, PageRuntime, RuntimeState, TabMetadata, config_dir};
 #[cfg(unix)]
 use crate::remote::DaemonLink;
 use crate::terminal::{
-    INITIAL_COLS, INITIAL_ROWS, KeyModes, SessionStatus, SharedWaker, TerminalSession, encode_key,
+    DrainBudget, INITIAL_COLS, INITIAL_ROWS, KeyModes, SessionStatus, SharedWaker, TerminalSession,
+    encode_key,
 };
 
 pub const PRIMARY_PANE: &str = "pane-primary";
@@ -39,6 +42,7 @@ pub struct PageView {
     pub tabs: Vec<usize>,
     pub active: Option<usize>,
     pub groups: Vec<crate::split::Group<usize>>,
+    pub tab_meta: HashMap<usize, TabMetadata>,
 }
 
 use crate::storage::Storage;
@@ -122,6 +126,8 @@ pub struct AppState {
     pub font_pickers: [rune_kit_core::ComboboxState; 2],
     persistence: Option<Storage>,
     pub sessions: Vec<TerminalSession>,
+    /// Round-robin start for the shared per-frame terminal parsing budget.
+    drain_cursor: usize,
     pub(crate) window_focused: bool,
     pub(crate) system_dark: std::cell::Cell<bool>,
     pub(crate) system_reduced_motion: std::cell::Cell<bool>,
@@ -139,11 +145,15 @@ pub struct AppState {
     #[cfg(unix)]
     pub inbox: crate::inbox::Inbox,
     #[cfg(unix)]
-    pub(crate) paste_tx: std::sync::mpsc::Sender<(usize, u64, Result<String, String>)>,
+    pub(crate) paste_tx: std::sync::mpsc::Sender<crate::file_drop::Completion>,
     #[cfg(unix)]
-    paste_rx: std::sync::mpsc::Receiver<(usize, u64, Result<String, String>)>,
+    paste_rx: std::sync::mpsc::Receiver<crate::file_drop::Completion>,
     #[cfg(unix)]
     pub(crate) uploading: HashSet<usize>,
+    #[cfg(unix)]
+    pub(crate) upload_jobs: HashMap<usize, crate::file_drop::Active>,
+    #[cfg(unix)]
+    pub(crate) file_drop_hover: Option<usize>,
     pub notice: Option<Toast>,
     /// Geometry belongs to the visible slots, never to an individual session.
     pub grid: Vec<(u16, u16)>,
@@ -152,18 +162,22 @@ pub struct AppState {
     pub cell_width: f32,
     /// Input-method composition in progress.
     pub preedit: String,
+    /// Terminal that opened the current OS composition. Rune keeps routing that
+    /// composition here after focus moves, so a commit must not follow the new pane.
+    ime_owner: Option<usize>,
+    ime_cancelled: bool,
     cursor_blink: CursorBlink,
     pub pending_paste: Option<PendingPaste>,
     pub(crate) parked: Vec<usize>,
-    pub(crate) closing: Option<usize>,
+    pub(crate) closing: Option<crate::manage::CloseRequest>,
     #[cfg(unix)]
-    pub(crate) close_probe: Option<(usize, u64, std::sync::mpsc::Receiver<bool>)>,
+    pub(crate) close_probe: Option<(crate::manage::CloseRequest, std::sync::mpsc::Receiver<bool>)>,
     #[cfg(unix)]
     pub(crate) deferred: HashMap<usize, String>,
     pub sidebar_open: bool,
     pub collapsed: HashSet<String>,
     pub window_width: f32,
-    pub confirm_delete: bool,
+    pub confirm_delete: Option<crate::manage::DeleteTarget>,
     pub main_width: f32,
     pub main_height: f32,
     divider_start: Option<crate::split::DragStart>,
@@ -171,8 +185,16 @@ pub struct AppState {
     pub focus_requested: bool,
     /// Each tab owns its selection, including while another tab has keyboard focus.
     pub selections: HashMap<usize, Selection>,
+    /// OSC 133 block identity per terminal, independent of the mouse selection.
+    pub(crate) command_selection: HashMap<usize, crate::command_blocks::BlockId>,
+    pub(crate) command_flash: Option<crate::command_blocks::Flash>,
     /// A mouse button held down while the program receives mouse reports.
     pub(crate) mouse_report: Option<(usize, u8)>,
+    pub(crate) link_hover: Option<crate::interact::LinkHover>,
+    /// Avoid rescanning a long line for every pixel within an ordinary cell.
+    pub(crate) link_miss: Option<(usize, u16, u16)>,
+    pub(crate) probes: crate::latency::Probes,
+    pub(crate) probe_hover: Option<String>,
     /// Terminal and cell of the last no-button motion report, used to deduplicate pixels.
     pub(crate) mouse_hover: Option<(usize, u16, u16)>,
     /// Terminal and URL under the initial press, invalidated by dragging.
@@ -242,6 +264,7 @@ pub(crate) enum StartDirectory {
 
 pub struct PendingPaste {
     pub id: usize,
+    pub(crate) input_version: u64,
     text: String,
     pub preview: Vec<String>,
     pub lines: usize,
@@ -263,6 +286,12 @@ pub struct TabDrag {
     pub dy: f32,
 }
 
+pub struct TerminalRename {
+    pub terminal: usize,
+    pub edit: TextEdit,
+    pub error: Option<String>,
+}
+
 pub enum SwitchMode {
     // Sample once when opening the overview. No PTY reads, resizes or repeated
     // serialization of every background terminal while the user is browsing.
@@ -282,6 +311,13 @@ pub enum Panel {
     },
     MachineMenu(String),
     PageMenu(String),
+    CommandMenu {
+        id: usize,
+        x: f32,
+        y: f32,
+    },
+    TerminalMenu(usize),
+    RenameTerminal(Box<TerminalRename>),
     Inbox,
     Machine(Box<crate::manage::MachineForm>),
     Page(Box<crate::manage::PageForm>),
@@ -379,6 +415,7 @@ impl AppState {
             font_pickers: Default::default(),
             persistence: None,
             sessions: Vec::new(),
+            drain_cursor: 0,
             window_focused: true,
             system_dark: std::cell::Cell::new(true),
             system_reduced_motion: std::cell::Cell::new(false),
@@ -401,11 +438,17 @@ impl AppState {
             paste_rx,
             #[cfg(unix)]
             uploading: HashSet::new(),
+            #[cfg(unix)]
+            upload_jobs: HashMap::new(),
+            #[cfg(unix)]
+            file_drop_hover: None,
             notice: None,
             grid: vec![(INITIAL_ROWS, INITIAL_COLS); 2],
             pane_rects: vec![None; 2],
             cell_width: 7.8,
             preedit: String::new(),
+            ime_owner: None,
+            ime_cancelled: false,
             cursor_blink: CursorBlink::default(),
             pending_paste: None,
             parked: Vec::new(),
@@ -417,13 +460,19 @@ impl AppState {
             sidebar_open: true,
             collapsed: HashSet::new(),
             window_width: 1280.0,
-            confirm_delete: false,
+            confirm_delete: None,
             main_width: 1000.0,
             main_height: 716.0,
             divider_start: None,
             focus_requested: true,
             selections: HashMap::new(),
+            command_selection: HashMap::new(),
+            command_flash: None,
             mouse_report: None,
+            link_hover: None,
+            link_miss: None,
+            probes: Default::default(),
+            probe_hover: None,
             mouse_hover: None,
             pressed_link: None,
             wheel_accum: 0.0,
@@ -660,7 +709,12 @@ impl AppState {
         for session in &mut self.sessions {
             let slot = visible.iter().position(|id| *id == session.id);
             session.set_visible(slot.is_some());
-            if let Some(&(rows, cols)) = slot.and_then(|i| self.grid.get(i)) {
+            // A restored PTY already has a real size. Sending the placeholder
+            // grid before layout can pull history into view and shift images.
+            if let Some(i) = slot
+                && self.pane_rects.get(i).is_some_and(Option::is_some)
+                && let Some(&(rows, cols)) = self.grid.get(i)
+            {
                 session.resize(rows, cols);
             }
         }
@@ -707,28 +761,78 @@ impl AppState {
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = self.font_catalog.poll();
+        changed |= self.poll_latency(clock, tx);
         #[cfg(unix)]
-        while let Ok((id, version, result)) = self.paste_rx.try_recv() {
-            self.uploading.remove(&id);
-            changed = true;
-            if !self.can_paste(id) {
-                if self.session(id).is_some() {
-                    self.acknowledge(tr!("paste.skipped"))
-                }
+        while let Ok(done) = self.paste_rx.try_recv() {
+            let Some(active) = self.upload_jobs.get(&done.terminal) else {
+                continue;
+            };
+            if active.id != done.job {
                 continue;
             }
-            match result {
+            let cancelled = active.cancelled;
+            self.upload_jobs.remove(&done.terminal);
+            self.uploading.remove(&done.terminal);
+            changed = true;
+            if cancelled {
+                self.acknowledge(tr!("upload.cancelled"));
+                continue;
+            }
+            // A restarted/reconnected terminal can retain its numeric id. Its
+            // backend instance cannot: never defer an old path into that session.
+            if self
+                .session(done.terminal)
+                .is_none_or(|session| session.instance() != done.session)
+            {
+                continue;
+            }
+            if !self.can_paste(done.terminal) {
+                self.acknowledge(tr!("paste.skipped"));
+                continue;
+            }
+            match done.result {
                 Ok(text)
                     if self
-                        .session(id)
-                        .is_some_and(|s| s.input_version() != version)
+                        .session(done.terminal)
+                        .is_some_and(|s| s.input_version() != done.input_version)
                         || !self.preedit.is_empty() =>
                 {
-                    self.deferred.insert(id, text);
+                    self.deferred.insert(done.terminal, text);
                     self.acknowledge(tr!("paste.deferred"));
                 }
-                Ok(text) => self.paste_for(id, &text),
+                Ok(text) => self.paste_for(done.terminal, &text),
                 Err(error) => self.warn(tr!("paste.cacheFailed", error = error)),
+            }
+        }
+        #[cfg(unix)]
+        {
+            let stale: Vec<usize> = self
+                .upload_jobs
+                .iter()
+                .filter_map(|(&id, active)| {
+                    self.session(id)
+                        .is_none_or(|session| {
+                            !session.alive() || session.instance() != active.session
+                        })
+                        .then_some(id)
+                })
+                .collect();
+            for id in stale {
+                self.abandon_upload(id);
+                changed = true;
+            }
+            if self.file_drop_hover.is_some_and(|id| {
+                !self.visible_ids().contains(&id)
+                    || !self.session(id).is_some_and(TerminalSession::alive)
+                    || self.closing.is_some()
+                    || !matches!(self.panel, Panel::None)
+                    || self.tools_open
+                    || self.search.is_some()
+                    || self.renaming.is_some()
+                    || self.pending_paste.is_some()
+            }) {
+                self.file_drop_hover = None;
+                changed = true;
             }
         }
         let scheme = self.appearance().theme.scheme();
@@ -779,12 +883,27 @@ impl AppState {
         let mut more = false;
         let terminal_active = self.terminal_active();
         let colors = self.terminal_colors();
-        for session in &mut self.sessions {
+        let session_count = self.sessions.len();
+        let mut drain_budget = DrainBudget::default();
+        if session_count != 0 {
+            self.drain_cursor %= session_count;
+        }
+        for offset in 0..session_count {
+            // Rotate the first consumer so a continuously busy terminal cannot
+            // permanently starve the sessions behind it of the shared budget.
+            let index = (self.drain_cursor + offset) % session_count;
+            let session = &mut self.sessions[index];
             session.set_palette(colors);
-            let (session_changed, session_more) = session.drain_output();
+            let (session_changed, session_more) = session.drain_output_within(&mut drain_budget);
             session.report_focus(terminal_active && Some(session.id) == focused);
             if let Some(delay) = session.sync_delay() {
                 tx.wake_after(delay);
+            }
+            if session_changed && self.link_hover.as_ref().is_some_and(|h| h.id == session.id) {
+                self.link_hover = None;
+            }
+            if session_changed && self.link_miss.is_some_and(|(id, _, _)| id == session.id) {
+                self.link_miss = None;
             }
             changed |= session_changed;
             more |= session_more;
@@ -793,6 +912,26 @@ impl AppState {
                 && self.config.allow_clipboard
             {
                 tx.copy(text);
+            }
+        }
+        if session_count != 0 {
+            self.drain_cursor = (self.drain_cursor + 1) % session_count;
+        }
+        if let Some(hit) = &mut self.link_hover
+            && let Some(until) = hit.flash_until
+        {
+            if clock >= until {
+                hit.flash_until = None;
+                changed = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64((until - clock).min(0.32)));
+            }
+        }
+        if self.command_flash.is_some() {
+            if let Some(until) = self.expire_command_flash(clock) {
+                tx.wake_after(Duration::from_secs_f64((until - clock).min(0.7)));
+            } else {
+                changed = true;
             }
         }
         let blink_active = terminal_active
@@ -816,10 +955,28 @@ impl AppState {
             changed |= self.poll_recovery(tx);
         }
         if self
-            .pending_paste
+            .confirm_delete
             .as_ref()
-            .is_some_and(|p| Some(p.id) != focused || self.session(p.id).is_none_or(|s| !s.alive()))
+            .is_some_and(|target| !target.valid(self))
         {
+            self.confirm_delete = None;
+            changed = true;
+        }
+        if self
+            .closing
+            .as_ref()
+            .is_some_and(|request| !request.valid(self))
+        {
+            self.closing = None;
+            self.focus_requested = true;
+            changed = true;
+        }
+        if self.pending_paste.as_ref().is_some_and(|p| {
+            Some(p.id) != focused
+                || self
+                    .session(p.id)
+                    .is_none_or(|s| !s.alive() || s.input_version() != p.input_version)
+        }) {
             self.finish_paste(false);
             changed = true;
         }

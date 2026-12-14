@@ -54,23 +54,24 @@ def solid_green_png():
             + png_chunk(b"IEND", b""))
 
 
-def graphics_sequence(protocol):
+def graphics_sequence(protocol, scale=1):
     if protocol == "kitty":
         # f=24 is direct RGB, a=T transmits and displays, and C=1 explicitly
         # requires the cursor to remain at the image's origin.
         rgb = bytes((0, 255, 0)) * (PIXEL_WIDTH * PIXEL_HEIGHT)
-        control = (f"q=2,a=T,f=24,s={PIXEL_WIDTH},v={PIXEL_HEIGHT},"
-                   f"c={CELL_COLS},r={CELL_ROWS},C=1").encode()
+        control = (f"q=2,a=T,i=41,f=24,s={PIXEL_WIDTH},v={PIXEL_HEIGHT},"
+                   f"c={CELL_COLS * scale},r={CELL_ROWS * scale},C=1").encode()
         return b"\x1b_G" + control + b";" + base64.b64encode(rgb) + ST
     if protocol == "sixel":
-        # Each '~' paints all six pixels in a column. Eight bands therefore
-        # produce 48 rows. Register 42 is deliberately not a default register.
-        bands = b"-".join([b"#42!72~"] * (PIXEL_HEIGHT // 6))
-        return (b"\x1bP0;0;0q\"1;1;72;48#42;2;0;100;0" + bands + ST)
+        # Native-pixel images grow at 2x rather than being stretched to cells.
+        width, height = PIXEL_WIDTH * scale, PIXEL_HEIGHT * scale
+        bands = b"-".join([f"#42!{width}~".encode()] * (height // 6))
+        return (b"\x1bP0;0;0q" + f"\"1;1;{width};{height}#42;2;0;100;0".encode()
+                + bands + ST)
     if protocol == "iterm2":
         image = solid_green_png()
-        options = (f"File=inline=1;size={len(image)};width={CELL_COLS};"
-                   f"height={CELL_ROWS};preserveAspectRatio=0:").encode()
+        options = (f"File=inline=1;size={len(image)};width={CELL_COLS * scale};"
+                   f"height={CELL_ROWS * scale};preserveAspectRatio=0:").encode()
         return b"\x1b]1337;" + options + base64.b64encode(image) + b"\x07"
     raise ValueError(protocol)
 
@@ -131,6 +132,28 @@ def probe():
         write_all(graphics_sequence(protocol))
         after = cursor_position()
         atomic_json(f"{protocol}-drawn", {"before": before, "after": after})
+        wait_for_gate(f"{protocol}.scale")
+
+        # Clearing the first image must leave no old pixels under the 2x image.
+        write_all(b"\x1b[2J" + target)
+        atomic_json(f"{protocol}-cleared", {"ready": True})
+        wait_for_gate(f"{protocol}.scale-draw")
+        write_all(graphics_sequence(protocol, scale=2))
+        atomic_json(f"{protocol}-scaled", {"ready": True})
+        wait_for_gate(f"{protocol}.scroll")
+
+        # Six rows move the 2x image's top one row above the viewport. This
+        # checks partial clipping rather than dropping the whole placement.
+        write_all(b"\x1b[6S")
+        atomic_json(f"{protocol}-scrolled", {"ready": True})
+        wait_for_gate(f"{protocol}.delete")
+
+        if protocol == "kitty":
+            write_all(b"\x1b_Ga=d,d=i,i=41,q=2" + ST)
+        else:
+            write_all(b"\x1b[2J")
+        write_all(b"after")
+        atomic_json(f"{protocol}-deleted", {"ready": True})
         wait_for_gate(f"{protocol}.next")
 
     write_all(b"\x1b[2J\x1b[H")
@@ -169,6 +192,11 @@ def window_bounds(ui):
         raise AssertionError(f"unexpected xwininfo output:\n{info}") from error
     assert width > 0 and height > 0
     return left, top, left + width, top + height
+
+
+def resize_window(ui, width, height):
+    ui.x.XResizeWindow(ui.display, ui.window(), width, height)
+    ui.x.XFlush(ui.display)
 
 
 def capture(ui):
@@ -252,7 +280,7 @@ def clear_acceptor():
     return accept
 
 
-def drawn_acceptor(protocol, anchor):
+def drawn_acceptor(anchor, protocol, scale=1):
     def accept(image):
         block = color_rectangle(image, "green")
         valid = valid_green(block)
@@ -260,15 +288,51 @@ def drawn_acceptor(protocol, anchor):
             left, top, _, _ = block["bbox"]
             anchor_left, anchor_top, _, _ = anchor["bbox"]
             valid = abs(left - anchor_left) <= 2 and abs(top - anchor_top) <= 2
-        if valid:
-            # SIXEL uses the 8x16 reference cell, so all images occupy 9x3 cells. Use the anchor's
-            # measured cell size, with tolerance for fractional font metrics.
-            expected_width = CELL_COLS * anchor["width"]
-            expected_height = CELL_ROWS * anchor["height"]
+        if valid and protocol == "sixel":
+            valid = (abs(block["width"] - PIXEL_WIDTH * scale) <= 1
+                     and abs(block["height"] - PIXEL_HEIGHT * scale) <= 1)
+        elif valid:
+            # Use the measured cell size, with tolerance for fractional font metrics.
+            expected_width = CELL_COLS * scale * anchor["width"]
+            expected_height = CELL_ROWS * scale * anchor["height"]
             valid = (abs(block["width"] - expected_width) <= max(3, expected_width * 0.25)
                      and abs(block["height"] - expected_height) <= max(3, expected_height * 0.25))
         return valid, {"green": block, "anchor": anchor}
     return accept
+
+
+def same_picture_acceptor(expected):
+    def accept(image):
+        block = color_rectangle(image, "green")
+        valid = valid_green(block)
+        if valid and expected["bbox"] is not None:
+            valid = all(abs(a - b) <= 3 for a, b in zip(block["bbox"], expected["bbox"]))
+        return valid, {"green": block, "expected": expected}
+    return accept
+
+
+def partially_scrolled_acceptor(before, anchor):
+    def accept(image):
+        block = color_rectangle(image, "green")
+        valid = valid_green(block)
+        if valid:
+            old_left, old_top, old_right, old_bottom = before["bbox"]
+            left, top, right, bottom = block["bbox"]
+            # The image starts in row 6 (one-based). Scrolling 6 rows
+            # clips one row at the terminal edge below the tab bar.
+            cell = anchor["height"]
+            expected_top = old_top - (TARGET_ROW - 1) * cell
+            expected_height = old_bottom - old_top - cell
+            valid = (abs(left - old_left) <= 2 and abs(right - old_right) <= 3
+                     and abs(top - expected_top) <= 3
+                     and abs(bottom - top - expected_height) <= max(3, anchor["height"] * 0.3))
+        return valid, {"green": block, "before": before, "anchor": anchor}
+    return accept
+
+
+def no_green_acceptor(image):
+    block = color_rectangle(image, "green")
+    return block["pixels"] == 0, {"green": block}
 
 
 def final_clear_acceptor(image):
@@ -288,6 +352,18 @@ def read_stage(tmp, name, wait):
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
     return wait(load, f"PTY stage {name}", 20)
+
+
+def stop_app(ui, app):
+    if ui is not None:
+        ui.close()
+    if app.poll() is None:
+        app.terminate()
+        try:
+            app.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            app.kill()
+            app.wait(timeout=4)
 
 
 def run(mode):
@@ -333,9 +409,52 @@ def run(mode):
                     assert drawn["after"] == drawn["before"], (
                         "Kitty C=1 moved the cursor", mode, drawn)
                 _, result = wait_visual(
-                    ui, f"{mode}-{protocol}", drawn_acceptor(protocol, anchor))
+                    ui, f"{mode}-{protocol}", drawn_acceptor(anchor, protocol))
                 print(f"PASS {mode:7} {protocol:6} cursor={drawn['after']} "
                       f"green={result['green']['bbox']}", flush=True)
+
+                # Resizing the real window must not change the cell anchor or
+                # cumulative scale. The same acceptor is used after reattach.
+                expected = result["green"]
+                left, top, right, bottom = window_bounds(ui)
+                resize_window(ui, right - left - 96, bottom - top)
+                wait_visual(ui, f"{mode}-{protocol}-resize-smaller",
+                            same_picture_acceptor(expected))
+                resize_window(ui, right - left, bottom - top)
+                wait_visual(ui, f"{mode}-{protocol}-resize-restored",
+                            same_picture_acceptor(expected))
+                if mode == "managed":
+                    stop_app(ui, app)
+                    ui = None
+                    app = subprocess.Popen([(build / "retty").resolve()], env=env, cwd=tmp)
+                    ui = harness["Desktop"]()
+                    assert sock.exists(), "managed daemon disappeared during reattach"
+                    wait_visual(ui, f"{mode}-{protocol}-reattach",
+                                same_picture_acceptor(expected))
+                    print(f"PASS managed {protocol:6} resize and reattach", flush=True)
+                else:
+                    print(f"PASS direct  {protocol:6} resize", flush=True)
+
+                (tmp / f"{protocol}.scale").touch()
+                read_stage(tmp, f"{protocol}-cleared", wait)
+                wait_visual(ui, f"{mode}-{protocol}-replace-clear", no_green_acceptor)
+                (tmp / f"{protocol}.scale-draw").touch()
+                read_stage(tmp, f"{protocol}-scaled", wait)
+                _, scaled = wait_visual(ui, f"{mode}-{protocol}-2x",
+                                        drawn_acceptor(anchor, protocol, scale=2))
+                print(f"PASS {mode:7} {protocol:6} 2x "
+                      f"green={scaled['green']['bbox']}", flush=True)
+
+                (tmp / f"{protocol}.scroll").touch()
+                read_stage(tmp, f"{protocol}-scrolled", wait)
+                wait_visual(ui, f"{mode}-{protocol}-scroll-clip",
+                            partially_scrolled_acceptor(scaled["green"], anchor))
+                print(f"PASS {mode:7} {protocol:6} partial scroll clipping", flush=True)
+
+                (tmp / f"{protocol}.delete").touch()
+                read_stage(tmp, f"{protocol}-deleted", wait)
+                wait_visual(ui, f"{mode}-{protocol}-deleted", no_green_acceptor)
+                print(f"PASS {mode:7} {protocol:6} delete/clear without residue", flush=True)
                 (tmp / f"{protocol}.next").touch()
 
             done = read_stage(tmp, "done", wait)
@@ -343,15 +462,7 @@ def run(mode):
             wait_visual(ui, f"{mode}-final-clear", final_clear_acceptor)
             print(f"PASS {mode:7} clear, home and bitmap rendering for all protocols", flush=True)
         finally:
-            if ui is not None:
-                ui.close()
-            if app.poll() is None:
-                app.terminate()
-                try:
-                    app.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    app.kill()
-                    app.wait(timeout=4)
+            stop_app(ui, app)
             if mode == "managed" and sock.exists():
                 request(sock, "shutdown", force=True)
 

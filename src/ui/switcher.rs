@@ -1,4 +1,4 @@
-//! Page overview and saved-machine picker. Browsing either one is side-effect free.
+//! Page overview and saved-machine picker. Browsing never logs in or starts a shell.
 use super::*;
 use crate::app::SwitchMode;
 use rune::Key;
@@ -35,6 +35,25 @@ struct Choice {
 }
 
 fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice> {
+    if connect {
+        return state
+            .connection_options(query)
+            .map(|machine| {
+                let name = machine.display_name(ui.messages);
+                let address = machine.destination().unwrap_or_default();
+                Choice {
+                    title: name.into(),
+                    detail: if name == address {
+                        String::new()
+                    } else {
+                        address
+                    },
+                    icon: &LINK,
+                    target: Target::Machine(machine.id.clone()),
+                }
+            })
+            .collect();
+    }
     let terms = query.to_lowercase();
     let matches = |label: &str, hint: &str| {
         let searchable = format!("{label} {hint}").to_lowercase();
@@ -47,22 +66,6 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
         let name = machine.display_name(ui.messages);
         let address = machine.destination().unwrap_or_default();
         let keywords = format!("{name} {address}");
-        if connect {
-            if !machine.is_local() && !state.machine_active(&machine.id) && matches(name, &address)
-            {
-                list.push(Choice {
-                    title: name.into(),
-                    detail: if name == address {
-                        String::new()
-                    } else {
-                        address
-                    },
-                    icon: &LINK,
-                    target: Target::Machine(machine.id.clone()),
-                });
-            }
-            continue;
-        }
         for page in state.config.pages_of(&machine.id) {
             // The machine row represents its ungrouped tabs. Never show empty placeholders.
             if page.is_root() && state.terminal_count(&page.id) == 0 {
@@ -87,7 +90,7 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
             }
         }
     }
-    if connect || query.is_empty() {
+    if query.is_empty() {
         return list;
     }
     type Action = (
@@ -159,9 +162,9 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
     list
 }
 
-fn option(ui: &Ui, item: &Choice, index: usize, selected: bool) -> El {
+fn option(ui: &Ui, state: &AppState, item: &Choice, index: usize, selected: bool) -> El {
     let target = item.target.clone();
-    button(ui, row())
+    let item_row = button(ui, row())
         .key(format!("switch-item-{index}"))
         .role("button")
         .label(format!("{} {}", item.title, item.detail))
@@ -196,7 +199,29 @@ fn option(ui: &Ui, item: &Choice, index: usize, selected: bool) -> El {
                 .truncate_fade()
                 .color(ui.muted)
                 .font(label_font(12., 500.)),
-        )
+        );
+    let Target::Machine(id) = &item.target else {
+        return item_row;
+    };
+    let endpoint = state
+        .config
+        .machine(id)
+        .and_then(crate::latency::Endpoint::machine);
+    let id = id.clone();
+    item_row
+        .children(latency(
+            ui,
+            state,
+            endpoint,
+            format!("switch-latency-{index}"),
+        ))
+        .on_hover_change(move |s: &mut AppState, inside, _: &mut Tx| {
+            if inside {
+                s.probe_hover = Some(id.clone())
+            } else if s.probe_hover.as_ref() == Some(&id) {
+                s.probe_hover = None
+            }
+        })
 }
 
 fn card(
@@ -381,7 +406,7 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
         }
     } else {
         for (i, item) in results.iter().enumerate() {
-            items = items.child(option(ui, item, i, active == i));
+            items = items.child(option(ui, state, item, i, active == i));
         }
     }
     if count == 0 {

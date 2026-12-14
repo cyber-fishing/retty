@@ -3,10 +3,15 @@ use std::io::Cursor;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader};
 
-const CELL_WIDTH: u32 = 8;
-const CELL_HEIGHT: u32 = 16;
 const MAX_AXIS: u32 = 4096;
 const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum Dimension {
+    Auto,
+    Cells(u16),
+    Pixels(u32),
+}
 
 /// Decode an iTerm2 `OSC 1337 ; File=... ; inline=1 : <base64>` command.
 ///
@@ -18,8 +23,9 @@ pub(super) fn decode(params: &[&[u8]]) -> Option<super::Command> {
     }
 
     let first = params[1].strip_prefix(b"File=")?;
-    let mut width = 0;
-    let mut height = 0;
+    let mut width = Dimension::Auto;
+    let mut height = Dimension::Auto;
+    let mut preserve_aspect = true;
     let mut declared_size = None;
     let mut inline = false;
     let mut seen_width = false;
@@ -49,14 +55,14 @@ pub(super) fn decode(params: &[&[u8]]) -> Option<super::Command> {
                     return None;
                 }
                 seen_width = true;
-                width = parse_dimension(value, CELL_WIDTH)?;
+                width = parse_dimension(value)?;
             }
             b"height" => {
                 if seen_height {
                     return None;
                 }
                 seen_height = true;
-                height = parse_dimension(value, CELL_HEIGHT)?;
+                height = parse_dimension(value)?;
             }
             b"size" => {
                 if seen_size {
@@ -85,6 +91,7 @@ pub(super) fn decode(params: &[&[u8]]) -> Option<super::Command> {
                     return None;
                 }
                 seen_aspect_ratio = true;
+                preserve_aspect = value == b"1";
             }
             // `name` is a Base64-encoded display name in the iTerm2 protocol.
             // Unknown arguments are ignored for forwards compatibility.
@@ -110,12 +117,29 @@ pub(super) fn decode(params: &[&[u8]]) -> Option<super::Command> {
     }
 
     let bitmap = decode_image(&bytes)?;
+    let (cols, pixel_width) = match width {
+        Dimension::Auto => (0, None),
+        Dimension::Cells(cols) => (cols, None),
+        Dimension::Pixels(pixels) => (0, Some(pixels)),
+    };
+    let (rows, pixel_height) = match height {
+        Dimension::Auto => (0, None),
+        Dimension::Cells(rows) => (rows, None),
+        Dimension::Pixels(pixels) => (0, Some(pixels)),
+    };
     Some(super::Command::Show {
         id: 0,
         bitmap,
-        cols: width,
-        rows: height,
+        cols,
+        rows,
         advance: true,
+        layout: super::PictureLayout {
+            auto_width: matches!(width, Dimension::Auto),
+            auto_height: matches!(height, Dimension::Auto),
+            pixel_width,
+            pixel_height,
+            preserve_aspect,
+        },
     })
 }
 
@@ -132,22 +156,31 @@ fn parse_decimal(value: &[u8]) -> Option<u64> {
     })
 }
 
-fn parse_dimension(value: &[u8], cell_size: u32) -> Option<u16> {
+fn parse_dimension(value: &[u8]) -> Option<Dimension> {
     if value == b"auto" {
-        return Some(0);
+        return Some(Dimension::Auto);
     }
 
     if let Some(pixels) = value.strip_suffix(b"px") {
         let pixels = u32::try_from(parse_decimal(pixels)?).ok()?;
         check_axis(pixels)?;
-        return u16::try_from(pixels.div_ceil(cell_size)).ok();
+        return Some(if pixels == 0 {
+            Dimension::Auto
+        } else {
+            Dimension::Pixels(pixels)
+        });
     }
 
     // Percentages require the current grid size, which this decoder does not
     // have. Refuse them rather than silently displaying at an incorrect size.
     let cells = u32::try_from(parse_decimal(value)?).ok()?;
     check_axis(cells)?;
-    u16::try_from(cells).ok()
+    let cells = u16::try_from(cells).ok()?;
+    Some(if cells == 0 {
+        Dimension::Auto
+    } else {
+        Dimension::Cells(cells)
+    })
 }
 
 fn check_axis(axis: u32) -> Option<()> {
@@ -273,11 +306,16 @@ mod tests {
                 cols,
                 rows,
                 advance,
+                layout,
             } => {
                 assert_eq!(id, 0);
                 assert_eq!((bitmap.width, bitmap.height), (16, 32));
                 assert_eq!(bitmap.rgba.len(), 16 * 32 * 4);
-                assert_eq!((cols, rows), (2, 2));
+                // Pixel requests stay exact instead of being rounded to cells.
+                assert_eq!((cols, rows), (0, 0));
+                assert_eq!(layout.pixel_width, Some(16));
+                assert_eq!(layout.pixel_height, Some(32));
+                assert!(layout.preserve_aspect);
                 assert!(advance);
             }
             _ => panic!("expected a show command"),
@@ -285,15 +323,14 @@ mod tests {
     }
 
     #[test]
-    fn decodes_jpeg_and_rounds_partial_cells_up() {
+    fn decodes_jpeg_without_rounding_pixel_hints_to_cells() {
         let bytes = image(9, 17, ImageFormat::Jpeg);
         let command = decode_options(&["width=9px", "height=17px", "inline=1"], &bytes).unwrap();
         match command {
-            super::super::Command::Show {
-                bitmap, cols, rows, ..
-            } => {
+            super::super::Command::Show { bitmap, layout, .. } => {
                 assert_eq!((bitmap.width, bitmap.height), (9, 17));
-                assert_eq!((cols, rows), (2, 2));
+                assert_eq!(layout.pixel_width, Some(9));
+                assert_eq!(layout.pixel_height, Some(17));
             }
             _ => panic!("expected a show command"),
         }

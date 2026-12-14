@@ -69,6 +69,12 @@ impl AppState {
                         .iter()
                         .filter_map(|g| g.translate(|id| daemon_id(Some(*id))))
                         .collect(),
+                    tab_meta: view
+                        .tab_meta
+                        .iter()
+                        .filter(|(_, meta)| !meta.is_default())
+                        .filter_map(|(&id, meta)| Some((daemon_id(Some(id))?, meta.clone())))
+                        .collect(),
                     ..Default::default()
                 },
             );
@@ -225,6 +231,14 @@ impl AppState {
             view.active = lookup(&runtime.active)
                 .filter(|id| view.tabs.contains(id))
                 .or_else(|| view.tabs.first().copied());
+            for (key, meta) in &runtime.tab_meta {
+                if let Some(&id) = by_daemon_id.get(key) {
+                    view.tab_meta.insert(id, meta.clone());
+                }
+            }
+            // Old runtimes have no metadata and retain their exact tab order.
+            view.tabs
+                .sort_by_key(|id| !view.tab_meta.get(id).is_some_and(|meta| meta.pinned));
             for saved in &runtime.groups {
                 if let Some(group) = saved.translate(|key| {
                     by_daemon_id

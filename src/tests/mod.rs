@@ -2,12 +2,16 @@
 
 mod appearance;
 mod chrome;
+#[cfg(unix)]
+mod drop;
 mod files;
 mod groups;
 mod input;
 mod sessions;
 #[cfg(unix)]
 mod ssh;
+#[cfg(unix)]
+mod tabs;
 mod workspace;
 
 use super::*;
@@ -55,9 +59,10 @@ fn state_with_terminal() -> AppState {
 
 /// Runs frames until `done` holds or ~5 s pass.
 fn wait(runtime: &mut Runtime<AppState>, mut done: impl FnMut(&AppState) -> bool) -> bool {
-    for frame in 1..=500 {
+    for _ in 1..=500 {
         thread::sleep(Duration::from_millis(10));
-        runtime.frame(f64::from(frame) / 60.0);
+        // Rune expects elapsed seconds since the previous frame.
+        runtime.frame(1.0 / 60.0);
         if done(&runtime.state) {
             return true;
         }
@@ -118,6 +123,14 @@ fn print_lines(runtime: &mut Runtime<AppState>, count: u32) {
         "output did not arrive:\n{}",
         screen(&runtime.state)
     );
+}
+
+fn focused_key(runtime: &Runtime<AppState>) -> Option<String> {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .and_then(|element| element.key)
 }
 
 fn press_button(rt: &mut Runtime<AppState>, key: &str) {

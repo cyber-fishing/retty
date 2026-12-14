@@ -1,7 +1,7 @@
 //! Copy and find use a single plain-text request. Scroll requests use a separate
 //! connection so wheel bursts never queue in front of keyboard input.
 use crate::app::AppState;
-use crate::terminal::{SharedWaker, wake};
+use crate::terminal::{SharedWaker, TerminalSession, wake};
 use retty_daemon::{Client, Frame, SessionId, TextRange};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -53,6 +53,12 @@ pub enum Action {
     Find(String, bool),
     Copy(TextRange),
     Recent(usize),
+    /// A marker-validated command block. The snapshot is checked again before copying.
+    Block {
+        command: crate::shell::Command,
+        kind: crate::command_blocks::CopyKind,
+        range: TextRange,
+    },
 }
 
 pub struct Task {
@@ -70,7 +76,7 @@ impl AppState {
         let socket = daemon.socket.clone();
         let session = daemon.id();
         let range = match action {
-            Action::Copy(range) => Some(range),
+            Action::Copy(range) | Action::Block { range, .. } => Some(range),
             _ => None,
         };
         let (tx, result) = mpsc::channel();
@@ -134,6 +140,32 @@ impl AppState {
             Action::Copy(_) => {
                 if !lines.is_empty() {
                     tx.copy(lines.join("\n"));
+                }
+            }
+            Action::Block {
+                command,
+                kind,
+                range,
+            } => {
+                // A bounded history can move while this request is in flight. Refuse to copy if
+                // this exact lifecycle or its validated coordinates are no longer current.
+                let valid = self
+                    .session(job.id)
+                    .and_then(TerminalSession::command_view)
+                    .is_some_and(|view| {
+                        view.target(Some(view.id(&command))).is_some_and(|current| {
+                            current == command
+                                && view.copy_range(&current, kind) == Some(Some(range))
+                        })
+                    });
+                if valid {
+                    tx.copy(lines.join("\n"));
+                    self.acknowledge(match kind {
+                        crate::command_blocks::CopyKind::Command => {
+                            tr!("commands.copiedCommand")
+                        }
+                        crate::command_blocks::CopyKind::Output => tr!("commands.copiedOutput"),
+                    });
                 }
             }
         }

@@ -21,8 +21,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 
 struct Shared {
-    legacy_holder: bool,
-    holder: Option<std::path::PathBuf>,
+    holder: Option<Arc<crate::holder::Pool>>,
     private: bool,
     exe: Option<std::path::PathBuf>,
     stopping: std::sync::atomic::AtomicBool,
@@ -41,9 +40,9 @@ pub async fn serve(path: &Path) -> io::Result<()> {
     run(path, path, false, false).await
 }
 
-pub(crate) async fn native(path: &Path, private: bool) -> io::Result<()> {
-    if private {
-        run(&crate::holder::path(path), path, true, false).await
+pub(crate) async fn native(path: &Path, private: Option<usize>) -> io::Result<()> {
+    if let Some(slot) = private {
+        run(&crate::holder::path(path, slot)?, path, true, false).await
     } else {
         run(path, path, false, true).await
     }
@@ -57,7 +56,7 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
     let holder = if split {
         let socket = path.to_owned();
         match blocking(move || crate::holder::ensure(&socket)).await {
-            Ok(p) => Some(p),
+            Ok(p) => Some(Arc::new(p)),
             Err(e) => {
                 let _ = std::fs::remove_file(path);
                 return Err(e);
@@ -66,26 +65,20 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
     } else {
         None
     };
-    let legacy_holder = holder.as_ref().is_some_and(|(_, v)| *v < 9);
-    let holder = holder.map(|(path, _)| path);
-    // Detect holder death even for a completely idle service. A dead
-    // holder must not leave a listening core that cannot create a new PTY.
-    let holder_watch = if let Some(path) = &holder {
-        Some(UnixStream::connect(path).await?)
-    } else {
-        None
-    };
-    let monitor = async move {
-        match holder_watch {
-            None => std::future::pending::<()>().await,
-            Some(mut stream) => {
+    // A crashed current holder makes the public core restart on reconnect;
+    // an old generation can be forgotten without disturbing current sessions.
+    // Dropping watchers never stops the sessions on surviving holders.
+    let mut watchers = tokio::task::JoinSet::new();
+    if let Some(pool) = &holder {
+        for h in pool.all() {
+            let mut stream = UnixStream::connect(&h.path).await?;
+            watchers.spawn(async move {
                 let _ = stream.read_u8().await;
-            }
+                h.path
+            });
         }
-    };
-    tokio::pin!(monitor);
+    }
     let state = Arc::new(Shared {
-        legacy_holder,
         holder,
         private,
         exe: std::env::current_exe().ok(),
@@ -111,13 +104,24 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
             _ = sleep(Duration::from_secs(2)), if private => {
                 if !path.exists() { break; }
             }
-            _ = &mut monitor => {
+            finished = watchers.join_next(), if !watchers.is_empty() => {
                 // An intentional shutdown sends the client its ACK first.
                 if state.stopping.load(std::sync::atomic::Ordering::Acquire) {
                     let _ = tokio::time::timeout(TEARDOWN_GRACE,state.shutdown.notified()).await;
+                    break;
                 }
-                state.stopping.store(true,std::sync::atomic::Ordering::Release);
-                break;
+                let Some(Ok(path)) = finished else { continue };
+                let Some(pool) = &state.holder else { continue };
+                if !pool.is_live(&path) {
+                    // Last-session reclamation removes only this old watcher.
+                    continue;
+                }
+                if path == pool.current.path {
+                    // Preserve every surviving generation for the next core.
+                    state.stopping.store(true,std::sync::atomic::Ordering::Release);
+                    break;
+                }
+                pool.forget(&path);
             }
             _ = hangup.recv() => {}
             _ = terminate.recv() => break,
@@ -128,7 +132,7 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
     if !state.stopping.load(std::sync::atomic::Ordering::Acquire)
         && let Some(holder) = state.holder.clone()
     {
-        let _ = blocking(move || crate::Client::connect(&holder)?.shutdown(true)).await;
+        let _ = blocking(move || holder.shutdown(true)).await;
     }
     let _ = state.outbox.shutdown(true);
     drop(listener);
@@ -269,6 +273,7 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut pipe = None;
     while let Some(request) = read_request(&mut reader).await? {
+        let mut reclaim = None;
         if state.private
             && let Ok(req) = &request
             && !crate::holder::terminal(req)
@@ -277,20 +282,37 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
             return Err(protocol::invalid("invalid holder request"));
         }
         let response = match request {
-            Ok(Request::Palette { .. }) if state.legacy_holder => Ok(Response::Ack),
+            Ok(Request::List) if state.holder.as_ref().is_some_and(|p| p.has_previous()) => {
+                let mut sessions = Vec::new();
+                for h in state.holder.as_ref().unwrap().all() {
+                    let mut stream = UnixStream::connect(&h.path).await?;
+                    let Response::Sessions(list) =
+                        crate::holder::request(&mut stream, &Request::List).await?
+                    else {
+                        return Err(protocol::invalid("holder list failed"));
+                    };
+                    sessions.extend(list);
+                }
+                sessions.sort_by_key(|s| s.pid);
+                Ok(Response::Sessions(sessions))
+            }
             Ok(mut req) if state.holder.is_some() && crate::holder::terminal(&req) => {
-                // A pre-9 holder can outlive its public core after a crash.
-                if state.legacy_holder {
+                let pool = state.holder.as_ref().unwrap();
+                let h = pool.owner(&req);
+                if h.protocol < 9 {
                     match &mut req {
-                        Request::Create { colors, .. } => *colors = None,
+                        Request::Palette { .. } => {
+                            write_response(&mut writer, &Response::Ack).await?;
+                            continue;
+                        }
                         Request::History { logical, .. } => *logical = false,
                         _ => {}
                     }
                 }
-                if pipe.is_none() {
-                    pipe = Some(UnixStream::connect(state.holder.as_ref().unwrap()).await?);
+                if !matches!(&pipe, Some((path, _)) if path == &h.path) {
+                    pipe = Some((h.path.clone(), UnixStream::connect(&h.path).await?));
                 }
-                let upstream = pipe.as_mut().unwrap();
+                let (_, upstream) = pipe.as_mut().unwrap();
                 if matches!(req, Request::Attach { .. } | Request::Observe { .. }) {
                     upstream
                         .write_all(&protocol::encode(&req, REQUEST_LIMIT)?)
@@ -300,7 +322,13 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     tokio::io::copy_bidirectional(&mut socket, upstream).await?;
                     return Ok(());
                 }
-                Ok(crate::holder::request(upstream, &req).await?)
+                let response = crate::holder::request(upstream, &req).await?;
+                if let Request::Close { id } = &req
+                    && matches!(response, Response::Ack)
+                {
+                    reclaim = Some((Arc::clone(pool), *id));
+                }
+                Ok(response)
             }
             Ok(req @ (Request::Offer { .. } | Request::Fetch { .. })) => {
                 let socket = reader
@@ -349,6 +377,11 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
             Ok(request) => dispatch(&state, request).await,
             Err(error) => Err(error),
         };
+        if let Some((pool, id)) = reclaim {
+            // The Close is already durable. Reclaim independently of the client
+            // ACK write, and never replay a mutating request after a disconnect.
+            tokio::task::spawn_blocking(move || pool.closed(id));
+        }
         write_response(
             &mut writer,
             &response.unwrap_or_else(|error| Response::error(&error)),
@@ -368,7 +401,7 @@ async fn stop(state: &Shared, request: Request) -> io::Result<()> {
         (Some(path), Request::Shutdown { force }) => match state.outbox.shutdown(force) {
             Err(e) => Err(e),
             Ok(()) => {
-                let result = blocking(move || crate::Client::connect(&path)?.shutdown(force)).await;
+                let result = blocking(move || path.shutdown(force)).await;
                 if result.is_err() {
                     state.outbox.resume();
                 }
@@ -404,14 +437,18 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             protocol: PROTOCOL_VERSION,
             build: protocol::build_id().to_owned(),
             pid: std::process::id(),
-            sessions: if let Some(path) = &state.holder {
-                let mut stream = UnixStream::connect(path).await?;
-                let Response::Hello(info) =
-                    crate::holder::request(&mut stream, &Request::Hello).await?
-                else {
-                    return Err(protocol::invalid("holder handshake failed"));
-                };
-                info.sessions
+            sessions: if let Some(pool) = &state.holder {
+                let mut total = 0;
+                for h in pool.all() {
+                    let mut stream = UnixStream::connect(&h.path).await?;
+                    let Response::Hello(info) =
+                        crate::holder::request(&mut stream, &Request::Hello).await?
+                    else {
+                        return Err(protocol::invalid("holder handshake failed"));
+                    };
+                    total += info.sessions;
+                }
+                total
             } else {
                 state.sessions.lock().unwrap().len()
             },

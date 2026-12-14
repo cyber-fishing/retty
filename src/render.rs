@@ -114,22 +114,13 @@ impl Style {
 
     fn span(&self, start: usize, end: usize, palette: &Palette) -> Option<Span> {
         let solid_underline = self.underline == 1 && !self.concealed;
-        if self.fg.is_none()
-            && self.bg.is_none()
-            && !self.bold
-            && !self.italic
-            && !solid_underline
-            && !self.concealed
-        {
+        if self.fg.is_none() && !self.bold && !self.italic && !solid_underline && !self.concealed {
             return None;
         }
 
         let mut span = Span::new(start, end);
         if let Some(fg) = self.fg {
             span = span.color(Color::srgb(fg));
-        }
-        if let Some(bg) = self.bg {
-            span = span.bg(Color::srgb(bg), 0.0);
         }
         if self.bold {
             span = span.bold();
@@ -179,14 +170,77 @@ impl Style {
     }
 }
 
-/// Styled text ready for `text(..).spans(..).text_decorations(..)`.
+/// A horizontal run of terminal cells sharing one resolved background color.
+///
+/// Unlike a text-span background, this covers the complete terminal row height and is not tied to
+/// font metrics. Adjacent runs derive their shared edge from the same cell coordinate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellBackground {
+    pub row: u16,
+    pub col: u16,
+    pub cells: u16,
+    pub color: u32,
+}
+
+impl CellBackground {
+    pub fn rect(self, cell_width: f32, line_height: f32) -> [f32; 4] {
+        [
+            f32::from(self.col) * cell_width,
+            f32::from(self.row) * line_height,
+            f32::from(self.cells) * cell_width,
+            line_height,
+        ]
+    }
+}
+
+fn push_background(
+    backgrounds: &mut Vec<CellBackground>,
+    row: u16,
+    col: u16,
+    cells: u16,
+    color: u32,
+) {
+    if let Some(last) = backgrounds.last_mut()
+        && last.row == row
+        && last.col + last.cells == col
+        && last.color == color
+    {
+        last.cells += cells;
+        return;
+    }
+    backgrounds.push(CellBackground {
+        row,
+        col,
+        cells,
+        color,
+    });
+}
+
+/// Styled text and cell-precise backgrounds ready for a terminal canvas and text element.
 #[derive(Clone, Debug, Default)]
 pub struct Rendered {
     pub text: String,
     pub spans: Vec<Span>,
     pub decorations: Vec<TextDecoration>,
+    /// Draw these in one square-cornered canvas below the glyphs.
+    pub backgrounds: Vec<CellBackground>,
     /// Geometry for cursor shapes that cannot be represented by a text span.
     pub cursor: Option<Cursor>,
+}
+
+impl Rendered {
+    /// Batches every horizontal run into one Rune shape. `Shape::rect` uses the same window-space
+    /// device-pixel snapping as ordinary box fills, so shared row and column edges meet exactly.
+    pub fn background_shape(&self, cell_width: f32, line_height: f32) -> rune::Shape {
+        let mut shape = rune::Shape::with_capacity(self.backgrounds.len());
+        for background in &self.backgrounds {
+            shape = shape.rect(
+                background.rect(cell_width, line_height),
+                Color::srgb(background.color),
+            );
+        }
+        shape
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +309,8 @@ pub struct Overlay<'a> {
     pub preedit: &'a str,
     /// Selected cells from start to end inclusive, in reading order.
     pub selection: Option<(Point, Point)>,
+    /// A transient OSC 133 command-block location, without changing the real selection.
+    pub command: Option<(Point, Point)>,
     /// Highlight every case-insensitive occurrence of this text.
     pub search: &'a str,
 }
@@ -302,13 +358,12 @@ fn match_columns(
     }
 }
 
-/// Renders the visible viewport of `screen` (honoring its scrollback offset).
-pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
-    let (rows, cols) = screen.size();
-    let (rows, cols) = (rows.get(), cols.get());
+/// Cursor cell shared by cursor painting and the IME candidate anchor.
+/// A pending wrap stays in the last cell, and a cursor on the second half of a
+/// wide grapheme is painted at its base cell.
+pub fn cursor_cell(screen: &vt100::Screen) -> (u16, u16) {
     let (cursor_row, cursor_col) = screen.cursor_position();
-    // A pending wrap keeps the cursor in the last visible cell.
-    let cursor_col = cursor_col.min(cols - 1);
+    let cursor_col = cursor_col.min(screen.size().1.get() - 1);
     let cursor_col = if screen
         .cell(cursor_row, cursor_col)
         .is_some_and(vt100::Cell::is_wide_continuation)
@@ -317,7 +372,18 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
     } else {
         cursor_col
     };
+    (cursor_row, cursor_col)
+}
+
+/// Renders the visible viewport of `screen` (honoring its scrollback offset).
+pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let (cursor_row, cursor_col) = cursor_cell(screen);
     let show_cursor = overlay.cursor && !screen.hide_cursor() && screen.scrollback() == 0;
+    // Marked text must remain visible throughout cursor blink and even in a
+    // program that hides its cursor. It is still viewport text, not scrollback.
+    let show_preedit = !overlay.preedit.is_empty() && screen.scrollback() == 0;
     let shape = cursor_shape(overlay.cursor_style);
     let mut cursor = None;
     let mut out = Rendered::default();
@@ -372,7 +438,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
                 bg = Some(palette.search);
                 fg = Some(palette.foreground);
             }
-            if selected(overlay.selection, i32::from(row), col) {
+            if selected(overlay.selection.or(overlay.command), i32::from(row), col) {
                 bg = Some(palette.selection);
             }
             let mut style = Style {
@@ -385,33 +451,42 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
                 concealed: cell.concealed(),
             };
             let at_cursor = row == cursor_row && col == cursor_col;
-            if at_cursor && show_cursor {
+            let preedit_at_cursor = at_cursor && show_preedit;
+            if at_cursor && (show_cursor || preedit_at_cursor) {
                 cursor_index = Some(cells.len());
-                if !overlay.preedit.is_empty() {
-                    cells.push((
-                        overlay.preedit,
-                        Style {
-                            fg: Some(palette.preedit),
-                            underline: 1,
-                            ..Style::default()
-                        },
-                    ));
-                } else {
-                    cursor = Some(Cursor {
-                        row,
-                        col,
-                        cells: if cell.is_wide() && col + 1 < cols {
-                            2
-                        } else {
-                            1
-                        },
-                        style: overlay.cursor_style,
-                    });
-                    if shape == CursorShape::Block {
-                        style.fg = Some(palette.background);
-                        style.bg = Some(palette.cursor);
-                    }
+            }
+            if preedit_at_cursor {
+                cells.push((
+                    overlay.preedit,
+                    Style {
+                        fg: Some(palette.preedit),
+                        underline: 1,
+                        ..Style::default()
+                    },
+                ));
+            } else if at_cursor && show_cursor {
+                cursor = Some(Cursor {
+                    row,
+                    col,
+                    cells: if cell.is_wide() && col + 1 < cols {
+                        2
+                    } else {
+                        1
+                    },
+                    style: overlay.cursor_style,
+                });
+                if shape == CursorShape::Block {
+                    style.fg = Some(palette.background);
+                    style.bg = Some(palette.cursor);
                 }
+            }
+            let width = if cell.is_wide() && col + 1 < cols {
+                2
+            } else {
+                1
+            };
+            if let Some(bg) = style.bg {
+                push_background(&mut out.backgrounds, row, col, width, bg);
             }
             let contents = if cell.has_contents() {
                 cell.contents()
@@ -491,6 +566,87 @@ mod tests {
     }
 
     #[test]
+    fn ansi_backgrounds_are_full_cell_runs_not_text_span_backgrounds() {
+        let parser = screen(
+            b"\x1b[48;2;49;49;58m                    \r\n> input             \r\n                    \x1b[0m",
+        );
+        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
+        assert!(rendered.spans.is_empty());
+        assert_eq!(rendered.backgrounds.len(), 3);
+        for (row, background) in rendered.backgrounds.iter().enumerate() {
+            assert_eq!(background.row, row as u16);
+            assert_eq!(background.col, 0);
+            assert_eq!(background.cells, 20);
+            assert_eq!(background.color, 0x31313a);
+        }
+
+        let shape = rendered.background_shape(7.3, 19.5);
+        assert_eq!(shape.ops.len(), 3);
+        let mut previous_bottom = None;
+        for op in &shape.ops {
+            let rune::shape::Op::Rect {
+                rect, radii, color, ..
+            } = op
+            else {
+                panic!("terminal backgrounds must be rectangle primitives");
+            };
+            assert_eq!(*radii, [0.0; 4]);
+            assert_eq!(*color, Color::srgb(0x31313a));
+            assert_eq!(rect[0], 0.0);
+            assert_eq!(rect[2], 20.0 * 7.3);
+            if let Some(bottom) = previous_bottom {
+                assert_eq!(rect[1], bottom, "adjacent rows must share an edge");
+            }
+            previous_bottom = Some(rect[1] + rect[3]);
+        }
+    }
+
+    #[test]
+    fn background_runs_cover_wide_characters_and_trailing_spaces() {
+        let parser = screen("\x1b[41m你\x1b[42m  ".as_bytes());
+        let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
+        assert_eq!(rendered.text, "你  \n\n\n");
+        assert!(rendered.spans.is_empty());
+        assert_eq!(
+            rendered.backgrounds,
+            [
+                CellBackground {
+                    row: 0,
+                    col: 0,
+                    cells: 2,
+                    color: ANSI[1],
+                },
+                CellBackground {
+                    row: 0,
+                    col: 2,
+                    cells: 2,
+                    color: ANSI[2],
+                },
+            ]
+        );
+        let red = rendered.backgrounds[0].rect(9.75, 20.25);
+        let green = rendered.backgrounds[1].rect(9.75, 20.25);
+        assert_eq!(red[2], 19.5);
+        assert_eq!(red[0] + red[2], green[0]);
+        assert_eq!(green[0] + green[2], 39.0);
+    }
+
+    #[test]
+    fn inverse_video_is_a_cell_background() {
+        let parser = screen(b"\x1b[7m \x1b[0m");
+        let palette = Palette::default();
+        let rendered = render(parser.screen(), &palette, Overlay::default());
+        assert_eq!(rendered.backgrounds.len(), 1);
+        assert_eq!(rendered.backgrounds[0].color, palette.foreground);
+        assert_eq!(rendered.backgrounds[0].cells, 1);
+        assert_eq!(
+            rendered.spans[0].color,
+            Some(Color::srgb(palette.background))
+        );
+        assert!(rendered.spans.iter().all(|span| span.bg.is_none()));
+    }
+
+    #[test]
     fn strike_and_conceal_render_and_clear_independently() {
         let parser = screen(b"a\x1b[9mb\x1b[8;4:3mc\x1b[29;28;24md");
         let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
@@ -557,7 +713,17 @@ mod tests {
         assert!(rendered.text.starts_with("$  "));
         let span = &rendered.spans[0];
         assert_eq!((span.start, span.end), (2, 3));
-        assert_eq!(span.bg, Some(Color::srgb(Palette::default().cursor)));
+        assert_eq!(span.bg, None);
+        assert_eq!(span.color, Some(Color::srgb(Palette::default().background)));
+        assert_eq!(
+            rendered.backgrounds,
+            [CellBackground {
+                row: 0,
+                col: 2,
+                cells: 1,
+                color: Palette::default().cursor,
+            }]
+        );
     }
 
     #[test]
@@ -658,6 +824,33 @@ mod tests {
     }
 
     #[test]
+    fn preedit_is_independent_of_cursor_blink_and_visibility() {
+        let parser = screen(b"$ \x1b[?25l");
+        let rendered = render(
+            parser.screen(),
+            &Palette::default(),
+            Overlay {
+                cursor: false,
+                preedit: "e\u{301}👩\u{200d}💻",
+                ..Overlay::default()
+            },
+        );
+        assert!(rendered.text.starts_with("$ e\u{301}👩\u{200d}💻"));
+        assert!(rendered.spans[0].underline.is_some());
+        assert!(rendered.cursor.is_none());
+    }
+
+    #[test]
+    fn cursor_cell_shares_wide_continuation_and_right_edge_rules() {
+        let parser = screen("你\x1b[H\x1b[C".as_bytes());
+        assert_eq!(parser.screen().cursor_position(), (0, 1));
+        assert_eq!(cursor_cell(parser.screen()), (0, 0));
+
+        let parser = screen(b"                    ");
+        assert_eq!(cursor_cell(parser.screen()), (0, 19));
+    }
+
+    #[test]
     fn wide_characters_take_one_text_slot() {
         let parser = screen("你好x".as_bytes());
         let rendered = render(parser.screen(), &Palette::default(), Overlay::default());
@@ -673,9 +866,16 @@ mod tests {
             ..Overlay::default()
         };
         let rendered = render(parser.screen(), &palette, overlay);
-        let span = &rendered.spans[0];
-        assert_eq!((span.start, span.end), (5, 7));
-        assert_eq!(span.bg, Some(Color::srgb(palette.selection)));
+        assert!(rendered.spans.is_empty());
+        assert_eq!(
+            rendered.backgrounds,
+            [CellBackground {
+                row: 0,
+                col: 5,
+                cells: 2,
+                color: palette.selection,
+            }]
+        );
 
         let overlay = Overlay {
             search: "ME",
@@ -688,6 +888,24 @@ mod tests {
             .map(|span| &rendered.text[span.start as usize..span.end as usize])
             .collect();
         assert_eq!(hits, ["me", "me"]);
+        assert_eq!(
+            rendered.backgrounds,
+            [
+                CellBackground {
+                    row: 0,
+                    col: 5,
+                    cells: 2,
+                    color: palette.search,
+                },
+                CellBackground {
+                    row: 1,
+                    col: 4,
+                    cells: 2,
+                    color: palette.search,
+                },
+            ]
+        );
+        assert!(rendered.spans.iter().all(|span| span.bg.is_none()));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -11,9 +12,27 @@ use crate::render::{self, Overlay, Palette, Rendered};
 pub const INITIAL_ROWS: u16 = 30;
 pub const INITIAL_COLS: u16 = 100;
 const SCROLLBACK: usize = 4_000;
-/// Cap per-frame PTY parsing so heavy output yields back to input and rendering.
-const DRAIN_BYTE_BUDGET: usize = 128 * 1024;
+/// Total PTY bytes one UI pass may parse across every terminal. Keeping this
+/// shared prevents a bank of busy background tabs from multiplying frame time.
+const FRAME_DRAIN_BYTE_BUDGET: usize = 32 * 1024;
+/// No single visible terminal may consume the whole frame's parsing budget.
+const VISIBLE_DRAIN_BYTE_BUDGET: usize = 16 * 1024;
+/// Background terminals still make progress, but yield most throughput to the foreground.
+const HIDDEN_DRAIN_BYTE_BUDGET: usize = 2 * 1024;
 const EVENT_CHANNEL_CAP: usize = 64;
+
+/// Remaining terminal parsing work for one UI pass.
+pub(crate) struct DrainBudget {
+    remaining: usize,
+}
+
+impl Default for DrainBudget {
+    fn default() -> Self {
+        Self {
+            remaining: FRAME_DRAIN_BYTE_BUDGET,
+        }
+    }
+}
 
 pub type SharedWaker = Arc<Mutex<Option<Waker>>>;
 
@@ -414,9 +433,23 @@ pub struct TerminalSession {
     parser: vt100::Parser<Tracker>,
     backend: Backend,
     events: mpsc::Receiver<Event>,
+    /// A read is split at an arbitrary byte offset when it exceeds a drain budget.
+    /// vt100 is incremental, so this does not align or discard control sequences.
+    pending_output: Option<(Vec<u8>, usize)>,
+    queued_output: Arc<AtomicUsize>,
     input_version: std::cell::Cell<u64>,
+    /// Changes when recovery replaces the backend, unlike input_version which
+    /// changes for every user edit.
+    instance: u64,
     status: SessionStatus,
+    #[cfg(unix)]
+    capabilities: retty_daemon::SessionCapabilities,
+    /// Most recent failure, retained without the original sensitive error text.
+    #[cfg(unix)]
+    diagnostic: Option<crate::diagnostics::ConnectionDiagnostic>,
     last_size: (u16, u16),
+    /// Invalidates selected command identities when physical coordinates are rebased.
+    command_generation: u64,
     scroll: usize,
     pid: Option<u32>,
     remote: bool,
@@ -439,6 +472,26 @@ pub struct TerminalSession {
 
 /// One cell of text with its column, wide characters taking a single entry.
 pub type CellText = (u16, String);
+
+/// Inclusive grid bounds of the grapheme under `col`. DEC 2027 stores a whole
+/// cluster in one (possibly wide) cell. Snapping continuation cells gives both
+/// modes the same wide-character hit testing and copy behavior.
+pub fn grapheme_bounds(screen: &vt100::Screen, row: u16, col: u16) -> (u16, u16) {
+    let Some(cell) = screen.cell(row, col) else {
+        return (col, col);
+    };
+    let start = if cell.is_wide_continuation() {
+        col.saturating_sub(1)
+    } else {
+        col
+    };
+    let end = if screen.cell(row, start).is_some_and(vt100::Cell::is_wide) {
+        start.saturating_add(1).min(screen.size().1.get() - 1)
+    } else {
+        start
+    };
+    (start, end)
+}
 
 /// The cells of a screen row, without trailing blanks.
 pub fn row_cells(screen: &vt100::Screen, row: u16) -> Vec<CellText> {
@@ -521,6 +574,8 @@ impl TerminalSession {
             .map_err(|error| tr!("terminal.write", error = error))?;
         let (event_tx, events) = mpsc::sync_channel::<Event>(EVENT_CHANNEL_CAP);
         let (input, input_rx) = mpsc::channel::<(Vec<u8>, Option<Arc<()>>)>();
+        let queued_output = Arc::new(AtomicUsize::new(0));
+        let output_pending = Arc::clone(&queued_output);
 
         let output_wake = Arc::clone(&wake_slot);
         std::thread::Builder::new()
@@ -531,10 +586,12 @@ impl TerminalSession {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(count) => {
+                            output_pending.fetch_add(count, Ordering::Relaxed);
                             if event_tx
                                 .send(Event::Output(buffer[..count].to_vec()))
                                 .is_err()
                             {
+                                output_pending.fetch_sub(count, Ordering::Relaxed);
                                 return;
                             }
                             wake(&output_wake);
@@ -574,9 +631,17 @@ impl TerminalSession {
                 reply_slots: Arc::new(()),
             }),
             events,
+            pending_output: None,
+            queued_output: Arc::clone(&queued_output),
             input_version: std::cell::Cell::new(next_input_version()),
+            instance: next_input_version(),
             status: SessionStatus::Running,
+            #[cfg(unix)]
+            capabilities: retty_daemon::SessionCapabilities::CURRENT,
+            #[cfg(unix)]
+            diagnostic: None,
             last_size: (INITIAL_ROWS, INITIAL_COLS),
+            command_generation: 0,
             scroll: 0,
             pid,
             remote: matches!(target, TerminalTarget::Ssh { .. }),
@@ -615,6 +680,7 @@ impl TerminalSession {
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Box<retty_daemon::Frame>>(2);
         let (end_tx, end_rx) = mpsc::channel::<SessionStatus>();
         let mut session = connect(frame_tx, end_tx)?;
+        let capabilities = session.capabilities();
         session.waker = wake_slot.clone();
         // Funnel both channels into the session's single event queue.
         let frames_events = event_tx.clone();
@@ -643,9 +709,15 @@ impl TerminalSession {
             parser: parser(size.0, size.1, 0),
             backend: Backend::Daemon(session),
             events,
+            pending_output: None,
+            queued_output: Arc::new(AtomicUsize::new(0)),
             input_version: std::cell::Cell::new(next_input_version()),
+            instance: next_input_version(),
             status: SessionStatus::Running,
+            capabilities,
+            diagnostic: None,
             last_size: size,
+            command_generation: 0,
             scroll: 0,
             pid: Some(pid),
             remote,
@@ -678,13 +750,19 @@ impl TerminalSession {
             shell_name,
             backend: Backend::Pending(previous),
             events: mpsc::channel().1,
+            pending_output: None,
+            queued_output: Arc::new(AtomicUsize::new(0)),
             input_version: std::cell::Cell::new(next_input_version()),
+            instance: next_input_version(),
             status: SessionStatus::Dormant,
+            capabilities: retty_daemon::SessionCapabilities::default(),
+            diagnostic: None,
             remote: true,
             hosted_remote: true,
             pid: None,
             parser: parser(INITIAL_ROWS, INITIAL_COLS, 0),
             last_size: (INITIAL_ROWS, INITIAL_COLS),
+            command_generation: 0,
             scroll: 0,
             history: 0,
             #[cfg(unix)]
@@ -704,14 +782,39 @@ impl TerminalSession {
         if self.daemon_id() == fresh.daemon_id() {
             fresh.clipboard_seen = self.clipboard_seen;
         }
+        fresh.command_generation = self.command_generation.wrapping_add(1);
         *self = fresh;
     }
 
     #[cfg(unix)]
     pub fn disconnect(&mut self, status: SessionStatus) {
+        use crate::diagnostics::ConnectionStage;
+
+        self.diagnostic =
+            crate::diagnostics::ConnectionDiagnostic::for_status(&status, self.remote);
+        let status = match (status, self.diagnostic.as_ref()) {
+            (SessionStatus::Lost(_), Some(diagnostic))
+                if diagnostic.stage() == ConnectionStage::SessionMissing =>
+            {
+                SessionStatus::Missing
+            }
+            (SessionStatus::Lost(_), Some(diagnostic)) => SessionStatus::Lost(diagnostic.message()),
+            (status, _) => status,
+        };
         self.backend = Backend::Pending(self.daemon_id());
         self.events = mpsc::channel().1;
         self.status = status;
+    }
+
+    #[cfg(unix)]
+    pub fn capabilities(&self) -> retty_daemon::SessionCapabilities {
+        self.capabilities
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)] // Connection-detail views use this without accessing raw errors.
+    pub fn connection_diagnostic(&self) -> Option<&crate::diagnostics::ConnectionDiagnostic> {
+        self.diagnostic.as_ref()
     }
 
     #[cfg(unix)]
@@ -740,6 +843,11 @@ impl TerminalSession {
 
     pub(crate) fn input_version(&self) -> u64 {
         self.input_version.get()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
     }
 
     pub(crate) fn needs_confirmation(&self) -> bool {
@@ -835,6 +943,12 @@ impl TerminalSession {
             && let (Some(nz_rows), Some(nz_cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols))
         {
             self.parser.callbacks_mut().replies.release();
+            if self.last_size.1 != cols {
+                // vt100 reflow changes physical row/column coordinates. Old OSC 133 positions
+                // cannot be mapped reliably without a marker-aware reflow pass.
+                self.command_generation = self.command_generation.wrapping_add(1);
+                self.parser.callbacks_mut().shell = Default::default();
+            }
             self.parser.set_size(nz_rows, nz_cols);
             if matches!(self.backend, Backend::Direct(_)) {
                 self.scroll = self.parser.screen().scrollback();
@@ -847,49 +961,98 @@ impl TerminalSession {
         self.last_size
     }
 
-    /// Applies queued output up to [`DRAIN_BYTE_BUDGET`]. Returns `(changed, more_pending)`.
+    #[cfg(unix)]
+    fn record_ended_diagnostic(&mut self, status: &SessionStatus) {
+        let previous = self.diagnostic.take();
+        self.diagnostic = crate::diagnostics::ConnectionDiagnostic::for_status(status, self.remote);
+        // The final frame carries a signal, while the following EOF only carries
+        // the legacy SessionStatus. Do not discard that richer process detail.
+        if let SessionStatus::Exited(code) = status
+            && previous.as_ref().is_some_and(|diagnostic| {
+                diagnostic
+                    .exit()
+                    .is_some_and(|exit| exit.code == *code && exit.signal.is_some())
+            })
+        {
+            self.diagnostic = previous;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_output_bytes(&self) -> usize {
+        self.queued_output.load(Ordering::Relaxed)
+    }
+
+    /// Applies queued output within this terminal's share of a frame budget.
+    #[cfg(test)]
     pub fn drain_output(&mut self) -> (bool, bool) {
+        self.drain_output_within(&mut DrainBudget::default())
+    }
+
+    /// Drains output without letting one session, or all sessions together,
+    /// monopolize input and rendering. Only terminal bytes are split; every byte
+    /// is still passed to the incremental parser in its original order.
+    pub(crate) fn drain_output_within(&mut self, budget: &mut DrainBudget) -> (bool, bool) {
         let mut changed = self.parser.callbacks_mut().replies.expire();
+        let per_session = if self.visible == Some(false) {
+            HIDDEN_DRAIN_BYTE_BUDGET
+        } else {
+            VISIBLE_DRAIN_BYTE_BUDGET
+        };
+        let mut allowance = per_session.min(budget.remaining);
         let mut more = false;
-        let mut bytes_processed = 0usize;
         #[cfg(unix)]
         let mut latest_frame: Option<Box<retty_daemon::Frame>> = None;
 
-        while let Ok(event) = self.events.try_recv() {
-            changed = true;
-            match event {
-                Event::Output(bytes) => {
-                    bytes_processed += bytes.len();
-                    self.parser.callbacks_mut().replies.begin_batch();
-                    self.parser.process(&bytes);
-                    let tracker = self.parser.callbacks_mut();
-                    tracker.replies.end_batch();
+        loop {
+            if allowance == 0 {
+                // An exact-boundary read may have emptied the queue. One cheap
+                // additional pass is preferable to inspecting it destructively.
+                more = true;
+                break;
+            }
+            if self.pending_output.is_none() {
+                match self.events.try_recv() {
+                    Ok(Event::Output(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        changed = true;
+                        self.pending_output = Some((bytes, 0));
+                        continue;
+                    }
                     #[cfg(unix)]
-                    if tracker.reports.take_query() {
-                        tracker.replies.status(retty_daemon::program::REPLY);
+                    Ok(Event::Frame(frame)) => {
+                        changed = true;
+                        latest_frame = Some(frame);
+                        continue;
                     }
-                    let replies = tracker.replies.take();
-                    if !replies.is_empty()
-                        && let Backend::Direct(pty) = &self.backend
-                        && Arc::strong_count(&pty.reply_slots) <= 16
-                    {
-                        // Preserve ordering with keystrokes without invalidating a pending paste.
-                        let _ = pty.input.send((replies, Some(pty.reply_slots.clone())));
+                    Ok(Event::Ended(status)) => {
+                        changed = true;
+                        if matches!(self.status, SessionStatus::Running) {
+                            #[cfg(unix)]
+                            self.record_ended_diagnostic(&status);
+                            self.status = status;
+                        }
+                        continue;
                     }
-                    if bytes_processed >= DRAIN_BYTE_BUDGET {
-                        more = true;
-                        break;
-                    }
+                    Err(_) => break,
                 }
-                #[cfg(unix)]
-                Event::Frame(frame) => {
-                    latest_frame = Some(frame);
-                }
-                Event::Ended(status) => {
-                    if matches!(self.status, SessionStatus::Running) {
-                        self.status = status;
-                    }
-                }
+            }
+
+            let (bytes, start) = self.pending_output.take().expect("pending output");
+            let end = (start + allowance).min(bytes.len());
+            let chunk = &bytes[start..end];
+            self.process_output(chunk);
+            let accounted = chunk.len().min(self.queued_output.load(Ordering::Relaxed));
+            self.queued_output.fetch_sub(accounted, Ordering::Relaxed);
+            let count = chunk.len();
+            budget.remaining = budget.remaining.saturating_sub(count);
+            allowance -= count;
+            if end < bytes.len() {
+                self.pending_output = Some((bytes, end));
+                more = true;
+                break;
             }
         }
         #[cfg(unix)]
@@ -898,6 +1061,7 @@ impl TerminalSession {
         {
             if self.scroll == 0 || frame.history_rows == 0 || frame.alternate_screen {
                 self.scroll = 0;
+                budget.remaining = budget.remaining.saturating_sub(frame.vt.len());
                 self.apply_frame(&frame);
             } else {
                 // Do not jump back to the live viewport while reading history.
@@ -928,6 +1092,14 @@ impl TerminalSession {
             && let Ok(Some(exit)) = pty.child.try_wait()
             && !matches!(self.status, SessionStatus::Exited(Some(_)))
         {
+            #[cfg(unix)]
+            {
+                self.diagnostic = Some(crate::diagnostics::ConnectionDiagnostic::process_exit(
+                    self.remote,
+                    Some(exit.exit_code()),
+                    exit.signal(),
+                ));
+            }
             self.status = SessionStatus::Exited(Some(exit.exit_code()));
             changed = true;
         }
@@ -935,6 +1107,39 @@ impl TerminalSession {
         // merely because the timeout elapsed after the initial expiry check.
         changed |= self.parser.callbacks_mut().replies.expire();
         (changed, more)
+    }
+
+    fn process_output(&mut self, bytes: &[u8]) {
+        // vt100's offset is relative to the live bottom. Compensate for newly
+        // appended rows so reading retained history does not drift under flood.
+        let previous_history = (self.scroll != 0).then(|| self.parser.screen().scrollback_len());
+        self.parser.callbacks_mut().replies.begin_batch();
+        self.parser.process(bytes);
+        let tracker = self.parser.callbacks_mut();
+        tracker.replies.end_batch();
+        #[cfg(unix)]
+        if tracker.reports.take_query() {
+            tracker.replies.status(retty_daemon::program::REPLY);
+        }
+        let replies = tracker.replies.take();
+        if !replies.is_empty()
+            && let Backend::Direct(pty) = &self.backend
+            && Arc::strong_count(&pty.reply_slots) <= 16
+        {
+            // Preserve ordering with keystrokes without invalidating a pending paste.
+            let _ = pty.input.send((replies, Some(pty.reply_slots.clone())));
+        }
+        if let Some(previous) = previous_history {
+            let added = self
+                .parser
+                .screen()
+                .scrollback_len()
+                .saturating_sub(previous);
+            if added != 0 {
+                self.parser.screen_mut().set_scrollback(self.scroll + added);
+                self.scroll = self.parser.screen().scrollback();
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -956,8 +1161,17 @@ impl TerminalSession {
             }
             self.live_revision = frame.session.revision;
         }
+        // A legacy holder can supply usable metadata before it advertises
+        // feature flags. Accept the actual payload without enabling requests
+        // whose wire support is unknown.
+        self.capabilities = frame.session.capabilities;
+        self.capabilities.hyperlinks |= !frame.links.is_empty();
+        self.capabilities.graphics |= !frame.pictures.is_empty();
         self.note_frame_clipboard(&frame.clipboard);
         let size = frame.session.size;
+        if self.parser.screen().size().1.get() != size.cols {
+            self.command_generation = self.command_generation.wrapping_add(1);
+        }
         let mut next = parser(size.rows, size.cols, 0);
         if frame.alternate_screen {
             next.process(b"\x1b[?1049h");
@@ -978,8 +1192,23 @@ impl TerminalSession {
         tracker.shell = crate::shell::Commands::restore(frame.shell.clone());
         self.parser = next;
         self.history = frame.history_rows;
-        if let retty_daemon::Status::Exited { code, .. } = &frame.session.status {
-            self.status = SessionStatus::Exited(Some(*code));
+        match &frame.session.status {
+            retty_daemon::Status::Running => {
+                self.diagnostic = None;
+            }
+            retty_daemon::Status::Exited { code, signal } => {
+                self.diagnostic = Some(crate::diagnostics::ConnectionDiagnostic::process_exit(
+                    self.remote,
+                    Some(*code),
+                    signal.as_deref(),
+                ));
+                self.status = SessionStatus::Exited(Some(*code));
+            }
+            retty_daemon::Status::Failed(_) => {
+                self.diagnostic = Some(crate::diagnostics::ConnectionDiagnostic::new(
+                    crate::diagnostics::ConnectionStage::ProcessExit,
+                ));
+            }
         }
     }
 
@@ -1034,6 +1263,33 @@ impl TerminalSession {
     #[cfg(test)]
     pub fn shell_state(&self) -> Option<crate::shell::State> {
         self.parser.callbacks().shell.state()
+    }
+
+    /// Marker coordinates are valid only on the primary screen and inside retained history.
+    pub fn command_view(&self) -> Option<crate::command_blocks::View> {
+        if self.parser.screen().alternate_screen() {
+            return None;
+        }
+        let state = self.parser.callbacks().shell.state()?;
+        let rows = self
+            .history_len()
+            .saturating_add(usize::from(self.parser.screen().size().0.get()));
+        Some(crate::command_blocks::View::at_generation(
+            state,
+            rows,
+            self.parser.screen().size().1.get(),
+            self.command_generation,
+        ))
+    }
+
+    /// Extract a validated range from a direct terminal. Daemon viewports are partial and must
+    /// use the history request path instead.
+    pub fn command_text(&self, range: Option<crate::command_blocks::TextRange>) -> Option<String> {
+        #[cfg(unix)]
+        if !matches!(self.backend, Backend::Direct(_)) {
+            return None;
+        }
+        Some(self.command_view()?.read(self.parser.screen(), range))
     }
 
     pub fn bell_count(&self) -> u64 {
@@ -1121,38 +1377,33 @@ impl TerminalSession {
         self.parser.callbacks().title.as_deref()
     }
 
-    /// Prefer the program title or project directory. The home directory is
-    /// deliberately quiet, so opening a fresh shell just shows its name.
-    pub fn short_title(&self, home: &Path) -> &str {
-        if let Some(title) = self.program_title().filter(|t| !t.trim().is_empty()) {
-            return title;
-        }
-        let cwd = self.display_cwd();
-        if cwd == home {
-            return &self.shell_name;
-        }
-        cwd.file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && *s != "~")
-            .unwrap_or(&self.shell_name)
-    }
-
     #[cfg(unix)]
     pub fn display_pictures(&self, body: rune::El, cell: f32, height: f32) -> rune::El {
+        if !self.capabilities.graphics {
+            return body;
+        }
+        let viewport = {
+            let (rows, cols) = self.screen().size();
+            (rows.get(), cols.get())
+        };
         if matches!(self.backend, Backend::Direct(_)) {
             let images = self.parser.callbacks().graphics.visible(self.screen());
-            self.pictures.draw(body, &images, cell, height)
+            self.pictures.draw(body, &images, cell, height, viewport)
         } else {
             self.pictures
-                .draw(body, &self.pictures.remote, cell, height)
+                .draw(body, &self.pictures.remote, cell, height, viewport)
         }
     }
 
-    pub fn hyperlink(&self, row: u16, col: u16) -> Option<&str> {
+    pub fn hyperlink(&self, row: u16, col: u16) -> Option<(&str, std::ops::Range<u16>)> {
+        #[cfg(unix)]
+        if !self.capabilities.hyperlinks {
+            return None;
+        }
         if self.parser.callbacks().replies.frozen().is_some() {
             return None;
         }
-        self.parser.callbacks().links.at(self.screen(), row, col)
+        self.parser.callbacks().links.hit(self.screen(), row, col)
     }
 
     pub fn set_palette(&mut self, colors: crate::queries::Colors) {
@@ -1189,6 +1440,11 @@ impl TerminalSession {
         let screen = self.screen();
         let overlay = Overlay {
             cursor: overlay.cursor && self.alive() && self.scroll == 0,
+            preedit: if self.alive() && self.scroll == 0 {
+                overlay.preedit
+            } else {
+                ""
+            },
             cursor_style: screen.cursor_style(),
             ..overlay
         };
@@ -1684,6 +1940,73 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn drain_budget_preserves_fragmented_control_sequences_and_queue_accounting() {
+        let corpus = "start \x1b]8;;https://example.invalid/a?q=1\x1b\\链接🙂\x1b]8;;\x1b\\ \x1bPunterminated\x18after\r\n\x1b[38;5;123mcolor\x1b[0m".as_bytes();
+        let mut expected = parser(INITIAL_ROWS, INITIAL_COLS, 0);
+        expected.process(corpus);
+        let mut term = TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), None);
+        let (output, events) = mpsc::channel();
+        term.events = events;
+        for chunk in corpus.chunks(3) {
+            output.send(Event::Output(chunk.to_vec())).unwrap();
+        }
+        term.queued_output.store(corpus.len(), Ordering::Relaxed);
+
+        assert!(
+            term.drain_output_within(&mut DrainBudget { remaining: 0 })
+                .1
+        );
+        let mut first_budget = DrainBudget { remaining: 11 };
+        assert_eq!(term.drain_output_within(&mut first_budget), (true, true));
+        assert_eq!(first_budget.remaining, 0);
+        assert_eq!(term.queued_output_bytes(), corpus.len() - 11);
+        for _ in 0..corpus.len() {
+            if term.queued_output_bytes() == 0 {
+                break;
+            }
+            let changed = term.drain_output_within(&mut DrainBudget { remaining: 13 });
+            assert!(changed.0 && changed.1);
+        }
+        assert_eq!(term.queued_output_bytes(), 0);
+        assert!(term.pending_output.is_none());
+        assert_eq!(term.screen().contents(), expected.screen().contents());
+        assert_eq!(
+            term.parser.callbacks().links.at(term.screen(), 0, 6),
+            Some("https://example.invalid/a?q=1")
+        );
+        assert_eq!(term.drain_output(), (false, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_and_background_budgets_leave_work_for_other_sessions() {
+        let mut terminals: Vec<_> = (0..3)
+            .map(|id| {
+                let mut term =
+                    TerminalSession::pending(id, "test".into(), "/".into(), "sh".into(), None);
+                let (output, events) = mpsc::channel();
+                term.events = events;
+                output.send(Event::Output(vec![b'x'; 20 * 1024])).unwrap();
+                term.queued_output.store(20 * 1024, Ordering::Relaxed);
+                term
+            })
+            .collect();
+        terminals[1].set_visible(false);
+
+        let mut budget = DrainBudget::default();
+        let first = terminals[0].drain_output_within(&mut budget);
+        let second = terminals[1].drain_output_within(&mut budget);
+        let third = terminals[2].drain_output_within(&mut budget);
+        assert!(first.1 && second.1);
+        assert!(third.1);
+        assert_eq!(terminals[0].queued_output_bytes(), 4 * 1024);
+        assert_eq!(terminals[1].queued_output_bytes(), 18 * 1024);
+        assert_eq!(terminals[2].queued_output_bytes(), 6 * 1024);
+        assert_eq!(budget.remaining, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unclosed_synchronized_output_expires_without_more_events() {
         let mut term = TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), None);
         term.status = SessionStatus::Running;
@@ -1718,6 +2041,7 @@ mod tests {
                 status: Status::Running,
                 revision,
                 cwd: None,
+                capabilities: retty_daemon::SessionCapabilities::CURRENT,
             },
             offset: 0,
             history_rows: 2,
@@ -1810,6 +2134,172 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn mixed_holders_negotiate_per_session_and_reconnect_clears_errors() {
+        let old_id = retty_daemon::SessionId::new_v4();
+        let new_id = retty_daemon::SessionId::new_v4();
+        let mut old =
+            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(old_id));
+        let mut new =
+            TerminalSession::pending(2, "test".into(), "/".into(), "sh".into(), Some(new_id));
+        let mut old_frame = daemon_frame(old_id, 1);
+        old_frame.session.capabilities = retty_daemon::SessionCapabilities::default();
+        let mut wire = serde_json::to_value(&old_frame).unwrap();
+        let object = wire.as_object_mut().unwrap();
+        object["session"]
+            .as_object_mut()
+            .unwrap()
+            .remove("capabilities");
+        object["session"]["future_field"] = serde_json::json!({"unknown": true});
+        old_frame = serde_json::from_value(wire).unwrap();
+        old.apply_frame(&old_frame);
+        new.apply_frame(&daemon_frame(new_id, 1));
+
+        assert_eq!(
+            old.capabilities(),
+            retty_daemon::SessionCapabilities::default()
+        );
+        assert_eq!(
+            new.capabilities(),
+            retty_daemon::SessionCapabilities::CURRENT
+        );
+        assert!(new.capabilities().logical_history && new.capabilities().palette);
+        assert!(!old.capabilities().logical_history && !old.capabilities().palette);
+
+        new.disconnect(SessionStatus::Lost(
+            "Connection reset; https://example.test/?token=test-token-7f3c".into(),
+        ));
+        assert!(new.connection_diagnostic().is_some());
+        let SessionStatus::Lost(message) = new.status() else {
+            panic!("channel loss should remain reconnectable")
+        };
+        assert!(!message.contains("test-token") && !message.contains("https://"));
+        old.disconnect(SessionStatus::Lost(
+            "Session no longer available in the daemon".into(),
+        ));
+        assert_eq!(old.status(), &SessionStatus::Missing);
+        let fresh =
+            TerminalSession::pending(2, "test".into(), "/".into(), "sh".into(), Some(new_id));
+        new.reattach(fresh);
+        assert!(new.connection_diagnostic().is_none());
+        new.apply_frame(&daemon_frame(new_id, 2));
+        assert_eq!(
+            new.capabilities(),
+            retty_daemon::SessionCapabilities::CURRENT
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_blocks_survive_scrolling_but_not_reflow_or_alternate_screen() {
+        let mut term = TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), None);
+        term.parser = parser(6, 20, 10);
+        term.last_size = (6, 20);
+        term.parser.process(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo ok\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+        );
+        let view = term.command_view().unwrap();
+        let command = view.target(None).unwrap();
+        let range = view
+            .copy_range(&command, crate::command_blocks::CopyKind::Command)
+            .unwrap();
+        assert_eq!(view.read(term.parser.screen(), range), "echo ok");
+        let cursor = term.screen().cursor_position();
+        let input = term.input_version();
+        term.reveal_line(0);
+        assert_eq!(term.screen().cursor_position(), cursor);
+        assert_eq!(term.input_version(), input);
+
+        term.parser.process(b"\x1b[?1049h");
+        assert!(term.command_view().is_none());
+        term.parser.process(b"\x1b[?1049l");
+        assert!(term.command_view().is_some());
+        term.resize(6, 21);
+        assert!(term.command_view().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_exit_details_survive_the_legacy_ended_status() {
+        let id = retty_daemon::SessionId::new_v4();
+        let mut term =
+            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(id));
+        let mut frame = daemon_frame(id, 1);
+        frame.session.status = retty_daemon::Status::Exited {
+            code: 23,
+            signal: Some("SIGTERM".into()),
+        };
+        term.apply_frame(&frame);
+        assert_eq!(term.status(), &SessionStatus::Exited(Some(23)));
+        let diagnostic = term.connection_diagnostic().unwrap();
+        assert_eq!(diagnostic.exit().unwrap().code, Some(23));
+        assert_eq!(
+            diagnostic.exit().unwrap().signal.as_deref(),
+            Some("SIGTERM")
+        );
+
+        term.record_ended_diagnostic(&SessionStatus::Exited(Some(23)));
+        assert_eq!(
+            term.connection_diagnostic()
+                .unwrap()
+                .exit()
+                .unwrap()
+                .signal
+                .as_deref(),
+            Some("SIGTERM")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_command_blocks_revalidate_history_and_reattachment() {
+        use crate::command_blocks::CopyKind;
+        use crate::shell::{Command, Position, State};
+        let id = retty_daemon::SessionId::new_v4();
+        let mut term =
+            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(id));
+        let state = State {
+            first_line: 4,
+            commands: vec![Command {
+                prompt: Position { line: 4, column: 0 },
+                input: Some(Position { line: 4, column: 2 }),
+                output: Some(Position { line: 5, column: 0 }),
+                end: Some(Position { line: 6, column: 0 }),
+                exit_code: Some(9),
+            }],
+        };
+        let mut frame = daemon_frame(id, 1);
+        frame.shell = Some(state.clone());
+        term.apply_frame(&frame);
+        let view = term.command_view().unwrap();
+        let command = view.target(None).unwrap();
+        assert_eq!(
+            view.copy_range(&command, CopyKind::Output),
+            Some(Some(((1, 0), (1, u16::MAX))))
+        );
+
+        frame.session.revision = 2;
+        frame.alternate_screen = true;
+        term.apply_frame(&frame);
+        assert!(term.command_view().is_none());
+        frame.session.revision = 3;
+        frame.alternate_screen = false;
+        frame.shell = Some(State {
+            first_line: 5,
+            ..state.clone()
+        });
+        term.apply_frame(&frame);
+        assert!(term.command_view().unwrap().target(None).is_none());
+
+        let fresh = TerminalSession::pending(2, "test".into(), "/".into(), "sh".into(), Some(id));
+        term.reattach(fresh);
+        frame.session.revision = 4;
+        frame.shell = Some(state);
+        term.apply_frame(&frame);
+        assert!(term.command_view().unwrap().target(None).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn managed_frame_restores_decscusr_for_rendering() {
         use retty_daemon::SessionId;
         let id = SessionId::new_v4();
@@ -1898,6 +2388,85 @@ mod tests {
             vec![(0, "a".into()), (1, "你".into()), (3, "b".into())]
         );
         assert_eq!(cells_text(&cells, 1, 3), "你b");
+    }
+
+    #[test]
+    fn width_only_resize_preserves_position_after_scrolling_and_clearing() {
+        let mut vt = vt100::Parser::new(32.try_into().unwrap(), 124.try_into().unwrap(), 80);
+        vt.process(b"example\x1b[6S\x1b[2J\x1b[6;9Hanchor");
+        for cols in [112, 124] {
+            vt.set_size(32.try_into().unwrap(), cols.try_into().unwrap());
+            assert_eq!(vt.screen().scrollback_len(), 6);
+            assert_eq!(vt.screen().cursor_position(), (5, 14));
+            assert_eq!(vt.screen().cell(5, 8).unwrap().contents(), "a");
+            assert!(vt.screen().cell(32, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn mixed_graphemes_copy_and_reflow_without_loss_in_both_modes() {
+        let sample = "A中e\u{301}🇨🇳❤️👩\u{200d}💻B";
+        for clustered in [false, true] {
+            let mut parser = parser(6, 12, 100);
+            if clustered {
+                parser.process(b"\x1b[?2027h");
+            }
+            parser.process(sample.as_bytes());
+            assert_eq!(
+                parser.screen().history_text(None, true).join(""),
+                sample,
+                "initial copy, DEC 2027={clustered}"
+            );
+
+            let mut cells = Vec::new();
+            for row in 0..parser.screen().size().0.get() {
+                cells.extend(
+                    row_cells(parser.screen(), row)
+                        .into_iter()
+                        .map(|(_, text)| text),
+                );
+            }
+            if clustered {
+                assert!(cells.iter().any(|cell| cell == "🇨🇳"));
+                assert!(cells.iter().any(|cell| cell == "👩\u{200d}💻"));
+                assert!(cells.iter().any(|cell| cell == "e\u{301}"));
+                assert!(cells.iter().any(|cell| cell == "❤️"));
+            } else {
+                assert!(!cells.iter().any(|cell| cell == "🇨🇳"));
+                assert!(!cells.iter().any(|cell| cell == "👩\u{200d}💻"));
+                assert!(cells.iter().any(|cell| cell == "e\u{301}"));
+            }
+
+            for cols in [5, 7, 17] {
+                parser.set_size(6.try_into().unwrap(), cols.try_into().unwrap());
+                assert_eq!(
+                    parser.screen().history_text(None, true).join(""),
+                    sample,
+                    "reflow to {cols}, DEC 2027={clustered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlong_grapheme_is_bounded_and_following_text_survives() {
+        let mut parser = parser(3, 20, 0);
+        parser.process(b"\x1b[?2027h");
+        parser.process(format!("e{}普通B", "\u{301}".repeat(256)).as_bytes());
+        let copied = parser.screen().history_text(None, true).join("");
+        assert!(copied.starts_with('e'));
+        assert!(copied.ends_with("普通B"), "{copied:?}");
+        assert!(copied.len() < 64, "cell contents must stay bounded");
+    }
+
+    #[test]
+    fn grapheme_hit_testing_snaps_both_halves_of_a_wide_cell() {
+        let mut parser = parser(2, 20, 0);
+        parser.process("A中B".as_bytes());
+        assert_eq!(grapheme_bounds(parser.screen(), 0, 1), (1, 2));
+        assert_eq!(grapheme_bounds(parser.screen(), 0, 2), (1, 2));
+        assert_eq!(grapheme_bounds(parser.screen(), 0, 3), (3, 3));
+        assert_eq!(cells_text(&row_cells(parser.screen(), 0), 1, 2), "中");
     }
 
     #[test]

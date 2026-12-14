@@ -101,6 +101,12 @@ impl Grid {
         if self.scrollback.is_some()
             && self.size.cols != size.cols
             && size.cols() >= 2
+            // A width-only resize with no logical breaks to change must not
+            // pull scrollback into blank rows below a positioned cursor.
+            && (self.size.rows != size.rows
+                || self.pos.col >= size.cols()
+                || self.saved_pos.col >= size.cols()
+                || self.all_rows().any(|row| row.wrapped() || row.used() > size.cols()))
         {
             self.reflow(size, on_row);
             return;
@@ -242,7 +248,19 @@ impl Grid {
     }
 
     pub fn visible_row(&self, row: u16) -> Option<&crate::row::Row> {
-        self.visible_rows().nth(usize::from(row))
+        // Called for each rendered cell. Address the two halves of the
+        // viewport directly, including offsets larger than a screen.
+        let row = usize::from(row);
+        if row >= self.rows.len() {
+            return None;
+        }
+        if let Some(history) = &self.scrollback {
+            if row < history.offset {
+                return history.rows.get(history.rows.len() - history.offset + row);
+            }
+            return self.rows.get(row - history.offset);
+        }
+        self.rows.get(row)
     }
 
     pub fn visible_row_mut(

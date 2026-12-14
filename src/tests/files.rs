@@ -334,3 +334,78 @@ fn failed_batch_has_one_brief_warning_and_never_claims_success() {
     rt.frame(0.4);
     assert!(rt.state.notice.is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn file_removal_is_safe_by_default_and_only_removes_the_bound_receipt() {
+    use crate::inbox::{Entry, Phase, Record};
+    use retty_daemon::{Transfer, TransferId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let id = TransferId::new_v4();
+    let record = Record {
+        file: Transfer {
+            id,
+            bytes: 3,
+            name: "confirmation.txt".into(),
+            sha256: "a".repeat(64),
+            created_at: 0,
+        },
+        host: "remote".into(),
+        machine: "Build".into(),
+        received_at: Some(1),
+    };
+    let file = record.path(dir.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "abc").unwrap();
+    let mut state = state_with_terminal();
+    state.inbox.root = dir.path().to_owned();
+    state.inbox.entries.push(Entry {
+        record,
+        phase: Phase::Received,
+        unread: false,
+    });
+    state.open_inbox();
+    let mut rt = runtime(state);
+    rt.set_viewport((520., 360.), 1.);
+    rt.frame(0.);
+    rt.frame(0.3);
+    let more = format!("more-file-{id}");
+    press_button(&mut rt, &more);
+    rt.frame(0.5);
+    rt.frame(0.8);
+    press_button(&mut rt, &format!("remove-file-{id}"));
+    rt.frame(0.01);
+    assert_eq!(
+        rt.state.inbox.confirm_remove,
+        Some(id),
+        "actions={:?}, panel={}",
+        rt.state.inbox.actions,
+        matches!(rt.state.panel, app::Panel::Inbox)
+    );
+    rt.frame(1.1);
+    assert!(file.exists());
+    assert!(rt.state.inbox.confirm_remove == Some(id));
+    assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
+    let (rect, _) = rt.presented("remove-prompt").unwrap();
+    assert!(rect[0] >= 0. && rect[1] >= 0.);
+    assert!(rect[0] + rect[2] <= 520. && rect[1] + rect[3] <= 360.);
+
+    rt.key(Key::Enter.into());
+    assert!(file.exists() && rt.state.inbox.confirm_remove == Some(id));
+    rt.key(Key::Escape.into());
+    rt.frame(1.1);
+    assert!(rt.state.inbox.confirm_remove.is_none());
+    assert_eq!(focused_key(&rt).as_deref(), Some(more.as_str()));
+
+    press_button(&mut rt, &more);
+    rt.frame(1.4);
+    press_button(&mut rt, &format!("remove-file-{id}"));
+    rt.frame(0.01);
+    rt.frame(1.7);
+    press_button(&mut rt, "confirm-remove");
+    rt.frame(0.05);
+    assert!(rt.state.inbox.removing(id));
+    rt.state.confirm_removal();
+    assert!(wait(&mut rt, |_| !file.exists()));
+}

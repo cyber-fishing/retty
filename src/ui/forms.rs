@@ -19,7 +19,19 @@ fn field(
     multiline: bool,
     placeholder: &str,
 ) -> El {
-    let mut input = text_input(edit, field_font())
+    let input = field_input(ui, label, index, edit, multiline, placeholder);
+    labeled_field(ui, label, input)
+}
+
+fn field_input(
+    ui: &Ui,
+    label: &str,
+    index: usize,
+    edit: &TextEdit,
+    multiline: bool,
+    placeholder: &str,
+) -> El {
+    let input = text_input(edit, field_font())
         .key(format!("form-field-{index}"))
         .label(label.to_owned())
         .w_full()
@@ -33,11 +45,14 @@ fn field(
         .placeholder(placeholder.to_owned(), ui.faint)
         .on_edit(move |s: &mut AppState| s.form_field(index))
         .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel());
-    input = if multiline {
+    if multiline {
         input.h(88.0).return_inserts_newline(true)
     } else {
         input.single_line().h(36.0)
-    };
+    }
+}
+
+fn labeled_field(ui: &Ui, label: &str, input: El) -> El {
     col()
         .gap(7.0)
         .grow(1.0)
@@ -103,7 +118,7 @@ fn divider(ui: &Ui) -> El {
     el().w_full().h(1.0).fill(ui.border)
 }
 
-fn machine(ui: &Ui, form: &MachineForm, local: bool) -> El {
+fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
     let labels = [
         tr!(ui, "form.name"),
         tr!(ui, "machine.address"),
@@ -123,6 +138,12 @@ fn machine(ui: &Ui, form: &MachineForm, local: bool) -> El {
             .child(f(5, "~"))
             .child(hint(ui, tr!(ui, "machine.localHint")));
     } else {
+        let timing = latency(
+            ui,
+            state,
+            crate::latency::Endpoint::draft(form),
+            "machine-latency",
+        );
         let daemon = switch(
             ui,
             "form-daemon",
@@ -180,7 +201,8 @@ fn machine(ui: &Ui, form: &MachineForm, local: bool) -> El {
                                 .border(1., ui.border)
                                 .radius(8.)
                                 .child(symbol(&PROMPT, 15., ui.muted))
-                                .child(input),
+                                .child(input)
+                                .children(timing),
                         )
                         .child(hint(ui, tr!(ui, "machine.quickHint")).font(label_font(12., 500.))),
                 )
@@ -219,7 +241,8 @@ fn machine(ui: &Ui, form: &MachineForm, local: bool) -> El {
                     .w_full()
                     .gap(14.)
                     .child(f(0, tr!(ui, "machine.nameHint")))
-                    .child(f(1, "dev.example.com")),
+                    .child(f(1, "dev.example.com"))
+                    .children(timing),
             );
         }
         if form.advanced {
@@ -552,10 +575,35 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         Panel::Split(draft) => return Some(super::split::view(ui, state, draft)),
         Panel::Switcher { .. } => return Some(super::switcher::view(ui, state)),
         Panel::MachineMenu(_) | Panel::PageMenu(_) => return super::sidebar::menu(ui, state),
+        Panel::CommandMenu { .. } => return super::commands::menu(ui, state),
+        Panel::TerminalMenu(_) => return super::tabs::menu(ui, state),
         #[cfg(unix)]
         Panel::Inbox => return Some(drawer(ui, state, super::inbox::view(ui, state, overlays))),
         #[cfg(not(unix))]
         Panel::Inbox => return None,
+        Panel::RenameTerminal(form) => (
+            tr!(ui, "terminal.rename"),
+            col()
+                .w_full()
+                .gap(16.)
+                .child(hint(ui, tr!(ui, "terminal.renameHelp")))
+                .child(labeled_field(
+                    ui,
+                    tr!(ui, "form.name"),
+                    field_input(
+                        ui,
+                        tr!(ui, "form.name"),
+                        0,
+                        &form.edit,
+                        false,
+                        tr!(ui, "terminal.nameHint"),
+                    )
+                    .on_submit(|s: &mut AppState, _: &mut Tx| s.submit_form()),
+                )),
+            tr!(ui, "form.save").into(),
+            form.error.as_ref(),
+            false,
+        ),
         Panel::Machine(form) => {
             let local = form
                 .id
@@ -571,7 +619,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             };
             (
                 title,
-                machine(ui, form, local),
+                machine(ui, state, form, local),
                 tr!(ui, "form.save").to_owned(),
                 form.error.as_ref(),
                 !local && form.id.is_some(),
@@ -628,7 +676,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 .size(34., 34.)
                 .center()
                 .radius(7.)
-                .on_press(|s: &mut AppState| s.confirm_delete = true)
+                .on_press(|s: &mut AppState| s.request_delete())
                 .child(symbol(&TRASH, 17., ui.danger)),
         );
     }
@@ -655,6 +703,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             (&SERVER, 530., if f.error.is_some() { 466. } else { 406. })
         }
         Panel::Page(_) => (&PAGE, 544., 596.),
+        Panel::RenameTerminal(_) => (&EDIT, 420., 238.),
         _ => (&SERVER, 548., 592.),
     };
     let mut wrap = col()

@@ -1,19 +1,93 @@
 //! Talks to the Retty daemon that keeps local terminals alive while no window is open.
 
+pub(crate) mod pacing;
+
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use retty_daemon::{
-    Client, CreateSpec, DaemonInfo, Frame, SessionId, SessionInfo, ShutdownHandle, Size, Status,
+    Client, CreateSpec, DaemonInfo, Frame, SessionCapabilities, SessionId, SessionInfo,
+    ShutdownHandle, Size, Status,
 };
 
+use crate::diagnostics::{ConnectionDiagnostic, ConnectionStage};
 use crate::terminal::{LaunchCommand, SessionStatus};
+use pacing::{AdaptivePacer, FrameSample, LatestMailbox, PacingSnapshot};
 
 /// Frame rate for terminals nobody is looking at.
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(1);
 const FOREGROUND_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Shares one scheduler between input ACKs, visibility changes and delivered
+/// frames. The attachment handle serializes credit and interval writes.
+#[derive(Clone)]
+struct SharedPacing {
+    state: Arc<Mutex<AdaptivePacer>>,
+    stream: Arc<ShutdownHandle>,
+    started: Instant,
+}
+
+impl SharedPacing {
+    fn new(stream: ShutdownHandle, started: Instant) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AdaptivePacer::default())),
+            stream: Arc::new(stream),
+            started,
+        }
+    }
+
+    fn now(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn apply(&self, changed: Option<Duration>) {
+        if let Some(interval) = changed {
+            // Protocol 1 has no live interval update and retains its old behavior.
+            let _ = self.stream.set_interval(interval);
+        }
+    }
+
+    fn input_started(&self) {
+        let changed = self
+            .state
+            .lock()
+            .map(|mut pacer| pacer.input_started(self.now()))
+            .unwrap_or(None);
+        self.apply(changed);
+    }
+
+    fn input_acked(&self, round_trip: Duration) {
+        let now = self.now();
+        if let Ok(mut pacer) = self.state.lock() {
+            pacer.input_acked(now, round_trip);
+        }
+    }
+
+    fn set_visible(&self, visible: bool) {
+        let changed = self
+            .state
+            .lock()
+            .map(|mut pacer| pacer.set_visible(visible, self.now()))
+            .unwrap_or(None);
+        self.apply(changed);
+    }
+
+    fn frame_delivered(&self, mut sample: FrameSample) {
+        sample.at = self.now();
+        let changed = self
+            .state
+            .lock()
+            .map(|mut pacer| pacer.frame_delivered(sample))
+            .unwrap_or(None);
+        self.apply(changed);
+    }
+
+    fn snapshot(&self) -> Option<PacingSnapshot> {
+        Some(self.state.lock().ok()?.snapshot())
+    }
+}
 
 /// A reachable daemon socket.
 #[derive(Clone, Debug)]
@@ -23,36 +97,66 @@ pub struct DaemonLink {
     pub info: Option<DaemonInfo>,
     /// Set when the running daemon is older or newer than this program.
     pub mismatch: Option<String>,
+    /// Structured version diagnostics, without socket paths or peer details.
+    pub(crate) diagnostic: Option<ConnectionDiagnostic>,
+}
+
+fn socket_failure(error: &io::Error) -> ConnectionDiagnostic {
+    let stage = match error.kind() {
+        io::ErrorKind::NotFound => ConnectionStage::ServiceStart,
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => {
+            ConnectionStage::PortUnreachable
+        }
+        _ => ConnectionStage::ChannelInterrupted,
+    };
+    ConnectionDiagnostic::from_io(stage, error)
+}
+
+fn channel_failure(error: &io::Error) -> ConnectionDiagnostic {
+    ConnectionDiagnostic::from_io(ConnectionStage::ChannelInterrupted, error)
 }
 
 impl DaemonLink {
     /// Connects to an already running daemon.
     pub fn connect(socket: PathBuf) -> Result<Self, String> {
         let mut client =
-            Client::connect(&socket).map_err(|error| tr!("daemon.unreachable", error = error))?;
-        let (info, mismatch) = match client.hello() {
-            Ok(info) if info.build == retty_daemon::build_id() => (Some(info), None),
+            Client::connect(&socket).map_err(|error| socket_failure(&error).message())?;
+        let (info, mismatch, diagnostic) = match client.hello() {
+            Ok(info) if info.build == retty_daemon::build_id() => (Some(info), None, None),
             Ok(info) => {
                 let message = tr!(
                     "daemon.build",
                     server = info.build,
                     client = retty_daemon::build_id()
                 );
-                (Some(info), Some(message))
+                let diagnostic = ConnectionDiagnostic::new(ConnectionStage::VersionMismatch);
+                (Some(info), Some(message), Some(diagnostic))
             }
-            Err(_) => (None, Some(tr!("daemon.old").to_owned())),
+            Err(error) => {
+                let stage = match error.kind() {
+                    io::ErrorKind::InvalidData | io::ErrorKind::Other => {
+                        ConnectionStage::VersionMismatch
+                    }
+                    _ => ConnectionStage::ChannelInterrupted,
+                };
+                let diagnostic = ConnectionDiagnostic::from_io(stage, &error);
+                let message = diagnostic.message();
+                (None, Some(message), Some(diagnostic))
+            }
         };
         Ok(Self {
             socket,
             info,
             mismatch,
+            diagnostic,
         })
     }
 
     /// Connects to the user's daemon, starting `retty --daemon` in the background when needed.
     /// Protocol 7 can keep live PTYs in the holder across core upgrades.
     pub fn connect_or_start() -> Result<Self, String> {
-        let socket = retty_daemon::socket_path().map_err(|error| error.to_string())?;
+        let socket = retty_daemon::socket_path()
+            .map_err(|_| ConnectionDiagnostic::new(ConnectionStage::ServiceStart).message())?;
         if let Ok(link) = Self::connect(socket.clone())
             && (link.mismatch.is_none() || !link.prepare_upgrade())
         {
@@ -78,12 +182,7 @@ impl DaemonLink {
             .list()
             .map(|list| list.iter().any(|info| info.status == Status::Running))
             .unwrap_or(true);
-        let result = if running
-            && self
-                .info
-                .as_ref()
-                .is_some_and(|i| i.protocol == retty_daemon::PROTOCOL_VERSION)
-        {
+        let result = if running && self.info.as_ref().is_some_and(|i| i.supports_retire()) {
             client.retire()
         } else if running {
             return false;
@@ -107,18 +206,25 @@ impl DaemonLink {
                 tr!("daemon.upgrade", mismatch = mismatch)
             }
             (Some(info), None) => format!("daemon pid {}", info.pid),
-            (None, None) => "daemon".to_owned(),
+            (None, None) => self
+                .diagnostic
+                .as_ref()
+                .map_or_else(|| "daemon".to_owned(), ConnectionDiagnostic::message),
         }
     }
 
     pub(crate) fn client(&self) -> Result<Client, String> {
-        Client::connect(&self.socket).map_err(|error| tr!("daemon.connect", error = error))
+        Client::connect(&self.socket).map_err(|error| {
+            let diagnostic = socket_failure(&error);
+            tr!("daemon.connect", error = diagnostic.message())
+        })
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionInfo>, String> {
-        self.client()?
-            .list()
-            .map_err(|error| tr!("daemon.list", error = error))
+        self.client()?.list().map_err(|error| {
+            let diagnostic = channel_failure(&error);
+            tr!("daemon.list", error = diagnostic.message())
+        })
     }
 
     pub fn modern(&self) -> bool {
@@ -145,7 +251,10 @@ impl DaemonLink {
         };
         self.client()?
             .create_with_colors(spec, self.modern().then_some(colors))
-            .map_err(|error| tr!("daemon.create", error = error))
+            .map_err(|error| {
+                let diagnostic = channel_failure(&error);
+                tr!("daemon.create", error = diagnostic.message())
+            })
     }
 
     pub fn close(&self, id: SessionId) {
@@ -173,20 +282,42 @@ impl DaemonLink {
         ended: mpsc::Sender<SessionStatus>,
         lease: impl Send + 'static,
     ) -> Result<DaemonSession, String> {
+        let pacing_started = Instant::now();
         let id = info.id;
         let mut attachment = if self.info.as_ref().is_some_and(|i| i.protocol >= 7) {
             Client::observe(&self.socket, id)
         } else {
             Client::attach(&self.socket, id)
         }
-        .map_err(|error| tr!("daemon.attach", error = error))?;
+        .map_err(|error| {
+            let stage = if error.kind() == io::ErrorKind::NotFound {
+                ConnectionStage::SessionMissing
+            } else {
+                ConnectionStage::ChannelInterrupted
+            };
+            let diagnostic = ConnectionDiagnostic::from_io(stage, &error);
+            tr!("daemon.attach", error = diagnostic.message())
+        })?;
         let detach = attachment.shutdown_handle().ok();
         let abort = attachment.shutdown_handle().ok();
         let visibility = attachment.shutdown_handle().ok();
+        let live_interval = self.info.as_ref().is_some_and(|info| info.protocol >= 2);
+        let pacing = if live_interval {
+            attachment.shutdown_handle().ok()
+        } else {
+            None
+        }
+        .map(|stream| SharedPacing::new(stream, pacing_started));
+        let control_pacing = pacing.clone();
+        let ack_pacing = pacing.clone();
         let (commands, command_rx) = mpsc::channel::<Command>();
         let mut client = self
             .client()?
-            .pipeline(abort)
+            .pipeline_with_input_ack(abort, move |elapsed| {
+                if let Some(pacing) = &ack_pacing {
+                    pacing.input_acked(elapsed);
+                }
+            })
             .map_err(|e| tr!("daemon.controlThread", error = e))?;
         std::thread::Builder::new()
             .name(format!("retty-control-{id}"))
@@ -198,6 +329,9 @@ impl DaemonLink {
                         Command::Input(mut bytes) => {
                             // Coalesce queued keystrokes behind a slow SSH acknowledgement,
                             // preserving the ordering of resize and close requests.
+                            if let Some(pacing) = &control_pacing {
+                                pacing.input_started();
+                            }
                             while bytes.len() < 65536
                                 && let Ok(following) = command_rx.try_recv()
                             {
@@ -208,6 +342,8 @@ impl DaemonLink {
                                     break;
                                 }
                             }
+                            // Pipeline::input only queues. Do not report its return as RTT;
+                            // the integrated real-ACK callback feeds SharedPacing::input_acked.
                             client.input(id, &bytes)
                         }
                         Command::Resize(mut size) => {
@@ -222,7 +358,9 @@ impl DaemonLink {
                             client.resize(id, size)
                         }
                         Command::Interval(duration) => {
-                            if let Some(visibility) = &visibility {
+                            if let Some(pacing) = &control_pacing {
+                                pacing.set_visible(duration < BACKGROUND_INTERVAL);
+                            } else if live_interval && let Some(visibility) = &visibility {
                                 let _ = visibility.set_interval(duration);
                             }
                             Ok(())
@@ -246,9 +384,44 @@ impl DaemonLink {
             })
             .map_err(|error| tr!("daemon.controlThread", error = error))?;
 
-        // Start reading frames only after the control channel is ready. If this
-        // spawn fails, dropping commands also releases the idle control worker.
+        // Hydrated frames are complete snapshots. Keep one pending snapshot instead of
+        // stopping credit (and building stale work) when the UI is busy. The final frame
+        // cannot be superseded because the reader closes the mailbox immediately after it.
+        let mailbox = Arc::new(LatestMailbox::<(Box<Frame>, usize, Duration)>::default());
+        let delivery_mailbox = Arc::clone(&mailbox);
+        let delivery_abort = attachment.shutdown_handle().ok();
+        let delivery_pacing = pacing.clone();
         std::thread::Builder::new()
+            .name(format!("retty-deliver-{id}"))
+            .spawn(move || {
+                while let Some(((frame, payload_bytes, handling), coalesced)) =
+                    delivery_mailbox.recv()
+                {
+                    let started = Instant::now();
+                    if frames.send(frame).is_err() {
+                        delivery_mailbox.close();
+                        if let Some(abort) = &delivery_abort {
+                            let _ = abort.shutdown();
+                        }
+                        return;
+                    }
+                    if let Some(pacing) = &delivery_pacing {
+                        pacing.frame_delivered(FrameSample {
+                            at: Duration::ZERO,
+                            payload_bytes,
+                            handling,
+                            downstream_wait: started.elapsed(),
+                            coalesced,
+                        });
+                    }
+                }
+            })
+            .map_err(|error| tr!("daemon.attachThread", error = error))?;
+
+        // Start reading frames only after the control channel is ready. If this
+        // spawn fails, closing the mailbox also releases the delivery worker.
+        let reader_mailbox = Arc::clone(&mailbox);
+        let reader = std::thread::Builder::new()
             .name(format!("retty-attach-{id}"))
             .spawn(move || {
                 let mut last_status = Status::Running;
@@ -256,39 +429,74 @@ impl DaemonLink {
                     match attachment.recv() {
                         Ok(frame) => {
                             last_status = frame.session.status.clone();
-                            if frames.send(Box::new(frame)).is_err() {
+                            let handling = Instant::now();
+                            let payload_bytes = frame_payload_bytes(&frame);
+                            if !reader_mailbox.offer((
+                                Box::new(frame),
+                                payload_bytes,
+                                handling.elapsed(),
+                            )) {
                                 return;
                             }
                         }
                         Err(error) => break ended_status(&last_status, &error),
                     }
                 };
-                drop(frames);
+                reader_mailbox.close();
                 let _ = ended.send(status);
-            })
-            .map_err(|error| tr!("daemon.attachThread", error = error))?;
+            });
+        if let Err(error) = reader {
+            mailbox.close();
+            return Err(tr!("daemon.attachThread", error = error));
+        }
 
         Ok(DaemonSession {
-            modern: self.modern(),
+            // Kept for the history caller, but now scoped to this holder's session.
+            modern: info.capabilities.logical_history,
+            capabilities: info.capabilities,
             palette: None,
             id,
             socket: self.socket.clone(),
             commands,
             detach,
+            pacing,
             viewport: None,
             waker: Default::default(),
         })
     }
 }
 
+/// Approximate decoded payload for trend comparisons. Exact encrypted wire
+/// bytes are measured by scripts/test-ssh-link.py, outside the protocol codec.
+fn frame_payload_bytes(frame: &Frame) -> usize {
+    let base = frame
+        .vt
+        .len()
+        .saturating_add(frame.title.len())
+        .saturating_add(frame.clipboard.as_ref().map_or(0, |(_, text)| text.len()));
+    frame.pictures.iter().fold(base, |total, picture| {
+        total.saturating_add(
+            picture
+                .bitmap
+                .as_ref()
+                .map_or(0, |bitmap| bitmap.rgba.len()),
+        )
+    })
+}
+
 fn ended_status(last: &Status, error: &io::Error) -> SessionStatus {
     match last {
         Status::Exited { code, .. } => SessionStatus::Exited(Some(*code)),
-        Status::Failed(reason) => SessionStatus::Lost(reason.clone()),
-        Status::Running if error.kind() == io::ErrorKind::NotFound => {
-            SessionStatus::Lost(tr!("daemon.sessionMissing").into())
+        Status::Failed(_) => {
+            SessionStatus::Lost(ConnectionDiagnostic::new(ConnectionStage::ProcessExit).message())
         }
-        Status::Running => SessionStatus::Lost(tr!("daemon.disconnected", error = error)),
+        Status::Running if error.kind() == io::ErrorKind::NotFound => SessionStatus::Lost(
+            ConnectionDiagnostic::new(ConnectionStage::SessionMissing).message(),
+        ),
+        Status::Running => {
+            let diagnostic = channel_failure(error);
+            SessionStatus::Lost(tr!("daemon.disconnected", error = diagnostic.message()))
+        }
     }
 }
 
@@ -303,7 +511,9 @@ enum Command {
 
 /// The GUI's handle on one daemon session.
 pub struct DaemonSession {
+    /// Per-session logical history support (the field name is retained for `history`).
     pub modern: bool,
+    capabilities: SessionCapabilities,
     palette: Option<Box<crate::queries::Colors>>,
     id: SessionId,
     pub socket: PathBuf,
@@ -311,6 +521,7 @@ pub struct DaemonSession {
     pub waker: crate::terminal::SharedWaker,
     commands: mpsc::Sender<Command>,
     detach: Option<ShutdownHandle>,
+    pacing: Option<SharedPacing>,
 }
 
 impl Drop for DaemonSession {
@@ -323,14 +534,24 @@ impl Drop for DaemonSession {
 }
 
 impl DaemonSession {
+    pub fn capabilities(&self) -> SessionCapabilities {
+        self.capabilities
+    }
+
     pub fn set_palette(&mut self, colors: crate::queries::Colors) {
-        if self.modern && self.palette.as_deref() != Some(&colors) {
+        if self.capabilities.palette && self.palette.as_deref() != Some(&colors) {
             self.palette = Some(Box::new(colors));
             let _ = self.commands.send(Command::Palette(colors));
         }
     }
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Connection point for #13: recent control/echo/frame distributions and
+    /// bounded queue costs, without exposing locks to the UI sampler.
+    pub(crate) fn pacing_snapshot(&self) -> Option<PacingSnapshot> {
+        self.pacing.as_ref()?.snapshot()
     }
 
     /// Slows the frame stream down while the terminal isn't visible.
@@ -372,7 +593,11 @@ fn start_daemon(socket: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let exe = std::env::current_exe().map_err(|error| tr!("daemon.executable", error = error))?;
+    let service_error = |error: &io::Error| {
+        ConnectionDiagnostic::from_io(ConnectionStage::ServiceStart, error).message()
+    };
+    let exe = std::env::current_exe()
+        .map_err(|error| tr!("daemon.executable", error = service_error(&error)))?;
     let log = socket.with_file_name("daemon.log");
     if let Some(parent) = socket.parent().filter(|dir| !dir.exists()) {
         use std::os::unix::fs::DirBuilderExt;
@@ -380,7 +605,7 @@ fn start_daemon(socket: &Path) -> Result<(), String> {
             .recursive(true)
             .mode(0o700)
             .create(parent)
-            .map_err(|error| tr!("daemon.folder", error = error))?;
+            .map_err(|error| tr!("daemon.folder", error = service_error(&error)))?;
     }
     let stderr = std::fs::OpenOptions::new()
         .create(true)
@@ -398,10 +623,49 @@ fn start_daemon(socket: &Path) -> Result<(), String> {
         // Its own process group: Ctrl+C in the launching terminal must not reach it.
         .process_group(0)
         .spawn()
-        .map_err(|error| tr!("daemon.start", error = error))?;
+        .map_err(|error| tr!("daemon.start", error = service_error(&error)))?;
     // Reap it if it exits while this window is still open.
     std::thread::spawn(move || {
         let _ = child.wait();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::ConnectionStage;
+
+    #[test]
+    fn distinguishes_process_exit_missing_session_and_channel_loss() {
+        let exited = ended_status(
+            &Status::Exited {
+                code: 19,
+                signal: Some("SIGTERM".into()),
+            },
+            &io::Error::new(io::ErrorKind::UnexpectedEof, "closed"),
+        );
+        assert_eq!(exited, SessionStatus::Exited(Some(19)));
+
+        let missing = ended_status(
+            &Status::Running,
+            &io::Error::new(io::ErrorKind::NotFound, "session secret-path lost"),
+        );
+        let SessionStatus::Lost(message) = missing else {
+            panic!("missing session must not be reported as a transport failure")
+        };
+        let diagnostic = ConnectionDiagnostic::from_message(&message);
+        assert_eq!(diagnostic.stage(), ConnectionStage::SessionMissing);
+        assert!(!message.contains("secret-path"));
+
+        let disconnected = ended_status(
+            &Status::Running,
+            &io::Error::new(io::ErrorKind::ConnectionReset, "token must not survive"),
+        );
+        let SessionStatus::Lost(message) = disconnected else {
+            panic!("transport loss must remain distinct from process exit")
+        };
+        assert!(message.contains("channel interrupted"));
+        assert!(!message.contains("token"));
+    }
 }

@@ -332,6 +332,9 @@ impl Kitty {
         options: &Options,
         payload: &[u8],
     ) -> Result<Option<super::Command>, Error> {
+        if options.cols.is_some_and(|v| v > 4096) || options.rows.is_some_and(|v| v > 4096) {
+            return Err(Error::too_large("placement axis exceeds 4096 cells"));
+        }
         match options.action.unwrap_or(b't') {
             b'q' => {
                 if payload.is_empty() {
@@ -354,6 +357,11 @@ impl Kitty {
                         cols: options.cols.unwrap_or(0),
                         rows: options.rows.unwrap_or(0),
                         advance: options.advance.unwrap_or(true),
+                        layout: super::PictureLayout {
+                            auto_width: options.cols.is_none(),
+                            auto_height: options.rows.is_none(),
+                            ..super::PictureLayout::default()
+                        },
                     }))
                 } else {
                     Ok(None)
@@ -375,6 +383,11 @@ impl Kitty {
                     cols: options.cols.unwrap_or(0),
                     rows: options.rows.unwrap_or(0),
                     advance: options.advance.unwrap_or(true),
+                    layout: super::PictureLayout {
+                        auto_width: options.cols.is_none(),
+                        auto_height: options.rows.is_none(),
+                        ..super::PictureLayout::default()
+                    },
                 }))
             }
             b'd' => {
@@ -726,6 +739,7 @@ mod tests {
                 cols,
                 rows,
                 advance,
+                ..
             }) => {
                 assert_eq!(id, 7);
                 assert_eq!(bitmap.width, 1);
@@ -939,6 +953,13 @@ mod tests {
 
         let (command, reply) = kitty.feed(&packet(
             "a=T,i=1,f=32,s=4096,v=4096",
+            &encoded(&[0, 0, 0, 0]),
+        ));
+        assert!(command.is_none());
+        assert!(status(reply).contains("ENOSPC:"));
+
+        let (command, reply) = kitty.feed(&packet(
+            "a=T,i=1,f=32,s=1,v=1,c=4097",
             &encoded(&[0, 0, 0, 0]),
         ));
         assert!(command.is_none());

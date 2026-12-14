@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        9
+        10
     };
 }
 
@@ -42,6 +42,11 @@ pub struct DaemonInfo {
 }
 
 impl DaemonInfo {
+    /// Protocol 7 separated the public service from the PTY holder.
+    pub fn supports_retire(&self) -> bool {
+        (7..=PROTOCOL_VERSION).contains(&self.protocol)
+    }
+
     /// Protocol 4 can still serve an active shell and unpaced file requests.
     pub fn compatible(&self) -> bool {
         (4..=PROTOCOL_VERSION).contains(&self.protocol)
@@ -92,6 +97,29 @@ pub enum Status {
     Failed(String),
 }
 
+/// Features implemented by the process that owns one PTY. During an upgrade,
+/// holders of different versions can serve sessions through the same daemon.
+/// Missing fields are deliberately conservative: an old holder must not gain
+/// features merely because the public daemon is new.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionCapabilities {
+    pub hyperlinks: bool,
+    pub logical_history: bool,
+    pub graphics: bool,
+    pub palette: bool,
+}
+
+impl SessionCapabilities {
+    /// Features emitted by this version of the PTY holder.
+    pub const CURRENT: Self = Self {
+        hyperlinks: true,
+        logical_history: true,
+        graphics: true,
+        palette: true,
+    };
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: SessionId,
@@ -109,6 +137,9 @@ pub struct SessionInfo {
     /// directory as of the last `list`, `snapshot` or attach. `None` if unknown.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// Actual holder-side features, not capabilities inferred from the public daemon version.
+    #[serde(default)]
+    pub capabilities: SessionCapabilities,
 }
 
 /// A self-contained viewport. Replacing an older frame never requires replaying shell input.
@@ -481,6 +512,36 @@ mod tests {
             hello,
             serde_json::json!({"hello": {"protocol": 2, "build": "b", "pid": 7, "sessions": 1}})
         );
+    }
+
+    #[test]
+    fn session_capabilities_default_conservatively_and_ignore_future_fields() {
+        let legacy = serde_json::json!({
+            "id": SessionId::nil(),
+            "pid": 42,
+            "shell": "/bin/sh",
+            "args": [],
+            "initial_cwd": "/",
+            "size": {"rows": 30, "cols": 100},
+            "status": "running",
+            "revision": 7,
+            "future_holder_field": {"anything": true}
+        });
+        let old: SessionInfo = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.capabilities, SessionCapabilities::default());
+        assert!(!old.capabilities.hyperlinks);
+        assert!(!old.capabilities.logical_history);
+        assert!(!old.capabilities.graphics);
+        assert!(!old.capabilities.palette);
+
+        let mut current = serde_json::to_value(SessionInfo {
+            capabilities: SessionCapabilities::CURRENT,
+            ..old
+        })
+        .unwrap();
+        current["capabilities"]["future_feature"] = serde_json::json!(true);
+        let decoded: SessionInfo = serde_json::from_value(current).unwrap();
+        assert_eq!(decoded.capabilities, SessionCapabilities::CURRENT);
     }
 
     #[test]

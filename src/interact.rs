@@ -8,7 +8,9 @@ use rune::{Drag, Phase, PointerEvent, TextEdit, Tx, WheelEvent};
 
 use crate::app::{AppState, Search, SelectUnit, Selection};
 use crate::terminal::KeyModes;
-use crate::terminal::{CellText, MouseKind, cells_text, encode_key, encode_mouse, row_cells};
+use crate::terminal::{
+    CellText, MouseKind, cells_text, encode_key, encode_mouse, grapheme_bounds, row_cells,
+};
 
 pub const SEARCH_FIELD: &str = "search-field";
 
@@ -36,9 +38,102 @@ fn word_bounds(cells: &[CellText], col: u16) -> (u16, u16) {
     (cells[start].0, cells[end].0)
 }
 
+pub(crate) struct LinkHover {
+    pub id: usize,
+    pub row: u16,
+    pub cols: std::ops::Range<u16>,
+    pub flash_until: Option<f64>,
+    /// Only a normalized HTTP(S) authority is retained for the status bar.
+    pub preview: Option<String>,
+}
+
+impl LinkHover {
+    fn new(id: usize, row: u16, hit: &LinkHit) -> Self {
+        Self {
+            id,
+            row,
+            cols: hit.cols.clone(),
+            flash_until: None,
+            preview: http_host_preview(&hit.url),
+        }
+    }
+}
+
+struct LinkHit {
+    url: String,
+    cols: std::ops::Range<u16>,
+}
+
+/// A deliberately lossy preview: no user info, path, query, fragment or full URL.
+/// Returning `None` for malformed or unreasonable authorities is safer than guessing.
+fn http_host_preview(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains(links::is_terminator) {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let (host, port, brackets) = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let close = bracketed.find(']')?;
+        let host = &bracketed[..close];
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let tail = &bracketed[close + 1..];
+        let port = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?),
+        };
+        (host, port, true)
+    } else {
+        if host_port.matches(':').count() > 1 {
+            return None;
+        }
+        match host_port.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port), false),
+            None => (host_port, None, false),
+        }
+    };
+    let host = host.trim_end_matches('.').to_lowercase();
+    if host.is_empty()
+        || host.len() > 253
+        || (!brackets
+            && !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    {
+        return None;
+    }
+    let port = match port {
+        None | Some("") => None,
+        Some(port) if port.bytes().all(|b| b.is_ascii_digit()) => match port.parse::<u16>() {
+            Ok(0) | Err(_) => return None,
+            Ok(port) if port == default_port => None,
+            Ok(port) => Some(port),
+        },
+        Some(_) => return None,
+    };
+    let host = if brackets { format!("[{host}]") } else { host };
+    Some(match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+fn shortcut(mods: rune::Mods) -> bool {
+    mods.cmd || (!cfg!(target_os = "macos") && mods.ctrl)
+}
+
 /// Follow soft wraps only. Notebook URLs commonly split across three or more
 /// visual rows. A hard line break must never become part of the token.
-fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Link> {
+fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<LinkHit> {
     let (rows, cols) = screen.size();
     let col = if screen.cell(row, col)?.is_wide_continuation() {
         col.checked_sub(1)?
@@ -53,9 +148,14 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Lin
         first -= 1;
     }
     let mut line = String::new();
+    let mut positions = Vec::new();
     let mut index = 0;
     let mut wraps = false;
     for r in first..rows.get() {
+        // Bound work on both hover and click, even for unbroken terminal output.
+        if usize::from(r - first + 1) * usize::from(cols.get()) > 16384 {
+            return None;
+        }
         for c in 0..cols.get() {
             let cell = screen.cell(r, c)?;
             if cell.is_wide_continuation()
@@ -74,6 +174,9 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Lin
             if (r, c) < (row, col) {
                 index += value.chars().count();
             }
+            if r == row {
+                positions.push((c, line.len(), line.len() + value.len()));
+            }
             line.push_str(value);
         }
         wraps = screen.row_wrapped(r);
@@ -88,24 +191,78 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<links::Lin
     }
     let link = links::link_at(&line, index)?;
     let (scheme, _) = link.url.split_once(':')?;
-    ["http", "https", "mailto"]
+    if !["http", "https", "mailto"]
         .iter()
         .any(|s| scheme.eq_ignore_ascii_case(s))
-        .then_some(link)
+    {
+        return None;
+    }
+    let mut cells = positions
+        .into_iter()
+        .filter(|(_, start, end)| *start < link.end && *end > link.start);
+    let start = cells.next()?.0;
+    let last = cells.next_back().map_or(start, |c| c.0);
+    let end = last
+        + if screen.cell(row, last)?.is_wide() {
+            2
+        } else {
+            1
+        };
+    Some(LinkHit {
+        url: link.url,
+        cols: start..end,
+    })
 }
 
 /// Explicit OSC 8 destinations survive hard-wrapped TUI labels. Never infer a
 /// target by joining separate lines when the program did not supply one.
-fn link_url(session: &crate::terminal::TerminalSession, row: u16, col: u16) -> Option<String> {
+fn link_hit(session: &crate::terminal::TerminalSession, row: u16, col: u16) -> Option<LinkHit> {
     session
         .hyperlink(row, col)
-        .map(str::to_owned)
-        .or_else(|| link_at_cell(session.screen(), row, col).map(|link| link.url))
+        .map(|(url, cols)| LinkHit {
+            url: url.to_owned(),
+            cols,
+        })
+        .or_else(|| link_at_cell(session.screen(), row, col))
 }
 
 impl AppState {
     fn pane_terminal(&self, slot: usize) -> Option<usize> {
         self.visible_ids().get(slot).copied()
+    }
+
+    /// Redacted destination for the status bar, never for logs or persistence.
+    pub(crate) fn link_preview(&self) -> Option<&str> {
+        let hover = self.link_hover.as_ref()?;
+        if !self.visible_ids().contains(&hover.id) {
+            return None;
+        }
+        hover.preview.as_deref()
+    }
+
+    /// Hidden tabs must not retain a cell hit or a pressed destination.
+    /// Called when a pane mounts or changes geometry, including after tab switches.
+    pub(crate) fn prune_link_cache(&mut self) {
+        let hover_hidden = self
+            .link_hover
+            .as_ref()
+            .is_some_and(|h| !self.visible_ids().contains(&h.id));
+        if hover_hidden {
+            self.link_hover = None;
+        }
+        let miss_hidden = self
+            .link_miss
+            .is_some_and(|(id, _, _)| !self.visible_ids().contains(&id));
+        if miss_hidden {
+            self.link_miss = None;
+        }
+        let press_hidden = self
+            .pressed_link
+            .as_ref()
+            .is_some_and(|(id, _)| !self.visible_ids().contains(id));
+        if press_hidden {
+            self.pressed_link = None;
+        }
     }
 
     /// The cell under a point in a pane's own coordinates.
@@ -120,16 +277,40 @@ impl AppState {
         (row as u16, col as u16)
     }
 
-    /// No-button pointer motion: report cell changes in DECSET 1003 mode only.
+    /// Only highlight a link when a click would actually open it.
     pub fn pane_hover(&mut self, slot: usize, event: &PointerEvent, mods: rune::Mods) {
         // Shift retains terminal selection, and held buttons are handled by pane_drag.
-        if event.pressing || event.touch() || mods.shift {
+        if event.pressing {
+            return;
+        }
+        if event.touch() || mods.shift {
+            self.link_hover = None;
+            self.link_miss = None;
             return;
         }
         let Some(id) = self.pane_terminal(slot) else {
             return;
         };
         let (row, col) = self.cell_at(slot, event.x, event.y);
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let active = shortcut(mods)
+            || (mods == rune::Mods::NONE
+                && session.screen().mouse_protocol_mode() == vt100::MouseProtocolMode::None);
+        let key = (id, row, col);
+        if !active {
+            self.link_hover = None;
+            self.link_miss = None;
+        } else if self.link_miss != Some(key)
+            && !self
+                .link_hover
+                .as_ref()
+                .is_some_and(|h| h.id == id && h.row == row && h.cols.contains(&col))
+        {
+            self.link_hover = link_hit(session, row, col).map(|hit| LinkHover::new(id, row, &hit));
+            self.link_miss = self.link_hover.is_none().then_some(key);
+        }
         if self.mouse_hover == Some((id, row, col)) {
             return;
         }
@@ -145,6 +326,17 @@ impl AppState {
     /// A later entry into the same cell is a new hover, not a duplicate pixel move.
     pub fn pane_hover_leave(&mut self, slot: usize) {
         let id = self.pane_terminal(slot);
+        self.link_miss = None;
+        if self.link_hover.as_ref().is_some_and(|h| Some(h.id) == id) {
+            self.link_hover = None;
+        }
+        if self
+            .pressed_link
+            .as_ref()
+            .is_some_and(|(pressed, _)| Some(*pressed) == id)
+        {
+            self.pressed_link = None;
+        }
         if id.is_none()
             || self
                 .mouse_hover
@@ -161,17 +353,19 @@ impl AppState {
         };
         let (row, col) = self.cell_at(slot, drag.x, drag.y);
         let mods = drag.press_mods();
-        let shortcut = mods.cmd || (!cfg!(target_os = "macos") && mods.ctrl);
+        let shortcut = shortcut(mods);
         if self.pressed_link.is_some()
             && (drag.cancelled()
                 || drag.dx.hypot(drag.dy) > 4.0
                 || self.cell_at(slot, drag.start_x, drag.start_y) != (row, col))
         {
             self.pressed_link = None;
+            self.link_hover = None;
         }
         match drag.phase {
             Phase::Down => {
                 self.pressed_link = None;
+                self.link_hover = None;
                 self.focus_slot(slot);
                 tx.focus(crate::app::pane_name(slot), false);
                 if let Some(session) = self.session(id)
@@ -185,11 +379,16 @@ impl AppState {
                     self.mouse_report = Some((slot, 0));
                     return;
                 }
-                if drag.clicks == 1 && (mods == rune::Mods::NONE || shortcut) {
-                    self.pressed_link = self
+                if drag.clicks == 1
+                    && !mods.shift
+                    && (mods == rune::Mods::NONE || shortcut)
+                    && let Some(hit) = self
                         .session(id)
-                        .and_then(|session| link_url(session, row, col))
-                        .map(|url| (id, url));
+                        .and_then(|session| link_hit(session, row, col))
+                {
+                    let hover = LinkHover::new(id, row, &hit);
+                    self.pressed_link = Some((id, hit.url));
+                    self.link_hover = Some(hover);
                 }
                 if !shortcut {
                     self.start_selection(id, row, col, drag.clicks);
@@ -233,8 +432,12 @@ impl AppState {
                 if let Some((pressed_id, url)) = self.pressed_link.take()
                     && pressed_id == id
                     && let Some(session) = self.session(id)
-                    && link_url(session, row, col).is_some_and(|current| current == url)
+                    && let Some(hit) = link_hit(session, row, col)
+                    && hit.url == url
                 {
+                    let mut hover = LinkHover::new(id, row, &hit);
+                    hover.flash_until = Some(tx.clock() + 0.32);
+                    self.link_hover = Some(hover);
                     self.open_link(id, &url, tx);
                 }
             }
@@ -253,15 +456,21 @@ impl AppState {
             _ => SelectUnit::Cell,
         };
         let (start, end) = match unit {
-            SelectUnit::Cell => (col, col),
-            SelectUnit::Word => word_bounds(&row_cells(session.screen(), row), col),
+            SelectUnit::Cell => grapheme_bounds(session.screen(), row, col),
+            SelectUnit::Word => {
+                let (start, end) = word_bounds(&row_cells(session.screen(), row), col);
+                (
+                    grapheme_bounds(session.screen(), row, start).0,
+                    grapheme_bounds(session.screen(), row, end).1,
+                )
+            }
             SelectUnit::Line => (0, cols.saturating_sub(1)),
         };
         self.selections.insert(
             id,
             Selection {
                 anchor: (line, start),
-                head: (line, if unit == SelectUnit::Cell { col } else { end }),
+                head: (line, if unit == SelectUnit::Cell { start } else { end }),
                 anchor_end: (line, end),
                 unit,
             },
@@ -275,14 +484,23 @@ impl AppState {
         let line = session.top_line() + usize::from(row);
         let cols = session.size().1;
         let cells = row_cells(session.screen(), row);
+        let cell_bounds = grapheme_bounds(session.screen(), row, col);
+        let (word_start, word_end) = word_bounds(&cells, col);
+        let word_bounds = (
+            grapheme_bounds(session.screen(), row, word_start).0,
+            grapheme_bounds(session.screen(), row, word_end).1,
+        );
         let Some(selection) = self.selections.get_mut(&id) else {
             return;
         };
         let before = (line, col) < selection.anchor;
         selection.head = match selection.unit {
-            SelectUnit::Cell => (line, col),
+            SelectUnit::Cell => {
+                let (start, end) = cell_bounds;
+                (line, if before { start } else { end })
+            }
             SelectUnit::Word => {
-                let (start, end) = word_bounds(&cells, col);
+                let (start, end) = word_bounds;
                 (line, if before { start } else { end })
             }
             SelectUnit::Line => (line, if before { 0 } else { cols.saturating_sub(1) }),
@@ -352,11 +570,16 @@ impl AppState {
             session.clear_history();
             session.send(vec![0x0c]);
             self.selections.remove(&id);
+            self.command_selection.remove(&id);
+            self.command_flash = self.command_flash.filter(|flash| flash.id != id);
         }
     }
 
     /// Wheel over a pane: program mouse reports, arrow keys in full-screen programs, or history.
     pub fn pane_wheel(&mut self, slot: usize, event: &WheelEvent) -> bool {
+        self.link_hover = None;
+        self.link_miss = None;
+        self.pressed_link = None;
         let Some(id) = self.pane_terminal(slot) else {
             return false;
         };
@@ -624,6 +847,47 @@ mod tests {
         assert_eq!(
             link_at_cell(p.screen(), 4, 0).unwrap().url,
             "mailto:a@example.org"
+        );
+    }
+
+    #[test]
+    fn http_preview_contains_only_a_normalized_host_and_needed_port() {
+        let secret = "https://user:secret@ExAmPle.Org.:443/private?token=abc#fragment";
+        assert_eq!(http_host_preview(secret).as_deref(), Some("example.org"));
+        for leaked in ["user", "secret", "private", "token", "abc", "fragment"] {
+            assert!(!http_host_preview(secret).unwrap().contains(leaked));
+        }
+        assert_eq!(
+            http_host_preview("http://name:password@LOCALHOST:8080/lab").as_deref(),
+            Some("localhost:8080")
+        );
+        assert_eq!(
+            http_host_preview("http://example.org:080").as_deref(),
+            Some("example.org")
+        );
+        assert_eq!(
+            http_host_preview("http://[::1]:80").as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(
+            http_host_preview("https://[::1]:8443").as_deref(),
+            Some("[::1]:8443")
+        );
+        for url in [
+            "mailto:user@example.org",
+            "https://user:secret@example.org:bad/path",
+            "https://user:secret@example.org:0/path",
+            "https://user:secret@/path",
+            r"https://real.example\@misleading.example",
+            "https://[malformed]/",
+            "https://abc%40hidden.example",
+            "file:///tmp/private",
+        ] {
+            assert_eq!(http_host_preview(url), None, "{url}");
+        }
+        assert_eq!(
+            http_host_preview(&format!("https://{}.example", "a".repeat(254))),
+            None
         );
     }
 

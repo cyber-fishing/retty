@@ -81,17 +81,22 @@ impl AppState {
     }
 
     pub fn activate_terminal(&mut self, id: usize) {
-        let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {
-            return;
+        let activate = {
+            let Some(view) = self.pages.get(&self.config.active_page_id) else {
+                return;
+            };
+            if !view.tabs.contains(&id) {
+                return;
+            }
+            view.active != Some(id)
         };
-        if !view.tabs.contains(&id) {
-            return;
-        }
-        if view.active != Some(id) {
-            self.preedit.clear();
+        if activate {
+            self.cancel_ime();
             self.mouse_report = None;
             self.wheel_accum = 0.;
-            view.focus(id);
+            if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
+                view.focus(id);
+            }
             self.save();
         }
         self.focus_requested = true;
@@ -264,7 +269,7 @@ impl AppState {
         {
             group.zoomed = !group.zoomed;
             view.focus(id);
-            self.preedit.clear();
+            self.cancel_ime();
             self.focus_requested = true;
             self.save();
         }

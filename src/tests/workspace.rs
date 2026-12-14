@@ -656,30 +656,103 @@ fn removal_prompt_keeps_the_draft_and_requires_a_separate_action() {
     rt.set_viewport((520., 360.), 1.);
     rt.frame(0.);
     rt.frame(0.4);
+    rt.update(|state, _| {
+        let field = state.form_field(0);
+        field.anchor = 2;
+        field.focus = 7;
+    });
+    rt.frame(0.5);
     press_button(&mut rt, "form-delete");
     rt.frame(0.6);
     rt.frame(0.9);
     assert!(rt.find("remove-prompt").is_some());
     assert!(rt.find("form-delete").is_none());
     assert!(rt.find("confirm-remove").is_some());
+    assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
     rt.key(Key::Enter.into());
     rt.key(KeyEvent {
         key: Key::Command('s'),
         mods: rune::Mods::CMD,
     });
     rt.frame(1.0);
-    assert!(rt.state.confirm_delete);
+    assert!(rt.state.confirm_delete.is_some());
     assert_ne!(rt.state.config.page(&page).unwrap().name, "unsaved");
     rt.key(Key::Escape.into());
     rt.frame(1.1);
     rt.frame(1.4);
-    assert!(!rt.state.confirm_delete);
+    assert!(rt.state.confirm_delete.is_none());
     assert_eq!(rt.state.form_field(0).text, "unsaved");
+    assert_eq!(rt.state.form_field(0).anchor, 2);
+    assert_eq!(rt.state.form_field(0).focus, 7);
+    assert_eq!(focused_key(&rt).as_deref(), Some("form-field-0"));
     press_button(&mut rt, "form-delete");
     rt.frame(1.6);
     rt.frame(1.9);
-    press_button(&mut rt, "confirm-remove");
+    rt.key(Key::Tab.into());
+    rt.frame(2.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("confirm-remove"));
+    rt.key(Key::Enter.into());
     rt.frame(2.1);
     assert!(rt.state.config.page(&page).is_none());
     assert!(matches!(rt.state.panel, app::Panel::None));
+}
+
+#[test]
+fn removal_prompt_stays_bounded_in_light_dark_and_narrow_windows() {
+    for theme in [
+        crate::appearance::Theme::Dark,
+        crate::appearance::Theme::Light,
+    ] {
+        let mut state = state_with_terminal();
+        state.config.appearance.theme = theme;
+        let local = state.config.active_page().machine_id.clone();
+        state.new_page(&local);
+        let page = state.active_page_id();
+        state.open_page_settings(&page);
+        let mut rt = runtime(state);
+        rt.set_viewport((520., 360.), 1.);
+        rt.frame(0.);
+        rt.frame(0.4);
+        press_button(&mut rt, "form-delete");
+        rt.frame(0.8);
+        rt.frame(1.1);
+        let (rect, _) = rt.presented("remove-prompt").unwrap();
+        assert!(rect[0] >= 0. && rect[1] >= 0., "{theme:?}: {rect:?}");
+        assert!(rect[0] + rect[2] <= 520. && rect[1] + rect[3] <= 360.);
+        assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
+        assert!(rt.find("confirm-remove").is_some());
+        rt.key(Key::Escape.into());
+        rt.frame(1.5);
+        assert!(rt.state.config.page(&page).is_some());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn latency_preview_follows_the_draft_and_picker_without_starting_a_shell() {
+    use crate::latency::{Endpoint, Reading};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    assert!(rt.find("status-latency").is_none());
+    rt.state.open_machine_form(None);
+    rt.state.form_field(1).text = format!("ssh -p {port} demo@127.0.0.1");
+    let key = Endpoint::Ssh("demo@127.0.0.1".into(), Some(port));
+    assert!(wait(&mut rt, |s| matches!(
+        s.probes.get(&key),
+        Some(Reading::Timed(_))
+    )));
+    assert!(rt.find("machine-latency").is_some());
+    rt.update(|s, _| s.form_field(3).text = "0".into());
+    rt.frame(2.);
+    assert!(rt.find("machine-latency").is_none());
+    rt.state.form_field(3).text.clear();
+    assert!(rt.state.save_machine_form());
+    rt.update(|s, _| s.open_connection_picker());
+    rt.frame(2.1);
+    rt.frame(2.6);
+    assert!(rt.find("switch-latency-0").is_some());
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert!(rt.state.focused_session().is_some_and(|s| !s.is_remote()));
 }

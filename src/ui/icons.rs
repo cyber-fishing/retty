@@ -14,6 +14,10 @@ macro_rules! line {
     };
 }
 line!(PLUS, r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#);
+line!(
+    PIN,
+    r#"<path d="M12 17v5"/><path d="M9 10.76V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v5.76a2 2 0 0 0 .59 1.42l1.7 1.7a1 1 0 0 1-.71 1.7H7.42a1 1 0 0 1-.71-1.7l1.7-1.7A2 2 0 0 0 9 10.76Z"/>"#
+);
 line!(CLOSE, r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#);
 line!(DOWN, r#"<path d="m6 9 6 6 6-6"/>"#);
 line!(LEFT, r#"<path d="m15 18-6-6 6-6"/>"#);

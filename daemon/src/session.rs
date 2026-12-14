@@ -199,6 +199,7 @@ impl Session {
             status: Status::Running,
             revision: 0,
             cwd: None,
+            capabilities: crate::protocol::SessionCapabilities::CURRENT,
         };
         let session = Arc::new(Self {
             term: Mutex::new(Term {
@@ -467,6 +468,10 @@ impl Session {
         self.update(|term| {
             let (rows, cols) = nonzero(size);
             term.parser.callbacks_mut().replies.release();
+            if term.info.size.cols != size.cols {
+                // Reflow invalidates the physical coordinates in old OSC 133 markers.
+                term.parser.callbacks_mut().shell = Default::default();
+            }
             term.parser.set_size(rows, cols);
             term.info.size = size;
         });
@@ -521,6 +526,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(frame.title, "Build log");
+        assert_eq!(
+            frame.session.capabilities,
+            crate::protocol::SessionCapabilities::CURRENT
+        );
         assert!(frame.bracketed_paste && frame.application_cursor && !frame.alternate_screen);
         assert_eq!(frame.session.args, ["-c", script]);
         let screen = frame.screen().unwrap();

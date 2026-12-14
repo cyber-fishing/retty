@@ -23,7 +23,14 @@
 - XTGETTCAP 支持 TN、Co 和 RGB，DECRQSS 可查询当前文字样式与上下边界。支持批量颜色查询和 [2031 亮暗变化通知](https://contour-terminal.org/vt-extensions/color-palette-update-notifications/)。程序需先启用 2031，重复设置同一亮暗模式不会发通知。
 - DEC 2027 默认关闭。启用后按字素簇处理组合重音、旗帜、变体选择符和 ZWJ 表情。单元格最多保存 22 字节，超长组合仍有限制。支持隐藏文字、删除线、多种下划线和块状、竖线、下划线光标。
 - 程序启用 1003 时只在指针切换单元格时报告移动。Shift 保留选择操作。已接入 OSC 133 的 shell 可上报提示符、命令和输出的边界及退出码，最多保留 128 条。重连时忽略首帧携带的历史剪贴板写入。
-- 图片支持 [Kitty 直接传输](https://sw.kovidgoyal.net/kitty/graphics-protocol/)（RGB、RGBA、PNG）、[iTerm2 单条内联图片](https://iterm2.com/documentation-images.html)（PNG、JPEG）和常用 SIXEL 位图。单条控制序列上限 2 MiB，可见及历史图片合计最多 32 个位置、4 MiB RGBA。未指定字符尺寸时按 8×16 像素估算。未实现动画、文件或共享内存取图以及所有布局选项。
+
+### OSC 133 命令块
+
+在终端中右键打开命令块菜单。macOS 使用 **⌘↑ / ⌘↓** 定位上一个/下一个命令块，**⇧⌥⌘C / ⇧⌥⌘O** 复制当前命中块的命令/输出；其他平台使用 **Ctrl+Alt+↑ / Ctrl+Alt+↓** 和 **Ctrl+Shift+Alt+C / Ctrl+Shift+Alt+O**。未手动定位时，复制目标是最近一条已开始执行的命令，而不是尚未提交的新提示符。
+
+该功能依赖 shell 主动发送 OSC 133；A/B/C/D；直连、托管与 SSH 使用同一边界数据，不按提示符文本猜测。首次定位默认选最近一条已开始执行的命令，之后按上下方向移动并短暂标记命中区域，不发送输入、不移动 shell 光标，也不自动执行或上传复制内容。命令取 B–C，输出取 C–D；运行中但尚未收到 D 的命令只能复制命令，不能复制未完成输出。缺少 B/C/D、边界顺序异常、已淘汰或不在保留历史中的范围会禁用相应动作；空输出仍可复制为空字符串。软折行会拼合，硬换行保留，终端样式与 OSC 序列不进入剪贴板。切换备用屏时不提供命令块动作；列宽变化会丢弃重排前的旧边界，等待 shell 后续上报新标记。重挂后以 daemon 帧中的绝对行号重新校验选中块，异步历史读取期间若生命周期或边界变化则放弃复制。
+
+- 图片支持 [Kitty 直接传输](https://sw.kovidgoyal.net/kitty/graphics-protocol/)（RGB、RGBA、PNG）、[iTerm2 单条内联图片](https://iterm2.com/documentation-images.html)（PNG、JPEG）和常用 SIXEL 位图。单条控制序列上限 2 MiB，可见及历史图片合计最多 32 个位置、4 MiB RGBA。原生像素、`px`、显式单元格和单边自动尺寸按真实单元格计算；历史、备用屏和恢复快照共享一致的锚点与生命周期。逐视口裁剪支持部分滚动和分屏边缘。未实现动画、文件或共享内存取图、百分比尺寸及区域滚动后的图片重排。逐项能力、删除选择器和资源上限见[内联图片兼容性](graphics-compatibility.md)。
 
 ## 复测
 
@@ -35,10 +42,14 @@ scripts/bundle.sh
 python3 scripts/test-terminal.py
 python3 scripts/test-keys.py
 python3 scripts/test-terminal-graphics.py
+python3 scripts/test-grid-background.py
+python3 scripts/test-terminal-tui.py
+# 用旧版后台程序验证跨版本重挂与链接点击
+RETTY_TEST_DAEMON_PREVIOUS=/path/to/old/retty-daemon python3 scripts/test-link-upgrade.py
 python3 scripts/test-agent-startup.py
 scripts/test-ssh.sh
 ```
 
-验收时在直连和托管窗口各发 17 项通用查询，另以 OSC 7501 作对照。用实际按键核对终端写入 PTY 的字节，用截图像素检查三种图片的显示和清屏。SSH 测试使用隔离的 OpenSSH 服务，逐字节核对键盘标志、浅色背景、换行、回车和括号粘贴。
+验收时在直连和托管窗口各发 17 项通用查询，另以 OSC 7501 作对照。用实际按键核对终端写入 PTY 的字节，用截图像素检查三种图片的 1×/2× 显示、窗口调整、部分滚动、删除与清屏；托管图片测试还重启前端核对重挂。SSH 测试使用隔离的 OpenSSH 服务，逐字节核对键盘标志、浅色背景、换行、回车和括号粘贴；图片快照往返需在同一隔离环境另行验证。
 
 跟踪 [键盘 #4](https://github.com/cyber-fishing/retty/issues/4)、[重排与复制 #5](https://github.com/cyber-fishing/retty/issues/5)、[查询与显示 #6](https://github.com/cyber-fishing/retty/issues/6) 和 [CLI 验收 #7](https://github.com/cyber-fishing/retty/issues/7)。登录后的实际编辑操作仍需在相应 CLI 中验证。

@@ -64,19 +64,28 @@ if test "${RETTY_TEST_NATIVE_SSH:-0}" = 1; then
     fi
     RETTY_TEST_SSH_HOME=$tmp/home scripts/test-desktop.py
 fi
-cargo build -p retty-daemon --locked
+profile=debug
+set --
+if test "${RETTY_PERF_MODE:-}" = ssh; then
+    filter=terminal_output_performance_budget
+    if test "${RETTY_PERF_RELEASE:-0}" = 1; then
+        set -- --release
+        profile=release
+    fi
+fi
+cargo build -p retty-daemon --locked "$@"
 # A release from an older checkout can be present in target/release. Default
 # the isolated fixture to the just-built native server unless testing a package.
 if test -z "${RETTY_DAEMON_DIR:-}"; then
     mkdir "$tmp/current"
-    cp "${CARGO_TARGET_DIR:-target}/debug/retty-daemon" "$tmp/current/retty-daemon-linux-$(uname -m)"
+    cp "${CARGO_TARGET_DIR:-target}/$profile/retty-daemon" "$tmp/current/retty-daemon-linux-$(uname -m)"
     export RETTY_DAEMON_DIR="$tmp/current"
 fi
 # Simulate a previous build without maintaining a second source tree. Only the
 # embedded, fixed-length build fingerprint changes; the daemon stays compatible.
 # An explicit older binary still takes precedence for cross-protocol testing.
 if test -z "${RETTY_TEST_DAEMON_PREVIOUS:-}" && test -z "${RETTY_TEST_DAEMON_V4:-}"; then
-    daemon_bin=${CARGO_TARGET_DIR:-target}/debug/retty-daemon
+    daemon_bin=${CARGO_TARGET_DIR:-target}/$profile/retty-daemon
     build=$("$daemon_bin" --version)
     cp "$daemon_bin" "$tmp/previous-daemon"
     python3 - "$tmp/previous-daemon" "$build" <<'PY'
@@ -94,4 +103,4 @@ PY
     test "$("$tmp/previous-daemon" --version)" != "$build"
     export RETTY_TEST_DAEMON_PREVIOUS="$tmp/previous-daemon"
 fi
-cargo test --locked -p retty "$filter" -- --ignored --nocapture --test-threads=1 || { cat "$tmp/log";exit 1; }
+cargo test --locked -p retty "$@" "$filter" -- --ignored --nocapture --test-threads=1 || { cat "$tmp/log";exit 1; }

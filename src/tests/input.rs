@@ -16,6 +16,21 @@ fn terminal_links_open_on_click_but_not_selection_or_cancel() {
     let (x, y) = cell_point(&rt, row, 6);
     let (end, _) = cell_point(&rt, row, 6 + url.len() as u16);
 
+    rt.pointer_move(x, y);
+    rt.frame(9.9);
+    assert!(rt.find("link-feedback-0").is_some());
+    assert_eq!(
+        rt.state.link_hover.as_ref().unwrap().cols,
+        6..6 + url.len() as u16
+    );
+    assert_eq!(rt.state.link_preview(), Some("example.org"));
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some("link-preview"))
+            .and_then(|element| element.text.as_deref()),
+        Some("example.org")
+    );
     rt.pointer_down(x, y);
     rt.frame(10.0);
     assert!(rt.take_url_requests().is_empty());
@@ -23,6 +38,13 @@ fn terminal_links_open_on_click_but_not_selection_or_cancel() {
     rt.frame(10.1);
     assert_eq!(rt.take_url_requests(), [url]);
 
+    assert!(rt.state.link_hover.as_ref().unwrap().flash_until.is_some());
+    rt.frame(10.6);
+    assert!(rt.state.link_hover.as_ref().unwrap().flash_until.is_none());
+    rt.pointer_move(end, y);
+    rt.frame(10.7);
+    assert!(rt.find("link-feedback-0").is_none());
+    assert!(rt.find("link-preview").is_none());
     rt.pointer_down(end, y); // Closing parenthesis.
     rt.pointer_up(end, y);
     rt.pointer_down(x, y);
@@ -48,11 +70,115 @@ fn terminal_links_open_on_click_but_not_selection_or_cancel() {
     } else {
         Mods::CTRL
     };
+    rt.physical_input(PhysicalInput::Modifiers(shortcut | Mods::SHIFT));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(13.5);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "Shift must retain selection"
+    );
+
     rt.physical_input(PhysicalInput::Modifiers(shortcut));
     rt.pointer_down(end - rt.state.cell_width, y);
     rt.pointer_up(end - rt.state.cell_width, y);
     rt.frame(14.0);
     assert_eq!(rt.take_url_requests(), [url]);
+}
+
+#[cfg(unix)]
+#[test]
+fn redacted_link_preview_is_cleared_by_tab_switches_and_leave() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let first = rt.state.focused_id().unwrap();
+    let url = "https://user:secret@ExAmPle.Org:8443/authorize?token=very-secret#fragment";
+    let line = format!("open {url}");
+    type_text(&mut rt, &format!("echo '{line}'"));
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| row_of(s, &line).is_some()));
+    let row = row_of(&rt.state, &line).unwrap();
+    let (x, y) = cell_point(&rt, row, 8);
+    rt.pointer_move(x, y);
+    rt.frame(1.0);
+    assert_eq!(rt.state.link_preview(), Some("example.org:8443"));
+    let preview = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("link-preview"))
+        .and_then(|element| element.text)
+        .unwrap();
+    for secret in ["user", "secret", "authorize", "token", "fragment"] {
+        assert!(
+            !preview.contains(secret),
+            "preview leaked {secret}: {preview}"
+        );
+    }
+
+    rt.state.add_terminal();
+    rt.frame(2.0);
+    assert!(rt.state.link_hover.is_none());
+    assert!(rt.state.link_miss.is_none());
+    assert!(rt.state.pressed_link.is_none());
+    assert!(rt.find("link-preview").is_none());
+
+    rt.state.activate_terminal(first);
+    rt.frame(3.0);
+    assert!(rt.state.link_hover.is_none());
+    assert!(rt.find("link-preview").is_none());
+    rt.pointer_move(x, y);
+    rt.frame(4.0);
+    assert_eq!(rt.state.link_preview(), Some("example.org:8443"));
+    rt.pointer_leave();
+    rt.frame(5.0);
+    assert!(rt.state.link_hover.is_none());
+    assert!(rt.find("link-preview").is_none());
+}
+
+#[test]
+fn terminal_keyboard_focus_has_no_grid_ring_and_split_keeps_a_thin_marker() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Command('f')));
+    rt.frame(1.0);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(2.0);
+    let primary = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(app::PRIMARY_PANE))
+        .unwrap();
+    assert!(primary.focusable && primary.focused);
+    let rect = rt.presented(app::PRIMARY_PANE).unwrap().0;
+    let full_grid_ring = rt.instances().iter().any(|instance| {
+        instance.params[0] >= 2.0
+            && instance.rect[0] < rect[0] - 1.0
+            && instance.rect[1] < rect[1] - 1.0
+            && instance.rect[2] > rect[2] + 1.0
+            && instance.rect[3] > rect[3] + 1.0
+            && (instance.rect[0] + instance.rect[2] * 0.5 - (rect[0] + rect[2] * 0.5)).abs() < 1.0
+            && (instance.rect[1] + instance.rect[3] * 0.5 - (rect[1] + rect[3] * 0.5)).abs() < 1.0
+    });
+    assert!(
+        !full_grid_ring,
+        "terminal grid drew the default outer focus ring"
+    );
+
+    rt.state.open_right();
+    rt.frame(3.0);
+    rt.frame(3.1);
+    let focused = rt.state.focused_id().unwrap();
+    assert!(rt.find(&format!("pane-focus-{focused}")).is_some());
+    let heading_key = format!("pane-heading-{focused}");
+    let heading = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(heading_key.as_str()))
+        .unwrap();
+    assert!(
+        heading.border_color.is_some(),
+        "focused split has no thin heading rule"
+    );
 }
 
 #[cfg(unix)]
@@ -318,6 +444,135 @@ fn backspace_ctrl_c_and_ime_commit_reach_the_shell() {
 
 #[cfg(unix)]
 #[test]
+fn ime_owns_candidate_keys_until_composition_is_cancelled() {
+    let mut state = state_with_terminal();
+    let id = state.focused_id().unwrap();
+    state.ime(&rune::Ime::Preedit("zhong".into(), None, Vec::new()));
+    let before = state.session(id).unwrap().input_version();
+    for key in [
+        Key::Enter,
+        Key::Backspace,
+        Key::Left,
+        Key::Right,
+        Key::Up,
+        Key::Down,
+        Key::Escape,
+        Key::Text("2".into()),
+    ] {
+        assert!(state.pane_key(&KeyEvent::from(key), &mut rune::Tx::default()));
+        assert_eq!(state.session(id).unwrap().input_version(), before);
+    }
+
+    // Escape's empty preedit ends composition. The next Return is a real
+    // command submission, not a second candidate confirmation.
+    state.ime(&rune::Ime::Preedit(String::new(), None, Vec::new()));
+    assert!(state.preedit.is_empty());
+    assert!(state.pane_key(&KeyEvent::from(Key::Enter), &mut rune::Tx::default()));
+    assert_ne!(state.session(id).unwrap().input_version(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn ime_commit_cannot_cross_tabs_and_new_composition_still_works() {
+    let mut state = state_with_terminal();
+    let first = state.focused_id().unwrap();
+    state.ime(&rune::Ime::Preedit("jiu".into(), None, Vec::new()));
+    let first_before = state.session(first).unwrap().input_version();
+    state.add_terminal();
+    let second = state.focused_id().unwrap();
+    let second_before = state.session(second).unwrap().input_version();
+
+    // Rune can deliver the old OS composition after its caret has moved.
+    state.ime(&rune::Ime::Commit("旧终端".into()));
+    assert_eq!(state.session(first).unwrap().input_version(), first_before);
+    assert_eq!(
+        state.session(second).unwrap().input_version(),
+        second_before
+    );
+    assert!(state.preedit.is_empty());
+
+    state.ime(&rune::Ime::Preedit("xin".into(), None, Vec::new()));
+    state.ime(&rune::Ime::Commit("新👩\u{200d}💻".into()));
+    assert_eq!(state.session(first).unwrap().input_version(), first_before);
+    assert_ne!(
+        state.session(second).unwrap().input_version(),
+        second_before
+    );
+
+    // The emoji picker can commit without marked text first.
+    let before = state.session(second).unwrap().input_version();
+    state.ime(&rune::Ime::Commit("🇨🇳".into()));
+    assert_ne!(state.session(second).unwrap().input_version(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn ime_anchor_uses_the_same_wide_cursor_cell_as_rendering() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    type_text(&mut rt, "printf '\\033[H你\\033[D'; sleep 2");
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(
+        wait(&mut rt, |state| {
+            state.focused_session().is_some_and(|session| {
+                session.screen().cursor_position() == (0, 1)
+                    && session
+                        .screen()
+                        .cell(0, 1)
+                        .is_some_and(vt100::Cell::is_wide_continuation)
+            })
+        }),
+        "cursor={:?}, cells={:?}, screen={:?}",
+        rt.state
+            .focused_session()
+            .map(|s| s.screen().cursor_position()),
+        rt.state
+            .focused_session()
+            .map(|s| terminal::row_cells(s.screen(), 0)),
+        screen(&rt.state)
+    );
+    rt.frame(0.2);
+    let (pane, _) = rt.presented(app::PRIMARY_PANE).unwrap();
+    let (anchor, _) = rt.presented("ime-anchor-0").unwrap();
+    assert!(
+        (anchor[0] - pane[0]).abs() < 0.01,
+        "candidate anchor={anchor:?}, pane={pane:?}"
+    );
+    assert!((anchor[1] - pane[1]).abs() < 0.01);
+
+    rt.ime(rune::Ime::Preedit("中文".into(), Some((6, 6)), Vec::new()));
+    rt.frame(0.3);
+    assert!(rt.presented("ime-anchor-0").is_some());
+    assert_eq!(rt.state.preedit, "中文");
+}
+
+#[cfg(unix)]
+#[test]
+fn wide_grapheme_selection_from_continuation_copies_the_whole_character() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    type_text(&mut rt, "printf 'A中B\\n'");
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |state| row_of(state, "A中B").is_some()));
+    let row = row_of(&rt.state, "A中B").unwrap();
+    let (x0, y0) = cell_point(&rt, row, 2); // 中's continuation cell.
+    let (x1, y1) = cell_point(&rt, row, 3);
+    rt.pointer_down(x0, y0);
+    rt.pointer_move(x1, y1);
+    rt.pointer_up(x1, y1);
+    rt.frame(10.0);
+    assert_eq!(rt.state.selected_text().as_deref(), Some("中B"));
+
+    // Reverse dragging onto the continuation has the same grapheme boundary.
+    rt.pointer_down(x1, y1);
+    rt.pointer_move(x0, y0);
+    rt.pointer_up(x0, y0);
+    rt.frame(10.1);
+    assert_eq!(rt.state.selected_text().as_deref(), Some("中B"));
+}
+
+#[cfg(unix)]
+#[test]
 fn mouse_selection_copies_and_wheel_scrolls_history() {
     let mut runtime = runtime(state_with_terminal());
     runtime.frame(0.0);
@@ -366,7 +621,7 @@ fn mouse_selection_copies_and_wheel_scrolls_history() {
         text.lines().count() > 10 && !text.contains("L119"),
         "{text}"
     );
-    runtime.wheel_event(rune::WheelEvent::new(0.0, -10_000.0).at(cx, cy));
+    runtime.wheel_event(rune::WheelEvent::new(0.0, -100_000.0).at(cx, cy));
     runtime.frame(10.3);
     assert_eq!(runtime.state.focused_session().unwrap().scroll_offset(), 0);
     // ⌥⌘C copies recent output including history.
@@ -452,6 +707,333 @@ fn high_output_flood_does_not_starve_frames_or_ctrl_c() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn history_viewport_is_stable_under_flood_and_can_return_to_live_output() {
+    let mut window = runtime(state_with_terminal());
+    window.frame(0.0);
+    type_text(&mut window, "yes 'HISTORY_FLOOD_0123456789'");
+    window.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut window, |s| screen(s).contains("HISTORY_FLOOD")));
+    let (cx, cy) = window.find(app::PRIMARY_PANE).unwrap();
+    window.wheel_event(rune::WheelEvent::new(0.0, 200.0).at(cx, cy));
+    window.frame(1.0 / 60.0);
+    let session = window.state.focused_session().unwrap();
+    let offset = session.scroll_offset();
+    let pinned = session.contents();
+    assert!(offset > 0);
+    for frame in 0..20 {
+        thread::sleep(Duration::from_millis(2));
+        window.frame(1.0 / 60.0);
+        let session = window.state.focused_session().unwrap();
+        assert_eq!(
+            session.contents(),
+            pinned,
+            "history drifted on frame {frame}"
+        );
+        assert!(session.scroll_offset() >= offset);
+    }
+    window.wheel_event(rune::WheelEvent::new(0.0, -100_000.0).at(cx, cy));
+    window.frame(1.0 / 60.0);
+    let session = window.state.focused_session().unwrap();
+    assert_eq!(session.scroll_offset(), 0);
+    assert!(session.contents().contains("HISTORY_FLOOD"));
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_tab_flood_meets_frame_budget_and_preserves_input_and_bounded_queues() {
+    let mut window = runtime(state_with_terminal());
+    window.frame(0.0);
+    type_text(&mut window, "yes 'TAB_ONE_FLOOD_0123456789'");
+    window.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut window, |s| screen(s).contains("TAB_ONE_FLOOD")));
+    window.state.add_terminal();
+    window.frame(1.0 / 60.0);
+    type_text(&mut window, "yes 'TAB_TWO_FLOOD_0123456789'");
+    window.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut window, |s| screen(s).contains("TAB_TWO_FLOOD")));
+    window.state.add_terminal();
+    window.frame(1.0 / 60.0);
+
+    let mut frames = Vec::new();
+    let mut peak_queue = 0usize;
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(2));
+        let start = std::time::Instant::now();
+        window.frame(1.0 / 60.0);
+        frames.push(start.elapsed());
+        peak_queue = peak_queue.max(
+            window
+                .state
+                .sessions
+                .iter()
+                .map(|session| session.queued_output_bytes())
+                .sum(),
+        );
+    }
+    frames.sort_unstable();
+    let percentile = |p: usize| frames[(frames.len() - 1) * p / 100];
+    let p50 = percentile(50);
+    let p95 = percentile(95);
+    let p99 = percentile(99);
+    let longest = frames[frames.len() - 1];
+    eprintln!(
+        "multi-tab flood: frames=60 p50={p50:?} p95={p95:?} p99={p99:?} longest={longest:?} peak_queue={peak_queue}"
+    );
+    assert!(p95 < Duration::from_millis(50), "p95 frame budget: {p95:?}");
+    assert!(
+        p99 < Duration::from_millis(100),
+        "p99 frame budget: {p99:?}"
+    );
+    assert!(
+        longest < Duration::from_millis(250),
+        "longest frame: {longest:?}"
+    );
+    assert!(
+        peak_queue <= 3 * (1024 * 1024 + 16 * 1024),
+        "unbounded queue: {peak_queue}"
+    );
+
+    type_text(&mut window, "echo MULTI_TAB_INPUT_$((20+22))");
+    window.key(KeyEvent::from(Key::Enter));
+    assert!(
+        wait(&mut window, |s| has_result_line(
+            &screen(s),
+            "MULTI_TAB_INPUT_42"
+        )),
+        "input was starved by background output:\n{}",
+        screen(&window.state)
+    );
+}
+
+#[cfg(unix)]
+fn performance_percentile(samples: &mut [Duration], percentile: usize) -> f64 {
+    samples.sort_unstable();
+    samples[(samples.len() * percentile).div_ceil(100) - 1].as_secs_f64() * 1000.0
+}
+
+#[cfg(unix)]
+fn performance_rss() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<usize>()
+        .ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(unix)]
+fn run_output_performance(mut window: rune::Runtime<AppState>, mode: &str) -> serde_json::Value {
+    window.frame(0.0);
+    assert!(
+        wait(&mut window, |state| state
+            .focused_session()
+            .is_some_and(|s| s.alive())),
+        "{} session did not start: {:?}",
+        mode,
+        window.state.notice
+    );
+    // A paced, continuous OSC 8 and wide-character stream keeps the computed
+    // echo in the viewport long enough to observe a real rendered frame. The
+    // separate multi-tab regression covers a completely saturated `yes` queue.
+    type_text(
+        &mut window,
+        "while :; do printf '\\033]8;;https://example.invalid/perf\\033\\\\RETTY_FLOOD_链接_0123456789\\033]8;;\\033\\\\\\n'; sleep 0.002; done & p=$!; trap 'kill $p 2>/dev/null' EXIT; while read x; do printf 'RETTY_ECHO_%s\\n' \"$x\"; done",
+    );
+    window.key(KeyEvent::from(Key::Enter));
+    assert!(
+        wait(&mut window, |s| screen(s)
+            .lines()
+            .any(|line| line.trim() == "RETTY_FLOOD_链接_0123456789")),
+        "producer did not start"
+    );
+    let samples = std::env::var("RETTY_PERF_SAMPLES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value >= 10)
+        .unwrap_or(40);
+    let started = std::time::Instant::now();
+    let start_rss = performance_rss();
+    let mut peak_rss = start_rss;
+    let mut echo = Vec::with_capacity(samples);
+    let mut frames = Vec::new();
+    let mut peak_queue = 0usize;
+    for sample in 0..samples {
+        let marker = format!("RETTY_ECHO_PERF_{sample}");
+        type_text(&mut window, &format!("PERF_{sample}"));
+        let input_at = std::time::Instant::now();
+        window.key(KeyEvent::from(Key::Enter));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            thread::sleep(Duration::from_millis(1));
+            let frame_at = std::time::Instant::now();
+            window.frame(1.0 / 60.0);
+            frames.push(frame_at.elapsed());
+            peak_queue = peak_queue.max(
+                window
+                    .state
+                    .sessions
+                    .iter()
+                    .map(|session| session.queued_output_bytes())
+                    .sum(),
+            );
+            peak_rss = peak_rss.max(performance_rss());
+            if has_result_line(&screen(&window.state), &marker) {
+                echo.push(input_at.elapsed());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "missing {marker}");
+        }
+    }
+    let elapsed = started.elapsed();
+    let history_at = std::time::Instant::now();
+    let focused = window.state.focused_id().unwrap();
+    let history_rows = window.state.session_mut(focused).unwrap().all_lines().len();
+    let history_query_ms = (mode == "direct").then(|| history_at.elapsed().as_secs_f64() * 1000.0);
+    window.state.session_mut(focused).unwrap().terminate();
+    let frame_count = frames.len();
+    let longest_frame_ms = frames.iter().max().unwrap().as_secs_f64() * 1000.0;
+    let input_p50_ms = performance_percentile(&mut echo, 50);
+    let input_p95_ms = performance_percentile(&mut echo, 95);
+    let input_p99_ms = performance_percentile(&mut echo, 99);
+    let input_max_ms = echo.iter().max().unwrap().as_secs_f64() * 1000.0;
+    let frame_p50_ms = performance_percentile(&mut frames, 50);
+    let frame_p95_ms = performance_percentile(&mut frames, 95);
+    let frame_p99_ms = performance_percentile(&mut frames, 99);
+    let runtime_frames_per_second = frame_count as f64 / elapsed.as_secs_f64();
+    let end_rss = performance_rss();
+    peak_rss = peak_rss.max(end_rss);
+    let debug = cfg!(debug_assertions);
+    let limit = |name: &str, fallback: f64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(fallback)
+    };
+    let max_input_p95_ms = limit(
+        "RETTY_PERF_MAX_INPUT_P95_MS",
+        if debug { 500.0 } else { 150.0 },
+    );
+    let max_input_p99_ms = limit(
+        "RETTY_PERF_MAX_INPUT_P99_MS",
+        if debug { 1000.0 } else { 350.0 },
+    );
+    let max_frame_ms = limit("RETTY_PERF_MAX_FRAME_MS", if debug { 250.0 } else { 100.0 });
+    let min_refresh_hz = limit("RETTY_PERF_MIN_REFRESH_HZ", if debug { 4.0 } else { 20.0 });
+    assert!(
+        input_p95_ms <= max_input_p95_ms,
+        "{mode} input p95 {input_p95_ms:.3} ms > {max_input_p95_ms} ms"
+    );
+    assert!(
+        input_p99_ms <= max_input_p99_ms,
+        "{mode} input p99 {input_p99_ms:.3} ms > {max_input_p99_ms} ms"
+    );
+    assert!(
+        longest_frame_ms <= max_frame_ms,
+        "{mode} longest frame {longest_frame_ms:.3} ms > {max_frame_ms} ms"
+    );
+    assert!(
+        runtime_frames_per_second >= min_refresh_hz,
+        "{mode} refresh {runtime_frames_per_second:.2} Hz < {min_refresh_hz} Hz"
+    );
+    if mode == "direct" {
+        assert!(
+            peak_queue <= 1024 * 1024 + 16 * 1024,
+            "direct queue grew to {peak_queue}"
+        );
+        assert!(history_rows > 0);
+    }
+    if let (Some(start), Some(end)) = (start_rss, end_rss) {
+        assert!(
+            end.saturating_sub(start) <= 64 * 1024 * 1024,
+            "RSS grew by {} bytes",
+            end - start
+        );
+    }
+    serde_json::json!({
+        "mode": mode,
+        "build": if debug { "debug" } else { "release" },
+        "window": {"width": 1280, "height": 800, "scale": 1, "runtime": "headless-rune"},
+        "load": {"producer": "synthetic paced OSC 8 and wide-character lines", "samples": samples, "scrollback_rows": 4000},
+        "input_echo_ms": {"p50": input_p50_ms, "p95": input_p95_ms, "p99": input_p99_ms, "max": input_max_ms},
+        "frame_ms": {"p50": frame_p50_ms, "p95": frame_p95_ms, "p99": frame_p99_ms, "max": longest_frame_ms},
+        "runtime_frames_per_second": runtime_frames_per_second,
+        "peak_queued_output_bytes": (mode == "direct").then_some(peak_queue),
+        "history_query_ms": history_query_ms,
+        "rss_bytes": {"start": start_rss, "end": end_rss, "peak": peak_rss},
+        "thresholds": {"input_p95_ms": max_input_p95_ms, "input_p99_ms": max_input_p99_ms,
+            "longest_frame_ms": max_frame_ms, "min_refresh_hz": min_refresh_hz,
+            "max_rss_growth_bytes": 64 * 1024 * 1024},
+        "passed": true
+    })
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "opt-in performance benchmark; use scripts/test-terminal-performance.py"]
+fn terminal_output_performance_budget() {
+    let mode = std::env::var("RETTY_PERF_MODE").unwrap_or_else(|_| "direct".into());
+    let report = match mode.as_str() {
+        "direct" => run_output_performance(runtime(state_with_terminal()), &mode),
+        "managed" => {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("daemon.sock");
+            let server_socket = socket.clone();
+            thread::spawn(move || retty_daemon::run_blocking(&server_socket));
+            let mut config = local_config();
+            config.persist_sessions = true;
+            config.save(&dir.path().join("config.json")).unwrap();
+            let connect = || {
+                for _ in 0..200 {
+                    if let Ok(link) = remote::DaemonLink::connect(socket.clone()) {
+                        return Ok(Some(link));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err("daemon did not start".to_owned())
+            };
+            let report =
+                run_output_performance(runtime(AppState::open(dir.path().into(), connect)), &mode);
+            if let Ok(mut client) = retty_daemon::Client::connect(&socket) {
+                let _ = client.shutdown(true);
+            }
+            report
+        }
+        "ssh" => {
+            assert!(
+                std::env::var_os("RETTY_TEST_SSH_CONFIG").is_some(),
+                "isolated SSH fixture required"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = local_config();
+            let machine = config::Machine::ssh("performance", "retty-test");
+            let base = crate::deploy::test_install_dir(&machine).unwrap();
+            let mut page = config::WorkPage::new("performance", &machine);
+            page.cwd = base.clone();
+            config.active_page_id = page.id.clone();
+            config.upsert_machine(machine);
+            config.pages.push(page);
+            config.save(&dir.path().join("config.json")).unwrap();
+            let state = AppState::open(dir.path().into(), || Ok(None));
+            let report = run_output_performance(runtime(state), &mode);
+            if let Ok(mut client) = retty_daemon::Client::connect(&base.join("daemon.sock")) {
+                let _ = client.shutdown(true);
+            }
+            report
+        }
+        _ => panic!("unknown RETTY_PERF_MODE {mode}"),
+    };
+    println!("{report}");
+    if let Some(path) = std::env::var_os("RETTY_PERF_JSON") {
+        std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn switch_tabs_closes_search_and_restores_input() {
     let mut rt = runtime(state_with_terminal());
@@ -480,10 +1062,14 @@ fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
     rt.frame(0.05);
     rt.frame(0.05);
     let original = rt.state.grid[0];
+    rt.state.select_all();
+    let terminal = rt.state.focused_id().unwrap();
+    let selection = rt.state.selections[&terminal].range();
     rt.paste("echo CANCELLED_$((6*7))\n");
     rt.frame(0.1);
     rt.frame(0.1);
     assert!(rt.find("paste-confirm").is_some());
+    assert_eq!(focused_key(&rt).as_deref(), Some("paste-cancel"));
     assert_eq!(
         rt.state.grid[0], original,
         "a paste prompt cannot resize the PTY"
@@ -499,6 +1085,8 @@ fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.1);
     assert!(rt.state.pending_paste.is_none());
+    assert_eq!(rt.state.selections[&terminal].range(), selection);
+    assert_eq!(focused_key(&rt).as_deref(), Some(app::PRIMARY_PANE));
     rt.frame(0.5);
     assert_eq!(rt.state.grid[0], original);
     rt.paste("echo RUN_$((7+8))\r\necho DONE_$((7+9))\n");
@@ -530,6 +1118,14 @@ fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
         &screen(s),
         "SHORTCUT_21"
     )));
+    rt.paste("echo STALE_INPUT_$((8+9))\n");
+    rt.frame(0.1);
+    let stale = rt.state.focused_id().unwrap();
+    rt.state.session(stale).unwrap().send("\u{3}");
+    rt.state.finish_paste(true);
+    rt.frame(0.2);
+    assert!(rt.state.pending_paste.is_none());
+    assert!(!screen(&rt.state).contains("STALE_INPUT"));
     rt.paste("echo LOST_$((3+3))\n");
     rt.frame(0.1);
     let previous = rt.state.focused_id().unwrap();
@@ -628,7 +1224,11 @@ fn typing_during_upload_defers_the_path_for_explicit_insertion() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.);
     let s = rt.state.focused_session().unwrap();
-    let original = (s.id, s.input_version());
+    let original = (s.id, s.input_version(), s.instance());
+    let active = crate::file_drop::Active::new(original.2);
+    let job = active.id;
+    rt.state.upload_jobs.insert(original.0, active);
+    rt.state.uploading.insert(original.0);
     type_text(&mut rt, "echo typed_");
     rt.frame(0.06);
     assert_ne!(
@@ -637,7 +1237,13 @@ fn typing_during_upload_defers_the_path_for_explicit_insertion() {
     );
     rt.state
         .paste_tx
-        .send((original.0, original.1, Ok("saved_path".into())))
+        .send(crate::file_drop::Completion {
+            terminal: original.0,
+            input_version: original.1,
+            session: original.2,
+            job,
+            result: Ok("saved_path".into()),
+        })
         .unwrap();
     rt.frame(0.1);
     rt.frame(0.4);
@@ -684,6 +1290,22 @@ fn osc8_login_opens_the_full_target_on_each_hard_line_and_the_label() {
     assert!(wait(&mut rt, |s| row_of(s, label).is_some()));
     for row in 0..=chunks.len() as u16 {
         let (x, y) = cell_point(&rt, row, 5);
+        if row == chunks.len() as u16 {
+            rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::CMD));
+        }
+        rt.pointer_move(x, y);
+        rt.frame(19.9 + f64::from(row));
+        let hover = rt.state.link_hover.as_ref().unwrap();
+        assert_eq!(hover.row, row);
+        assert_eq!(
+            hover.cols,
+            1..1 + chunks
+                .get(usize::from(row))
+                .copied()
+                .unwrap_or(label)
+                .chars()
+                .count() as u16
+        );
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(20.0 + f64::from(row));
@@ -694,6 +1316,100 @@ fn osc8_login_opens_the_full_target_on_each_hard_line_and_the_label() {
     rt.pointer_up(x, y);
     rt.frame(30.);
     assert!(rt.take_url_requests().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn osc133_navigation_and_context_copy_do_not_write_to_the_terminal() {
+    use crate::command_blocks::{Action, CopyKind, Direction};
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    rt.frame(0.05);
+    rt.frame(0.05);
+    let id = rt.state.focused_id().unwrap();
+    assert!(
+        !rt.state
+            .command_available(id, Action::Navigate(Direction::Previous))
+    );
+    assert!(
+        !rt.state
+            .command_available(id, Action::Copy(CopyKind::Command))
+    );
+    rt.state.focused_session().unwrap().send(
+        b"printf '\\033]133;A\\007$ \\033]133;B\\007echo ONE\\r\\n\\033]133;C\\007ONE\\r\\n\\033]133;D;0\\007\\033]133;A\\007$ \\033]133;B\\007false\\r\\n\\033]133;C\\007\\033]133;D;9\\007\\033]133;A\\007$ \\033]133;B\\007'\r".to_vec(),
+    );
+    assert!(
+        wait(&mut rt, |state| {
+            state.focused_session().is_some_and(|session| {
+                session.shell_state().is_some_and(|shell| {
+                    shell.commands.len() == 3 && shell.commands[1].exit_code == Some(9)
+                })
+            })
+        }),
+        "screen={} shell={:?}",
+        screen(&rt.state),
+        rt.state.focused_session().unwrap().shell_state()
+    );
+    let id = rt.state.focused_id().unwrap();
+    assert!(
+        rt.state
+            .command_available(id, Action::Copy(CopyKind::Output))
+    );
+    let session = rt.state.session(id).unwrap();
+    let cursor = session.screen().cursor_position();
+    let input = session.input_version();
+    let (view, _) = rt.state.command_target(id).unwrap();
+    let first = view.navigate(None, Direction::Previous).unwrap();
+    let previous = view.navigate(Some(view.id(&first)), Direction::Previous);
+    assert!(previous.is_some());
+    let first = previous.unwrap();
+    let range = view.copy_range(&first, CopyKind::Command).unwrap();
+    assert_eq!(session.command_text(range).as_deref(), Some("echo ONE"));
+
+    let mods = if cfg!(target_os = "macos") {
+        rune::Mods::CMD
+    } else {
+        rune::Mods::CTRL | rune::Mods::ALT
+    };
+    rt.key(KeyEvent { key: Key::Up, mods });
+    rt.key(KeyEvent { key: Key::Up, mods });
+    rt.frame(1.0);
+    assert!(rt.state.command_flash_in_view(id).is_some());
+    assert!(
+        rt.state
+            .command_available(id, Action::Navigate(Direction::Next))
+    );
+    assert_eq!(
+        rt.state.session(id).unwrap().screen().cursor_position(),
+        cursor
+    );
+    assert_eq!(rt.state.session(id).unwrap().input_version(), input);
+    let (view, _) = rt.state.command_target(id).unwrap();
+    let selected = rt.state.command_selection.get(&id).copied();
+    let next = view.navigate(selected, Direction::Next).unwrap();
+    assert!(view.region(&next).is_some(), "next={next:?}");
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods,
+    });
+    rt.frame(1.1);
+    assert!(
+        !rt.state
+            .command_available(id, Action::Navigate(Direction::Next))
+    );
+
+    let (x, y) = rt.find(app::PRIMARY_PANE).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(2.0);
+    assert!(rt.find("command-block-menu").is_some());
+    press_button(&mut rt, "output-copy");
+    rt.frame(2.1);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(tr!("commands.copiedOutput"))
+    );
+    assert_eq!(rt.state.session(id).unwrap().input_version(), input);
 }
 
 #[test]

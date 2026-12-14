@@ -1,7 +1,73 @@
 //! Read on the desktop. The remote shell receives only the final, quoted paths.
-use crate::upload::Target;
+use crate::upload::{Cancellation, Target};
 use rune::{ClipboardContent, ClipboardImage};
 use std::path::{Path, PathBuf};
+
+const PREVIEW_LINES: usize = 3;
+const PREVIEW_CHARS: usize = 80;
+
+fn sensitive_key(key: &str) -> bool {
+    key.trim_matches(['\'', '"'])
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| {
+            matches!(
+                part,
+                "password" | "passwd" | "secret" | "token" | "apikey" | "credential"
+            )
+        })
+}
+
+/// Mask common secret assignments in the visual preview without changing the payload.
+fn redact_preview(line: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let mut copied = 0;
+    let mut offset = 0;
+    for token in line.split_whitespace() {
+        let start = offset + line[offset..].find(token).unwrap_or(0);
+        offset = start + token.len();
+        let Some(equals) = token.find('=') else {
+            continue;
+        };
+        if !sensitive_key(&token[..equals]) {
+            continue;
+        }
+        let value = start + equals + 1;
+        result.push_str(&line[copied..value]);
+        result.push_str("••••••");
+        copied = offset;
+    }
+    if copied == 0 {
+        line.to_owned()
+    } else {
+        result.push_str(&line[copied..]);
+        result
+    }
+}
+
+/// A bounded, terminal-safe preview. This is the only paste text exposed to the dialog UI.
+pub(crate) fn preview(text: &str) -> (Vec<String>, usize) {
+    let lines = text.lines().count();
+    let preview = text
+        .lines()
+        .take(PREVIEW_LINES)
+        .map(|line| {
+            let redacted = redact_preview(line);
+            let mut chars = redacted.chars();
+            let mut line = chars
+                .by_ref()
+                .take(PREVIEW_CHARS)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>();
+            if chars.next().is_some() {
+                line.push('…');
+            }
+            line
+        })
+        .collect();
+    (preview, lines)
+}
 
 /// Simple paths are also usable by agents that don't understand shell quotes.
 pub fn path_argument(path: &Path) -> Result<String, String> {
@@ -43,12 +109,27 @@ impl Payload {
     }
 
     pub fn prepare(self, target: Option<Target>) -> Result<String, String> {
+        self.prepare_cancellable(target, &Cancellation::default())
+    }
+
+    pub(crate) fn prepare_cancellable(
+        self,
+        target: Option<Target>,
+        cancel: &Cancellation,
+    ) -> Result<String, String> {
+        cancel.check()?;
         match self {
             Self::Image(image) => {
                 let path = match target {
-                    Some(target) => PathBuf::from(target.paste_image(image.png())?),
-                    None => retty_daemon::cache::put("clipboard.png", image.png())
-                        .map_err(|e| e.to_string())?,
+                    Some(target) => {
+                        PathBuf::from(target.paste_image_cancellable(image.png(), cancel)?)
+                    }
+                    None => {
+                        let path = retty_daemon::cache::put("clipboard.png", image.png())
+                            .map_err(|e| e.to_string())?;
+                        cancel.check()?;
+                        path
+                    }
                 };
                 path_argument(&path)
             }
@@ -58,16 +139,24 @@ impl Payload {
                 }
                 let mut paths = Vec::with_capacity(files.len());
                 for file in files {
+                    cancel.check()?;
                     let path = match &target {
-                        Some(target) => PathBuf::from(target.send_file(&file, false)?.0),
+                        Some(target) => {
+                            PathBuf::from(target.send_file_cancellable(&file, false, cancel)?.0)
+                        }
                         None => file,
                     };
                     paths.push(path_argument(&path)?);
                 }
+                cancel.check()?;
                 Ok(paths.join(" "))
             }
             #[cfg(target_os = "linux")]
-            Self::NativeFallback => linux::read(target),
+            Self::NativeFallback => {
+                let result = linux::read(target);
+                cancel.check()?;
+                result
+            }
         }
     }
 }
@@ -185,6 +274,29 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiline_preview_is_bounded_control_safe_and_masks_secret_assignments() {
+        let text = "echo ok\nexport GITHUB_TOKEN=not-for-display PASSWORD=also-private\nthird\nfourth\nfifth";
+        let (preview, lines) = preview(text);
+        assert_eq!(lines, 5);
+        assert_eq!(preview.len(), 3);
+        assert_eq!(preview[0], "echo ok");
+        assert!(!preview[1].contains("not-for-display"));
+        assert!(!preview[1].contains("also-private"));
+        assert!(preview[1].contains("GITHUB_TOKEN=••••••"));
+        assert!(preview[1].contains("PASSWORD=••••••"));
+        assert_eq!(
+            text.lines().nth(1),
+            Some("export GITHUB_TOKEN=not-for-display PASSWORD=also-private")
+        );
+
+        let (preview, _) = crate::paste::preview("a\tb\u{7}\n");
+        assert_eq!(preview[0], "a b ");
+        let (preview, _) = crate::paste::preview(&format!("{}\nnext", "x".repeat(120)));
+        assert_eq!(preview[0].chars().count(), 81);
+        assert!(preview[0].ends_with('…'));
+    }
+
     #[test]
     fn files_win_over_thumbnail_and_paths_are_safe_for_a_shell() {
         let image =

@@ -192,6 +192,10 @@ impl Links {
     }
 
     pub fn at(&self, screen: &Screen, row: u16, col: u16) -> Option<&str> {
+        self.hit(screen, row, col).map(|(url, _)| url)
+    }
+
+    pub fn hit(&self, screen: &Screen, row: u16, col: u16) -> Option<(&str, std::ops::Range<u16>)> {
         let id = screen.hyperlink(row, col);
         if id != 0 {
             let span = self.spans.iter().find(|span| span.id == id)?;
@@ -204,7 +208,7 @@ impl Links {
                 end += 1;
             }
             return Self::label_allows(screen, row, start, end, &span.url)
-                .then_some(span.url.as_str());
+                .then_some((span.url.as_str(), start..end));
         }
         None
     }

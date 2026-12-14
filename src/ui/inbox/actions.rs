@@ -20,6 +20,7 @@ pub(super) fn more(ui: &Ui, id: TransferId) -> El {
             s.inbox.actions = Some(id);
         },
     )
+    .focusable(true)
 }
 
 pub(super) fn hover(ui: &Ui, entry: &Entry, selected: bool) -> El {
@@ -82,7 +83,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
         .gap(2.)
         .anchored_fit(
             format!("more-file-{id}"),
-            rune::Side::Bottom,
+            rune::Side::Left,
             rune::Align::End,
             4.,
         )

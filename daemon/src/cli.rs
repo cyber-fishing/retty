@@ -122,7 +122,14 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
     let command = match cmd.to_str() {
         Some("--pty-holder") if explicit.is_none() => {
             let path = args.next().ok_or_else(|| invalid("missing service path"))?;
-            crate::run_service(Path::new(&path), true)?;
+            let slot = match args.next() {
+                Some(arg) => arg
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| invalid("invalid holder slot"))?,
+                None => 0,
+            };
+            crate::run_native(Path::new(&path), Some(slot))?;
             return Ok(true);
         }
         Some("sessions") if args.peek().is_none() => {

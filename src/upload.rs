@@ -9,6 +9,8 @@ use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, String>;
@@ -31,6 +33,25 @@ pub enum Method {
     Stream,
 }
 
+/// Cooperative cancellation is shared with the UI. An aborted transfer never
+/// retries implicitly and never publishes its result to a terminal.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub(crate) fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.0.load(Ordering::Acquire) {
+            Err(tr!("upload.cancelled").into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Target {
     control: PathBuf,
@@ -46,6 +67,21 @@ fn safe_tool_path(path: &str) -> bool {
         && path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+}
+
+/// Validate a dropped source without following a final symlink or opening a
+/// device/FIFO. The uploader opens and snapshots it again before transport.
+pub(crate) fn check_file(path: &Path) -> Result<u64> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() || meta.len() > MAX_FILE_SIZE {
+        return Err(tr!("upload.invalidFile").into());
+    }
+    Ok(meta.len())
 }
 
 fn response(raw: &str) -> Result<String> {
@@ -74,7 +110,13 @@ impl Target {
         Ok(Self { control, cli })
     }
 
-    fn command(&self, action: &str, input: Option<File>) -> Result<String> {
+    fn command_cancellable(
+        &self,
+        action: &str,
+        input: Option<File>,
+        cancel: &Cancellation,
+    ) -> Result<String> {
+        cancel.check()?;
         let mut cmd = Command::new("ssh");
         cmd.args(SSH_OPTIONS)
             .arg("-S")
@@ -86,16 +128,31 @@ impl Target {
         } else {
             Duration::from_secs(90)
         };
-        crate::deploy::run(cmd, input.map_or_else(Stdio::null, Stdio::from), timeout)
+        crate::deploy::run_cancellable(
+            cmd,
+            input.map_or_else(Stdio::null, Stdio::from),
+            timeout,
+            &cancel.0,
+        )
     }
 
-    fn publish(&self, args: &str, input: Option<File>, name: &str, inbox: bool) -> Result<String> {
+    fn publish_cancellable(
+        &self,
+        args: &str,
+        input: Option<File>,
+        name: &str,
+        inbox: bool,
+        cancel: &Cancellation,
+    ) -> Result<String> {
+        cancel.check()?;
         Transfer::check_name(name).map_err(io_error)?;
         let dest = if inbox { "--inbox" } else { "" };
-        let result = self.command(
+        let result = self.command_cancellable(
             &format!("put --json {dest} --name {} {args}", shell_quote(name)),
             input,
+            cancel,
         )?;
+        cancel.check()?;
         let path = response(&result)?;
         let kind = if inbox { "inbox" } else { "cache" };
         let parent = Path::new(&path).parent().ok_or(tr!("upload.badResponse"))?;
@@ -116,21 +173,34 @@ impl Target {
 
     /// PNG data already lives in memory. Give ssh a bounded, anonymous file as
     /// stdin so it can stream without a second writer thread or a pipe deadlock.
-    pub fn paste_image(&self, png: &[u8]) -> Result<String> {
+    pub(crate) fn paste_image_cancellable(
+        &self,
+        png: &[u8],
+        cancel: &Cancellation,
+    ) -> Result<String> {
+        cancel.check()?;
         let mut file = tempfile::tempfile().map_err(io_error)?;
         file.write_all(png).map_err(io_error)?;
         file.rewind().map_err(io_error)?;
-        self.publish(
+        self.publish_cancellable(
             &format!("--sha256 {:x}", Sha256::digest(png)),
             Some(file),
             "clipboard.png",
             false,
+            cancel,
         )
     }
 
     /// A generated destination avoids interpreting remote user filenames in
     /// rsync's transport string or scp's remote shell.
-    fn copy(&self, method: Method, source: &Path, destination: &str) -> Result<()> {
+    fn copy_cancellable(
+        &self,
+        method: Method,
+        source: &Path,
+        destination: &str,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        cancel.check()?;
         let control = self
             .control
             .to_str()
@@ -160,14 +230,30 @@ impl Target {
             Method::Stream => unreachable!(),
         };
         cmd.arg(source).arg(format!("localhost:{destination}"));
-        crate::deploy::run(cmd, Stdio::null(), TRANSFER_TIMEOUT).map(|_| ())
+        crate::deploy::run_cancellable(cmd, Stdio::null(), TRANSFER_TIMEOUT, &cancel.0).map(|_| ())
     }
 
     pub fn send_file(&self, path: &Path, inbox: bool) -> Result<(String, Method)> {
-        self.send_with(path, inbox, &[Method::Rsync, Method::Scp])
+        self.send_file_cancellable(path, inbox, &Cancellation::default())
     }
 
-    fn send_with(&self, path: &Path, inbox: bool, methods: &[Method]) -> Result<(String, Method)> {
+    pub(crate) fn send_file_cancellable(
+        &self,
+        path: &Path,
+        inbox: bool,
+        cancel: &Cancellation,
+    ) -> Result<(String, Method)> {
+        self.send_with_cancellable(path, inbox, &[Method::Rsync, Method::Scp], cancel)
+    }
+
+    fn send_with_cancellable(
+        &self,
+        path: &Path,
+        inbox: bool,
+        methods: &[Method],
+        cancel: &Cancellation,
+    ) -> Result<(String, Method)> {
+        cancel.check()?;
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -190,6 +276,7 @@ impl Target {
         let mut buf = vec![0; 128 * 1024];
         let mut bytes = 0;
         loop {
+            cancel.check()?;
             let n = reader.read(&mut buf).map_err(io_error)?;
             if n == 0 {
                 break;
@@ -198,12 +285,13 @@ impl Target {
             snapshot.write_all(&buf[..n]).map_err(io_error)?;
             bytes += n as u64;
         }
+        cancel.check()?;
         if bytes != meta.len() {
             return Err(tr!("upload.changed").into());
         }
         let check = format!("--sha256 {:x}", hash.finalize());
         if !methods.is_empty() {
-            let remote = response(&self.command("stage", None)?)?;
+            let remote = response(&self.command_cancellable("stage", None, cancel)?)?;
             let id = Path::new(&remote)
                 .parent()
                 .and_then(Path::file_name)
@@ -214,19 +302,53 @@ impl Target {
             }
             if safe_tool_path(&remote) {
                 for &method in methods {
-                    if self.copy(method, snapshot.path(), &remote).is_ok() {
-                        let path =
-                            self.publish(&format!("--from {id} {check}"), None, name, inbox)?;
-                        return Ok((path, method));
+                    match self.copy_cancellable(method, snapshot.path(), &remote, cancel) {
+                        Ok(()) => {
+                            let published = self.publish_cancellable(
+                                &format!("--from {id} {check}"),
+                                None,
+                                name,
+                                inbox,
+                                cancel,
+                            );
+                            return match published {
+                                Ok(path) => Ok((path, method)),
+                                Err(error) => {
+                                    self.discard(id);
+                                    Err(error)
+                                }
+                            };
+                        }
+                        Err(error) => {
+                            if cancel.check().is_err() {
+                                self.discard(id);
+                                return Err(error);
+                            }
+                        }
                     }
                 }
             }
+            cancel.check().inspect_err(|_| self.discard(id))?;
             // Old SSH servers sometimes lack both rsync and the SFTP subsystem.
-            let _ = self.command(&format!("discard {id}"), None);
+            self.discard(id);
         }
+        cancel.check()?;
         snapshot.rewind().map_err(io_error)?;
-        let path = self.publish(&check, Some(snapshot.into_file()), name, inbox)?;
+        let path =
+            self.publish_cancellable(&check, Some(snapshot.into_file()), name, inbox, cancel)?;
         Ok((path, Method::Stream))
+    }
+
+    /// Staging is disposable. Cleanup uses the pinned master but not the
+    /// cancelled flag, and is bounded so cancellation still finishes promptly.
+    fn discard(&self, id: TransferId) {
+        let mut cmd = Command::new("ssh");
+        cmd.args(SSH_OPTIONS)
+            .arg("-S")
+            .arg(&self.control)
+            .args(["-T", "--", "localhost"])
+            .arg(format!("{} cache discard {id}", self.cli));
+        let _ = crate::deploy::run(cmd, Stdio::null(), Duration::from_secs(10));
     }
 }
 
@@ -265,7 +387,8 @@ mod tests {
         let mut client = connection.link.client().unwrap();
         let target = Target::new(&machine, Some(connection.control())).unwrap();
         let png = include_bytes!("../assets/tray-18.png");
-        let cached = target.paste_image(png).unwrap();
+        let cancel = Cancellation::default();
+        let cached = target.paste_image_cancellable(png, &cancel).unwrap();
         assert!(cached.contains("/.retty/cache/"));
         assert_eq!(std::fs::read(&cached).unwrap(), png);
         let tmp = tempfile::tempdir().unwrap();
@@ -278,7 +401,9 @@ mod tests {
             (&[Method::Scp][..], Method::Scp),
             (&[][..], Method::Stream),
         ] {
-            let (remote, used) = target.send_with(&file, true, methods).unwrap();
+            let (remote, used) = target
+                .send_with_cancellable(&file, true, methods, &cancel)
+                .unwrap();
             assert_eq!(used, expected);
             assert!(remote.contains("/.retty/inbox/"));
             assert_eq!(Path::new(&remote).file_name(), file.file_name());
@@ -304,7 +429,7 @@ mod tests {
         client.shutdown(false).unwrap();
         drop(connection);
         assert!(
-            target.paste_image(png).is_err(),
+            target.paste_image_cancellable(png, &cancel).is_err(),
             "closed masters must not reconnect"
         );
     }

@@ -17,6 +17,7 @@ use wait_timeout::ChildExt;
 
 type Result<T> = std::result::Result<T, String>;
 const TIMEOUT: Duration = Duration::from_secs(25);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/daemon_payloads.rs"));
@@ -185,7 +186,27 @@ fn log_text(file: &mut File) -> String {
         .replace(['\r', '\n'], " ")
 }
 
-pub(crate) fn run(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<String> {
+pub(crate) fn run(cmd: Command, stdin: Stdio, timeout: Duration) -> Result<String> {
+    run_inner(cmd, stdin, timeout, None)
+}
+
+/// Upload cancellation also stops the local rsync/scp/ssh child. Existing
+/// deployment callers keep the original non-cancellable wait behaviour.
+pub(crate) fn run_cancellable(
+    cmd: Command,
+    stdin: Stdio,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String> {
+    run_inner(cmd, stdin, timeout, Some(cancel))
+}
+
+fn run_inner(
+    mut cmd: Command,
+    stdin: Stdio,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String> {
     let mut output = tempfile::tempfile().map_err(err)?;
     let mut errors = tempfile::tempfile().map_err(err)?;
     let mut child = cmd
@@ -194,7 +215,32 @@ pub(crate) fn run(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<S
         .stderr(errors.try_clone().map_err(err)?)
         .spawn()
         .map_err(err)?;
-    match child.wait_timeout(timeout).map_err(err)? {
+    let status = if let Some(cancel) = cancel {
+        let started = Instant::now();
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(tr!("upload.cancelled").into());
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break Ok(None);
+            }
+            match child.wait_timeout(remaining.min(Duration::from_millis(50))) {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(err(error));
+                }
+            }
+        }
+    } else {
+        child.wait_timeout(timeout).map_err(err)
+    };
+    match status? {
         None => {
             let _ = child.kill();
             let _ = child.wait();
@@ -334,6 +380,15 @@ printf '\nRETTY\t%s\t%s\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME" "$risk"; 
         let mut cmd = self.command();
         cmd.args(args).args(["--", &self.destination]);
         run(cmd, Stdio::null(), TIMEOUT).map(|_| ())
+    }
+
+    /// Ask the existing control process for a round trip. A live child and a
+    /// remaining socket file do not prove that a suspended network path works.
+    /// This blocks for at most five seconds and is therefore worker-only.
+    fn probe(&self) -> Result<()> {
+        let mut cmd = self.command();
+        cmd.args(["-O", "check", "--", &self.destination]);
+        run(cmd, Stdio::null(), PROBE_TIMEOUT).map(|_| ())
     }
 
     /// Reconcile the selected payload with the observed process. Verify uploaded
@@ -568,6 +623,30 @@ impl Connection {
     pub fn alive(&mut self) -> bool {
         matches!(self.master.child.try_wait(), Ok(None))
     }
+
+    /// Validate both the SSH master and a fresh daemon channel. Called only on
+    /// connection/recovery workers; `alive` remains the cheap UI-thread check.
+    pub fn probe(&mut self) -> Result<()> {
+        if !self.alive() {
+            return Err(tr!("host.interrupted").into());
+        }
+        self.master.probe()?;
+        self.link
+            .client()?
+            .hello()
+            .and_then(|hello| {
+                if hello.compatible() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "incompatible daemon",
+                    ))
+                }
+            })
+            .map_err(|e| tr!("daemon.unreachable", error = e))
+    }
+
     pub fn control(&self) -> PathBuf {
         self.master.control()
     }

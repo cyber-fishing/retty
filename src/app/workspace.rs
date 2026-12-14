@@ -10,6 +10,27 @@ impl AppState {
         size: (u16, u16),
         directory: StartDirectory,
     ) -> Result<usize, String> {
+        self.spawn_terminal_with_options(page_id, size, directory, true)
+    }
+
+    /// Duplication starts only a fresh shell. Page initialization belongs to an
+    /// ordinary new terminal, not to a copy of an existing interactive session.
+    fn spawn_terminal_without_init(
+        &mut self,
+        page_id: &str,
+        size: (u16, u16),
+        directory: StartDirectory,
+    ) -> Result<usize, String> {
+        self.spawn_terminal_with_options(page_id, size, directory, false)
+    }
+
+    fn spawn_terminal_with_options(
+        &mut self,
+        page_id: &str,
+        size: (u16, u16),
+        directory: StartDirectory,
+        initialize: bool,
+    ) -> Result<usize, String> {
         let page = self
             .config
             .page(page_id)
@@ -31,6 +52,24 @@ impl AppState {
                 .and_then(TerminalSession::current_cwd)
                 .unwrap_or_else(|| page.cwd.clone()),
         };
+        // A stale local OSC 7 path must not make duplication fail. Use the same
+        // page fallback as a new terminal, then let the normal checked_cwd guard
+        // reject a configuration whose fallback is unavailable too.
+        let cwd = if !initialize && machine.is_local() && !cwd.is_dir() {
+            let fallback = page.cwd.clone();
+            if fallback.is_dir() {
+                fallback
+            } else {
+                machine.default_cwd()
+            }
+        } else {
+            cwd
+        };
+        let init = if initialize {
+            page.init.as_slice()
+        } else {
+            &[]
+        };
         #[cfg(unix)]
         let inherit = parent
             .filter(|s| s.hosted_remote)
@@ -49,7 +88,7 @@ impl AppState {
                 TerminalSession::pending(id, page.id, cwd, target.display_name(), None);
             session.resize(size.0, size.1);
             self.sessions.push(session);
-            self.connect_remote_from(id, inherit);
+            self.connect_remote_from(id, inherit, initialize);
             return Ok(id);
         }
 
@@ -57,7 +96,7 @@ impl AppState {
             #[cfg(unix)]
             if let Some(link) = self.daemon.clone() {
                 target.prepare()?;
-                let launch = target.launch(&cwd, &env, &page.init);
+                let launch = target.launch(&cwd, &env, init);
                 let info = link.create(&launch, size, self.terminal_colors())?;
                 break 'spawned TerminalSession::from_daemon(
                     id,
@@ -77,14 +116,13 @@ impl AppState {
                 cwd.clone(),
                 target,
                 &env,
-                &page.init,
+                init,
                 Arc::clone(&self.wake),
             )?
         };
         session.resize(size.0, size.1);
         // Never type initialization commands into an SSH password or host-key prompt.
-        for command in page
-            .init
+        for command in init
             .iter()
             .filter(|command| machine.is_local() && !command.trim().is_empty())
         {
@@ -119,6 +157,7 @@ impl AppState {
             self.wake.clone(),
         ) {
             Ok(session) => {
+                self.cancel_ime();
                 self.sessions.push(session);
                 let view = self.pages.entry(page.id).or_default();
                 view.tabs.push(id);
@@ -146,11 +185,222 @@ impl AppState {
         }
     }
 
+    /// Opens an independent shell beside the source's page, never a clone of
+    /// its PTY. No screen history, pending input, command or init line is read.
+    pub fn duplicate_terminal(&mut self, id: usize) {
+        let Some(source) = self.session(id) else {
+            return;
+        };
+        if !self
+            .current_view()
+            .is_some_and(|view| view.tabs.contains(&id))
+        {
+            return;
+        }
+        let page_id = source.page_id.clone();
+        let size = source.size();
+        let cwd = source
+            .current_cwd()
+            .unwrap_or_else(|| source.display_cwd().to_path_buf());
+        match self.spawn_terminal_without_init(&page_id, size, StartDirectory::Path(cwd)) {
+            Ok(new_id) => {
+                let view = self.pages.entry(page_id).or_default();
+                // The copy starts unpinned and automatic; pinned order is stable.
+                view.tabs.push(new_id);
+                view.active = Some(new_id);
+                self.focus_requested = true;
+                self.notice = None;
+                self.save();
+            }
+            Err(error) => self.warn(error),
+        }
+    }
+
+    fn terminal_targets(&self, id: usize) -> Vec<usize> {
+        self.current_view().map_or_else(Vec::new, |view| {
+            view.group_of(id).map_or_else(
+                || view.tabs.contains(&id).then_some(id).into_iter().collect(),
+                |group| group.members.clone(),
+            )
+        })
+    }
+
+    pub fn custom_tab_title(&self, id: usize) -> Option<&str> {
+        let session = self.session(id)?;
+        self.pages
+            .get(&session.page_id)?
+            .tab_meta
+            .get(&id)?
+            .title
+            .as_deref()
+    }
+
+    pub fn tab_pinned(&self, id: usize) -> bool {
+        self.session(id).is_some_and(|session| {
+            self.pages
+                .get(&session.page_id)
+                .and_then(|view| view.tab_meta.get(&id))
+                .is_some_and(|meta| meta.pinned)
+        })
+    }
+
+    pub fn tab_group_pinned(&self, id: usize) -> bool {
+        let targets = self.terminal_targets(id);
+        !targets.is_empty() && targets.iter().all(|&id| self.tab_pinned(id))
+    }
+
+    /// Rune finishes composition on the original pane before opening this menu.
+    pub fn open_terminal_menu(&mut self, id: usize) {
+        if !self
+            .current_view()
+            .is_some_and(|view| view.tabs.contains(&id))
+        {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            self.close_probe = None;
+        }
+        self.focus_form = false;
+        self.focus_requested = false;
+        self.panel = Panel::TerminalMenu(id);
+    }
+
+    pub fn start_terminal_rename(&mut self, id: usize, tx: &mut Tx) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        if !self
+            .current_view()
+            .is_some_and(|view| view.tabs.contains(&id))
+        {
+            return;
+        }
+        let initial = self
+            .custom_tab_title(id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let home = crate::config::home_dir();
+                let entry = crate::tab_title::entry(
+                    id,
+                    crate::tab_title::TitleInput {
+                        shell: &session.shell_name,
+                        program: session.program_title(),
+                        cwd: session.display_cwd(),
+                        home: &home,
+                    },
+                    None,
+                );
+                crate::tab_title::titles(&[entry])
+                    .remove(&id)
+                    .unwrap_or_else(|| session.shell_name.clone())
+            });
+        let mut edit = TextEdit::new(initial.clone());
+        edit.anchor = 0;
+        edit.focus = initial.len();
+        self.focus_requested = false;
+        self.focus_form = false;
+        self.panel = Panel::RenameTerminal(Box::new(TerminalRename {
+            terminal: id,
+            edit,
+            error: None,
+        }));
+        tx.focus("form-field-0", false);
+    }
+
+    pub fn save_terminal_rename(&mut self) -> bool {
+        let Panel::RenameTerminal(form) = &mut self.panel else {
+            return false;
+        };
+        let id = form.terminal;
+        let name = form.edit.text.trim().to_owned();
+        if name.is_empty() {
+            form.error = Some(tr!("terminal.nameRequired").into());
+            return false;
+        }
+        let targets = self.terminal_targets(id);
+        if targets.is_empty() {
+            self.close_panel();
+            return false;
+        }
+        if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
+            for id in targets {
+                view.tab_meta.entry(id).or_default().title = Some(name.clone());
+            }
+        }
+        self.close_panel();
+        self.save();
+        true
+    }
+
+    pub fn restore_terminal_title(&mut self, id: usize) {
+        let targets = self.terminal_targets(id);
+        let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {
+            return;
+        };
+        let mut changed = false;
+        for id in targets {
+            if let Some(meta) = view.tab_meta.get_mut(&id) {
+                changed |= meta.title.take().is_some();
+                if meta.is_default() {
+                    view.tab_meta.remove(&id);
+                }
+            }
+        }
+        if changed {
+            self.save();
+        }
+    }
+
+    /// Pinned tabs sort first with stable relative order. Unpinning is the same
+    /// stable sort in reverse; pinning never protects a tab from normal close.
+    pub fn toggle_terminal_pin(&mut self, id: usize) {
+        let targets = self.terminal_targets(id);
+        if targets.is_empty() {
+            return;
+        }
+        let pinned = !targets.iter().all(|&id| self.tab_pinned(id));
+        let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {
+            return;
+        };
+        for id in targets {
+            view.tab_meta.entry(id).or_default().pinned = pinned;
+        }
+        view.tabs
+            .sort_by_key(|id| !view.tab_meta.get(id).is_some_and(|meta| meta.pinned));
+        self.save();
+    }
+
     /// Ends a terminal's program and removes its tab.
     pub fn close_terminal(&mut self, id: usize) {
+        if self
+            .closing
+            .as_ref()
+            .is_some_and(|request| request.id == id)
+        {
+            self.closing = None;
+        }
+        #[cfg(unix)]
+        if self
+            .close_probe
+            .as_ref()
+            .is_some_and(|(request, _)| request.id == id)
+        {
+            self.close_probe = None;
+        }
+        if self
+            .pending_paste
+            .as_ref()
+            .is_some_and(|paste| paste.id == id)
+        {
+            self.pending_paste = None;
+        }
         let Some(position) = self.sessions.iter().position(|session| session.id == id) else {
             return;
         };
+        if self.focused_id() == Some(id) || self.ime_owner == Some(id) {
+            self.cancel_ime();
+        }
         #[cfg(unix)]
         self.hosts.cancel(id);
         #[cfg(unix)]
@@ -158,7 +408,15 @@ impl AppState {
         self.parked.retain(|&tab| tab != id);
         #[cfg(unix)]
         self.deferred.remove(&id);
+        #[cfg(unix)]
+        self.abandon_upload(id);
+        #[cfg(unix)]
+        if self.file_drop_hover == Some(id) {
+            self.file_drop_hover = None;
+        }
         self.selections.remove(&id);
+        self.command_selection.remove(&id);
+        self.command_flash = self.command_flash.filter(|flash| flash.id != id);
         self.bells_seen.remove(&id);
         #[cfg(unix)]
         self.signals_seen.remove(&id);
@@ -168,6 +426,7 @@ impl AppState {
         drop(session);
         if let Some(view) = self.pages.get_mut(&page_id) {
             view.remove_terminal(id);
+            view.tab_meta.remove(&id);
         }
         self.focus_requested = true;
         self.save();
@@ -198,13 +457,17 @@ impl AppState {
         self.close_search();
         self.renaming = None;
         self.config.active_page_id = page_id.to_owned();
+        #[cfg(unix)]
+        {
+            self.file_drop_hover = None;
+        }
         self.mouse_report = None;
         self.wheel_accum = 0.0;
         if let Some(page) = self.config.page(page_id) {
             self.collapsed.remove(&page.machine_id);
         }
         self.focus_requested = true;
-        self.preedit.clear();
+        self.cancel_ime();
         self.ensure_terminal();
         self.save();
     }
@@ -278,6 +541,17 @@ impl AppState {
     /// A query may cross SSH. Never wait for it on the event thread and
     /// never close a replacement shell or a terminal that has new input.
     pub(crate) fn request_close(&mut self, id: usize) {
+        if self.closing.is_some() {
+            return;
+        }
+        #[cfg(unix)]
+        if self
+            .close_probe
+            .as_ref()
+            .is_some_and(|(request, _)| request.id == id)
+        {
+            return;
+        }
         #[cfg(unix)]
         {
             self.close_probe = None;
@@ -295,10 +569,12 @@ impl AppState {
         {
             let socket = link.socket.clone();
             let uuid = link.id();
-            let version = session.input_version();
+            let Some(request) = crate::manage::CloseRequest::new(self, id) else {
+                return;
+            };
             let (tx, rx) = std::sync::mpsc::channel();
             let waker = self.wake.clone();
-            self.close_probe = Some((id, version, rx));
+            self.close_probe = Some((request, rx));
             std::thread::spawn(move || {
                 let busy = retty_daemon::Client::connect(&socket)
                     .and_then(|mut c| c.busy(uuid))
@@ -309,7 +585,7 @@ impl AppState {
             return;
         }
         if session.needs_confirmation() {
-            self.closing = Some(id);
+            self.closing = crate::manage::CloseRequest::new(self, id);
         } else {
             self.close_terminal(id);
         }
@@ -317,13 +593,13 @@ impl AppState {
 
     #[cfg(unix)]
     pub(super) fn poll_close(&mut self) -> bool {
-        let Some((id, version, rx)) = self.close_probe.take() else {
+        let Some((request, rx)) = self.close_probe.take() else {
             return false;
         };
         let busy = match rx.try_recv() {
             Ok(busy) => busy,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.close_probe = Some((id, version, rx));
+                self.close_probe = Some((request, rx));
                 return false;
             }
             Err(_) => true,
@@ -333,31 +609,30 @@ impl AppState {
             || self.search.is_some()
             || self.renaming.is_some()
             || self.pending_paste.is_some()
-            || !self.current_view().is_some_and(|v| v.tabs.contains(&id))
-            || !self
-                .session(id)
-                .is_some_and(|t| t.input_version() == version)
+            || !request.valid(self)
         {
             return false;
         }
         if busy {
-            self.closing = Some(id);
+            self.closing = Some(request);
         } else {
-            self.close_terminal(id);
+            self.close_terminal(request.id);
         }
         true
     }
 
     pub(crate) fn keep_terminal(&mut self) {
-        if let Some(id) = self.closing.take()
-            && let Some(session) = self.session(id)
-            && session.daemon_id().is_some()
-            && let Some(view) = self.pages.get_mut(&session.page_id.clone())
-        {
-            view.remove_terminal(id);
-            self.parked.push(id);
+        if let Some(request) = self.closing.take() {
+            if request.valid(self)
+                && let Some(session) = self.session(request.id)
+                && session.daemon_id().is_some()
+                && let Some(view) = self.pages.get_mut(&session.page_id.clone())
+            {
+                view.remove_terminal(request.id);
+                self.parked.push(request.id);
+                self.save();
+            }
             self.focus_requested = true;
-            self.save();
         }
     }
 

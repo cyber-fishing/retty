@@ -2,15 +2,20 @@
 mod i18n;
 mod app;
 mod appearance;
+mod command_blocks;
 mod config;
 #[cfg(unix)]
 mod deploy;
+#[cfg(unix)]
+mod diagnostics;
 #[cfg(unix)]
 mod history;
 #[cfg(unix)]
 mod hosts;
 #[cfg(unix)]
 use retty_daemon::{graphics, hyperlinks};
+#[cfg(unix)]
+mod file_drop;
 #[cfg(not(unix))]
 #[path = "../daemon/src/hyperlinks.rs"]
 mod hyperlinks;
@@ -18,6 +23,7 @@ mod import;
 #[cfg(unix)]
 mod inbox;
 mod interact;
+mod latency;
 mod manage;
 #[cfg(unix)]
 mod paste;
@@ -38,6 +44,7 @@ use retty_daemon::shell;
 mod shell;
 mod split;
 mod storage;
+mod tab_title;
 mod terminal;
 mod tray;
 mod ui;
@@ -70,7 +77,15 @@ fn app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
         .chrome(ui::CHROME)
         .on_ime(on_ime)
-        .on_focus(|state, focused, _| state.window_focused = focused)
+        .on_focus(|state, focused, _| {
+            #[cfg(unix)]
+            let regained = focused && !state.window_focused;
+            state.window_focused = focused;
+            #[cfg(unix)]
+            if regained {
+                state.network_changed();
+            }
+        })
 }
 
 fn init() -> AppState {

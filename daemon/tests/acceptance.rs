@@ -88,6 +88,56 @@ impl Drop for Daemon {
     }
 }
 
+struct PrivateHolder {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl PrivateHolder {
+    fn start(public: &Path, slot: usize) -> Self {
+        let suffix = char::from(b"hijklmnopqrstuvwxyz"[slot]);
+        let socket = public.with_added_extension(suffix.to_string());
+        let child = daemon_command()
+            .arg("--pty-holder")
+            .arg(public)
+            .arg(slot.to_string())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while Client::connect(&socket).is_err() {
+            assert!(Instant::now() < deadline, "private holder did not start");
+            sleep(Duration::from_millis(20));
+        }
+        Self { child, socket }
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.socket).unwrap()
+    }
+
+    fn wait_exit(&mut self) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "private holder failed: {status}");
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "idle private holder did not exit"
+            );
+            sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for PrivateHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn spec(cwd: &Path) -> CreateSpec {
     CreateSpec {
         cwd: Some(cwd.to_owned()),
@@ -841,6 +891,247 @@ fn holder_survives_crash_and_upgrade_without_replaying_commands() {
 }
 
 #[test]
+fn previous_holder_reclaims_after_last_close_without_touching_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_owned();
+    let public = cwd.join("run/daemon.sock");
+    // A populated sibling beside an empty current holder models a previous
+    // build. The public core must route new Creates only to the current one.
+    let mut current_holder = PrivateHolder::start(&public, 0);
+    let mut old_holder = PrivateHolder::start(&public, 1);
+    let mut old_client = old_holder.client();
+    let original = old_client.create(spec(&cwd)).unwrap();
+    old_client
+        .input(original.id, b"export RETTY_TEST=42; echo old_$RETTY_TEST\r")
+        .unwrap();
+    wait_snapshot(&mut old_client, original.id, "old_42");
+    drop(old_client);
+
+    let mut daemon = Daemon::start_in(dir);
+    let mut client = daemon.client();
+    let recovered = client.list().unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(
+        (recovered[0].id, recovered[0].pid),
+        (original.id, original.pid)
+    );
+    let current = client.create(spec(&cwd)).unwrap();
+    assert_ne!(current.id, original.id);
+    client
+        .resize(original.id, Size { rows: 28, cols: 90 })
+        .unwrap();
+    client
+        .input(original.id, b"echo restored_$RETTY_TEST\r")
+        .unwrap();
+    wait_snapshot(&mut client, original.id, "restored_42");
+    assert!(
+        client
+            .history(original.id, None)
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("old_42"))
+    );
+
+    // Rediscovery preserves both generations and their exact shell identities.
+    daemon.child.kill().unwrap();
+    let mut daemon = Daemon::start_in(daemon.into_dir());
+    let mut client = daemon.client();
+    for _ in 0..2 {
+        client.retire().unwrap();
+        let next = Daemon::start_in(daemon.into_dir());
+        daemon = next;
+        client = daemon.client();
+        let listed = client.list().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed
+                .iter()
+                .any(|s| s.id == original.id && s.pid == original.pid)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|s| s.id == current.id && s.pid == current.pid)
+        );
+    }
+
+    let current_rx = frames(Client::observe(&daemon.socket, current.id).unwrap());
+    next(&current_rx).unwrap();
+    let old_rx = frames(Client::observe(&daemon.socket, original.id).unwrap());
+    next(&old_rx).unwrap();
+
+    // Creates racing the last old Close must all go to the current holder.
+    let creators: Vec<_> = (0..3)
+        .map(|_| {
+            let socket = daemon.socket.clone();
+            let launch = spec(&cwd);
+            std::thread::spawn(move || {
+                Client::connect(&socket).and_then(|mut client| client.create(launch))
+            })
+        })
+        .collect();
+    client.close(original.id).unwrap();
+    let created: Vec<_> = creators
+        .into_iter()
+        .map(|task| task.join().unwrap().unwrap())
+        .collect();
+    wait_dead(original.pid, "closed previous shell is still running");
+    old_holder.wait_exit();
+    assert!(!old_holder.socket.exists());
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    loop {
+        match next(&old_rx) {
+            Ok(_) => continue,
+            Err(error) => break assert_eq!(error.kind(), ErrorKind::UnexpectedEof),
+        }
+    }
+
+    // The already-connected current observer and its shell survive old EOF.
+    client
+        .input(current.id, b"echo current_survived\r")
+        .unwrap();
+    wait_frame(
+        &current_rx,
+        "current shell after old reclamation",
+        |frame| text(frame).contains("current_survived"),
+    );
+    assert_eq!(
+        client.snapshot(original.id, 0).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+
+    let listed = client.list().unwrap();
+    let ids: std::collections::HashSet<_> = listed.iter().map(|s| s.id).collect();
+    assert_eq!(listed.len(), 4);
+    assert_eq!(
+        ids.len(),
+        4,
+        "aggregate list dropped or duplicated a session"
+    );
+    assert!(!ids.contains(&original.id));
+    assert!(ids.contains(&current.id));
+    assert!(created.iter().all(|s| ids.contains(&s.id)));
+    let current_ids: std::collections::HashSet<_> =
+        Client::connect(&public.with_added_extension("h"))
+            .unwrap()
+            .list()
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect();
+    assert!(created.iter().all(|s| current_ids.contains(&s.id)));
+
+    // Refusing a non-forced close leaves the sole current generation alive.
+    assert_eq!(
+        client.shutdown(false).unwrap_err().kind(),
+        ErrorKind::ResourceBusy
+    );
+    client
+        .input(current.id, b"echo after_refused_shutdown\r")
+        .unwrap();
+    wait_frame(
+        &current_rx,
+        "current shell after refused shutdown",
+        |frame| text(frame).contains("after_refused_shutdown"),
+    );
+    client.shutdown(true).unwrap();
+    assert!(daemon.wait_exit().success());
+    current_holder.wait_exit();
+    wait_dead(current.pid, "forced shutdown left current shell running");
+}
+
+#[test]
+fn crashed_previous_holder_does_not_stop_current_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("run/daemon.sock");
+    let mut current_holder = PrivateHolder::start(&public, 0);
+    let mut old_holder = PrivateHolder::start(&public, 1);
+    let original = old_holder.client().create(spec(dir.path())).unwrap();
+    let mut daemon = Daemon::start_in(dir);
+    let mut client = daemon.client();
+    let current = client.create(spec(daemon._dir.path())).unwrap();
+    let rx = frames(Client::observe(&daemon.socket, current.id).unwrap());
+    next(&rx).unwrap();
+
+    kill(Pid::from_raw(old_holder.child.id() as i32), Signal::SIGKILL).unwrap();
+    let status = old_holder.child.wait().unwrap();
+    assert!(!status.success());
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let listed = Client::connect(&daemon.socket).and_then(|mut client| client.list());
+        if listed.is_ok_and(|list| list.len() == 1 && list[0].id == current.id) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "crashed old holder was not forgotten"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    client
+        .input(current.id, b"echo survived_old_crash\r")
+        .unwrap();
+    wait_frame(&rx, "current connection after old holder crash", |frame| {
+        text(frame).contains("survived_old_crash")
+    });
+    assert_ne!(original.pid, current.pid);
+    client.shutdown(true).unwrap();
+    assert!(daemon.wait_exit().success());
+    current_holder.wait_exit();
+}
+
+#[test]
+fn retire_refuses_an_active_transfer_without_breaking_terminal_connections() {
+    let mut daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = daemon.client();
+    let session = client.create(spec(cwd.path())).unwrap();
+    let rx = frames(Client::observe(&daemon.socket, session.id).unwrap());
+    next(&rx).unwrap();
+
+    let source = cwd.path().join("active.bin");
+    let body: Vec<_> = (0..512 * 1024).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&source, &body).unwrap();
+    let item = Client::send_file(
+        &daemon.socket,
+        "active.bin".into(),
+        &mut std::fs::File::open(&source).unwrap(),
+    )
+    .unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let socket = daemon.socket.clone();
+    let expected = item.clone();
+    let download = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        Client::fetch_file(&socket, &expected, 0, |chunk| {
+            if received.is_empty() {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+            received.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        io::Result::Ok(received)
+    });
+    started_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(client.retire().unwrap_err().kind(), ErrorKind::ResourceBusy);
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    client
+        .input(session.id, b"echo transfer_survived\r")
+        .unwrap();
+    wait_frame(&rx, "terminal during active transfer", |frame| {
+        text(frame).contains("transfer_survived")
+    });
+    release_tx.send(()).unwrap();
+    assert_eq!(download.join().unwrap().unwrap(), body);
+    assert_eq!(client.list().unwrap()[0].id, session.id);
+    client.shutdown(true).unwrap();
+    assert!(daemon.wait_exit().success());
+}
+
+#[test]
 fn slow_observer_catches_up_without_resizing_or_losing_history() {
     let daemon = Daemon::start();
     let cwd = tempfile::tempdir().unwrap();
@@ -877,18 +1168,27 @@ fn osc8_destinations_survive_the_holder_and_snapshot_transport() {
     let cwd = tempfile::tempdir().unwrap();
     let mut client = daemon.client();
     let id = client.create(spec(cwd.path())).unwrap().id;
-    let url = "https://example.org/authorize?state=demo&redirect_uri=https%3A%2F%2Fexample.org";
-    let login = format!("\x1b[?1049h\x1b[H\x1b[2J \x1b]8;id=1;{url}\x07Click here\x1b]8;;\x07\r\n");
+    let prefix = "https://example.org/authorize?state=";
+    let url = format!("{prefix}{}", "a".repeat(438 - prefix.len()));
+    assert_eq!(url.len(), 438);
+    let labels = ["One", "Two", "Three", "文字按钮"];
+    let mut login = "\x1b[?1049h\x1b[H\x1b[2J".to_owned();
+    for label in labels {
+        login.push_str(&format!("\x1b]8;id=1;{url}\x07{label}\x1b]8;;\x07\r\n"));
+    }
     std::fs::write(cwd.path().join("display"), login).unwrap();
     client.input(id, b"cat display\r").unwrap();
-    let frame = wait_snapshot(&mut client, id, "Click here");
-    assert!(!frame.vt.contains(url));
-    assert!(!format!("{:?}", frame.links).contains(url));
+    let frame = wait_snapshot(&mut client, id, "文字按钮");
+    assert_eq!(frame.links.len(), 4);
+    assert!(!frame.vt.contains(&url));
+    assert!(!format!("{:?}", frame.links).contains(&url));
     let mut screen = frame.screen().unwrap();
     let mut links = retty_daemon::hyperlinks::Links::default();
     links.restore_on(&mut screen, &frame.links);
-    assert_eq!(links.at(&screen, 0, 2), Some(url));
-    assert_eq!(links.at(&screen, 0, 0), None);
+    for row in 0..4 {
+        assert_eq!(links.at(&screen, row, 0), Some(url.as_str()));
+    }
+    assert_eq!(links.at(&screen, 0, 3), None);
     client.close(id).unwrap();
 }
 

@@ -80,13 +80,17 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let overlay = Overlay {
         cursor: focused && state.cursor_visible(cursor_style),
         cursor_style,
-        preedit: if focused { state.preedit.as_str() } else { "" },
+        preedit: if focused && session.alive() {
+            state.preedit.as_str()
+        } else {
+            ""
+        },
         selection: state.selection_in_view(id),
+        command: state.command_flash_in_view(id),
         search: state.search_query(id),
     };
     let rendered = session.render(&ui.terminal, overlay);
-    let (cursor_row, cursor_col) = session.screen().cursor_position();
-    let cursor_col = cursor_col.min(session.screen().size().1.get().saturating_sub(1));
+    let (cursor_row, cursor_col) = crate::render::cursor_cell(session.screen());
     let cell = state.cell_width;
     let line_height = state.line_height();
 
@@ -120,6 +124,8 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         .w_full()
         .fill(c(ui.terminal.background))
         .focusable(true)
+        // The terminal caret and split heading carry focus, not AppKit's full-grid blue ring.
+        .no_focus_ring()
         .cursor(rune::Cursor::Text)
         .on_pointer_move_local(move |s: &mut AppState, event, tx: &mut Tx| {
             let mods = tx.mods();
@@ -132,16 +138,43 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         })
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| s.pane_drag(slot, drag, tx))
         .on_wheel(move |s: &mut AppState, event: WheelEvent, _: &mut Tx| s.pane_wheel(slot, &event))
-        .on_key(move |s: &mut AppState, event: &KeyEvent, _| s.pane_key(event))
-        .on_layout(move |s: &mut AppState, rect| s.pane_layout(slot, rect))
+        .on_layout(move |s: &mut AppState, rect| {
+            s.pane_layout(slot, rect);
+            s.prune_link_cache();
+        })
+        .on_key(move |s: &mut AppState, event: &KeyEvent, tx: &mut Tx| s.pane_key(event, tx))
+        .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
+            s.focus_slot(slot);
+            tx.focus(crate::app::pane_name(slot), false);
+            s.open_command_menu(id, press.x, press.y);
+        })
         .child(probe)
         .child(row().h(0.0).child(caret));
     let blank = rendered.text.trim().is_empty();
     if !blank || session.alive() {
+        let (rows, cols) = session.screen().size();
+        let mut output = col().w_full().min_h(0.0).shrink().clip_rounded(0.0);
+        if !rendered.backgrounds.is_empty() {
+            output = output.child(
+                rune::canvas(rendered.background_shape(cell, line_height))
+                    .key(format!("terminal-background-{slot}"))
+                    .motion(Spring::NONE)
+                    .absolute(0.0, 0.0)
+                    .size(
+                        f32::from(cols.get()) * cell,
+                        f32::from(rows.get()) * line_height,
+                    ),
+            );
+        }
         body = body.child(
-            col().w_full().min_h(0.0).shrink().clip_rounded(0.0).child(
+            output.child(
                 text(rendered.text)
                     .key(format!("terminal-output-{slot}"))
+                    .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
+                        s.focus_slot(slot);
+                        tx.focus(crate::app::pane_name(slot), false);
+                        s.open_command_menu(id, press.x, press.y);
+                    })
                     .spans(rendered.spans)
                     .text_decorations(rendered.decorations)
                     .font(terminal_font(state))
@@ -153,6 +186,32 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     #[cfg(unix)]
     {
         body = session.display_pictures(body, cell, line_height);
+    }
+    if let Some(hit) = state.link_hover.as_ref().filter(|h| h.id == id) {
+        let active = state
+            .pressed_link
+            .as_ref()
+            .is_some_and(|(pressed, _)| *pressed == id)
+            || hit.flash_until.is_some();
+        let underlined = hit.cols.clone().any(|col| {
+            session
+                .screen()
+                .cell(hit.row, col)
+                .is_some_and(vt100::Cell::underline)
+        });
+        let underline = if underlined { 0. } else { 1. };
+        body = body.cursor(rune::Cursor::Pointer).child(
+            el().key(format!("link-feedback-{slot}"))
+                .motion(Spring::NONE)
+                .absolute(
+                    f32::from(hit.cols.start) * cell,
+                    f32::from(hit.row) * line_height,
+                )
+                .size(f32::from(hit.cols.end - hit.cols.start) * cell, line_height)
+                .radius(3.)
+                .fill(ui.accent.alpha(if active { 0.27 } else { 0.10 }))
+                .border_sides([0., 0., underline, 0.], ui.accent),
+        );
     }
     if let Some(cursor) = rendered.cursor
         && cursor.shape() != crate::render::CursorShape::Block
@@ -231,7 +290,10 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     .truncate_fade(),
             );
         if !connecting {
-            let restart = if remote {
+            let missing = matches!(session.status(), SessionStatus::Missing);
+            let restart = if missing {
+                tr!(ui, "terminal.add")
+            } else if remote {
                 tr!(ui, "terminal.reconnect")
             } else {
                 tr!(ui, "terminal.restart")
@@ -242,7 +304,13 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     format!("restart-{slot}"),
                     restart,
                     false,
-                    move |s, _| s.restart_terminal(id),
+                    move |s, _| {
+                        if missing {
+                            s.add_terminal()
+                        } else {
+                            s.restart_terminal(id)
+                        }
+                    },
                 )
                 .px(6.)
                 .h(25.),
@@ -360,6 +428,14 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         .clip_rounded(0.)
         .motion(Spring::NONE)
         .fill(c(ui.terminal.background));
+    #[cfg(unix)]
+    {
+        wrap = wrap
+            .accepts_drag(move |s: &AppState, paths| s.accepts_file_drop(id, paths))
+            .on_drop_hover(move |s: &mut AppState, over, _: &mut Tx| s.file_drop_hover(id, over))
+            .on_drop_files(move |s: &mut AppState, files, _: &mut Tx| s.drop_files(id, files))
+            .drop_feedback(|_: &AppState, _| rune::DropFeedback::copy());
+    }
     let group = state.active_group();
     if let Some(group) = group {
         let focused = group.focus == id;
@@ -373,7 +449,10 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .pl(16.)
             .pr(10.)
             .fill(ui.foreground.alpha(0.032))
-            .border_sides([0., 0., 1., 0.], ui.hairline)
+            .border_sides(
+                [0., 0., 1., 0.],
+                if focused { ui.accent } else { ui.hairline },
+            )
             .on_press(move |s: &mut AppState| s.activate_terminal(id))
             .on_double_press(move |s: &mut AppState| s.toggle_zoom(id));
         if focused {
@@ -456,6 +535,17 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     }
     // A fixed gutter keeps the first cell and caret clear of the divider.
     // The VT grid consumes all remaining space, including on wide screens.
+    #[cfg(unix)]
+    if state.file_drop_hover == Some(id) {
+        wrap = wrap.child(
+            el().key(format!("file-drop-{id}"))
+                .motion(Spring::NONE)
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .border(2., ui.accent),
+        );
+    }
     wrap.child(
         col()
             .key(format!("pane-margin-{slot}"))

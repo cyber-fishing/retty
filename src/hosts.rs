@@ -4,7 +4,7 @@ mod direct;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use crate::app::AppState;
@@ -35,6 +35,7 @@ struct Host {
     published: Mutex<Option<(PathBuf, String)>>,
     share: Mutex<ShareRequest>,
     shared_port: AtomicU16,
+    connection_revision: AtomicU64,
     syncing: AtomicBool,
     logout_risk: AtomicBool,
     warn_logout: AtomicBool,
@@ -52,6 +53,7 @@ impl Host {
                 enabled: share,
             }),
             shared_port: AtomicU16::new(0),
+            connection_revision: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             logout_risk: Default::default(),
             warn_logout: Default::default(),
@@ -72,14 +74,9 @@ impl Host {
             .lock()
             .map_err(|_| tr!("host.interrupted"))?;
         check()?;
-        // An SSH control process can outlive the service behind its Unix
-        // socket. Probe the service before attempting to reuse the tunnel.
-        let ready = slot.as_mut().is_some_and(|c| {
-            c.alive()
-                && c.link
-                    .client()
-                    .is_ok_and(|mut client| client.hello().is_ok_and(|hello| hello.compatible()))
-        });
+        // Force a round trip through both OpenSSH and the daemon. A master
+        // process and its Unix socket can survive after the network is gone.
+        let ready = slot.as_mut().is_some_and(|c| c.probe().is_ok());
         let mut machine = machine.clone();
         machine.share_network = terminal && self.share.lock().unwrap().enabled;
         if !ready {
@@ -94,6 +91,7 @@ impl Host {
             *self.published.lock().unwrap() =
                 Some((connection.control(), connection.description.clone()));
             *slot = Some(connection);
+            self.connection_revision.fetch_add(1, Ordering::AcqRel);
         }
         let conn = slot.as_mut().unwrap();
         if terminal {
@@ -108,6 +106,29 @@ impl Host {
         check()?;
         Ok((link, home))
     }
+
+    /// Run on a recovery worker. Return the connection generation alongside
+    /// the result so a late failure cannot tear down its replacement.
+    fn probe(&self) -> (u64, Result<(), String>) {
+        let revision = self.connection_revision.load(Ordering::Acquire);
+        let result = (|| {
+            let mut slot = self
+                .connection
+                .lock()
+                .map_err(|_| tr!("host.interrupted"))?;
+            let result = slot
+                .as_mut()
+                .ok_or_else(|| tr!("host.interrupted").into())
+                .and_then(Connection::probe);
+            if result.is_err() {
+                self.shared_port.store(0, Ordering::Release);
+                *self.published.lock().unwrap() = None;
+                *slot = None;
+            }
+            result
+        })();
+        (revision, result)
+    }
 }
 
 // A newly created shell has no durable owner until the GUI accepts it. If
@@ -115,6 +136,7 @@ impl Host {
 struct Opened {
     session: Option<Box<TerminalSession>>,
     created: bool,
+    run_init: bool,
 }
 
 impl Drop for Opened {
@@ -132,6 +154,11 @@ enum Event {
     Ready(Opened),
     Missing,
     Inbox(Result<PathBuf, String>),
+    Health {
+        probe: u64,
+        connection: u64,
+        result: Result<(), String>,
+    },
     Failed(String),
     Share {
         requested: ShareRequest,
@@ -143,6 +170,7 @@ struct Update {
     host: String,
     source: Shared,
     id: usize,
+    request: Weak<()>,
     event: Event,
 }
 
@@ -273,6 +301,31 @@ impl Hosts {
         self.pending.remove(&id);
     }
 
+    /// Coalesced by `Recovery`: at most one probe for a machine at a time.
+    pub(crate) fn probe(&self, host: &str, probe: u64, waker: SharedWaker) -> bool {
+        let Some(source) = self.entries.get(host).cloned() else {
+            return false;
+        };
+        let tx = self.tx.clone();
+        let host = host.to_owned();
+        std::thread::spawn(move || {
+            let (connection, result) = source.probe();
+            let _ = tx.send(Update {
+                host,
+                source,
+                id: 0,
+                request: Weak::new(),
+                event: Event::Health {
+                    probe,
+                    connection,
+                    result,
+                },
+            });
+            wake(&waker);
+        });
+        true
+    }
+
     pub fn share(&self, machine: &Machine, waker: SharedWaker) {
         let Some(source) = self.entries.get(&machine.id).cloned() else {
             return;
@@ -296,6 +349,7 @@ impl Hosts {
                     host,
                     source,
                     id: 0,
+                    request: Weak::new(),
                     event: Event::Share { requested, error },
                 });
                 wake(&waker);
@@ -313,6 +367,7 @@ struct Request {
     cwd: PathBuf,
     previous: Option<SessionId>,
     recovering: bool,
+    initialize: bool,
     inherit: Option<SessionId>,
     pending: Weak<()>,
     waker: SharedWaker,
@@ -403,24 +458,36 @@ impl Request {
         Ok(Some(Opened {
             session: Some(Box::new(session)),
             created,
+            run_init: created && self.initialize,
         }))
     }
 }
 
 impl AppState {
     pub fn connect_remote(&mut self, id: usize) {
-        self.connect_remote_from(id, None);
+        self.connect_remote_from(id, None, true);
     }
 
-    pub(crate) fn connect_remote_from(&mut self, id: usize, inherit: Option<SessionId>) {
-        self.connect_mode(id, inherit, false);
+    pub(crate) fn connect_remote_from(
+        &mut self,
+        id: usize,
+        inherit: Option<SessionId>,
+        initialize: bool,
+    ) {
+        self.connect_mode(id, inherit, false, initialize);
     }
 
     pub(crate) fn recover_remote(&mut self, id: usize) {
-        self.connect_mode(id, None, true);
+        self.connect_mode(id, None, true, false);
     }
 
-    fn connect_mode(&mut self, id: usize, inherit: Option<SessionId>, recovering: bool) {
+    fn connect_mode(
+        &mut self,
+        id: usize,
+        inherit: Option<SessionId>,
+        recovering: bool,
+        initialize: bool,
+    ) {
         let Some(session) = self.session(id) else {
             return;
         };
@@ -445,6 +512,7 @@ impl AppState {
             cwd: session.cwd.clone(),
             previous: session.daemon_id(),
             recovering,
+            initialize,
             inherit,
             waker: self.wake.clone(),
         };
@@ -467,6 +535,7 @@ impl AppState {
                         host: host.clone(),
                         source: source.clone(),
                         id,
+                        request: request.pending.clone(),
                         event,
                     });
                     wake(&request.waker);
@@ -512,6 +581,7 @@ impl AppState {
                 host: machine.id,
                 source,
                 id: 0,
+                request: Weak::new(),
                 event: Event::Inbox(result),
             });
             wake(&waker);
@@ -531,16 +601,25 @@ impl AppState {
 
     pub fn disconnect_host(&mut self, host: &str) {
         self.inbox.disconnect(host);
+        self.cancel_host_recovery(host);
         self.hosts.entries.remove(host);
         self.forwards.close_machine(host);
-        for session in &mut self.sessions {
-            if session.hosted_remote
-                && self
-                    .config
-                    .page(&session.page_id)
-                    .is_some_and(|p| p.machine_id == host)
-            {
-                self.hosts.cancel(session.id);
+        let ids: Vec<usize> = self
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.hosted_remote
+                    && self
+                        .config
+                        .page(&session.page_id)
+                        .is_some_and(|p| p.machine_id == host)
+            })
+            .map(|session| session.id)
+            .collect();
+        for id in ids {
+            self.hosts.cancel(id);
+            self.cancel_recovery(id);
+            if let Some(session) = self.session_mut(id) {
                 session.disconnect(SessionStatus::Dormant);
             }
         }
@@ -586,6 +665,7 @@ impl AppState {
             host,
             source,
             id,
+            request,
             event,
         }) = self.hosts.rx.try_recv()
         {
@@ -624,7 +704,22 @@ impl AppState {
                 }
                 continue;
             }
-            if !self.hosts.pending.contains_key(&id) {
+            if let Event::Health {
+                probe,
+                connection,
+                result,
+            } = event
+            {
+                let current = source.connection_revision.load(Ordering::Acquire) == connection;
+                self.finish_probe(&host, probe, current, result);
+                continue;
+            }
+            let valid_request = self.hosts.pending.get(&id).is_some_and(|pending| {
+                request
+                    .upgrade()
+                    .is_some_and(|request| Arc::ptr_eq(&request, pending))
+            });
+            if !valid_request {
                 continue;
             }
             if !matches!(event, Event::Progress(_)) {
@@ -653,7 +748,7 @@ impl AppState {
                     {
                         self.inbox.watch(&host, &machine.name, socket);
                     }
-                    if opened.created
+                    if opened.run_init
                         && let Some(session) = self.session(id)
                         && let Some(page) = self.config.page(&session.page_id)
                     {
@@ -672,7 +767,7 @@ impl AppState {
                     }
                     self.save();
                 }
-                Event::Share { .. } | Event::Inbox(_) => unreachable!(),
+                Event::Share { .. } | Event::Inbox(_) | Event::Health { .. } => unreachable!(),
             }
         }
         changed
@@ -706,6 +801,7 @@ mod tests {
                     host: host.clone(),
                     source: source.clone(),
                     id: 0,
+                    request: Weak::new(),
                     event: Event::Share {
                         requested,
                         error: Some("refused".into()),
@@ -725,5 +821,55 @@ mod tests {
         state.warn("different failure");
         state.retry_share(&host);
         assert_eq!(state.notice.as_deref(), Some("different failure"));
+    }
+
+    #[test]
+    fn late_terminal_updates_cannot_overtake_a_new_request() {
+        let machine = Machine::ssh("request-generation", "example.invalid");
+        let host = machine.id.clone();
+        let page = crate::config::WorkPage::new("request-generation", &machine);
+        let page_id = page.id.clone();
+        let mut config = AppConfig::default();
+        config.upsert_machine(machine);
+        config.pages.push(page);
+        let mut state = AppState::with_config(config);
+        state.sessions.push(TerminalSession::pending(
+            7,
+            page_id,
+            "/tmp".into(),
+            "ssh".into(),
+            Some(SessionId::new_v4()),
+        ));
+        let source = Host::new(false);
+        state.hosts.entries.insert(host.clone(), source.clone());
+        let old = Arc::new(());
+        let current = Arc::new(());
+        state.hosts.pending.insert(7, current.clone());
+        for (request, event) in [
+            (Arc::downgrade(&old), Event::Progress("old request".into())),
+            (
+                Arc::downgrade(&current),
+                Event::Progress("current request".into()),
+            ),
+            (Arc::downgrade(&old), Event::Failed("old failure".into())),
+        ] {
+            state
+                .hosts
+                .tx
+                .send(Update {
+                    host: host.clone(),
+                    source: source.clone(),
+                    id: 7,
+                    request,
+                    event,
+                })
+                .unwrap();
+        }
+        state.poll_hosts();
+        assert!(matches!(
+            state.session(7).unwrap().status(),
+            SessionStatus::Connecting(message) if message == "current request"
+        ));
+        assert!(state.hosts.pending.contains_key(&7));
     }
 }

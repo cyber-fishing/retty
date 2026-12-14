@@ -472,20 +472,34 @@ fn closing_busy_tab_can_cancel_keep_and_restore_the_same_process() {
     rt.frame(0.);
     let tab = rt.state.focused_session().unwrap();
     let original = tab.daemon_id().unwrap();
+    let tab_id = tab.id;
     tab.send("sleep 30\r");
+    rt.state.select_all();
+    let selection = rt.state.selections[&tab_id].range();
     let mut client = retty_daemon::Client::connect(&socket).unwrap();
     assert!(wait(&mut rt, |_| client.busy(original).unwrap()));
     rt.state.close_focused();
     assert!(wait(&mut rt, |s| s.closing.is_some()));
+    rt.frame(0.2);
+    assert!(rt.find("keep-terminal").is_some());
+    assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
     rt.key(Key::Escape.into());
     rt.frame(0.5);
     assert!(rt.state.closing.is_none());
+    assert_eq!(rt.state.selections[&tab_id].range(), selection);
+    assert_eq!(focused_key(&rt).as_deref(), Some(app::PRIMARY_PANE));
     assert!(rt.state.focused_session().unwrap().alive());
     rt.state.close_focused();
     assert!(wait(&mut rt, |s| s.closing.is_some()));
     rt.frame(0.7);
     rt.frame(1.);
-    press_button(&mut rt, "keep-terminal");
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: rune::Mods::SHIFT,
+    });
+    rt.frame(1.1);
+    assert_eq!(focused_key(&rt).as_deref(), Some("keep-terminal"));
+    rt.key(Key::Enter.into());
     rt.frame(1.3);
     assert!(rt.state.active_view().tabs.is_empty());
     assert!(client.busy(original).unwrap());
@@ -514,5 +528,82 @@ fn closing_busy_tab_can_cancel_keep_and_restore_the_same_process() {
     rt.state.close_focused();
     assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
     client.shutdown(false).unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[cfg(unix)]
+pub(super) fn verify_command_history(rt: &mut Runtime<AppState>) {
+    use crate::command_blocks::{Action, CopyKind};
+    let id = rt.state.focused_id().unwrap();
+    assert!(wait(rt, |s| s.session(id).unwrap().daemon().is_some()
+        && s.session(id).unwrap().alive()));
+    assert!(
+        !rt.state
+            .command_available(id, Action::Copy(CopyKind::Output))
+    );
+    rt.state.session(id).unwrap().send(
+        "printf '\\033]133;A\\007$ \\033]133;B\\007echo BLOCK\\r\\n\\033]133;C\\007\\033[32mBLOCK\\033[0m\\r\\n\\033]133;D;0\\007\\033]133;A\\007$ \\033]133;B\\007'\r"
+    );
+    assert!(
+        wait(rt, |s| s
+            .command_available(id, Action::Copy(CopyKind::Output))),
+        "screen={:?} shell={:?}",
+        screen(&rt.state),
+        rt.state.session(id).unwrap().shell_state()
+    );
+    let session = rt.state.session(id).unwrap();
+    let daemon = session.daemon().unwrap();
+    let (view, command) = rt.state.command_target(id).unwrap();
+    let mut client = retty_daemon::Client::connect(&daemon.socket).unwrap();
+    for (kind, expected) in [
+        (CopyKind::Command, "echo BLOCK"),
+        (CopyKind::Output, "BLOCK"),
+    ] {
+        let range = view.copy_range(&command, kind).unwrap().unwrap();
+        let lines = client.history_text(daemon.id(), Some(range), true).unwrap();
+        assert_eq!(lines.join("\n"), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_command_history_and_duplicate_use_distinct_shells() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let path = socket.clone();
+    let server = thread::spawn(move || retty_daemon::run_blocking(&path));
+    let mut config = local_config();
+    config.persist_sessions = true;
+    config.save(&dir.path().join("config.json")).unwrap();
+    let state = AppState::open(dir.path().into(), || {
+        for _ in 0..200 {
+            if let Ok(link) = remote::DaemonLink::connect(socket.clone()) {
+                return Ok(Some(link));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err("daemon did not start".to_owned())
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    verify_command_history(&mut rt);
+    let original = rt.state.focused_id().unwrap();
+    rt.state.duplicate_terminal(original);
+    let copy = rt.state.focused_id().unwrap();
+    assert!(wait(&mut rt, |s| s
+        .session(copy)
+        .unwrap()
+        .daemon()
+        .is_some()));
+    assert_ne!(
+        rt.state.session(original).unwrap().daemon().unwrap().id(),
+        rt.state.session(copy).unwrap().daemon().unwrap().id()
+    );
+    assert!(!screen(&rt.state).contains("BLOCK"));
+    drop(rt);
+    retty_daemon::Client::connect(&socket)
+        .unwrap()
+        .shutdown(true)
+        .unwrap();
     server.join().unwrap().unwrap();
 }

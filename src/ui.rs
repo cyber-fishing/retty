@@ -1,6 +1,7 @@
 //! Desktop workspace. Dialogs and drawers are independent layers, so opening one never
 //! changes terminal geometry or interrupts a program.
 
+mod commands;
 mod confirm;
 mod forms;
 mod icons;
@@ -152,6 +153,63 @@ fn text_button(
         } else {
             ui.foreground
         }))
+}
+
+fn latency_duration(duration: std::time::Duration) -> String {
+    if duration.as_millis() == 0 {
+        "<1 ms".into()
+    } else {
+        format!("{} ms", duration.as_millis())
+    }
+}
+
+fn latency(
+    ui: &Ui,
+    state: &AppState,
+    target: Option<crate::latency::Endpoint>,
+    key: impl Into<String>,
+) -> Option<El> {
+    use crate::latency::{Endpoint, Reading, Service};
+    let target = target?;
+    let service = state.probes.service(&target);
+    let mut help = match target {
+        Endpoint::Ssh(..) => tr!(ui, "latency.tcp").to_owned(),
+        #[cfg(unix)]
+        Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel").to_owned(),
+    };
+    if matches!(target, Endpoint::Ssh(..)) {
+        help.push_str(&format!("\n{}", tr!(ui, "latency.auth")));
+    }
+    let (label, color) = match state.probes.get(&target)? {
+        Reading::Timed(d) => {
+            let value = latency_duration(d);
+            let prefix = match (&target, service) {
+                (Endpoint::Ssh(..), Service::Ssh) => "SSH ",
+                (Endpoint::Ssh(..), _) => "TCP ",
+                #[cfg(unix)]
+                (Endpoint::Tunnel(_), _) => "",
+            };
+            (
+                format!("{prefix}{value}"),
+                if service == Service::Other || d.as_millis() >= 250 {
+                    ui.warning
+                } else {
+                    ui.muted
+                },
+            )
+        }
+        Reading::Pending => ("…".into(), ui.faint),
+        Reading::Unknown => (tr!(ui, "latency.unknown").to_owned(), ui.faint),
+        Reading::TimedOut => (tr!(ui, "latency.timeout").to_owned(), ui.danger),
+        Reading::Unreachable => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
+    };
+    Some(
+        text(label)
+            .key(key.into())
+            .help(help)
+            .font(label_font(11.5, 550.))
+            .color(color),
+    )
 }
 
 fn dot(color: rune::Color) -> El {

@@ -564,6 +564,17 @@ fn shortcuts(ui: &Ui) -> El {
         (tr!(ui, "switch.title"), "⌘ K", "Ctrl Shift K"),
         (tr!(ui, "terminal.switch"), "⌘ [ / ]", "Ctrl Shift [ / ]"),
         (tr!(ui, "search.title"), "⌘ F", "Ctrl Shift F"),
+        (tr!(ui, "commands.navigate"), "⌘ ↑ / ↓", "Ctrl Alt ↑ / ↓"),
+        (
+            tr!(ui, "commands.copyCommand"),
+            "⇧ ⌥ ⌘ C",
+            "Ctrl Shift Alt C",
+        ),
+        (
+            tr!(ui, "commands.copyOutput"),
+            "⇧ ⌥ ⌘ O",
+            "Ctrl Shift Alt O",
+        ),
         (tr!(ui, "sidebar.toggle"), "⌘ B", "Ctrl Shift B"),
         (tr!(ui, "tools.toggle"), "⇧ ⌘ B", "Ctrl Shift Alt B"),
         (tr!(ui, "inbox.title"), "⇧ ⌘ I", "Ctrl Shift I"),

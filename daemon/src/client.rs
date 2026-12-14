@@ -9,7 +9,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Options for [`Client::attach_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,18 +485,29 @@ impl Client {
 /// runs off the window thread and the reader never replays failed input.
 pub struct Pipeline {
     stream: UnixStream,
-    pending: mpsc::SyncSender<()>,
+    pending: mpsc::SyncSender<Option<Instant>>,
     reader: std::thread::JoinHandle<io::Result<()>>,
 }
 
 impl Client {
     pub fn pipeline(self, abort: Option<ShutdownHandle>) -> io::Result<Pipeline> {
+        self.pipeline_with_input_ack(abort, |_| {})
+    }
+
+    /// Sample the delay from submitting an input chunk to its ordered ACK.
+    /// Includes time queued behind earlier commands. Runs on the ACK reader,
+    /// so the callback must not block or call back into the same pipeline.
+    pub fn pipeline_with_input_ack(
+        self,
+        abort: Option<ShutdownHandle>,
+        mut on_ack: impl FnMut(Duration) + Send + 'static,
+    ) -> io::Result<Pipeline> {
         let mut rx = self.stream.try_clone()?;
-        let (pending, tasks) = mpsc::sync_channel(3);
+        let (pending, tasks) = mpsc::sync_channel::<Option<Instant>>(3);
         let reader = std::thread::Builder::new()
             .name("retty-control-acks".into())
             .spawn(move || {
-                for () in tasks {
+                for submitted in tasks {
                     let ack = read_message(&mut rx, RESPONSE_LIMIT).and_then(check);
                     if !matches!(ack, Ok(Response::Ack)) {
                         let _ = rx.shutdown(Shutdown::Both);
@@ -507,6 +518,9 @@ impl Client {
                             Ok(other) => unexpected(other),
                             Err(error) => error,
                         });
+                    }
+                    if let Some(started) = submitted {
+                        on_ack(started.elapsed());
                     }
                 }
                 Ok(())
@@ -522,7 +536,7 @@ impl Client {
 impl Pipeline {
     fn submit(&mut self, request: Request) -> io::Result<()> {
         self.pending
-            .send(())
+            .send(matches!(&request, Request::Input { .. }).then(Instant::now))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         if let Err(error) = write_message(&mut self.stream, &request, REQUEST_LIMIT) {
             let _ = self.stream.shutdown(Shutdown::Both);

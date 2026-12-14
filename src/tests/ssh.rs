@@ -273,6 +273,13 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
         rt.state.focused_session().unwrap().status()
     );
     let primary = rt.state.focused_session().unwrap().daemon_id().unwrap();
+    assert!(wait(&mut rt, |s| {
+        let Some(key @ crate::latency::Endpoint::Tunnel(_)) = s.status_endpoint() else {
+            return false;
+        };
+        matches!(s.probes.get(&key), Some(crate::latency::Reading::Timed(_)))
+    }));
+    assert!(rt.find("status-latency").is_some());
     let control = rt.state.hosts.control(&host).unwrap();
     let child_directory = base.join("nested project");
     std::fs::create_dir_all(&child_directory).unwrap();
@@ -544,9 +551,26 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     let mut client = retty_daemon::Client::connect(&socket).unwrap();
     if let Some((old, id, protocol, pid)) = &previous {
         let current = client.hello().unwrap();
-        if *protocol == retty_daemon::PROTOCOL_VERSION {
+        if (7..=retty_daemon::PROTOCOL_VERSION).contains(protocol) {
             assert_ne!(current.pid, old.id(), "upgrade only the public core");
             assert_eq!(current.build, retty_daemon::build_id());
+            // Verify the parser itself upgraded, even while the previous shell lives.
+            let mut current_holder = [
+                socket.with_added_extension("h"),
+                socket.with_added_extension("i"),
+            ]
+            .into_iter()
+            .find_map(|path| {
+                let mut holder = retty_daemon::Client::connect(&path).ok()?;
+                (holder.hello().ok()?.build == current.build).then_some(holder)
+            })
+            .expect("current PTY holder");
+            assert!(current_holder.list().unwrap().iter().any(|s| s.id == shell));
+            assert_eq!(
+                client.shutdown(false).unwrap_err().kind(),
+                std::io::ErrorKind::ResourceBusy
+            );
+            assert_eq!(client.hello().unwrap().sessions, 2);
         } else {
             assert_eq!(current.pid, old.id(), "defer legacy upgrades");
         }
@@ -595,10 +619,16 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     // The optional slow-link fixture holds the file in flight long enough
     // to sample several sequential interactive requests on the same master.
     let count = if std::env::var("RETTY_TEST_SLOW_LINK").as_deref() == Ok("1") {
-        9
+        30
     } else {
         1
     };
+    let pacing_before = rt
+        .state
+        .focused_session()
+        .unwrap()
+        .daemon()
+        .and_then(|session| session.pacing_snapshot());
     let mut samples = vec![];
     for i in 0..count {
         let started = std::time::Instant::now();
@@ -612,7 +642,15 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     }
     samples.sort();
     let latency = samples[samples.len() / 2];
+    let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+    let p99 = samples[(samples.len() * 99).div_ceil(100) - 1];
     let max = samples.last().unwrap();
+    let pacing_after = rt
+        .state
+        .focused_session()
+        .unwrap()
+        .daemon()
+        .and_then(|session| session.pacing_snapshot());
     rt.state.disconnect_host(&host);
     assert!(wait(&mut rt, |_| !control.exists()));
     let part = partial.metadata().unwrap();
@@ -620,9 +658,60 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     assert_eq!(client.outbox().unwrap(), std::slice::from_ref(&item));
     assert_eq!(rt.state.inbox.entries[0].phase, Phase::Offline);
     eprintln!(
-        "64 MiB download: shell round trip n={count}, p50={latency:?}, max={max:?}, disconnected after {} bytes",
+        "64 MiB download: shell round trip n={count}, p50={latency:?}, p95={p95:?}, p99={p99:?}, max={max:?}, disconnected after {} bytes",
         part.len()
     );
+    if let (Some(before), Some(after)) = (pacing_before, pacing_after) {
+        // With the default loopback proxy each request crosses two 30 ms delays.
+        // Enqueue time alone would be near zero and cannot measure the link.
+        if count > 1
+            && [
+                "RETTY_TEST_DELAY_MS",
+                "RETTY_TEST_UPLOAD_DELAY_MS",
+                "RETTY_TEST_DOWNLOAD_DELAY_MS",
+                "RETTY_TEST_JITTER_MS",
+            ]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none())
+        {
+            assert!(
+                after
+                    .input_ack
+                    .p50
+                    .is_some_and(|d| d >= Duration::from_millis(55))
+            );
+        }
+        let ms = |value: Option<Duration>| {
+            value.map_or_else(
+                || "n/a".into(),
+                |d| format!("{:.1}ms", d.as_secs_f64() * 1000.0),
+            )
+        };
+        eprintln!(
+            "pacing: first={}, input_ack p50/p95/p99={}/{}/{}, input_to_frame={}/{}/{}, frame_interval={}/{}/{}, interval={:?}",
+            ms(after.first_frame),
+            ms(after.input_ack.p50),
+            ms(after.input_ack.p95),
+            ms(after.input_ack.p99),
+            ms(after.input_to_frame.p50),
+            ms(after.input_to_frame.p95),
+            ms(after.input_to_frame.p99),
+            ms(after.frame_interval.p50),
+            ms(after.frame_interval.p95),
+            ms(after.frame_interval.p99),
+            after.interval,
+        );
+        eprintln!(
+            "pacing load: frames={}, payload={} B, coalesced={} (peak {}), downstream_wait={:?} (peak {:?}), handling={:?}",
+            after.frames - before.frames,
+            after.payload_bytes - before.payload_bytes,
+            after.coalesced_frames - before.coalesced_frames,
+            after.peak_coalesced,
+            after.downstream_wait.saturating_sub(before.downstream_wait),
+            after.peak_downstream_wait,
+            after.handling.saturating_sub(before.handling),
+        );
+    }
     drop(rt);
 
     let mut rt = open();
@@ -700,7 +789,7 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
         let upgraded = crate::deploy::Connection::connect(&machine, |_| {}).unwrap();
         let mut current = upgraded.link.client().unwrap();
         let hello = current.hello().unwrap();
-        if protocol == retty_daemon::PROTOCOL_VERSION {
+        if (7..=retty_daemon::PROTOCOL_VERSION).contains(&protocol) {
             assert_eq!(hello.pid, old_pid);
         } else {
             assert_ne!(hello.pid, old_pid);
@@ -1009,6 +1098,140 @@ fn loopback_ssh_lost_core_rejoins_original_shell_and_never_replays_init() {
 
 #[test]
 #[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_network_changes_reattach_each_shell_once_without_replaying_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    let machine = config::Machine::ssh("network-recovery", "retty-test");
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let host = machine.id.clone();
+    let mut page = config::WorkPage::new("network-recovery", &machine);
+    page.cwd = base.clone();
+    page.init.push(
+        "echo started >> init-count; export INIT_COUNT=$((INIT_COUNT+1)); export KEEP=41".into(),
+    );
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
+    rt.frame(0.);
+    assert!(wait(&mut rt, |s| s.focused_session().unwrap().alive()));
+    rt.state.open_right();
+    assert!(wait(&mut rt, |s| s.sessions.iter().all(|t| t.alive())));
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    let infos = client.list().unwrap();
+    let original: Vec<_> = rt
+        .state
+        .active_view()
+        .tabs
+        .into_iter()
+        .map(|id| {
+            let session = rt.state.session(id).unwrap();
+            let daemon_id = session.daemon_id().unwrap();
+            let pid = infos.iter().find(|info| info.id == daemon_id).unwrap().pid;
+            (id, daemon_id, pid)
+        })
+        .collect();
+    assert_eq!(original.len(), 2);
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("seq 1 100; echo BEFORE_$((7+5))\r");
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "BEFORE_12")));
+    let focused = rt.state.focused_id().unwrap();
+    rt.state.session_mut(focused).unwrap().scroll_by(12);
+    let saved_scroll = rt.state.focused_session().unwrap().scroll_offset();
+    assert!(saved_scroll > 0);
+    let split = rt.state.active_group().unwrap().clone();
+
+    for cycle in 0..2 {
+        let control = rt.state.hosts.control(&host).unwrap();
+        let output = std::process::Command::new("ssh")
+            .args(["-F", "/dev/null", "-S"])
+            .arg(control)
+            .args(["-O", "exit", "localhost"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        rt.state.network_changed();
+        assert!(wait(&mut rt, |s| s.sessions.iter().any(|t| !t.alive())));
+        // Neither keystrokes nor commands are queued while an attachment is
+        // lost or being replaced. Nothing may replay them after reconnect.
+        for (id, _, _) in &original {
+            rt.state
+                .session(*id)
+                .unwrap()
+                .send(format!("echo MUST_NOT_REPLAY_{cycle}\r"));
+        }
+        assert!(
+            wait(&mut rt, |s| s.sessions.iter().all(|t| t.alive())),
+            "cycle {cycle}: {:?}",
+            rt.state.focused_session().unwrap().status()
+        );
+        for (id, session, pid) in &original {
+            let current = rt.state.session(*id).unwrap();
+            assert_eq!(current.daemon_id(), Some(*session));
+            let current_pid = client
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|info| info.id == *session)
+                .unwrap()
+                .pid;
+            assert_eq!(current_pid, *pid);
+            assert!(!current.contents().contains("MUST_NOT_REPLAY"));
+        }
+        assert_eq!(rt.state.active_group(), Some(&split));
+    }
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().scroll_offset()
+            == saved_scroll),
+        "scroll was not restored: {}",
+        screen(&rt.state)
+    );
+    // BEFORE_12 is at the live prompt, below the restored viewport. Returning
+    // to the bottom must reveal it without sending another newline to the PTY.
+    rt.state.session_mut(focused).unwrap().scroll_to(0);
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "BEFORE_12")));
+    assert!(!screen(&rt.state).contains("MUST_NOT_REPLAY"));
+    type_text(&mut rt, "echo RESTORED_${INIT_COUNT}_$((KEEP+1))");
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| has_result_line(
+        &screen(s),
+        "RESTORED_1_42"
+    )));
+    assert_eq!(
+        std::fs::read_to_string(base.join("init-count"))
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "one initialization for each original PTY"
+    );
+
+    rt.state.disconnect_host(&host);
+    rt.state.network_changed();
+    rt.frame(20.);
+    rt.frame(20.2);
+    assert!(
+        rt.state
+            .sessions
+            .iter()
+            .all(|s| matches!(s.status(), terminal::SessionStatus::Dormant))
+    );
+    rt.state.resume_page();
+    assert!(wait(&mut rt, |s| s.sessions.iter().all(|t| t.alive())));
+    for id in rt.state.active_view().tabs {
+        rt.state.close_terminal(id);
+    }
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
+    client.shutdown(false).unwrap();
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
 fn loopback_ssh_terminal_negotiation_preserves_newlines_and_palette() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = local_config();
@@ -1074,4 +1297,5 @@ printf '\r\nTUI_ACCEPTED\r\n'
         "{}",
         screen(&rt.state)
     );
+    super::sessions::verify_command_history(&mut rt);
 }

@@ -9,7 +9,11 @@ struct Prompt {
 
 fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
     let delete = tr!(ui, "form.delete");
-    if let Some(id) = state.closing {
+    if let Some(request) = &state.closing {
+        if !request.valid(state) {
+            return None;
+        }
+        let id = request.id;
         let session = state.session(id)?;
         return Some(Prompt {
             title: tr!(
@@ -21,7 +25,8 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
             action: tr!(ui, "terminal.end"),
         });
     }
-    if !state.confirm_delete {
+    let target = state.confirm_delete.as_ref()?;
+    if !target.valid(state) {
         return None;
     }
     let count = state
@@ -29,27 +34,26 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
         .iter()
         .filter(|s| {
             s.alive()
-                && match &state.panel {
-                    Panel::Page(f) => s.page_id == f.page_id,
-                    Panel::Machine(f) => state
+                && match target {
+                    crate::manage::DeleteTarget::Page(page_id) => s.page_id == *page_id,
+                    crate::manage::DeleteTarget::Machine(machine_id) => state
                         .config
                         .page(&s.page_id)
-                        .is_some_and(|p| Some(&p.machine_id) == f.id.as_ref()),
-                    _ => false,
+                        .is_some_and(|p| p.machine_id == *machine_id),
                 }
         })
         .count();
-    match &state.panel {
-        Panel::Page(form) => {
-            let page = state.config.page(&form.page_id)?;
+    match target {
+        crate::manage::DeleteTarget::Page(id) => {
+            let page = state.config.page(id)?;
             Some(Prompt {
                 title: tr!(ui, "form.deletePage", name = page.display_name(ui.messages)),
                 message: plural!(ui, "form.endPage", count),
                 action: delete,
             })
         }
-        Panel::Machine(form) => {
-            let host = state.config.machine(form.id.as_deref()?)?;
+        crate::manage::DeleteTarget::Machine(id) => {
+            let host = state.config.machine(id)?;
             Some(Prompt {
                 title: tr!(
                     ui,
@@ -60,7 +64,6 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
                 action: delete,
             })
         }
-        _ => None,
     }
 }
 
@@ -70,6 +73,12 @@ fn cancel(s: &mut AppState) {
     } else if s.confirming_removal() {
         s.back();
     }
+}
+
+fn explicit_activation(event: &rune::KeyEvent) -> bool {
+    event.mods == rune::Mods::NONE
+        && (event.key == rune::Key::Enter
+            || matches!(&event.key, rune::Key::Text(text) if text == " "))
 }
 
 fn card(ui: &Ui, prompt: Prompt, preview: Option<El>, keep: bool) -> El {
@@ -89,7 +98,14 @@ fn card(ui: &Ui, prompt: Prompt, preview: Option<El>, keep: bool) -> El {
     let accept = if pasting {
         accept
     } else {
-        accept.fill(ui.danger)
+        accept.fill(ui.danger).on_key(|s: &mut AppState, event, _| {
+            if explicit_activation(event) {
+                s.confirm_removal();
+                true
+            } else {
+                false
+            }
+        })
     };
     let buttons = row()
         .w_full()
@@ -105,6 +121,14 @@ fn card(ui: &Ui, prompt: Prompt, preview: Option<El>, keep: bool) -> El {
                 |s, _| s.keep_terminal(),
             )
             .focusable(true)
+            .on_key(|s: &mut AppState, event, _| {
+                if explicit_activation(event) {
+                    s.keep_terminal();
+                    true
+                } else {
+                    false
+                }
+            })
         }))
         .child(el().grow(1.))
         .child(
@@ -112,7 +136,10 @@ fn card(ui: &Ui, prompt: Prompt, preview: Option<El>, keep: bool) -> El {
                 cancel(s)
             })
             .min_w(72.)
-            .focusable(true),
+            .focusable(true)
+            // Enter must never default to the destructive action. The app-level
+            // confirmation guard still consumes that Enter without cancelling.
+            .autofocus(),
         )
         .child(accept.min_w(72.).focusable(true));
     let heading = col()
@@ -231,7 +258,8 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> Option<El> {
             None,
             state
                 .closing
-                .and_then(|id| state.session(id))
+                .as_ref()
+                .and_then(|request| state.session(request.id))
                 .is_some_and(|s| s.daemon_id().is_some()),
         )
         .w(384.)
