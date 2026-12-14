@@ -670,6 +670,10 @@ impl AppState {
             return false;
         };
         let line_height = self.line_height();
+        if self.wheel_slot != Some(slot) || self.wheel_accum * event.dy < 0.0 {
+            self.wheel_accum = 0.0;
+            self.wheel_slot = Some(slot);
+        }
         self.wheel_accum += event.dy / line_height;
         let lines = self.wheel_accum.trunc() as i32;
         if lines == 0 {

@@ -1522,3 +1522,33 @@ fn drag_selection_auto_scrolls_up_and_down_across_multiple_pages() {
     }
     assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), settled);
 }
+
+#[cfg(unix)]
+#[test]
+fn wheel_direction_reversal_resets_fractional_accumulation() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    print_lines(&mut rt, 120);
+    let (cx, cy) = rt.find(app::PRIMARY_PANE).unwrap();
+    let line_height = rt.state.line_height();
+
+    // Scroll up into history first.
+    rt.wheel_event(rune::WheelEvent::new(0.0, line_height * 10.0).at(cx, cy));
+    rt.frame(1.0);
+    let base = rt.state.focused_session().unwrap().scroll_offset();
+    assert!(base >= 10, "expected upward scroll >= 10, got {base}");
+
+    // Accumulate sub-line upward movement (+0.85 lines, below 1-line threshold),
+    // then immediately reverse downward by -1.05 lines. Without resetting the
+    // fractional accumulator on sign flip, +0.85 - 1.05 = -0.20 would swallow
+    // the reversal completely.
+    rt.wheel_event(rune::WheelEvent::new(0.0, line_height * 0.85).at(cx, cy));
+    assert_eq!(rt.state.focused_session().unwrap().scroll_offset(), base);
+    rt.wheel_event(rune::WheelEvent::new(0.0, -line_height * 1.05).at(cx, cy));
+    rt.frame(1.1);
+    assert_eq!(
+        rt.state.focused_session().unwrap().scroll_offset(),
+        base - 1,
+        "direction reversal should not be swallowed by prior opposite fractional wheel delta"
+    );
+}

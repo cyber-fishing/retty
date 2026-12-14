@@ -474,6 +474,8 @@ pub struct TerminalSession {
     /// Invalidates selected command identities when physical coordinates are rebased.
     command_generation: u64,
     scroll: usize,
+    /// Scrollback offset of the frame currently painted in `self.parser`.
+    displayed_scroll: usize,
     pid: Option<u32>,
     remote: bool,
     pub hosted_remote: bool,
@@ -483,6 +485,9 @@ pub struct TerminalSession {
     /// older response must never repaint over more recent live output.
     #[cfg(unix)]
     live_revision: u64,
+    /// Highest session revision from which `self.history` was learned.
+    #[cfg(unix)]
+    history_revision: u64,
     clipboard_seen: u64,
     /// The first daemon frame establishes a baseline instead of replaying an old OSC 52 write.
     #[cfg(unix)]
@@ -666,12 +671,15 @@ impl TerminalSession {
             last_size: (INITIAL_ROWS, INITIAL_COLS),
             command_generation: 0,
             scroll: 0,
+            displayed_scroll: 0,
             pid,
             remote: matches!(target, TerminalTarget::Ssh { .. }),
             hosted_remote: false,
             history: 0,
             #[cfg(unix)]
             live_revision: 0,
+            #[cfg(unix)]
+            history_revision: 0,
             clipboard_seen: 0,
             #[cfg(unix)]
             clipboard_baseline_pending: false,
@@ -742,12 +750,15 @@ impl TerminalSession {
             last_size: size,
             command_generation: 0,
             scroll: 0,
+            displayed_scroll: 0,
             pid: Some(pid),
             remote,
             hosted_remote: false,
             history: 0,
             #[cfg(unix)]
             live_revision: 0,
+            #[cfg(unix)]
+            history_revision: 0,
             clipboard_seen: 0,
             #[cfg(unix)]
             clipboard_baseline_pending: true,
@@ -787,9 +798,12 @@ impl TerminalSession {
             last_size: (INITIAL_ROWS, INITIAL_COLS),
             command_generation: 0,
             scroll: 0,
+            displayed_scroll: 0,
             history: 0,
             #[cfg(unix)]
             live_revision: 0,
+            #[cfg(unix)]
+            history_revision: 0,
             clipboard_seen: 0,
             #[cfg(unix)]
             clipboard_baseline_pending: true,
@@ -975,6 +989,7 @@ impl TerminalSession {
             self.parser.set_size(nz_rows, nz_cols);
             if matches!(self.backend, Backend::Direct(_)) {
                 self.scroll = self.parser.screen().scrollback();
+                self.displayed_scroll = self.scroll;
             }
             self.last_size = (rows, cols);
         }
@@ -1084,11 +1099,30 @@ impl TerminalSession {
         {
             if self.scroll == 0 || frame.history_rows == 0 || frame.alternate_screen {
                 self.scroll = 0;
+                self.displayed_scroll = 0;
+                if let Some(daemon) = self.daemon() {
+                    daemon.invalidate_viewport();
+                }
                 budget.remaining = budget.remaining.saturating_sub(frame.vt.len());
                 self.apply_frame(&frame);
             } else {
-                // Do not jump back to the live viewport while reading history.
-                self.history = frame.history_rows;
+                // Keep the reading position anchored while live output appends scrollback.
+                if frame.session.revision >= self.history_revision {
+                    let previous = self.history;
+                    self.history_revision = frame.session.revision;
+                    self.history = frame.history_rows;
+                    if frame.history_rows > previous {
+                        let added = frame.history_rows - previous;
+                        self.scroll = self.scroll.saturating_add(added).min(self.history);
+                        self.displayed_scroll = self
+                            .displayed_scroll
+                            .saturating_add(added)
+                            .min(self.history);
+                    } else {
+                        self.scroll = self.scroll.min(self.history);
+                        self.displayed_scroll = self.displayed_scroll.min(self.history);
+                    }
+                }
                 self.note_frame_clipboard(&frame.clipboard);
                 let tracker = self.parser.callbacks_mut();
                 tracker.bell = frame.bell;
@@ -1098,16 +1132,27 @@ impl TerminalSession {
             }
         }
         #[cfg(unix)]
-        if let Some(snapshot) = self
+        if let Some(update) = self
             .daemon()
             .and_then(|d| d.viewport.as_ref())
-            .and_then(|v| v.receive(self.scroll))
+            .and_then(|v| {
+                v.receive(
+                    self.displayed_scroll,
+                    self.scroll,
+                    self.history,
+                    self.history_revision,
+                )
+            })
         {
-            if let Some(frame) = snapshot {
-                self.scroll = frame.offset;
+            if let Some(frame) = update.frame {
+                if update.latest {
+                    self.scroll = update.offset;
+                }
+                self.displayed_scroll = update.offset;
                 self.apply_frame(&frame);
-            } else {
+            } else if update.latest {
                 self.scroll = 0;
+                self.displayed_scroll = 0;
             }
             changed = true;
         }
@@ -1161,6 +1206,7 @@ impl TerminalSession {
             if added != 0 {
                 self.parser.screen_mut().set_scrollback(self.scroll + added);
                 self.scroll = self.parser.screen().scrollback();
+                self.displayed_scroll = self.scroll;
             }
         }
     }
@@ -1214,7 +1260,10 @@ impl TerminalSession {
         tracker.program = frame.program;
         tracker.shell = crate::shell::Commands::restore(frame.shell.clone());
         self.parser = next;
-        self.history = frame.history_rows;
+        if frame.session.revision >= self.history_revision {
+            self.history_revision = frame.session.revision;
+            self.history = frame.history_rows;
+        }
         match &frame.session.status {
             retty_daemon::Status::Running => {
                 self.diagnostic = None;
@@ -1489,12 +1538,20 @@ impl TerminalSession {
             Backend::Direct(_) => {
                 self.parser.screen_mut().set_scrollback(rows);
                 self.scroll = self.parser.screen().scrollback();
+                self.displayed_scroll = self.scroll;
             }
             #[cfg(unix)]
             Backend::Pending(_) => {}
             #[cfg(unix)]
             Backend::Daemon(session) => {
-                self.scroll = rows.min(self.history);
+                let target = rows.min(self.history);
+                if target == self.scroll
+                    && (self.displayed_scroll == target
+                        || session.viewport_pending_offset() == Some(target))
+                {
+                    return;
+                }
+                self.scroll = target;
                 session.scroll(self.scroll);
             }
         }
@@ -1516,6 +1573,7 @@ impl TerminalSession {
     pub fn clear_history(&mut self) {
         #[cfg(unix)]
         if let Some(daemon) = self.daemon() {
+            daemon.invalidate_viewport();
             daemon.clear();
         }
         #[allow(irrefutable_let_patterns)]
@@ -1530,6 +1588,7 @@ impl TerminalSession {
             tracker.links.clear(screen);
         }
         self.scroll = 0;
+        self.displayed_scroll = 0;
     }
 
     /// Ends the program. For daemon sessions this asks the daemon to close it.
@@ -2108,6 +2167,48 @@ mod tests {
         term.apply_frame(&frame);
         assert!(term.contents().contains("latest output"));
         assert!(term.take_clipboard().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_live_history_growth_compensates_scroll_and_rejects_history_regression() {
+        let id = retty_daemon::SessionId::new_v4();
+        let (event_tx, events) = mpsc::channel();
+        let mut term =
+            TerminalSession::pending(1, "test".into(), "/".into(), "sh".into(), Some(id));
+        term.events = events;
+
+        let mut initial = daemon_frame(id, 10);
+        initial.history_rows = 100;
+        initial.vt = "live-100".into();
+        term.apply_frame(&initial);
+
+        // Simulate user scrolled up 40 lines into history.
+        term.scroll = 40;
+        term.displayed_scroll = 40;
+
+        // Live output appends 12 rows while the user reads history.
+        let mut grew = daemon_frame(id, 11);
+        grew.history_rows = 112;
+        grew.vt = "live-112".into();
+        event_tx.send(Event::Frame(Box::new(grew))).unwrap();
+        let mut budget = DrainBudget::default();
+        let (changed, _) = term.drain_output_within(&mut budget);
+        assert!(changed);
+        assert_eq!(term.history_len(), 112);
+        assert_eq!(term.scroll_offset(), 52);
+        assert_eq!(term.displayed_scroll, 52);
+        // Live content must not replace the scrolled history screen.
+        assert!(term.contents().contains("live-100"));
+
+        // An older in-flight snapshot must not regress `history` backwards.
+        let mut older_snapshot = daemon_frame(id, 10);
+        older_snapshot.offset = 40;
+        older_snapshot.history_rows = 100;
+        older_snapshot.vt = "history-40".into();
+        term.apply_frame(&older_snapshot);
+        assert_eq!(term.history_len(), 112);
+        assert!(term.contents().contains("history-40"));
     }
 
     #[cfg(unix)]

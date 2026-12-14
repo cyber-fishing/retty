@@ -1508,3 +1508,58 @@ sleep 15"#
     wait_snapshot(&mut client, id, "unique");
     client.close(id).unwrap();
 }
+
+#[test]
+fn scrollback_snapshot_waits_for_synchronized_update_completion() {
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let opened = cwd.path().join("sync-opened");
+    let mut client = daemon.client();
+    let mut spec = spec(cwd.path());
+    spec.size = Size { rows: 6, cols: 30 };
+    spec.args = vec![
+        "-c".into(),
+        format!(
+            r#"stty raw -echo
+i=1; while [ "$i" -le 10 ]; do printf 'HIST_%02d\r\n' "$i"; i=$((i+1)); done
+printf 'LIVE_OK\r\nBOTTOM_ROW'
+dd bs=1 count=1 >/dev/null 2>&1
+printf '\033[?2026h\033[1A\033[2K\rHALF_DRAWN'
+: > '{}'
+dd bs=1 count=1 >/dev/null 2>&1
+printf '\033[2K\rFINAL_SYNC\033[?2026l'
+sleep 15"#,
+            opened.display()
+        ),
+    ];
+    let id = client.create(spec).unwrap().id;
+    wait_snapshot(&mut client, id, "BOTTOM_ROW");
+
+    // Trigger an active DEC 2026 synchronized redraw and wait until the shell has
+    // written the half-erased state before requesting a scrolled snapshot.
+    client.input(id, b"g").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !opened.exists() {
+        assert!(Instant::now() < deadline, "shell did not open sync update");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Give the daemon PTY reader a moment to parse DECSET 2026 + HALF_DRAWN.
+    std::thread::sleep(Duration::from_millis(10));
+
+    let mut snap_client = daemon.client();
+    let snap = std::thread::spawn(move || snap_client.snapshot(id, 1).unwrap());
+    std::thread::sleep(Duration::from_millis(10));
+    client.input(id, b"c").unwrap();
+
+    let frame = snap.join().unwrap();
+    let visible = text(&frame);
+    assert!(
+        visible.contains("FINAL_SYNC"),
+        "expected completed sync redraw in scrollback snapshot, got:\n{visible}"
+    );
+    assert!(
+        !visible.contains("HALF_DRAWN"),
+        "scrollback snapshot exposed torn mid-sync frame:\n{visible}"
+    );
+    client.close(id).unwrap();
+}

@@ -106,33 +106,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let session_grid = session.size();
     let scroll_offset = session.scroll_offset();
 
-    let scroll_live = {
-        let mut tracks = state.scroll_tracks.borrow_mut();
-        let track = tracks
-            .entry(slot)
-            .or_insert_with(|| crate::app::ScrollTrack {
-                offset: rune::Live::new([0.0, 0.0]),
-                session_id: id,
-                last_scroll: scroll_offset,
-                last_grid: session_grid,
-            });
-        let same_context = track.session_id == id && track.last_grid == session_grid;
-        if ui.reduce_motion || !same_context || state.selection_scroll.is_some() {
-            track.offset.snap([0.0, 0.0]);
-        } else if track.last_scroll != scroll_offset {
-            let delta_scroll = scroll_offset as isize - track.last_scroll as isize;
-            let max_impulse = (line_height * 3.5).max(16.0);
-            let impulse_y = (-(delta_scroll as f32) * line_height).clamp(-max_impulse, max_impulse);
-            track
-                .offset
-                .pulse([0.0, impulse_y], [0.0, 0.0], std::time::Duration::ZERO);
-        }
-        track.session_id = id;
-        track.last_scroll = scroll_offset;
-        track.last_grid = session_grid;
-        track.offset.clone()
-    };
-
     let animated_cursor = if animate_cursor {
         let mut tracks = state.cursor_tracks.borrow_mut();
         if let Some(cursor) = rendered.cursor {
@@ -249,19 +222,14 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let blank = rendered.text.trim().is_empty();
     if !blank || session.alive() {
         let (rows, cols) = session.screen().size();
-        let mut content = col()
-            .key(format!("terminal-content-{slot}"))
+        let mut output = col()
+            .motion(Spring::NONE)
             .w_full()
-            .min_h(0.0);
-        if !ui.reduce_motion {
-            content = content.live_offset(
-                scroll_live
-                    .smooth_with(rune::Anim::INSTANT)
-                    .rest(Spring::smooth(0.14, 0.0)),
-            );
-        }
+            .min_h(0.0)
+            .shrink()
+            .clip_rounded(0.0);
         if !rendered.backgrounds.is_empty() {
-            content = content.child(
+            output = output.child(
                 rune::canvas(rendered.background_shape(cell, line_height))
                     .key(format!("terminal-background-{slot}"))
                     .motion(Spring::NONE)
@@ -274,7 +242,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         }
         if let Some((shape, target, rect_live, op_live)) = animated_cursor {
             let is_block = shape == crate::render::CursorShape::Block;
-            content = content.child(
+            output = output.child(
                 el().key(format!("terminal-cursor-{slot}"))
                     .inert()
                     .absolute(target[0], target[1])
@@ -298,10 +266,11 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     ),
             );
         }
-        let output = col().w_full().min_h(0.0).shrink().clip_rounded(0.0).child(
-            content.child(
+        body = body.child(
+            output.child(
                 text(rendered.text)
                     .key(format!("terminal-output-{slot}"))
+                    .motion(Spring::NONE)
                     .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
                         s.focus_slot(slot);
                         tx.focus(crate::app::pane_name(slot), false);
@@ -314,7 +283,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     .color(ui.foreground),
             ),
         );
-        body = body.child(output);
     }
     #[cfg(unix)]
     {

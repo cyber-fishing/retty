@@ -584,6 +584,18 @@ impl DaemonSession {
             .request(offset);
     }
 
+    pub fn invalidate_viewport(&self) {
+        if let Some(viewport) = &self.viewport {
+            viewport.invalidate();
+        }
+    }
+
+    pub fn viewport_pending_offset(&self) -> Option<usize> {
+        self.viewport
+            .as_ref()
+            .and_then(crate::history::Viewport::pending_offset)
+    }
+
     pub fn clear(&self) {
         let _ = self.commands.send(Command::Clear);
     }

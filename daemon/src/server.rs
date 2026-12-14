@@ -554,7 +554,13 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         }
         Request::Snapshot { id, offset } => {
             let session = find(state, id)?;
+            if offset > 0 && session.sync_deadline().is_some() {
+                let mut changes = session.subscribe();
+                let cap = std::time::Instant::now() + Duration::from_millis(50);
+                wait_for_sync(&session, &mut changes, Some(cap)).await;
+            }
             let frame = blocking(move || {
+                #[cfg(target_os = "linux")]
                 session.refresh_cwd();
                 Ok(session.frame(offset))
             })
@@ -629,6 +635,27 @@ async fn stream_frames(
     result
 }
 
+async fn wait_for_sync(
+    session: &Session,
+    changes: &mut watch::Receiver<()>,
+    cap: Option<std::time::Instant>,
+) -> bool {
+    loop {
+        changes.mark_unchanged();
+        let Some(until) = session.sync_deadline() else {
+            return true;
+        };
+        let deadline = cap.map_or(until, |limit| until.min(limit));
+        if deadline <= std::time::Instant::now() {
+            return true;
+        }
+        tokio::select! {
+            _ = sleep_until(deadline.into()) => return true,
+            changed = changes.changed() => if changed.is_err() { return false },
+        }
+    }
+}
+
 async fn send_frames(
     session: Arc<Session>,
     mut interval: watch::Receiver<Duration>,
@@ -653,15 +680,8 @@ async fn send_frames(
         }
         // Hold one credit until the end of a synchronized update. Observe
         // changes without holding the parser lock or polling on idle PTYs.
-        loop {
-            changes.mark_unchanged();
-            let Some(until) = session.sync_deadline() else {
-                break;
-            };
-            tokio::select! {
-                _ = sleep_until(until.into()) => break,
-                changed = changes.changed() => if changed.is_err() { return Ok(()) },
-            }
+        if !wait_for_sync(&session, &mut changes, None).await {
+            return Ok(());
         }
         if session.is_closed() {
             return Ok(());

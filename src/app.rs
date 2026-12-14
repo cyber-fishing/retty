@@ -167,9 +167,8 @@ pub struct AppState {
     ime_owner: Option<usize>,
     ime_cancelled: bool,
     cursor_blink: CursorBlink,
-    /// Per-pane live spring tracks for smooth cursor gliding and sub-row scroll physics.
+    /// Per-pane live spring tracks for smooth cursor gliding.
     pub(crate) cursor_tracks: std::cell::RefCell<HashMap<usize, CursorTrack>>,
-    pub(crate) scroll_tracks: std::cell::RefCell<HashMap<usize, ScrollTrack>>,
     /// Brief visual bell pulse deadline per focused terminal: `(bell_count, until_clock)`.
     pub(crate) bell_flash: HashMap<usize, (u64, f64)>,
     pub pending_paste: Option<PendingPaste>,
@@ -207,6 +206,7 @@ pub struct AppState {
     /// Terminal and URL under the initial press, invalidated by dragging.
     pub(crate) pressed_link: Option<(usize, String)>,
     pub(crate) wheel_accum: f32,
+    pub(crate) wheel_slot: Option<usize>,
     pub search: Option<Search>,
     /// A work page being renamed in the sidebar.
     pub renaming: Option<(String, TextEdit)>,
@@ -252,13 +252,6 @@ pub(crate) struct CursorTrack {
     pub last_rect: [f32; 4],
     pub last_opacity: f32,
     pub was_visible: bool,
-}
-
-pub(crate) struct ScrollTrack {
-    pub offset: rune::Live<[f32; 2]>,
-    pub session_id: usize,
-    pub last_scroll: usize,
-    pub last_grid: (u16, u16),
 }
 
 /// Where a mouse selection starts and ends: line index (history first) and column.
@@ -497,7 +490,6 @@ impl AppState {
             ime_cancelled: false,
             cursor_blink: CursorBlink::default(),
             cursor_tracks: std::cell::RefCell::new(HashMap::new()),
-            scroll_tracks: std::cell::RefCell::new(HashMap::new()),
             bell_flash: HashMap::new(),
             pending_paste: None,
             parked: Vec::new(),
@@ -526,6 +518,7 @@ impl AppState {
             mouse_hover: None,
             pressed_link: None,
             wheel_accum: 0.0,
+            wheel_slot: None,
             search: None,
             renaming: None,
             panel: Panel::None,
