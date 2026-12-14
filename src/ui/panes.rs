@@ -105,6 +105,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let line_height = state.line_height();
     let session_grid = session.size();
     let scroll_offset = session.scroll_offset();
+    let input_version = session.input_version();
 
     let animated_cursor = if animate_cursor {
         let mut tracks = state.cursor_tracks.borrow_mut();
@@ -119,20 +120,33 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     session_id: id,
                     grid: session_grid,
                     scroll: scroll_offset,
+                    last_input_version: input_version,
                     last_rect: target,
                     last_opacity: target_opacity,
                     was_visible: false,
                 });
-            let snap = !track.was_visible
-                || track.session_id != id
-                || track.grid != session_grid
-                || track.scroll != scroll_offset;
-            if snap {
+            let same_context = track.was_visible
+                && track.session_id == id
+                && track.grid == session_grid
+                && track.scroll == scroll_offset;
+            let moved_position = track.last_rect[0] != target[0] || track.last_rect[1] != target[1];
+            // Only glide local cursor edits caused by recent user input; TUI
+            // redraws (such as inline spinners/status bars) snap cleanly instead
+            // of launching wild spring flights or motion-blur streaks.
+            let should_glide = same_context
+                && moved_position
+                && track.last_input_version != input_version
+                && (target[1] - track.last_rect[1]).abs() <= line_height * 1.1;
+            if !same_context {
                 track.rect.snap(target);
                 track.opacity.snap(target_opacity);
             } else {
                 if track.last_rect != target {
-                    track.rect.set(target);
+                    if should_glide {
+                        track.rect.set(target);
+                    } else {
+                        track.rect.snap(target);
+                    }
                 }
                 if (track.last_opacity - target_opacity).abs() > f32::EPSILON {
                     track.opacity.set(target_opacity);
@@ -141,6 +155,9 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             track.session_id = id;
             track.grid = session_grid;
             track.scroll = scroll_offset;
+            if !same_context || moved_position {
+                track.last_input_version = input_version;
+            }
             track.last_rect = target;
             track.last_opacity = target_opacity;
             track.was_visible = true;
@@ -153,12 +170,14 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         } else {
             if let Some(track) = tracks.get_mut(&slot) {
                 track.was_visible = false;
+                track.last_input_version = input_version;
             }
             None
         }
     } else {
         if let Some(track) = state.cursor_tracks.borrow_mut().get_mut(&slot) {
             track.was_visible = false;
+            track.last_input_version = input_version;
         }
         None
     };
@@ -244,6 +263,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             let is_block = shape == crate::render::CursorShape::Block;
             output = output.child(
                 el().key(format!("terminal-cursor-{slot}"))
+                    .motion(Spring::NONE)
                     .inert()
                     .absolute(target[0], target[1])
                     .size(target[2], target[3])
@@ -254,14 +274,14 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                         color: c(ui.terminal.cursor).alpha(0.32),
                         ..Default::default()
                     })
-                    .live_rect(rect_live.smooth(Spring::snappy(0.11, 0.0)))
+                    .live_rect(rect_live.smooth(Spring::snappy(0.08, 0.0)))
                     .live_opacity(
                         op_live.smooth_with(rune::Curve::tween(0.18, rune::Easing::EASE_IN_OUT)),
                     )
                     .motion_blur(
                         rune::MotionBlur::auto()
-                            .with_shutter_angle(135.0)
-                            .with_max_radius(16.0)
+                            .with_shutter_angle(120.0)
+                            .with_max_radius(8.0)
                             .with_smooth_shutter(true),
                     ),
             );

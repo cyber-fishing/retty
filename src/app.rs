@@ -249,6 +249,7 @@ pub(crate) struct CursorTrack {
     pub session_id: usize,
     pub grid: (u16, u16),
     pub scroll: usize,
+    pub last_input_version: u64,
     pub last_rect: [f32; 4],
     pub last_opacity: f32,
     pub was_visible: bool,

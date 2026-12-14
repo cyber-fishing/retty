@@ -115,6 +115,8 @@ pub(crate) struct Session {
     /// Threads waiting for `term` to read it. The output reader yields to them between chunks,
     /// otherwise a flooding program could starve frames (`Mutex` is not fair).
     readers_waiting: AtomicUsize,
+    /// Size of the most recent PTY read, used to coalesce multi-read TUI redraw bursts.
+    last_read_bytes: AtomicUsize,
     changed: watch::Sender<()>,
 }
 
@@ -215,6 +217,7 @@ impl Session {
             reaped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             readers_waiting: AtomicUsize::new(0),
+            last_read_bytes: AtomicUsize::new(0),
             changed: watch::Sender::new(()),
         });
         let (done_tx, done_rx) = mpsc::channel();
@@ -260,9 +263,11 @@ impl Session {
         // EOF or EIO once every holder of the slave side is gone.
         while let Ok(n @ 1..) = reader.read(&mut buf) {
             // Short critical sections, so frames and requests get in between during a flood.
+            // Notify frame subscribers once the whole read buffer has been parsed so an 8 KiB
+            // internal chunk boundary never splits a single TUI redraw in half.
             for chunk in buf[..n].chunks(PARSE_CHUNK) {
                 let mut bytes = Vec::new();
-                self.update(|term| {
+                self.update_quiet(|term| {
                     term.parser.callbacks_mut().replies.begin_batch();
                     term.parser.process(chunk);
                     let events = term.parser.callbacks_mut();
@@ -274,6 +279,8 @@ impl Session {
                 });
                 self.queue_replies(bytes);
             }
+            self.last_read_bytes.store(n, Ordering::Release);
+            self.changed.send_replace(());
         }
         let _ = done.send(());
     }
@@ -300,17 +307,26 @@ impl Session {
         term
     }
 
-    fn update(&self, change: impl FnOnce(&mut Term)) {
+    fn update_quiet(&self, change: impl FnOnce(&mut Term)) {
         let deadline = Instant::now() + Duration::from_millis(5);
         while self.readers_waiting.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             std::thread::yield_now();
         }
-        {
-            let mut term = lock(&self.term);
-            change(&mut term);
-            term.info.revision += 1;
-        }
+        let mut term = lock(&self.term);
+        change(&mut term);
+        term.info.revision += 1;
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Term)) {
+        self.update_quiet(change);
+        self.last_read_bytes.store(0, Ordering::Release);
         self.changed.send_replace(());
+    }
+
+    /// True when the latest PTY read filled a typical kernel TTY buffer chunk
+    /// (>= 1 KiB on macOS / 4 KiB on Linux), indicating a multi-read redraw burst.
+    pub(crate) fn output_burst_saturated(&self) -> bool {
+        self.last_read_bytes.load(Ordering::Acquire) >= 1024
     }
 
     pub(crate) fn info(&self) -> SessionInfo {

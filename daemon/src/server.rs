@@ -678,6 +678,23 @@ async fn send_frames(
             };
             permit.forget();
         }
+        // A saturated kernel PTY read (>= 1 KiB) is often part of a multi-read TUI
+        // redraw without DEC 2026. Briefly coalesce back-to-back burst reads (<= 2 ms)
+        // so mid-redraw cursor positions are not shipped as standalone frames; small
+        // interactive keystroke echoes proceed with zero added latency.
+        if session.sync_deadline().is_none() && session.output_burst_saturated() {
+            let coalesce_until = Instant::now() + Duration::from_millis(2);
+            while !session.is_closed()
+                && session.sync_deadline().is_none()
+                && session.output_burst_saturated()
+                && Instant::now() < coalesce_until
+            {
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return Ok(()) },
+                    _ = sleep_until(coalesce_until) => break,
+                }
+            }
+        }
         // Hold one credit until the end of a synchronized update. Observe
         // changes without holding the parser lock or polling on idle PTYs.
         if !wait_for_sync(&session, &mut changes, None).await {

@@ -1552,3 +1552,43 @@ fn wheel_direction_reversal_resets_fractional_accumulation() {
         "direction reversal should not be swallowed by prior opposite fractional wheel delta"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn program_driven_cursor_jumps_snap_without_spring_lag() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    // Start a delayed cursor move so it fires AFTER the input version has already been consumed.
+    type_text(&mut rt, "sh -c 'sleep 0.2; printf \"\\033[12;25H\"' &");
+    rt.key(KeyEvent::from(Key::Enter));
+    // Wait for the prompt to settle after launching the background command,
+    // consuming the user's input_version on the cursor track.
+    assert!(wait(&mut rt, |s| {
+        s.cursor_tracks.borrow().get(&0).is_some_and(|track| {
+            track.was_visible
+                && s.focused_session()
+                    .is_some_and(|sess| track.last_input_version == sess.input_version())
+        })
+    }));
+
+    // Wait for the background program to jump the cursor to row 11, col 24 (1-based 12;25).
+    assert!(
+        wait(&mut rt, |s| {
+            s.focused_session()
+                .is_some_and(|sess| sess.screen().cursor_position() == (11, 24))
+        }),
+        "program cursor jump did not arrive"
+    );
+    // Immediately on the rendered frame, the cursor must snap directly to the target
+    // cell rather than being mid-flight on a spring animation.
+    let cell = rt.state.cell_width;
+    let lh = rt.state.line_height();
+    let expected = [24.0 * cell, 11.0 * lh, cell, lh];
+    let (pane, _) = rt.presented(app::PRIMARY_PANE).unwrap();
+    let (drawn, _) = rt.presented("terminal-cursor-0").unwrap();
+    let rel = [drawn[0] - pane[0], drawn[1] - pane[1], drawn[2], drawn[3]];
+    assert!(
+        (rel[0] - expected[0]).abs() < 1.0 && (rel[1] - expected[1]).abs() < 1.0,
+        "expected program cursor jump to snap to {expected:?}, got {rel:?}"
+    );
+}
