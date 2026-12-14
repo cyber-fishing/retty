@@ -1190,46 +1190,6 @@ impl Screen {
         wrap
     }
 
-    // if we already have a character in a cell, but adding a continuation
-    // character widened the cell off the end of the row, we need to move the
-    // base character to the beginning of the next row
-    fn wrap_widened_cell(
-        &mut self,
-        old_pos: crate::grid::Pos,
-        new_pos: crate::grid::Pos,
-    ) {
-        if new_pos.col == 0 {
-            let attrs = self.attrs;
-            let old_row = self.grid().drawing_row(old_pos.row).unwrap();
-            let hyperlink = old_row.hyperlink(old_pos.col);
-            let contents = self
-                .grid()
-                .drawing_cell(old_pos)
-                .unwrap()
-                .contents()
-                .to_string();
-            self.grid_mut()
-                .drawing_cell_mut(new_pos)
-                .unwrap()
-                .set_contents(&contents, attrs);
-            self.grid_mut()
-                .drawing_row_mut(new_pos.row)
-                .unwrap()
-                .set_hyperlink(new_pos.col..new_pos.col + 1, hyperlink);
-            self.grid_mut()
-                .drawing_cell_mut(old_pos)
-                .unwrap()
-                .clear(attrs);
-            self.grid_mut()
-                .drawing_row_mut(old_pos.row)
-                .unwrap()
-                .set_hyperlink(old_pos.col..old_pos.col + 1, 0);
-            self.grid_mut().col_inc(2);
-        } else {
-            self.grid_mut().col_inc(1);
-        }
-    }
-
     // once we have drawn a character, clean up the wide character state of
     // nearby cells that may have been disrupted.
     fn text_cleanup(
@@ -1444,17 +1404,56 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             } else {
                 cell.append(c);
             }
+            if screen.grid().size().cols() < 2 {
+                screen
+                    .grid_mut()
+                    .drawing_cell_mut(base_pos)
+                    .unwrap()
+                    .set_wide(false);
+            }
             let cell_is_wide =
                 screen.grid().drawing_cell(base_pos).unwrap().is_wide();
             if !cell_was_wide && cell_is_wide {
-                let on_row = Self::on_row(screen, &mut self.callbacks);
-                screen.grid_mut().col_wrap(1, grapheme_cluster, on_row);
-                // col_wrap always leaves self.grid().pos() on a valid cell,
-                // so .drawing_cell(new_pos).unwrap() will always be valid.
-                let new_pos = screen.grid().pos();
-                screen.wrap_widened_cell(base_pos, new_pos);
-                if new_pos.col == 0 {
+                if base_pos.col + 1 >= screen.grid().size().cols() {
+                    // Extract and clear the rightmost cell before wrapping so a
+                    // bottom-row scroll (including on a 1-row grid) never reads
+                    // the wrong row or leaves an orphaned wide cell behind.
+                    let hyperlink = screen
+                        .grid()
+                        .drawing_row(base_pos.row)
+                        .unwrap()
+                        .hyperlink(base_pos.col);
+                    let (contents, cell_attrs) = {
+                        let cell = screen.grid().drawing_cell(base_pos).unwrap();
+                        (cell.contents().to_string(), *cell.attrs())
+                    };
+                    screen
+                        .grid_mut()
+                        .drawing_cell_mut(base_pos)
+                        .unwrap()
+                        .clear(cell_attrs);
+                    screen
+                        .grid_mut()
+                        .drawing_row_mut(base_pos.row)
+                        .unwrap()
+                        .set_hyperlink(base_pos.col..base_pos.col + 1, 0);
+                    let on_row = Self::on_row(screen, &mut self.callbacks);
+                    screen.grid_mut().col_wrap(1, grapheme_cluster, on_row);
+                    let new_pos = screen.grid().pos();
+                    screen
+                        .grid_mut()
+                        .drawing_cell_mut(new_pos)
+                        .unwrap()
+                        .set_contents(&contents, cell_attrs);
+                    screen
+                        .grid_mut()
+                        .drawing_row_mut(new_pos.row)
+                        .unwrap()
+                        .set_hyperlink(new_pos.col..new_pos.col + 1, hyperlink);
+                    screen.grid_mut().col_inc(2);
                     base_pos = new_pos;
+                } else {
+                    screen.grid_mut().col_inc(1);
                 }
             }
         }
@@ -1463,6 +1462,19 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             screen.grid().drawing_cell(base_pos).unwrap().is_wide();
 
         screen.text_cleanup(base_pos, cell_was_wide, cell_is_wide);
+        if width == 0 && cell_was_wide && !cell_is_wide {
+            // Shrinking a wide grapheme (for example via U+FE0E) releases its
+            // trailing continuation column and pulls the cursor back by one.
+            screen
+                .grid_mut()
+                .drawing_cell_mut(crate::grid::Pos {
+                    row: base_pos.row,
+                    col: base_pos.col + 1,
+                })
+                .unwrap()
+                .clear(attrs);
+            screen.grid_mut().col_set(base_pos.col + 1);
+        }
         let hyperlink = if width == 0 {
             screen
                 .grid()
@@ -1734,6 +1746,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1006] => {
                     screen.set_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                [1047] => screen.enter_alternate_grid(),
+                [1048] => self.decsc(),
                 [1049] => {
                     self.decsc();
                     self.callbacks.clear_display(true);
@@ -1788,6 +1802,16 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1006] => {
                     screen.clear_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                [1047] => {
+                    if self.screen.alternate_screen() {
+                        self.callbacks.clear_display(true);
+                        self.screen.alternate_grid.clear();
+                        self.screen.scroll_regions[1] =
+                            (0, self.screen.alternate_grid.size().rows() - 1);
+                        self.screen.exit_alternate_grid();
+                    }
+                }
+                [1048] => self.decrc(),
                 [1049] => {
                     screen.exit_alternate_grid();
                     self.decrc();

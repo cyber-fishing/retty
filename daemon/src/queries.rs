@@ -88,7 +88,7 @@ fn private_mode(s: &Screen, code: u16) -> u8 {
         7 => s.autowrap(),
         9 => s.mouse_protocol_mode() == Mouse::Press,
         25 => !s.hide_cursor(),
-        47 | 1049 => s.alternate_screen(),
+        47 | 1047 | 1049 => s.alternate_screen(),
         66 => s.application_keypad(),
         1000 => s.mouse_protocol_mode() == Mouse::PressRelease,
         1002 => s.mouse_protocol_mode() == Mouse::ButtonMotion,
@@ -441,6 +441,13 @@ mod tests {
             b"\x1b[?2027;1$y\x1b[?2027;2$y"
         );
         assert!(!p.screen().grapheme_cluster_mode());
+
+        p.process(b"\x1b[?1047$p\x1b[?1047h\x1b[?1047$p\x1b[?1047l\x1b[?1047$p");
+        assert_eq!(
+            p.callbacks_mut().replies.take(),
+            b"\x1b[?1047;2$y\x1b[?1047;1$y\x1b[?1047;2$y"
+        );
+        assert!(!p.screen().alternate_screen());
     }
 
     #[test]

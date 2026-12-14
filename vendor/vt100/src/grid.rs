@@ -474,6 +474,21 @@ impl Grid {
         prev_attrs: Option<crate::attrs::Attrs>,
     ) {
         let prev_attrs = prev_attrs.unwrap_or_default();
+        // When formatting a scrolled-back viewport, never redraw a live-screen
+        // cell over history just to reproduce the live pending-wrap column.
+        if self.scrollback() > 0 {
+            let pos = Pos {
+                row: self.pos.row,
+                col: self.pos.col.min(self.size.cols() - 1),
+            };
+            if let Some(prev_pos) = prev_pos {
+                crate::term::MoveFromTo::new(prev_pos, pos)
+                    .write_buf(contents);
+            } else {
+                crate::term::MoveTo::new(pos).write_buf(contents);
+            }
+            return;
+        }
         // writing a character to the last column of a row doesn't wrap the
         // cursor immediately - it waits until the next character is actually
         // drawn. it is only possible for the cursor to have this kind of
@@ -632,6 +647,7 @@ impl Grid {
     }
 
     pub fn erase_all(&mut self, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         self.break_history_wrap();
         for row in self.drawing_rows_mut() {
             row.clear(attrs);
@@ -639,6 +655,7 @@ impl Grid {
     }
 
     pub fn erase_all_forward(&mut self, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         let pos = self.pos;
         if pos.row == 0 && pos.col == 0 {
             self.break_history_wrap();
@@ -651,6 +668,7 @@ impl Grid {
     }
 
     pub fn erase_all_backward(&mut self, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         let pos = self.pos;
         for row in self.drawing_rows_mut().take(usize::from(pos.row)) {
             row.clear(attrs);
@@ -673,10 +691,12 @@ impl Grid {
     }
 
     pub fn erase_row(&mut self, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         self.current_row_mut().clear(attrs);
     }
 
     pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -686,6 +706,7 @@ impl Grid {
     }
 
     pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -695,12 +716,14 @@ impl Grid {
     }
 
     pub fn insert_cells(&mut self, count: u16) {
+        self.col_clamp();
         let pos = self.pos;
         let row = self.current_row_mut();
         row.insert(pos.col, count);
     }
 
     pub fn delete_cells(&mut self, count: u16) {
+        self.col_clamp();
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -708,6 +731,7 @@ impl Grid {
     }
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -717,6 +741,7 @@ impl Grid {
     }
 
     pub fn insert_lines(&mut self, count: u16) {
+        self.col_clamp();
         if count == 0 {
             return;
         }
@@ -736,6 +761,7 @@ impl Grid {
     }
 
     pub fn delete_lines(&mut self, count: u16) {
+        self.col_clamp();
         if !(self.scroll_top..=self.scroll_bottom).contains(&self.pos.row) {
             return;
         }
@@ -862,6 +888,7 @@ impl Grid {
     }
 
     pub fn row_inc_clamp(&mut self, count: u16) {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         self.row_clamp_bottom(in_scroll_region);
@@ -871,6 +898,7 @@ impl Grid {
     where
         F: FnMut(&crate::row::Row),
     {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         let lines = self.row_clamp_bottom(in_scroll_region);
@@ -883,12 +911,14 @@ impl Grid {
     }
 
     pub fn row_dec_clamp(&mut self, count: u16) {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_sub(count);
         self.row_clamp_top(in_scroll_region);
     }
 
     pub fn row_dec_scroll(&mut self, count: u16) {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         // need to account for clamping by both row_clamp_top and by
         // saturating_sub
@@ -899,6 +929,7 @@ impl Grid {
     }
 
     pub fn row_set(&mut self, i: u16) {
+        self.col_clamp();
         self.pos.row = i;
         self.row_clamp();
     }

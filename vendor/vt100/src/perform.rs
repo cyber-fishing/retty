@@ -50,6 +50,11 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                 b'8' => self.decrc(),
                 b'=' => self.deckpam(),
                 b'>' => self.deckpnm(),
+                b'D' => self.lf(),
+                b'E' => {
+                    self.cr();
+                    self.lf();
+                }
                 b'M' => self.ri(),
                 b'c' => self.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
@@ -118,6 +123,8 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                     params,
                     self.screen.grid().size(),
                 )),
+                's' if has_no_params(params) => self.decsc(),
+                'u' if has_no_params(params) => self.decrc(),
                 't' => {
                     let mut params_iter = params.iter();
                     let op =
@@ -230,6 +237,11 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
             }
         }
     }
+}
+
+fn has_no_params(params: &vte::Params) -> bool {
+    let mut iter = params.iter();
+    matches!((iter.next(), iter.next()), (None, _) | (Some(&[0]), None))
 }
 
 fn canonicalize_params_1(params: &vte::Params, default: u16) -> u16 {
