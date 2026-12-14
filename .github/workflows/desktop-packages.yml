@@ -80,6 +80,17 @@ jobs:
         if: runner.os != 'Windows'
         run: ./scripts/verify-unix-package.sh target/installers
 
+      - name: Test Debian installation and removal
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get install -y --no-install-recommends ./target/installers/*.deb
+          test "$(dpkg-query -W -f='${Status}' retty)" = 'install ok installed'
+          test "$(/usr/bin/retty --version)" = "$(target/release/retty --version)"
+          test "$(/usr/bin/retty-daemon --version)" = "$(target/release/retty-daemon --version)"
+          sudo dpkg --remove retty
+          test ! -L /usr/bin/retty && test ! -L /usr/bin/retty-daemon
+          test ! -f /usr/share/applications/retty.desktop
+
       - name: Build Windows MSI and portable ZIP
         if: runner.os == 'Windows'
         shell: pwsh
@@ -92,10 +103,25 @@ jobs:
           RETTY_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/verify-windows-package.ps1
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload verified packages and checksums
+        id: packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: retty-${{ matrix.name }}
           path: target/installers/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+      - name: Link downloads from the run summary
+        shell: bash
+        env:
+          ARTIFACT_URL: ${{ steps.packages.outputs.artifact-url }}
+          PLATFORM: ${{ matrix.name }}
+        run: |
+          {
+            printf '### [Retty · %s](%s)\n\n' "$PLATFORM" "$ARTIFACT_URL"
+            printf 'SHA-256\n\n```\n'
+            cat target/installers/*.sha256
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"

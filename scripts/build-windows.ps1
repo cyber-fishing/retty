@@ -23,7 +23,7 @@ $base = "Retty-$version-windows-x86_64"
 New-Item -ItemType Directory -Force -Path $root, $dest | Out-Null
 try {
     $resource = Join-Path $work 'Retty.res'
-    '1 ICON "assets\\retty.ico"' | Set-Content "$work\Retty.rc" -Encoding ascii
+    '1 ICON "assets/retty.ico"' | Set-Content "$work\Retty.rc" -Encoding ascii
     Invoke-BuildTool $rc.FullName @('/nologo','/fo',$resource,"$work\Retty.rc")
     Invoke-BuildTool cargo @('rustc','--locked','--release','--package','retty','--bin','retty',
         '--target','x86_64-pc-windows-msvc','--','-C',"link-arg=$resource")

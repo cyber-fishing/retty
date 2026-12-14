@@ -25,6 +25,39 @@ function Test-RettyBinary([string]$Exe) {
         throw "$Exe did not report the expected version. Got '$versionLine'."
     }
 }
+function Test-InstalledTerminal([string]$Exe) {
+    # The real app must be able to start its default Windows shell through
+    # ConPTY. Only that shell can create the marker in this isolated page.
+    $env:RETTY_CONFIG_DIR = Join-Path $smoke 'settings'
+    New-Item -ItemType Directory -Path $env:RETTY_CONFIG_DIR | Out-Null
+    $fixture = @{
+        machines = @(@{ id = 'local'; name = 'Test machine' })
+        pages = @(@{ id = 'test'; name = 'Test'; machine_id = 'local'; cwd = $smoke
+                      init = @('echo RETTY_PTY_OK > shell-ready.txt') })
+        active_page_id = 'test'
+        show_tray = $false
+    }
+    $fixture | ConvertTo-Json -Depth 6 | Set-Content "$env:RETTY_CONFIG_DIR\config.json" -Encoding utf8NoBOM
+    $app = Start-Process -FilePath $Exe -WorkingDirectory $smoke -PassThru
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(45)
+        do {
+            if ($app.HasExited) { throw "Retty exited during startup with code $($app.ExitCode)" }
+            if ((Test-Path "$smoke\shell-ready.txt") -and
+                (Select-String -Quiet -Path "$smoke\shell-ready.txt" -SimpleMatch 'RETTY_PTY_OK')) {
+                Write-Output 'Installed terminal started a shell and ran a command through ConPTY.'
+                return
+            }
+            Start-Sleep -Milliseconds 250
+        } while ([DateTime]::UtcNow -lt $deadline)
+        throw 'The installed terminal could not run its page command.'
+    } finally {
+        if (!$app.HasExited) {
+            [void]$app.CloseMainWindow()
+            if (!$app.WaitForExit(5000)) { $app.Kill($true); $app.WaitForExit() }
+        }
+    }
+}
 function Invoke-RettyInstaller([string]$Operation) {
     $log = Join-Path $smoke "$Operation.log"
     $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList ('/{0} "{1}" /qn /norestart /l*v "{2}"' -f $Operation,$msi,$log)
@@ -39,6 +72,7 @@ Invoke-RettyInstaller 'i'
 try {
     Test-RettyBinary "$root\retty.exe"
     if (!(Test-Path $shortcut)) { throw 'Missing Start menu shortcut.' }
+    Test-InstalledTerminal "$root\retty.exe"
 } finally {
     Invoke-RettyInstaller 'x'
 }
