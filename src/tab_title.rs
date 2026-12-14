@@ -33,6 +33,34 @@ fn clean(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_leading_indicator(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2800}'..='\u{28FF}' // Braille spinners (⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ etc.)
+            | '\u{2300}'..='\u{23FF}' // Technical symbols (⏳ ⏱)
+            | '\u{2500}'..='\u{27BF}' // Geometric shapes, misc symbols, dingbats (● ◐ ✦ ✳ ✓ ✗)
+            | '\u{1F300}'..='\u{1FAFF}' // Emoji and pictographs
+            | '\u{FE0E}'
+            | '\u{FE0F}'
+            | '\u{200D}'
+    )
+}
+
+/// Strips leading spinner glyphs, status icons and symbol-only tokens (e.g.
+/// `"⠇ agy"`, `"✳ Claude Code"`, `"⠋ Working"`) so decorative terminal title
+/// indicators never become the tab's program name.
+fn strip_decorative_prefix(title: &str) -> &str {
+    let mut rest =
+        title.trim_start_matches(|ch: char| ch.is_whitespace() || is_leading_indicator(ch));
+    while let Some(word) = rest.split_whitespace().next() {
+        if word.chars().any(char::is_alphanumeric) {
+            break;
+        }
+        rest = rest[word.len()..].trim_start();
+    }
+    rest
+}
+
 fn shell_name(shell: &str) -> String {
     let shell = clean(shell);
     let mut words = shell.split_whitespace();
@@ -122,13 +150,16 @@ impl Automatic {
             .map(clean);
         let program = title
             .as_deref()
+            .filter(|title| !looks_like_context(title, input.cwd, input.home))
+            .map(strip_decorative_prefix)
             .filter(|title| {
-                !looks_like_context(title, input.cwd, input.home)
+                !title.is_empty()
+                    && !looks_like_context(title, input.cwd, input.home)
                     && basename.as_deref() != Some(*title)
             })
             .and_then(|title| title.split_whitespace().next())
             .map(|word| word.trim_end_matches(':'))
-            .filter(|word| !word.is_empty())
+            .filter(|word| !word.is_empty() && word.chars().any(char::is_alphanumeric))
             .unwrap_or(&shell)
             .to_owned();
         let at_home = input.cwd == input.home || input.cwd == Path::new("~");
@@ -326,5 +357,37 @@ mod tests {
         assert_eq!(updated[&1], "发布 🚀");
         assert_ne!(original[&2], original[&3]);
         assert!(original.values().all(|title| !title.contains("extremely")));
+    }
+
+    #[test]
+    fn leading_spinner_and_status_glyphs_are_stripped_from_program_titles() {
+        let titles = titles(&[
+            make(
+                1,
+                "zsh",
+                Some("⠇ agy"),
+                "/work/chinese-visual-phonetics",
+                None,
+            ),
+            make(2, "zsh", Some("✳ Claude Code"), "/work/app", None),
+            make(
+                3,
+                "zsh",
+                Some("⠇ chinese-visual-phonetics"),
+                "/work/chinese-visual-phonetics",
+                None,
+            ),
+            make(4, "zsh", Some("⠋"), "/work/demo", None),
+            make(5, "zsh", Some("⠐ 审查讲稿"), "/work/docs", None),
+            make(6, "zsh", Some("⚡ vite"), "/work/web", None),
+            make(7, "zsh", Some("⠇ ~/retty"), "/home/test/retty", None),
+        ]);
+        assert_eq!(titles[&1], "agy · chinese-visual-phonetics");
+        assert_eq!(titles[&2], "Claude · app");
+        assert_eq!(titles[&3], "zsh · chinese-visual-phonetics");
+        assert_eq!(titles[&4], "zsh · demo");
+        assert_eq!(titles[&5], "审查讲稿 · docs");
+        assert_eq!(titles[&6], "vite · web");
+        assert_eq!(titles[&7], "zsh · retty");
     }
 }

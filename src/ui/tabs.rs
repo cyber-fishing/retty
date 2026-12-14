@@ -52,7 +52,7 @@ pub(super) fn signal(
             .max()?;
         if status == State::Working {
             return Some(
-                spinner(ui, 13., ui.muted)
+                spinner(ui, 13., ui.accent)
                     .key(key)
                     .label(tr!(ui, "program.working"))
                     .help(tr!(ui, "program.working")),
@@ -152,7 +152,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         .min_w(94.)
         .max_w(194.)
         .pl(5.)
-        .pr(12.)
+        .pr(10.)
         .gap(4.)
         .center_y()
         .radius(9.)
@@ -262,9 +262,9 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         members.iter().copied(),
         format!("tab-signal-{id}"),
     ) {
-        tab = tab.child(indicator);
+        tab = tab.child(indicator.ml(3.));
     } else if members.iter().any(|&member| state.tab_has_bell(member)) {
-        let mut bell = dot(ui.online).key(format!("tab-bell-{id}"));
+        let mut bell = dot(ui.online).key(format!("tab-bell-{id}")).ml(3.);
         if !ui.reduce_motion {
             bell = bell.cycle(BREATHE_CYCLE);
         }
@@ -275,7 +275,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
             crate::terminal::SessionStatus::Connecting(_)
         )
     {
-        tab = tab.child(dot(ui.warning).key(format!("tab-status-{id}")));
+        tab = tab.child(dot(ui.warning).key(format!("tab-status-{id}")).ml(3.));
     }
     Some(tab)
 }
