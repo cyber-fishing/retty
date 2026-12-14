@@ -1,6 +1,6 @@
 [package]
 name = "retty-net"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 publish = false
 description = "Link detection and on-demand SSH port forwarding for Retty"

@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "retty"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "glob",
@@ -2858,7 +2858,7 @@ dependencies = [
 
 [[package]]
 name = "retty-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "flate2",
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "retty-net"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "socket2",
 ]
