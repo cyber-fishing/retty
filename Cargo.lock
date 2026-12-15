@@ -2915,6 +2915,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "ttf-parser",
+ "unicode-segmentation",
  "wait-timeout",
 ]
 
@@ -4984,7 +4985,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/anomalyco/rune?rev=a179576570a87998f7495d69272826991650bffe#a179576570a87998f7495d69272826991650bffe"
 dependencies = [
  "ahash",
  "android-activity",

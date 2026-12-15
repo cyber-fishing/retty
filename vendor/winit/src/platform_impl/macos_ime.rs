@@ -158,6 +158,22 @@ pub(crate) struct MacosIme {
     forward_key_to_app: bool,
 }
 
+// Retty: AppKit can deliver a whole dictated paragraph in one insertText:.
+// CR/LF inside prose are text. A bare Return or any other control
+// sequence must still take the ordinary key path.
+fn is_text_insertion(text: &str) -> bool {
+    let mut line_break = false;
+    let mut content = false;
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' => line_break = true,
+            c if c.is_control() => return false,
+            c => content |= !c.is_whitespace(),
+        }
+    }
+    !line_break || content
+}
+
 impl MacosIme {
     pub(crate) fn state(&self) -> ImeState {
         self.state
@@ -230,9 +246,9 @@ impl MacosIme {
 
     /// Called from `insertText:replacementRange:` before clearing `marked_text`.
     pub(crate) fn insert_text(&mut self, has_marked_text: bool, text: &str) -> InsertTextAction {
-        let has_control = text.chars().any(char::is_control);
+        let insertable = is_text_insertion(text);
 
-        if has_marked_text && self.is_enabled() && !has_control {
+        if has_marked_text && self.is_enabled() && insertable {
             if self.key_down_phase == KeyDownPhase::Idle {
                 // External commit outside `keyDown:` (for example clicking a candidate or picking
                 // an emoji while marked text is active): return directly to `Ground` so the next
@@ -249,12 +265,12 @@ impl MacosIme {
         }
 
         // Outside `keyDown:` with no marked text (Emoji & Symbols picker, dictation,
-        // press-and-hold popover click, text services): commit non-empty, non-control text
+        // press-and-hold popover click, text services): commit non-empty text
         // directly without perturbing IME state or the next keypress.
         if self.key_down_phase == KeyDownPhase::Idle
             && !has_marked_text
             && !text.is_empty()
-            && !has_control
+            && insertable
         {
             if self.state == ImeState::Committed {
                 self.state = ImeState::Ground;
@@ -269,7 +285,10 @@ impl MacosIme {
         // non-empty, non-control text (such as Space ending a Vietnamese Telex word, or ASCII
         // punctuation/digits after a Korean syllable) means the input method committed the
         // preedit and let AppKit deliver the triggering key. Forward it as `KeyboardInput`.
-        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !has_control {
+        if self.key_down_phase == KeyDownPhase::Committed
+            && !text.is_empty()
+            && !text.chars().any(char::is_control)
+        {
             self.forward_key_to_app = true;
         }
 
@@ -346,7 +365,7 @@ impl MacosIme {
         if phase == MouseDownPhase::Idle {
             return MouseDownAction::None;
         }
-        let committable = !text.is_empty() && !text.chars().any(char::is_control);
+        let committable = !text.is_empty() && is_text_insertion(text);
         if phase == MouseDownPhase::Committed {
             if has_marked_text {
                 if self.is_enabled() {
@@ -857,7 +876,7 @@ mod tests {
 
         // Empty and control strings outside keyDown: are ignored and emit nothing.
         h.events.clear();
-        for ignored in ["", "\r", "\n", "\t", "\u{1b}", "\u{7f}", "\0", "👍\n"] {
+        for ignored in ["", "\r", "\n", "\t", "\u{1b}", "\u{7f}", "\0", "👍\u{1b}"] {
             assert_eq!(h.ime.insert_text(false, ignored), InsertTextAction::None, "{ignored:?}");
         }
         assert!(h.events.is_empty());
