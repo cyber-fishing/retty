@@ -102,16 +102,13 @@ impl Payload {
     pub fn from_clipboard(content: &ClipboardContent) -> Option<Self> {
         // A file manager can also advertise a thumbnail. Preserve the source files.
         if !content.files().is_empty() {
-            Some(Self::Files(content.files().to_vec()))
-        } else if let Some(image) = content.image() {
-            Some(Self::Image(image.clone()))
-        } else {
-            #[cfg(target_os = "linux")]
-            if content.is_empty() {
-                return Some(Self::NativeFallback);
-            }
-            None
+            return Some(Self::Files(content.files().to_vec()));
         }
+        #[cfg(target_os = "linux")]
+        if content.is_empty() {
+            return Some(Self::NativeFallback);
+        }
+        content.image().cloned().map(Self::Image)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -302,6 +299,24 @@ mod tests {
         let (preview, _) = crate::paste::preview(&format!("{}\nnext", "x".repeat(120)));
         assert_eq!(preview[0].chars().count(), 81);
         assert!(preview[0].ends_with('…'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_image_without_text_is_not_an_empty_clipboard() {
+        let image =
+            ClipboardImage::from_png(include_bytes!("../assets/tray-18.png").to_vec()).unwrap();
+        let content = ClipboardContent::new("").with_image(image);
+        assert!(matches!(
+            Payload::from_clipboard(&content),
+            Some(Payload::Image(_))
+        ));
+        assert!(Payload::from_clipboard(&ClipboardContent::new("text")).is_none());
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            Payload::from_clipboard(&ClipboardContent::new("")),
+            Some(Payload::NativeFallback)
+        ));
     }
 
     #[cfg(unix)]
