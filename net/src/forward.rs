@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -390,7 +390,7 @@ impl SshConnector {
     }
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn ssh_option_path(path: &Path) -> String {
     let escaped = path.to_string_lossy().replace('%', "%%");
     if escaped.chars().any(char::is_whitespace) {
@@ -1162,27 +1162,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ssh_command_minimal() {
-        let ssh = SshConnector::new("devbox", "/tmp/retty-cm-devbox");
-        let command = ssh.command("localhost", 8888);
-        assert_eq!(command.get_program(), OsStr::new("ssh"));
-        assert_eq!(
-            args(&command),
-            [
+    fn assert_ssh_args(command: &Command, control: &str, rest: &[&str]) {
+        let mut expected = Vec::new();
+        if cfg!(unix) {
+            expected.extend([
                 "-o",
                 "ControlMaster=auto",
                 "-o",
                 "ControlPersist=10m",
                 "-o",
-                "ControlPath=/tmp/retty-cm-devbox",
+                control,
+            ]);
+        }
+        expected.extend_from_slice(rest);
+        assert_eq!(args(command), expected);
+    }
+
+    #[test]
+    fn ssh_command_minimal() {
+        let ssh = SshConnector::new("devbox", "/tmp/retty-cm-devbox");
+        let command = ssh.command("localhost", 8888);
+        assert_eq!(command.get_program(), OsStr::new("ssh"));
+        assert_ssh_args(
+            &command,
+            "ControlPath=/tmp/retty-cm-devbox",
+            &[
                 "-o",
                 "ExitOnForwardFailure=yes",
                 crate::compression_option(),
                 "-W",
                 "localhost:8888",
                 "devbox",
-            ]
+            ],
         );
     }
 
@@ -1194,15 +1205,10 @@ mod tests {
             identity_file: Some(PathBuf::from("/home/me/.ssh/id_ed25519")),
             control_path: PathBuf::from("/tmp/cm"),
         };
-        assert_eq!(
-            args(&ssh.command("::1", 3000)),
-            [
-                "-o",
-                "ControlMaster=auto",
-                "-o",
-                "ControlPersist=10m",
-                "-o",
-                "ControlPath=/tmp/cm",
+        assert_ssh_args(
+            &ssh.command("::1", 3000),
+            "ControlPath=/tmp/cm",
+            &[
                 "-p",
                 "2222",
                 "-i",
@@ -1213,9 +1219,11 @@ mod tests {
                 "-W",
                 "[::1]:3000",
                 "me@host.example",
-            ]
+            ],
         );
-        assert_eq!(args(&ssh.command("[::1]", 1))[14], "[::1]:1");
+        assert!(
+            args(&ssh.command("[::1]", 1)).ends_with(&["[::1]:1".into(), "me@host.example".into()])
+        );
     }
 
     #[test]
@@ -1224,12 +1232,20 @@ mod tests {
             identity_file: Some(PathBuf::from("/keys/100%key")),
             ..SshConnector::new("h", "/Users/me/Library/Application Support/Retty/cm-%h")
         };
-        let args = args(&ssh.command("localhost", 1));
-        assert_eq!(
-            args[5],
-            "ControlPath=\"/Users/me/Library/Application Support/Retty/cm-%%h\""
+        assert_ssh_args(
+            &ssh.command("localhost", 1),
+            "ControlPath=\"/Users/me/Library/Application Support/Retty/cm-%%h\"",
+            &[
+                "-i",
+                "/keys/100%%key",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                crate::compression_option(),
+                "-W",
+                "localhost:1",
+                "h",
+            ],
         );
-        assert_eq!(args[7], "/keys/100%%key");
     }
 
     #[test]

@@ -40,7 +40,15 @@ class Desktop:
         windows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
         for line in windows.splitlines():
             if '"Retty"' in line:
-                return int(line.split()[0], 16)
+                # The title is set before X11 maps the window. Focusing an
+                # unmapped window fails with BadMatch on slower desktops.
+                window = line.split()[0]
+                info = subprocess.run(
+                    ["xwininfo", "-id", window], text=True, capture_output=True,
+                    env={**os.environ, "LC_ALL": "C"},
+                )
+                if info.returncode == 0 and "Map State: IsViewable" in info.stdout:
+                    return int(window, 16)
 
     def clipboard_ready(self):
         atom = self.x.XInternAtom(self.display, b"CLIPBOARD", 0)

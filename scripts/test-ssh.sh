@@ -9,7 +9,7 @@ ssh-keygen -q -N '' -t ed25519 -f "$tmp/host"
 ssh-keygen -q -N '' -t ed25519 -f "$tmp/key"
 echo "[127.0.0.1]:$port $(cat "$tmp/host.pub")" > "$tmp/known_hosts"
 cat > "$tmp/client" <<EOF
-Host retty-test
+Host retty-test retty-transfer
     HostName 127.0.0.1
     Port $port
     User $(id -un)
@@ -20,10 +20,17 @@ Host retty-test
     StrictHostKeyChecking yes
 EOF
 filter=loopback_ssh
+cp scripts/test-ssh-link.py "$tmp/link.py"
 if test "${RETTY_TEST_SLOW_LINK:-0}" = 1 || test "${RETTY_TEST_COMPRESSION:-0}" = 1; then
-    cp scripts/test-ssh-link.py "$tmp/link.py"
     printf '    ProxyCommand python3 -u %s/link.py %s\n' "$tmp" "$port" >> "$tmp/client"
     filter=loopback_ssh_interrupted_transfer
+else
+    # Keep the interruption test's 64 MiB transfer in flight through the UI
+    # actions on fast loopback links. Other tests still use the direct path.
+    cat >> "$tmp/client" <<EOF
+Host retty-transfer
+    ProxyCommand env RETTY_TEST_DELAY_MS=0 RETTY_TEST_DOWNLOAD_BPS=8388608 python3 -u $tmp/link.py $port
+EOF
 fi
 mkdir -m 700 "$tmp/home"
 cat > "$tmp/sshd" <<EOF

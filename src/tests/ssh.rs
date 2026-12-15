@@ -491,7 +491,7 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
 
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = local_config();
-    let machine = config::Machine::ssh("实验室", "retty-test");
+    let machine = config::Machine::ssh("实验室", "retty-transfer");
     let base = crate::deploy::test_install_dir(&machine).unwrap();
     let _guard = TestServer(base.clone());
     let host = machine.id.clone();
