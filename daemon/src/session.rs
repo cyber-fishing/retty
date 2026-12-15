@@ -171,11 +171,13 @@ impl Session {
                 pixel_height: 0,
             })
             .map_err(io::Error::other)?;
+        crate::locale::enable_pty_utf8(&*pair.master);
         let mut command = CommandBuilder::new(&shell);
         command.args(&spec.args);
         command.cwd(&cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        crate::locale::apply_to_pty_command(&mut command, &spec.env, &[]);
         for (key, value) in &spec.env {
             command.env(key, value);
         }

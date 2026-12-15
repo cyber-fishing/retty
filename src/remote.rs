@@ -625,15 +625,18 @@ fn start_daemon(socket: &Path) -> Result<(), String> {
         .open(&log)
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
-    let mut child = Command::new(exe)
-        .arg("--daemon")
+    let mut cmd = Command::new(exe);
+    cmd.arg("--daemon")
         .arg("--socket")
         .arg(socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)
         // Its own process group: Ctrl+C in the launching terminal must not reach it.
-        .process_group(0)
+        .process_group(0);
+    let preferred = rune_i18n::system_languages();
+    retty_daemon::locale::apply_to_std_command(&mut cmd, &preferred);
+    let mut child = cmd
         .spawn()
         .map_err(|error| tr!("daemon.start", error = service_error(&error)))?;
     // Reap it if it exits while this window is still open.

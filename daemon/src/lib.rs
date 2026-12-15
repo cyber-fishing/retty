@@ -12,6 +12,7 @@ mod flow_control;
 pub mod graphics;
 mod holder;
 pub mod hyperlinks;
+pub mod locale;
 pub mod program;
 mod protocol;
 pub mod queries;

@@ -573,12 +573,19 @@ impl TerminalSession {
                 pixel_height: 0,
             })
             .map_err(|error| tr!("terminal.open", error = error))?;
+        #[cfg(unix)]
+        retty_daemon::locale::enable_pty_utf8(&*pair.master);
 
         let mut command = CommandBuilder::new(&launch.program);
         command.args(&launch.args);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "Retty");
+        #[cfg(unix)]
+        {
+            let preferred = rune_i18n::system_languages();
+            retty_daemon::locale::apply_to_pty_command(&mut command, &launch.env, &preferred);
+        }
         for (key, value) in &launch.env {
             command.env(key, value);
         }
