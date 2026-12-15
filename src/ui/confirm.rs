@@ -70,6 +70,8 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
 fn cancel(s: &mut AppState) {
     if s.pending_paste.is_some() {
         s.finish_paste(false);
+    } else if s.pending_file_send.is_some() {
+        s.finish_file_send(false);
     } else if s.confirming_removal() {
         s.back();
     }
@@ -81,31 +83,48 @@ fn explicit_activation(event: &rune::KeyEvent) -> bool {
             || matches!(&event.key, rune::Key::Text(text) if text == " "))
 }
 
-fn card(ui: &Ui, prompt: Prompt, preview: Option<El>, keep: bool) -> El {
-    let pasting = preview.is_some();
-    let (key, cancel_key, accept_key) = if pasting {
-        ("paste-prompt", "paste-cancel", "paste-confirm")
-    } else {
-        ("remove-prompt", "confirm-cancel", "confirm-remove")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmKind {
+    Paste,
+    FileSend,
+    Removal,
+}
+
+fn card(ui: &Ui, kind: ConfirmKind, prompt: Prompt, preview: Option<El>, keep: bool) -> El {
+    let (key, cancel_key, accept_key) = match kind {
+        ConfirmKind::Paste => ("paste-prompt", "paste-cancel", "paste-confirm"),
+        ConfirmKind::FileSend => ("file-send-prompt", "file-send-cancel", "file-send-confirm"),
+        ConfirmKind::Removal => ("remove-prompt", "confirm-cancel", "confirm-remove"),
     };
-    let accept = text_button(ui, accept_key, prompt.action, true, move |s, _| {
-        if pasting {
-            s.finish_paste(true);
-        } else {
-            s.confirm_removal();
-        }
-    });
-    let accept = if pasting {
-        accept
-    } else {
-        accept.fill(ui.danger).on_key(|s: &mut AppState, event, _| {
+    let accept = text_button(
+        ui,
+        accept_key,
+        prompt.action,
+        true,
+        move |s, _| match kind {
+            ConfirmKind::Paste => s.finish_paste(true),
+            ConfirmKind::FileSend => s.finish_file_send(true),
+            ConfirmKind::Removal => s.confirm_removal(),
+        },
+    );
+    let accept = match kind {
+        ConfirmKind::Paste => accept,
+        ConfirmKind::FileSend => accept.on_key(|s: &mut AppState, event, _| {
+            if explicit_activation(event) {
+                s.finish_file_send(true);
+                true
+            } else {
+                false
+            }
+        }),
+        ConfirmKind::Removal => accept.fill(ui.danger).on_key(|s: &mut AppState, event, _| {
             if explicit_activation(event) {
                 s.confirm_removal();
                 true
             } else {
                 false
             }
-        })
+        }),
     };
     let buttons = row()
         .w_full()
@@ -202,12 +221,9 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
                 action: tr!(ui, "inbox.clear"),
             },
         };
-        let body = card(ui, prompt, None, false).w(326.).anchored_fit(
-            "inbox-clear",
-            rune::Side::Top,
-            rune::Align::End,
-            5.,
-        );
+        let body = card(ui, ConfirmKind::Removal, prompt, None, false)
+            .w(326.)
+            .anchored_fit("inbox-clear", rune::Side::Top, rune::Align::End, 5.);
         return Some(present(state, body, 0., 3.));
     }
     let id = state.inbox.confirm_remove?;
@@ -243,12 +259,9 @@ pub(super) fn file(ui: &Ui, state: &AppState) -> Option<El> {
             },
         ),
     };
-    let body = card(ui, prompt, None, false).w(326.).anchored_fit(
-        anchor,
-        rune::Side::Bottom,
-        rune::Align::End,
-        5.,
-    );
+    let body = card(ui, ConfirmKind::Removal, prompt, None, false)
+        .w(326.)
+        .anchored_fit(anchor, rune::Side::Bottom, rune::Align::End, 5.);
     Some(present(state, body, 0., -3.))
 }
 
@@ -284,10 +297,58 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> Option<El> {
                 tr!(ui, "paste.confirm")
             },
         };
-        card(ui, prompt, Some(preview), false).w(440.)
+        card(ui, ConfirmKind::Paste, prompt, Some(preview), false).w(440.)
+    } else if let Some(send) = &state.pending_file_send {
+        let mut preview = col()
+            .key("file-send-preview")
+            .w_full()
+            .max_h(100.)
+            .scroll(rune::ScrollSpec::default())
+            .px(12.)
+            .py(10.)
+            .gap(4.)
+            .radius(8.)
+            .fill(ui.field_bg)
+            .child(
+                text(send.path.clone())
+                    .font(label_font(12., 450.).mono())
+                    .w_full()
+                    .wrap_anywhere()
+                    .color(ui.body),
+            );
+        if let Some(location) = &send.location {
+            preview = preview.child(
+                text(format!("{}{location}", send.file_name))
+                    .font(type_::MONO_CAPTION)
+                    .w_full()
+                    .truncate_fade()
+                    .color(ui.muted),
+            );
+        }
+        let message = if send.remote {
+            tr!(
+                ui,
+                "links.fileRemoteMessage",
+                machine = send.machine_name,
+                name = send.file_name
+            )
+        } else {
+            tr!(ui, "links.fileLocalMessage", name = send.file_name)
+        };
+        let prompt = Prompt {
+            title: tr!(ui, "links.fileTitle").into(),
+            message,
+            action: if cfg!(target_os = "macos") {
+                tr!(ui, "links.fileConfirmMac")
+            } else {
+                tr!(ui, "links.fileConfirm")
+            },
+        };
+        card(ui, ConfirmKind::FileSend, prompt, Some(preview), false).w(440.)
     } else {
         card(
             ui,
+            ConfirmKind::Removal,
             removal(ui, state)?,
             None,
             state

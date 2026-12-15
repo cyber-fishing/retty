@@ -32,7 +32,7 @@ impl ShareRequest {
 // a live master or make a link fall back to a different SSH connection.
 struct Host {
     connection: Mutex<Option<Connection>>,
-    published: Mutex<Option<(PathBuf, String)>>,
+    published: Mutex<Option<(PathBuf, String, PathBuf)>>,
     share: Mutex<ShareRequest>,
     shared_port: AtomicU16,
     connection_revision: AtomicU64,
@@ -88,8 +88,11 @@ impl Host {
             let risk = connection.logout_risk();
             self.logout_risk.store(risk, Ordering::Release);
             self.warn_logout.store(risk, Ordering::Release);
-            *self.published.lock().unwrap() =
-                Some((connection.control(), connection.description.clone()));
+            *self.published.lock().unwrap() = Some((
+                connection.control(),
+                connection.description.clone(),
+                connection.home.clone(),
+            ));
             *slot = Some(connection);
             self.connection_revision.fetch_add(1, Ordering::AcqRel);
         }
@@ -263,6 +266,19 @@ impl Hosts {
                 .ok()?
                 .as_ref()?
                 .1
+                .clone(),
+        )
+    }
+
+    pub fn home(&self, host: &str) -> Option<PathBuf> {
+        Some(
+            self.entries
+                .get(host)?
+                .published
+                .lock()
+                .ok()?
+                .as_ref()?
+                .2
                 .clone(),
         )
     }
@@ -743,8 +759,11 @@ impl AppState {
                             if slot.is_none() {
                                 let risk = connection.logout_risk();
                                 source.logout_risk.store(risk, Ordering::Release);
-                                *source.published.lock().unwrap() =
-                                    Some((connection.control(), connection.description.clone()));
+                                *source.published.lock().unwrap() = Some((
+                                    connection.control(),
+                                    connection.description.clone(),
+                                    connection.home.clone(),
+                                ));
                                 let share_enabled = source.share.lock().unwrap().enabled;
                                 if share_enabled && has_running {
                                     let _ = connection.share(machine.network_share());

@@ -10,6 +10,7 @@ impl AppState {
             || self.search.is_some()
             || self.renaming.is_some()
             || self.pending_paste.is_some()
+            || self.pending_file_send.is_some()
             || self.uploading.contains(&id)
             || !self.visible_ids().contains(&id)
             || !crate::file_drop::acceptable_paths(paths)

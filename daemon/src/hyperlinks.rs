@@ -27,6 +27,47 @@ impl std::fmt::Debug for Hyperlink {
     }
 }
 
+fn allowed_file_rest(rest: &str) -> bool {
+    let Some((host, path_and_more)) = rest.split_once('/') else {
+        return false;
+    };
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    let raw_path = path_and_more.split(['?', '#']).next().unwrap_or("");
+    if raw_path.is_empty() || raw_path.ends_with('/') {
+        return false;
+    }
+    // Validate percent-encoding and forbid control characters or path separators
+    // encoded inside the path (e.g. %00, %0a, %5c).
+    let bytes = raw_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
+                return false;
+            };
+            let (Some(hi), Some(lo)) = ((hi as char).to_digit(16), (lo as char).to_digit(16))
+            else {
+                return false;
+            };
+            decoded.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let Ok(path) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    !path.is_empty() && !path.ends_with('/') && !path.chars().any(|c| c.is_control() || c == '\\')
+}
+
 fn allowed(url: &str) -> bool {
     if url.len() > MAX_URL
         || url
@@ -38,9 +79,13 @@ fn allowed(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
-    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-        && !rest.is_empty()
-        && !rest.starts_with(['/', '?', '#'])
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+        !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+    } else if scheme.eq_ignore_ascii_case("file") {
+        allowed_file_rest(rest)
+    } else {
+        false
+    }
 }
 
 /// A published target. Row IDs may outlive this entry, but cannot resolve without it.
@@ -290,7 +335,13 @@ mod tests {
         let mut p = parser();
         for bad in [
             "javascript:alert(1)",
-            "file:///tmp/a",
+            "file://hostonly",
+            "file:///",
+            "file:///tmp/dir/",
+            "file:///tmp/bad%zz",
+            "file:///tmp/bad%00x",
+            "file:///tmp/bad%0ax",
+            "file://user@host/tmp/a",
             "https:///bad",
             "http://x y",
             "https://bad\\path",
@@ -298,9 +349,20 @@ mod tests {
             &format!("https://example.org/{}", ";".repeat(20)),
         ] {
             p.process(format!("\r\x1b]8;;{bad}\x07login\x1b]8;;\x07").as_bytes());
-            assert!(p.callbacks().links.visible(p.screen()).is_empty());
+            assert!(p.callbacks().links.visible(p.screen()).is_empty(), "{bad}");
         }
-        p.process(b"\r\x1b]8;;https://other.example\x07https://x\x1b]8;;\x07");
+        for good in [
+            "file:///tmp/a.txt",
+            "file://forgets/home/hw/main.tex#L8",
+            "file:///tmp/my%20report.pdf",
+        ] {
+            p.process(format!("\r\x1b[2K\x1b]8;;{good}\x07doc\x1b]8;;\x07").as_bytes());
+            assert_eq!(p.callbacks().links.at(p.screen(), 0, 1), Some(good));
+        }
+        // Spoofed label naming another URL or file destination is still rejected.
+        p.process(b"\r\x1b[2K\x1b]8;;file:///etc/passwd\x07https://x\x1b]8;;\x07");
+        assert!(p.callbacks().links.at(p.screen(), 0, 3).is_none());
+        p.process(b"\r\x1b[2K\x1b]8;;https://other.example\x07https://x\x1b]8;;\x07");
         assert!(p.callbacks().links.at(p.screen(), 0, 3).is_none());
         p.process(b"\r\x1b[2K\x1b]8;;https://example.org\x07login");
         assert!(p.callbacks().links.visible(p.screen()).is_empty());

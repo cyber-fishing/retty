@@ -18,6 +18,7 @@ mod hosts;
 use retty_daemon::{graphics, hyperlinks};
 #[cfg(unix)]
 mod file_drop;
+mod file_links;
 #[cfg(not(unix))]
 #[path = "../daemon/src/hyperlinks.rs"]
 mod hyperlinks;

@@ -145,6 +145,10 @@ pub struct AppState {
     #[cfg(unix)]
     pub inbox: crate::inbox::Inbox,
     #[cfg(unix)]
+    pub(crate) file_send_tx: std::sync::mpsc::Sender<FileSendOutcome>,
+    #[cfg(unix)]
+    file_send_rx: std::sync::mpsc::Receiver<FileSendOutcome>,
+    #[cfg(unix)]
     pub(crate) paste_tx: std::sync::mpsc::Sender<crate::file_drop::Completion>,
     #[cfg(unix)]
     paste_rx: std::sync::mpsc::Receiver<crate::file_drop::Completion>,
@@ -172,6 +176,7 @@ pub struct AppState {
     /// Brief visual bell pulse deadline per focused terminal: `(bell_count, until_clock)`.
     pub(crate) bell_flash: HashMap<usize, (u64, f64)>,
     pub pending_paste: Option<PendingPaste>,
+    pub pending_file_send: Option<PendingFileSend>,
     pub(crate) parked: Vec<usize>,
     pub(crate) closing: Option<crate::manage::CloseRequest>,
     #[cfg(unix)]
@@ -203,8 +208,8 @@ pub struct AppState {
     pub(crate) probe_hover: Option<String>,
     /// Terminal and cell of the last no-button motion report, used to deduplicate pixels.
     pub(crate) mouse_hover: Option<(usize, u16, u16)>,
-    /// Terminal and URL under the initial press, invalidated by dragging.
-    pub(crate) pressed_link: Option<(usize, String)>,
+    /// Terminal and target under the initial press, invalidated by dragging.
+    pub(crate) pressed_link: Option<(usize, crate::interact::LinkTarget)>,
     pub(crate) wheel_accum: f32,
     pub(crate) wheel_slot: Option<usize>,
     pub search: Option<Search>,
@@ -232,6 +237,23 @@ pub struct AppState {
     pub(crate) scratch: TextEdit,
     pub updater: crate::update::Manager,
     last_tools_tick: f64,
+}
+
+pub struct PendingFileSend {
+    pub id: usize,
+    pub machine_id: String,
+    pub machine_name: String,
+    pub remote: bool,
+    pub file_name: String,
+    pub path: String,
+    pub location: Option<String>,
+}
+
+#[cfg(unix)]
+pub(crate) struct FileSendOutcome {
+    pub name: String,
+    pub machine: String,
+    pub result: Result<(), String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -444,6 +466,8 @@ impl AppState {
         config.repair();
         let forward_idle = config.forward_idle_minutes;
         #[cfg(unix)]
+        let (file_send_tx, file_send_rx) = std::sync::mpsc::channel();
+        #[cfg(unix)]
         let (paste_tx, paste_rx) = std::sync::mpsc::channel();
         Self {
             config,
@@ -473,6 +497,10 @@ impl AppState {
             #[cfg(unix)]
             inbox: crate::inbox::Inbox::new(PathBuf::new(), Default::default()),
             #[cfg(unix)]
+            file_send_tx,
+            #[cfg(unix)]
+            file_send_rx,
+            #[cfg(unix)]
             paste_tx,
             #[cfg(unix)]
             paste_rx,
@@ -493,6 +521,7 @@ impl AppState {
             cursor_tracks: std::cell::RefCell::new(HashMap::new()),
             bell_flash: HashMap::new(),
             pending_paste: None,
+            pending_file_send: None,
             parked: Vec::new(),
             closing: None,
             #[cfg(unix)]
@@ -660,6 +689,11 @@ impl AppState {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn local_daemon_socket(&self) -> Option<PathBuf> {
+        self.daemon.as_ref().map(|link| link.socket.clone())
+    }
+
     // ---- lookups -------------------------------------------------------------------------
 
     pub fn active_page_id(&self) -> String {
@@ -791,6 +825,7 @@ impl AppState {
             && self.closing.is_none()
             && !self.tools_open
             && self.pending_paste.is_none()
+            && self.pending_file_send.is_none()
             && self.renaming.is_none()
     }
 
@@ -807,6 +842,20 @@ impl AppState {
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = self.font_catalog.poll();
         changed |= self.poll_latency(clock, tx);
+        #[cfg(unix)]
+        while let Ok(done) = self.file_send_rx.try_recv() {
+            changed = true;
+            match done.result {
+                Ok(()) => self.acknowledge(tr!(
+                    "links.fileQueued",
+                    name = done.name,
+                    machine = done.machine
+                )),
+                Err(error) => {
+                    self.warn(tr!("links.fileSendFailed", name = done.name, error = error))
+                }
+            }
+        }
         #[cfg(unix)]
         while let Ok(done) = self.paste_rx.try_recv() {
             let Some(active) = self.upload_jobs.get(&done.terminal) else {
@@ -875,6 +924,7 @@ impl AppState {
                     || self.search.is_some()
                     || self.renaming.is_some()
                     || self.pending_paste.is_some()
+                    || self.pending_file_send.is_some()
             }) {
                 self.file_drop_hover = None;
                 changed = true;
@@ -1044,6 +1094,14 @@ impl AppState {
                     .is_none_or(|s| !s.alive() || s.input_version() != p.input_version)
         }) {
             self.finish_paste(false);
+            changed = true;
+        }
+        if self
+            .pending_file_send
+            .as_ref()
+            .is_some_and(|p| Some(p.id) != focused || self.session(p.id).is_none())
+        {
+            self.finish_file_send(false);
             changed = true;
         }
         if more {

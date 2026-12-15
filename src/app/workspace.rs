@@ -396,6 +396,13 @@ impl AppState {
         {
             self.pending_paste = None;
         }
+        if self
+            .pending_file_send
+            .as_ref()
+            .is_some_and(|send| send.id == id)
+        {
+            self.pending_file_send = None;
+        }
         let Some(position) = self.sessions.iter().position(|session| session.id == id) else {
             return;
         };
@@ -615,6 +622,7 @@ impl AppState {
             || self.search.is_some()
             || self.renaming.is_some()
             || self.pending_paste.is_some()
+            || self.pending_file_send.is_some()
             || !request.valid(self)
         {
             return false;

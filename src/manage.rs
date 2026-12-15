@@ -182,6 +182,7 @@ impl AppState {
         self.confirm_delete = None;
         self.closing = None;
         self.pending_paste = None;
+        self.pending_file_send = None;
         self.focus_requested = true;
     }
 
@@ -362,6 +363,7 @@ impl AppState {
             self.inbox.clear_confirmations();
         }
         self.pending_paste = None;
+        self.pending_file_send = None;
         self.close_search();
         self.focus_form = true;
         self.renaming = None;

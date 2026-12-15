@@ -1592,3 +1592,143 @@ fn program_driven_cursor_jumps_snap_without_spring_lag() {
         "expected program cursor jump to snap to {expected:?}, got {rel:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
+    let dir = std::env::temp_dir().join(config::unique_id("retty-file-link"));
+    let work = dir.join("work");
+    std::fs::create_dir_all(work.join("notes")).unwrap();
+    let payload = b"retty-agent-file-payload";
+    let target_file = work.join("notes").join("report.pdf");
+    std::fs::write(&target_file, payload).unwrap();
+
+    let socket = dir.join("daemon.sock");
+    {
+        let socket = socket.clone();
+        thread::spawn(move || retty_daemon::run_blocking(&socket));
+    }
+    let mut cfg = local_config();
+    cfg.persist_sessions = true;
+    cfg.pages[0].cwd = work.clone();
+    cfg.save(&dir.join("config.json")).unwrap();
+
+    let connect = || {
+        for _ in 0..200 {
+            if let Ok(link) = remote::DaemonLink::connect(socket.clone()) {
+                return Ok(Some(link));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err("daemon did not start".to_owned())
+    };
+    let state = AppState::open(dir.clone(), connect);
+    assert!(state.uses_daemon(), "{:?}", state.notice);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let first_tab = rt.state.focused_id().unwrap();
+    let abs_path = target_file.canonicalize().unwrap();
+    let abs_str = abs_path.to_string_lossy().into_owned();
+    type_text(
+        &mut rt,
+        &format!(
+            "printf 'PLAIN notes/report.pdf\\nHL (\\033[34mnotes/report.pdf:8\\033[0m)\\nOSC \\033]8;;file://{abs_str}\\007doc\\033]8;;\\007\\n'"
+        ),
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| {
+        row_of(s, "PLAIN notes/report.pdf").is_some()
+            && row_of(s, "HL (notes/report.pdf:8)").is_some()
+            && row_of(s, "OSC doc").is_some()
+    }));
+
+    // 1. Plain unstyled path is ignored.
+    let plain_row = row_of(&rt.state, "PLAIN notes/report.pdf").unwrap();
+    let (px, py) = cell_point(&rt, plain_row, 8);
+    rt.pointer_move(px, py);
+    rt.frame(1.0);
+    assert!(rt.state.link_hover.is_none());
+
+    // 2. Syntax-highlighted relative path with `:8` opens confirmation, never open_url.
+    let hl_row = row_of(&rt.state, "HL (notes/report.pdf:8)").unwrap();
+    let (hx, hy) = cell_point(&rt, hl_row, 6);
+    rt.pointer_move(hx, hy);
+    rt.frame(1.5);
+    assert!(rt.find("link-feedback-0").is_some());
+    assert_eq!(rt.state.link_hover.as_ref().unwrap().cols, 4..22);
+    assert!(
+        rt.state
+            .link_preview()
+            .is_some_and(|preview| preview.ends_with("/notes/report.pdf"))
+    );
+
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(2.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert!(rt.state.pending_file_send.is_some());
+    assert!(rt.find("file-send-prompt").is_some());
+    assert!(rt.find("file-send-preview").is_some());
+    assert!(rt.find("file-send-confirm").is_some());
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-send-cancel"));
+
+    // Plain Enter must not accidentally send; Escape cancels cleanly.
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(2.2);
+    assert!(rt.state.pending_file_send.is_some());
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(2.4);
+    assert!(rt.state.pending_file_send.is_none());
+    assert!(rt.state.inbox.entries.is_empty());
+
+    // 3. Explicit OSC 8 file:// link opens confirmation, cleared by tab switch.
+    let osc_row = row_of(&rt.state, "OSC doc").unwrap();
+    let (ox, oy) = cell_point(&rt, osc_row, 5);
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(3.0);
+    assert!(rt.take_url_requests().is_empty());
+    assert_eq!(
+        rt.state.pending_file_send.as_ref().map(|p| p.path.as_str()),
+        Some(abs_str.as_str())
+    );
+    rt.state.add_terminal();
+    rt.frame(3.2);
+    assert!(rt.state.pending_file_send.is_none());
+    rt.state.activate_terminal(first_tab);
+    rt.frame(3.4);
+
+    // 4. Confirming sends the file through Retty into the inbox with intact contents.
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(4.0);
+    assert!(rt.state.pending_file_send.is_some());
+    press_button(&mut rt, "file-send-confirm");
+    rt.frame(4.1);
+    assert!(rt.state.pending_file_send.is_none());
+    assert!(
+        wait(&mut rt, |s| {
+            s.inbox.entries.iter().any(|entry| {
+                entry.record.file.name == "report.pdf"
+                    && entry.phase == crate::inbox::Phase::Received
+            })
+        }),
+        "confirmed file link did not arrive in inbox; notice={:?}",
+        rt.state.notice
+    );
+    let entry = rt
+        .state
+        .inbox
+        .entries
+        .iter()
+        .find(|e| e.record.file.name == "report.pdf")
+        .unwrap();
+    let received = entry.record.path(&dir.join("inbox"));
+    assert_eq!(std::fs::read(&received).unwrap(), payload);
+
+    if let Ok(mut client) = retty_daemon::Client::connect(&socket) {
+        let _ = client.shutdown(true);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

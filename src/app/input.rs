@@ -10,6 +10,7 @@ impl AppState {
             && self.search.is_none()
             && self.renaming.is_none()
             && self.pending_paste.is_none()
+            && self.pending_file_send.is_none()
             && self.focused_id() == Some(id)
             && self.session(id).is_some_and(|s| s.alive())
     }
@@ -322,9 +323,24 @@ impl AppState {
         true
     }
 
+    fn file_send_key(&mut self, event: &KeyEvent) -> bool {
+        if self.pending_file_send.is_none() {
+            return false;
+        }
+        if event.key == Key::Escape {
+            self.finish_file_send(false);
+        } else if event.key == Key::Enter && (event.mods.cmd || event.mods.ctrl) {
+            self.finish_file_send(true);
+        }
+        true
+    }
+
     /// Input-method events for the terminal that opened the composition.
     pub fn ime(&mut self, event: &rune::Ime) -> bool {
-        if self.pending_paste.is_some() || self.closing.is_some() {
+        if self.pending_paste.is_some()
+            || self.pending_file_send.is_some()
+            || self.closing.is_some()
+        {
             self.cancel_ime();
             return true;
         }
@@ -385,7 +401,7 @@ impl AppState {
 
     /// Application shortcuts, reached when the terminal didn't consume the key.
     pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.paste_key(event) {
+        if self.paste_key(event) || self.file_send_key(event) {
             return true;
         }
         if self.confirming_removal() {

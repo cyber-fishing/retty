@@ -43,24 +43,34 @@ pub(crate) struct LinkHover {
     pub row: u16,
     pub cols: std::ops::Range<u16>,
     pub flash_until: Option<f64>,
-    /// Only a normalized HTTP(S) authority is retained for the status bar.
+    /// Normalized HTTP(S) authority or resolved file path for the status bar.
     pub preview: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkTarget {
+    Url(String),
+    File(crate::file_links::FileLink),
+}
+
 impl LinkHover {
-    fn new(id: usize, row: u16, hit: &LinkHit) -> Self {
+    fn new(id: usize, row: u16, hit: &LinkHit, file_preview: Option<String>) -> Self {
+        let preview = match &hit.target {
+            LinkTarget::Url(url) => http_host_preview(url),
+            LinkTarget::File(file) => file_preview.or_else(|| Some(file.path.clone())),
+        };
         Self {
             id,
             row,
             cols: hit.cols.clone(),
             flash_until: None,
-            preview: http_host_preview(&hit.url),
+            preview,
         }
     }
 }
 
 struct LinkHit {
-    url: String,
+    target: LinkTarget,
     cols: std::ops::Range<u16>,
 }
 
@@ -209,21 +219,68 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<LinkHit> {
             1
         };
     Some(LinkHit {
-        url: link.url,
+        target: LinkTarget::Url(link.url),
         cols: start..end,
     })
+}
+
+fn osc8_label(screen: &vt100::Screen, row: u16, cols: &std::ops::Range<u16>) -> String {
+    cols.clone()
+        .filter_map(|c| screen.cell(row, c))
+        .filter(|cell| !cell.is_wide_continuation())
+        .map(vt100::Cell::contents)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+#[cfg(unix)]
+fn queue_local_file(socket: &std::path::Path, path: &str, name: &str) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    retty_daemon::Transfer::check_name(name).map_err(|e| e.to_string())?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > retty_daemon::MAX_FILE_SIZE {
+        return Err(tr!("upload.invalidFile").into());
+    }
+    retty_daemon::Client::send_file(socket, name.to_owned(), &mut file)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Explicit OSC 8 destinations survive hard-wrapped TUI labels. Never infer a
 /// target by joining separate lines when the program did not supply one.
 fn link_hit(session: &crate::terminal::TerminalSession, row: u16, col: u16) -> Option<LinkHit> {
-    session
-        .hyperlink(row, col)
-        .map(|(url, cols)| LinkHit {
-            url: url.to_owned(),
+    if let Some((url, cols)) = session.hyperlink(row, col) {
+        if url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        {
+            let label = osc8_label(session.screen(), row, &cols);
+            return crate::file_links::parse_file_url(url, &label).map(|file| LinkHit {
+                target: LinkTarget::File(file),
+                cols,
+            });
+        }
+        return Some(LinkHit {
+            target: LinkTarget::Url(url.to_owned()),
             cols,
+        });
+    }
+    link_at_cell(session.screen(), row, col).or_else(|| {
+        crate::file_links::styled_file_at_cell(session.screen(), row, col).map(|(file, cols)| {
+            LinkHit {
+                target: LinkTarget::File(file),
+                cols,
+            }
         })
-        .or_else(|| link_at_cell(session.screen(), row, col))
+    })
 }
 
 impl AppState {
@@ -308,7 +365,7 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|h| h.id == id && h.row == row && h.cols.contains(&col))
         {
-            self.link_hover = link_hit(session, row, col).map(|hit| LinkHover::new(id, row, &hit));
+            self.link_hover = self.link_hover_at(id, row, col).map(|(hover, _)| hover);
             self.link_miss = self.link_hover.is_none().then_some(key);
         }
         if self.mouse_hover == Some((id, row, col)) {
@@ -383,12 +440,9 @@ impl AppState {
                 if drag.clicks == 1
                     && !mods.shift
                     && (mods == rune::Mods::NONE || shortcut)
-                    && let Some(hit) = self
-                        .session(id)
-                        .and_then(|session| link_hit(session, row, col))
+                    && let Some((hover, target)) = self.link_hover_at(id, row, col)
                 {
-                    let hover = LinkHover::new(id, row, &hit);
-                    self.pressed_link = Some((id, hit.url));
+                    self.pressed_link = Some((id, target));
                     self.link_hover = Some(hover);
                 }
                 if !shortcut {
@@ -432,16 +486,14 @@ impl AppState {
                     self.selections.remove(&id);
                 }
                 // Output can scroll or change between press and release.
-                if let Some((pressed_id, url)) = self.pressed_link.take()
+                if let Some((pressed_id, target)) = self.pressed_link.take()
                     && pressed_id == id
-                    && let Some(session) = self.session(id)
-                    && let Some(hit) = link_hit(session, row, col)
-                    && hit.url == url
+                    && let Some((mut hover, current)) = self.link_hover_at(id, row, col)
+                    && current == target
                 {
-                    let mut hover = LinkHover::new(id, row, &hit);
                     hover.flash_until = Some(tx.clock() + 0.32);
                     self.link_hover = Some(hover);
-                    self.open_link(id, &url, tx);
+                    self.activate_link(id, target, tx);
                 }
             }
         }
@@ -715,6 +767,201 @@ impl AppState {
 
     // ---- links ---------------------------------------------------------------------------
 
+    fn link_hover_at(&self, id: usize, row: u16, col: u16) -> Option<(LinkHover, LinkTarget)> {
+        let session = self.session(id)?;
+        let hit = link_hit(session, row, col)?;
+        let file_preview = match &hit.target {
+            LinkTarget::Url(_) => None,
+            LinkTarget::File(file) => {
+                let (resolved, _) = self.resolve_session_file(id, &file.path)?;
+                Some(resolved)
+            }
+        };
+        let hover = LinkHover::new(id, row, &hit, file_preview);
+        Some((hover, hit.target))
+    }
+
+    /// Resolves a clicked file path relative to session `id`'s working directory and host home.
+    pub(crate) fn resolve_session_file(&self, id: usize, raw: &str) -> Option<(String, String)> {
+        let session = self.session(id)?;
+        let page = self.config.page(&session.page_id);
+        let machine = page.and_then(|p| self.config.machine(&p.machine_id));
+        let home = if session.is_remote() {
+            #[cfg(unix)]
+            {
+                machine.and_then(|m| self.hosts.home(&m.id))
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        } else {
+            std::env::var_os("HOME").map(std::path::PathBuf::from)
+        };
+        let cwd = session
+            .current_cwd()
+            .filter(|dir| !dir.as_os_str().is_empty() && dir.as_os_str() != ".")
+            .or_else(|| {
+                let display = session.display_cwd();
+                (!display.as_os_str().is_empty() && display.as_os_str() != ".")
+                    .then(|| display.to_path_buf())
+            })
+            .or_else(|| {
+                page.map(|p| p.cwd.clone())
+                    .filter(|dir| !dir.as_os_str().is_empty() && dir.as_os_str() != ".")
+            });
+        crate::file_links::resolve_file_path(raw, cwd.as_deref(), home.as_deref())
+    }
+
+    fn activate_link(&mut self, id: usize, target: LinkTarget, tx: &mut Tx) {
+        match target {
+            LinkTarget::Url(url) => self.open_link(id, &url, tx),
+            LinkTarget::File(file) => self.request_file_send(id, file),
+        }
+    }
+
+    /// Ask the user to confirm sending a clicked file through Retty before any
+    /// filesystem read or remote command runs.
+    pub(crate) fn request_file_send(&mut self, id: usize, file: crate::file_links::FileLink) {
+        let Some((path, file_name)) = self.resolve_session_file(id, &file.path) else {
+            self.warn(tr!("links.fileBadPath"));
+            return;
+        };
+        let Some(session) = self.session(id) else {
+            self.warn(tr!("terminal.missing"));
+            return;
+        };
+        let remote = session.is_remote();
+        let Some(page) = self.config.page(&session.page_id) else {
+            self.warn(tr!("workspace.missing"));
+            return;
+        };
+        let Some(machine) = self.config.machine(&page.machine_id).cloned() else {
+            self.warn(tr!("machine.missing"));
+            return;
+        };
+        #[cfg(not(unix))]
+        {
+            let _ = (remote, path, file_name, machine);
+            self.warn(tr!("links.fileUnsupported"));
+            return;
+        }
+        #[cfg(unix)]
+        {
+            if remote {
+                if !machine.remote_daemon {
+                    self.warn(tr!("links.fileNeedsDaemon"));
+                    return;
+                }
+                if self.hosts.control(&machine.id).is_none() {
+                    self.warn(tr!("upload.disconnected"));
+                    return;
+                }
+            } else if self.local_daemon_socket().is_none() {
+                self.warn(tr!("links.fileNeedsLocalDaemon"));
+                return;
+            }
+            let machine_name = machine
+                .display_name(self.appearance().language.messages())
+                .to_owned();
+            self.pending_file_send = Some(crate::app::PendingFileSend {
+                id,
+                machine_id: machine.id,
+                machine_name,
+                remote,
+                file_name,
+                path,
+                location: file.location,
+            });
+            self.cancel_ime();
+        }
+    }
+
+    /// Complete or cancel a pending clicked-file transfer confirmation.
+    pub fn finish_file_send(&mut self, accept: bool) {
+        let Some(pending) = self.pending_file_send.take() else {
+            return;
+        };
+        self.focus_requested = true;
+        if !accept {
+            return;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pending;
+            self.warn(tr!("links.fileUnsupported"));
+        }
+        #[cfg(unix)]
+        {
+            let Some(machine) = self.config.machine(&pending.machine_id).cloned() else {
+                self.warn(tr!("machine.missing"));
+                return;
+            };
+            let machine_name = pending.machine_name.clone();
+            let file_name = pending.file_name.clone();
+            let path = pending.path.clone();
+            let tx = self.file_send_tx.clone();
+            let waker = self.wake.clone();
+
+            if pending.remote {
+                let target =
+                    match crate::upload::Target::new(&machine, self.hosts.control(&machine.id)) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            self.warn(error);
+                            return;
+                        }
+                    };
+                self.acknowledge(tr!("links.fileSending", name = file_name));
+                let spawn = std::thread::Builder::new()
+                    .name("retty-file-send".into())
+                    .spawn(move || {
+                        let result = target.queue_remote_file(&path).map(|_| ());
+                        let _ = tx.send(crate::app::FileSendOutcome {
+                            name: file_name,
+                            machine: machine_name,
+                            result,
+                        });
+                        crate::terminal::wake(&waker);
+                    });
+                if let Err(error) = spawn {
+                    self.warn(tr!(
+                        "links.fileSendFailed",
+                        name = pending.file_name,
+                        error = error
+                    ));
+                }
+            } else {
+                let Some(socket) = self.local_daemon_socket() else {
+                    self.warn(tr!("links.fileNeedsLocalDaemon"));
+                    return;
+                };
+                if !self.inbox.watching(&machine.id) {
+                    self.inbox.watch(&machine.id, &machine_name, socket.clone());
+                }
+                self.acknowledge(tr!("links.fileSending", name = file_name));
+                let spawn = std::thread::Builder::new()
+                    .name("retty-file-send".into())
+                    .spawn(move || {
+                        let result = queue_local_file(&socket, &path, &file_name);
+                        let _ = tx.send(crate::app::FileSendOutcome {
+                            name: file_name,
+                            machine: machine_name,
+                            result,
+                        });
+                        crate::terminal::wake(&waker);
+                    });
+                if let Err(error) = spawn {
+                    self.warn(tr!(
+                        "links.fileSendFailed",
+                        name = pending.file_name,
+                        error = error
+                    ));
+                }
+            }
+        }
+    }
+
     /// Forward remote loopback services only after a completed click.
     fn open_link(&mut self, id: usize, url: &str, tx: &mut Tx) {
         match self.resolve_link(id, url) {
@@ -904,12 +1151,18 @@ mod tests {
         let url = "https://localhost:9999/lab/tree?token=abcdef123456#section";
         p.process(format!("地址 {url}\r\nnext").as_bytes());
         for (row, col) in [(0, 5), (1, 12), (2, 3)] {
-            assert_eq!(link_at_cell(p.screen(), row, col).unwrap().url, url);
+            assert_eq!(
+                link_at_cell(p.screen(), row, col).unwrap().target,
+                LinkTarget::Url(url.to_owned())
+            );
         }
         assert!(link_at_cell(p.screen(), 3, 1).is_none());
         let mut restored = vt100::Parser::new(8.try_into().unwrap(), 22.try_into().unwrap(), 0);
         restored.process(p.screen().state_formatted().as_bytes());
-        assert_eq!(link_at_cell(restored.screen(), 1, 12).unwrap().url, url);
+        assert_eq!(
+            link_at_cell(restored.screen(), 1, 12).unwrap().target,
+            LinkTarget::Url(url.to_owned())
+        );
     }
 
     #[test]
@@ -921,7 +1174,10 @@ mod tests {
         );
         let last = 2 + "https://example.org/".len() as u16;
         for col in [2, last, last + 1] {
-            assert_eq!(link_at_cell(p.screen(), 0, col).unwrap().url, url);
+            assert_eq!(
+                link_at_cell(p.screen(), 0, col).unwrap().target,
+                LinkTarget::Url(url.to_owned())
+            );
         }
         for (row, col) in [
             (0, 1),
@@ -935,8 +1191,8 @@ mod tests {
             assert!(link_at_cell(p.screen(), row, col).is_none());
         }
         assert_eq!(
-            link_at_cell(p.screen(), 4, 0).unwrap().url,
-            "mailto:a@example.org"
+            link_at_cell(p.screen(), 4, 0).unwrap().target,
+            LinkTarget::Url("mailto:a@example.org".to_owned())
         );
     }
 

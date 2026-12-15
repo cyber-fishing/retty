@@ -233,6 +233,37 @@ impl Target {
         crate::deploy::run_cancellable(cmd, Stdio::null(), TRANSFER_TIMEOUT, &cancel.0).map(|_| ())
     }
 
+    /// Queue an existing regular file on the remote host into its Retty outbox
+    /// via the pinned SSH ControlMaster. The desktop inbox receives it automatically.
+    pub fn queue_remote_file(&self, path: &str) -> Result<Transfer> {
+        let arg = if let Some(rest) = path.strip_prefix("~/") {
+            format!("\"$HOME\"/{}", shell_quote(rest))
+        } else if path.starts_with('/') {
+            shell_quote(path)
+        } else {
+            return Err(tr!("links.fileBadPath").into());
+        };
+        let mut cmd = Command::new("ssh");
+        cmd.args(SSH_OPTIONS)
+            .arg("-S")
+            .arg(&self.control)
+            .args(["-T", "--", "localhost"])
+            .arg(format!("{} send --json -- {arg}", self.cli));
+        let raw = crate::deploy::run_cancellable(
+            cmd,
+            Stdio::null(),
+            TRANSFER_TIMEOUT,
+            &AtomicBool::new(false),
+        )?;
+        let items: Vec<Transfer> =
+            serde_json::from_str(&raw).map_err(|_| tr!("upload.badResponse").to_owned())?;
+        let [item]: [Transfer; 1] = items
+            .try_into()
+            .map_err(|_| tr!("upload.badResponse").to_owned())?;
+        item.validate().map_err(io_error)?;
+        Ok(item)
+    }
+
     pub fn send_file(&self, path: &Path, inbox: bool) -> Result<(String, Method)> {
         self.send_file_cancellable(path, inbox, &Cancellation::default())
     }
