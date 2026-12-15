@@ -1188,10 +1188,8 @@ impl TerminalSession {
         // retty_vt's offset is relative to the live bottom. Compensate for newly
         // appended rows so reading retained history does not drift under flood.
         let previous_history = (self.scroll != 0).then(|| self.parser.screen().scrollback_len());
-        self.parser.callbacks_mut().replies.begin_batch();
-        self.parser.process(bytes);
+        crate::queries::Replies::process(&mut self.parser, bytes, |e| &mut e.replies);
         let tracker = self.parser.callbacks_mut();
-        tracker.replies.end_batch();
         #[cfg(unix)]
         if tracker.reports.take_query() {
             tracker.replies.status(retty_daemon::program::REPLY);
@@ -1336,6 +1334,20 @@ impl TerminalSession {
     #[cfg(unix)]
     pub fn program_signal(&self) -> Option<retty_daemon::program::Signal> {
         self.parser.callbacks().program.filter(|_| self.alive())
+    }
+
+    /// While an inline program reports work via OSC 7501, paint its default
+    /// caret with the text grid. Explicit DECSCUSR styles still take precedence.
+    pub(crate) fn steady_inline_cursor(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.program_signal()
+                .is_some_and(|(_, state)| state == retty_daemon::program::State::Working)
+                && !self.screen().alternate_screen()
+                && self.screen().cursor_style() == retty_vt::CursorStyle::Default
+        }
+        #[cfg(not(unix))]
+        false
     }
 
     /// Recent OSC 133 command boundaries, without any captured command text.

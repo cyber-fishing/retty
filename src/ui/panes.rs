@@ -78,8 +78,9 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     };
     let focused = state.focused_id() == Some(id) && state.terminal_active();
     let cursor_style = session.screen().cursor_style();
-    let cursor_on = state.cursor_visible(cursor_style);
-    let animate_cursor = !ui.reduce_motion;
+    let steady_inline = session.steady_inline_cursor();
+    let cursor_on = steady_inline || state.cursor_visible(cursor_style);
+    let animate_cursor = !ui.reduce_motion && !steady_inline;
     let command_flash = state.command_flash_in_view(id);
     let (screen_rows, screen_cols) = session.screen().size();
     let (cursor_row, cursor_col) = crate::render::cursor_cell(session.screen());
@@ -137,13 +138,14 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 && track.grid == session_grid
                 && track.scroll == scroll_offset;
             let moved_position = track.last_rect[0] != target[0] || track.last_rect[1] != target[1];
-            // Only glide local cursor edits caused by recent user input; TUI
-            // redraws (such as inline spinners/status bars) snap cleanly instead
-            // of launching wild spring flights or motion-blur streaks.
+            // Input can stay pending across unrelated SSH frames. Only animate
+            // a single local edit (including a two-cell glyph), never a jump
+            // across the line or a return from a status row.
             let should_glide = same_context
                 && moved_position
                 && track.last_input_version != input_version
-                && (target[1] - track.last_rect[1]).abs() <= line_height * 1.1;
+                && target[1] == track.last_rect[1]
+                && (target[0] - track.last_rect[0]).abs() <= cell * 2.0 + 0.01;
             if !same_context {
                 track.rect.snap(target);
                 track.opacity.snap(target_opacity);

@@ -1306,6 +1306,7 @@ printf '\r\nTUI_ACCEPTED\r\n'
         screen(&rt.state)
     );
     super::sessions::verify_command_history(&mut rt);
+    super::input::verify_inline_status_cursor(&mut rt);
 }
 
 #[test]
