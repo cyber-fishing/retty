@@ -46,7 +46,15 @@ ditto "$app" "$stage/volume/Retty.app"
 ln -s /Applications "$stage/volume/Applications"
 codesign --verify --deep --strict "$stage/volume/Retty.app"
 hdiutil create -volname Retty -srcfolder "$stage/volume" -format UDZO "$stage/$image"
-hdiutil verify "$stage/$image"
+# macOS DiskArbitration/Spotlight can briefly hold a newly created DMG on CI runners.
+attempt=1
+until hdiutil verify "$stage/$image"; do
+    if [ "$attempt" -ge 5 ]; then
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    sleep 2
+done
 (
     cd "$stage"
     shasum -a 256 "$image" > "$image.sha256"

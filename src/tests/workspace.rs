@@ -389,7 +389,7 @@ fn a_single_tab_stays_compact_and_new_tabs_scroll_into_view() {
     rt.frame(0.5);
     let id = rt.state.focused_id().unwrap();
     let (rect, _) = rt.presented(&format!("terminal-tab-{id}")).unwrap();
-    assert!(rect[2] <= 196.0, "lone tab stretched to {rect:?}");
+    assert!(rect[2] <= 262.0, "lone tab stretched to {rect:?}");
     rt.set_viewport((620.0, 400.0), 1.0);
     for _ in 0..8 {
         rt.state.add_terminal();
@@ -402,7 +402,7 @@ fn a_single_tab_stays_compact_and_new_tabs_scroll_into_view() {
     let (close, _) = rt.find(&format!("close-tab-{last}")).unwrap();
     let (plus, _) = rt.find("add-terminal").unwrap();
     assert!(
-        0.0 < close && close < center && center < plus && plus < 620.0,
+        0.0 < center && center < close && close < plus && plus < 620.0,
         "newest tab {center} close {close} plus {plus}"
     );
 }

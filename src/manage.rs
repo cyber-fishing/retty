@@ -224,6 +224,8 @@ impl AppState {
             self.close_probe = None;
         }
         self.panel = Panel::None;
+        self.tools_open = false;
+        self.tools_machine = None;
         self.settings_parent = None;
         self.server_other_tab = None;
         self.focus_form = false;

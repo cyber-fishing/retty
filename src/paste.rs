@@ -114,6 +114,7 @@ impl Payload {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn prepare(self, target: Option<Target>) -> Result<String, String> {
         self.prepare_cancellable(target, &Cancellation::default())
     }

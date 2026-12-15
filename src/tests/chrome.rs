@@ -67,7 +67,7 @@ fn native_controls_clear_tabs_and_panels_at_both_scales() {
 }
 
 #[test]
-fn closing_an_inactive_tab_from_the_left_does_not_take_focus() {
+fn closing_an_inactive_tab_from_the_right_does_not_take_focus() {
     let mut state = state_with_terminal();
     let first = state.focused_id().unwrap();
     state.add_terminal();
@@ -77,13 +77,51 @@ fn closing_an_inactive_tab_from_the_left_does_not_take_focus() {
     rt.frame(0.6);
     let key = format!("close-tab-{first}");
     let (tab, _) = rt.presented(&format!("terminal-tab-{first}")).unwrap();
+    let (leading, _) = rt.presented(&format!("tab-leading-{first}")).unwrap();
     let (close, _) = rt.presented(&key).unwrap();
-    assert!(close[0] >= tab[0] && close[0] - tab[0] <= 6.0);
+    assert!(leading[0] >= tab[0] && leading[0] - tab[0] <= 12.0);
+    assert!(
+        close[0] > leading[0] && (tab[0] + tab[2]) - (close[0] + close[2]) <= 7.0,
+        "expected close button anchored to right edge: tab={tab:?} close={close:?}"
+    );
+    assert!(rt.presented(&format!("tab-divider-{first}")).is_none());
     press_button(&mut rt, &key);
     rt.frame(1.2);
     assert!(rt.state.session(first).is_none());
     assert_eq!(rt.state.focused_id(), Some(current));
     assert!(rt.state.tab_drag.is_none());
+}
+
+#[test]
+fn inactive_tabs_show_subtle_dividers_and_relax_title_width() {
+    let mut state = state_with_terminal();
+    let first = state.focused_id().unwrap();
+    let page = state.config.active_page_id.clone();
+    state
+        .pages
+        .get_mut(&page)
+        .unwrap()
+        .tab_meta
+        .entry(first)
+        .or_default()
+        .title = Some("agy · chinese-visual-phonetics".into());
+    state.add_terminal();
+    let second = state.focused_id().unwrap();
+    state.add_terminal();
+    let third = state.focused_id().unwrap();
+    state.activate_terminal(first);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(0.6);
+
+    let (first_rect, _) = rt.presented(&format!("terminal-tab-{first}")).unwrap();
+    assert!(
+        first_rect[2] > 194.0 && first_rect[2] <= 261.0,
+        "long tab title should expand past old 194px cap up to 260px: {first_rect:?}"
+    );
+    assert!(rt.presented(&format!("tab-divider-{first}")).is_none());
+    assert!(rt.presented(&format!("tab-divider-{second}")).is_some());
+    assert!(rt.presented(&format!("tab-divider-{third}")).is_some());
 }
 
 #[test]

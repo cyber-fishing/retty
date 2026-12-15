@@ -552,6 +552,7 @@
   "tools.hours": "Idle {{hours}} h",
   "tools.isPinned": "Pinned",
   "tools.local": "Local terminals use this computer’s network.",
+  "tools.localShort": "Local",
   "tools.minutes": "Idle {{minutes}} min",
   "tools.openError": "Could not open forwarded URL. {{error}}",
   "tools.pin": "Pin",

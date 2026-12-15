@@ -101,69 +101,94 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     } else {
         tr!(ui, "terminal.close")
     };
-    let mut leading = button(ui, row())
+    let program_icon = if grouped {
+        &SPLIT
+    } else if label
+        .split(" · ")
+        .next()
+        .is_some_and(|name| name.ends_with("top"))
+    {
+        &ACTIVITY
+    } else if label
+        .split(" · ")
+        .next()
+        .is_some_and(|name| name.ends_with(".py"))
+    {
+        &FILE_CODE
+    } else {
+        &PROMPT
+    };
+    let leading_child = if let Some(indicator) = signal(
+        ui,
+        state,
+        members.iter().copied(),
+        format!("tab-signal-{id}"),
+    ) {
+        indicator
+    } else if members.iter().any(|&member| state.tab_has_bell(member)) {
+        let mut bell = dot(ui.online).key(format!("tab-bell-{id}"));
+        if !ui.reduce_motion {
+            bell = bell.cycle(BREATHE_CYCLE);
+        }
+        bell
+    } else if !session.alive()
+        && !matches!(
+            session.status(),
+            crate::terminal::SessionStatus::Connecting(_)
+        )
+    {
+        dot(ui.warning).key(format!("tab-status-{id}"))
+    } else {
+        symbol(
+            program_icon,
+            14.5,
+            if grouped {
+                ui.accent
+            } else if active {
+                ui.body
+            } else {
+                ui.faint
+            },
+        )
+    };
+    let leading = row()
+        .key(format!("tab-leading-{id}"))
+        .size(15., 15.)
+        .center()
+        .child(leading_child);
+    let close_button = button(ui, row())
         .key(format!("close-tab-{id}"))
         .role("button")
         .label(close)
         .help(close)
-        .size(22., 22.)
+        .size(20., 20.)
         .center()
-        .radius(6.)
+        .radius(5.)
+        .group_opacity(0., 1.)
         .on_press(move |s: &mut AppState| {
             if grouped {
                 s.dissolve(id)
             } else {
                 s.request_close(id)
             }
-        });
-    if active {
-        leading = leading.child(symbol(&CLOSE, 14., ui.body));
-    } else {
-        let icon = if grouped {
-            &SPLIT
-        } else if label
-            .split(" · ")
-            .next()
-            .is_some_and(|name| name.ends_with("top"))
-        {
-            &ACTIVITY
-        } else if label
-            .split(" · ")
-            .next()
-            .is_some_and(|name| name.ends_with(".py"))
-        {
-            &FILE_CODE
-        } else {
-            &PROMPT
-        };
-        leading = leading
-            .child(symbol(icon, 15., ui.muted).group_opacity(1., 0.))
-            .child(
-                symbol(&CLOSE, 14., ui.body)
-                    .absolute(4., 4.)
-                    .group_opacity(0., 1.),
-            );
-    }
+        })
+        .child(symbol(&CLOSE, 12.5, ui.muted));
     let mut tab = row()
         .key(format!("terminal-tab-{id}"))
         .role("tab")
         .label(help.clone())
-        .h(34.)
-        .min_w(94.)
-        .max_w(194.)
-        .pl(5.)
-        .pr(10.)
-        .gap(4.)
+        .h(32.)
+        .min_w(88.)
+        .max_w(260.)
+        .pl(10.)
+        .pr(5.)
+        .gap(6.)
         .center_y()
-        .radius(9.)
+        .radius(7.)
         .hover_group()
-        .hover(ui.foreground.alpha(0.05))
+        .hover(ui.foreground.alpha(0.055))
         .cursor(rune::Cursor::Pointer)
-        .fill(if active && ui.reduce_motion {
-            ui.selected_bg
-        } else {
-            rune::Color::TRANSPARENT
-        })
+        .fill(rune::Color::TRANSPARENT)
         .opacity(
             if state
                 .tab_drag
@@ -207,43 +232,52 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
                 }
             }
         });
-    if active && !ui.reduce_motion {
-        tab = tab.child(
-            el().key(format!("tab-active-bg-{id}"))
-                .inert()
-                .absolute(0., 0.)
-                .w_full()
-                .h_full()
-                .radius(9.)
-                .fill(ui.selected_bg)
-                .border(1., ui.foreground.alpha(0.06))
+    if active {
+        let mut active_bg = col()
+            .key(format!("tab-active-bg-{id}"))
+            .inert()
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .radius(7.)
+            .fill(ui.raised)
+            .child(el().grow(1.))
+            .child(
+                row()
+                    .w_full()
+                    .px(10.)
+                    .child(el().w_full().h(2.).radius(1.).fill(ui.accent.alpha(0.85))),
+            );
+        if !ui.reduce_motion {
+            active_bg = active_bg
                 .matched("active-tab-pill")
                 .matched_in_place()
-                .matched_motion(Spring::snappy(0.24, 0.04)),
-        );
+                .matched_motion(Spring::snappy(0.24, 0.04));
+        }
+        tab = tab.child(active_bg);
     }
-    tab = tab.child(leading);
-    if grouped {
-        tab = tab.child(
-            symbol(&SPLIT, 14., ui.accent)
-                .key(format!("tab-split-{id}"))
-                .mr(2.),
-        )
+    let mut title = text(label.clone())
+        .key(format!("tab-label-{id}"))
+        .help(help)
+        .shrink()
+        .min_w(0.)
+        .truncate_fade()
+        .font(label_font(12.5, if active { 600. } else { 500. }))
+        .color(if active { ui.foreground } else { ui.body });
+    if let Some(sep) = label.find(" · ") {
+        let sep_end = sep + " · ".len();
+        if sep > 0 && sep_end < label.len() {
+            title = title.spans([
+                rune::Span::new(0, sep).color(if active { ui.muted } else { ui.faint }),
+                rune::Span::new(sep, sep_end).color(ui.faint),
+            ]);
+        }
     }
-    tab = tab.child(
-        text(label)
-            .key(format!("tab-label-{id}"))
-            .help(help)
-            .shrink()
-            .min_w(0.)
-            .truncate_fade()
-            .font(label_font(13., 600.))
-            .color(if active { ui.foreground } else { ui.muted }),
-    );
+    tab = tab.child(leading).child(title);
     if state.tab_group_pinned(id) {
         let pinned = tr!(ui, "tools.isPinned");
         tab = tab.child(
-            symbol(&PIN, 12., ui.accent)
+            symbol(&PIN, 11.5, ui.accent)
                 .key(format!("tab-pin-{id}"))
                 .label(pinned)
                 .help(pinned),
@@ -252,31 +286,12 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
     if grouped {
         tab = tab.child(
             text(format!("+{}", members.len() - 1))
+                .key(format!("tab-split-{id}"))
                 .font(label_font(11., 700.))
                 .color(ui.accent),
         );
     }
-    if let Some(indicator) = signal(
-        ui,
-        state,
-        members.iter().copied(),
-        format!("tab-signal-{id}"),
-    ) {
-        tab = tab.child(indicator.ml(3.));
-    } else if members.iter().any(|&member| state.tab_has_bell(member)) {
-        let mut bell = dot(ui.online).key(format!("tab-bell-{id}")).ml(3.);
-        if !ui.reduce_motion {
-            bell = bell.cycle(BREATHE_CYCLE);
-        }
-        tab = tab.child(bell);
-    } else if !session.alive()
-        && !matches!(
-            session.status(),
-            crate::terminal::SessionStatus::Connecting(_)
-        )
-    {
-        tab = tab.child(dot(ui.warning).key(format!("tab-status-{id}")).ml(3.));
-    }
+    tab = tab.child(close_button);
     Some(tab)
 }
 
@@ -436,12 +451,30 @@ pub(super) fn tab_bar(
         .scroll_fade(rune::ScrollFade::feather(18.0))
         .min_w(0.)
         .shrink()
-        .h(38.)
-        .gap(4.)
+        .h(36.)
+        .gap(2.)
         .center_y();
     if let Some(view) = state.current_view() {
-        for id in view.units() {
-            strip = strip.children(tab(ui, state, id));
+        let units = view.units();
+        let focused = state.focused_id();
+        for (idx, id) in units.iter().copied().enumerate() {
+            if let Some(item) = tab(ui, state, id) {
+                strip = strip.child(item);
+                let current_active = focused == Some(id);
+                let next_active = units
+                    .get(idx + 1)
+                    .is_some_and(|&next| focused == Some(next));
+                if !current_active && !next_active {
+                    strip = strip.child(
+                        el().key(format!("tab-divider-{id}"))
+                            .inert()
+                            .w(1.)
+                            .h(14.)
+                            .radius(0.5)
+                            .fill(ui.foreground.alpha(0.09)),
+                    );
+                }
+            }
         }
     }
     bar = bar
@@ -587,101 +620,84 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
     let inbox_count = state.inbox.unread() + state.inbox.pending();
     #[cfg(not(unix))]
     let inbox_count = 0usize;
-    let badge = || {
-        (inbox_count > 0).then(|| {
-            row()
-                .key("unread-count")
-                .inert()
-                .min_w(17.)
-                .px(4.5)
-                .h(17.)
-                .center()
-                .radius(5.5)
-                .fill(ui.accent.alpha(0.18))
-                .child(
-                    text(inbox_count.to_string())
-                        .font(label_font(10.5, 700.))
-                        .color(ui.accent),
-                )
-        })
-    };
-    if let Some(latency) = top_latency_info(ui, state) {
-        let help = format!("{toggle_label}\n{}", latency.help);
-        button(ui, row())
-            .key("toggle-tools")
-            .role("button")
-            .label(format!("{toggle_label} · {}", latency.display))
-            .help(help)
-            .h(26.)
-            .px(9.)
-            .gap(6.)
-            .center_y()
-            .radius(7.)
-            .fill(if state.tools_open {
-                ui.selected_bg
-            } else {
-                ui.foreground.alpha(0.05)
-            })
-            .border(
-                1.,
-                if state.tools_open {
-                    ui.accent.alpha(0.4)
-                } else {
-                    ui.border
-                },
-            )
-            .on_press(|s: &mut AppState| s.toggle_tools())
+    let badge = (inbox_count > 0).then(|| {
+        row()
+            .key("unread-count")
+            .inert()
+            .min_w(17.)
+            .px(4.5)
+            .h(17.)
+            .center()
+            .radius(5.5)
+            .fill(ui.accent.alpha(0.18))
             .child(
-                row()
-                    .key("tools-latency")
-                    .inert()
-                    .gap(5.)
-                    .center_y()
-                    .child(dot(latency.dot_color))
-                    .child(
-                        text(latency.display)
-                            .font(label_font(11.5, 550.).mono())
-                            .color(latency.text_color),
-                    ),
+                text(inbox_count.to_string())
+                    .font(label_font(10.5, 700.))
+                    .color(ui.accent),
             )
-            .children(badge())
-    } else if inbox_count > 0 {
-        button(ui, row())
-            .key("toggle-tools")
-            .role("button")
-            .label(format!("{toggle_label} · {inbox_count}"))
-            .help(toggle_label)
-            .h(26.)
-            .px(8.)
+    });
+    let (label, help, indicator) = if let Some(latency) = top_latency_info(ui, state) {
+        let label = format!("{toggle_label} · {}", latency.display);
+        let help = format!("{toggle_label}\n{}", latency.help);
+        let indicator = row()
+            .key("tools-latency")
+            .inert()
             .gap(5.)
             .center_y()
-            .radius(7.)
-            .fill(if state.tools_open {
-                ui.selected_bg
-            } else {
-                ui.foreground.alpha(0.05)
-            })
-            .border(
-                1.,
-                if state.tools_open {
-                    ui.accent.alpha(0.4)
-                } else {
-                    ui.border
-                },
-            )
-            .on_press(|s: &mut AppState| s.toggle_tools())
-            .child(symbol(&TOOLS, 15., ui.body))
-            .children(badge())
+            .child(dot(latency.dot_color))
+            .child(
+                text(latency.display)
+                    .font(label_font(11.5, 550.).mono())
+                    .color(latency.text_color),
+            );
+        (label, help, indicator)
     } else {
-        glyph_button(ui, "toggle-tools", toggle_label, &TOOLS, |s, _| {
-            s.toggle_tools()
-        })
+        let local_label = tr!(ui, "tools.localShort");
+        let label = if inbox_count > 0 {
+            format!("{toggle_label} · {local_label} · {inbox_count}")
+        } else {
+            format!("{toggle_label} · {local_label}")
+        };
+        let dot_color = if state.focused_session().is_some_and(|s| s.alive()) {
+            ui.online
+        } else {
+            ui.faint
+        };
+        let indicator = row()
+            .key("tools-local")
+            .inert()
+            .gap(5.)
+            .center_y()
+            .child(dot(dot_color))
+            .child(
+                text(local_label)
+                    .font(label_font(11.5, 550.))
+                    .color(if state.tools_open {
+                        ui.foreground
+                    } else {
+                        ui.muted
+                    }),
+            );
+        (label, toggle_label.to_owned(), indicator)
+    };
+    button(ui, row())
+        .key("toggle-tools")
+        .role("button")
+        .label(label)
+        .help(help)
+        .h(28.)
+        .px(8.)
+        .gap(6.)
+        .center_y()
+        .radius(7.)
         .fill(if state.tools_open {
             ui.selected_bg
         } else {
             rune::Color::TRANSPARENT
         })
-    }
+        .on_press(|s: &mut AppState| s.toggle_tools())
+        .child(indicator)
+        .children(badge)
 }
 
 fn top_latency_info(ui: &Ui, state: &AppState) -> Option<TopLatency> {

@@ -552,6 +552,7 @@
   "tools.hours": "闲置 {{hours}} 小时",
   "tools.isPinned": "已固定",
   "tools.local": "本机终端直接使用本机网络。",
+  "tools.localShort": "本机",
   "tools.minutes": "闲置 {{minutes}} 分钟",
   "tools.openError": "无法打开转发地址：{{error}}",
   "tools.pin": "固定",

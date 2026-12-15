@@ -154,16 +154,16 @@ impl UpstreamConfig {
             env_get("NO_PROXY").as_deref(),
         );
         #[cfg(target_os = "macos")]
-        if cfg.http.is_none() && cfg.tunnel.is_none() {
-            if let Ok(output) = std::process::Command::new("scutil")
+        if cfg.http.is_none()
+            && cfg.tunnel.is_none()
+            && let Ok(output) = std::process::Command::new("scutil")
                 .arg("--proxy")
                 .stdin(std::process::Stdio::null())
                 .output()
-                && output.status.success()
-            {
-                let text = String::from_utf8_lossy(&output.stdout);
-                cfg = parse_macos_scutil_proxy(&text);
-            }
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            cfg = parse_macos_scutil_proxy(&text);
         }
         cfg
     }
