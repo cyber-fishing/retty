@@ -14,7 +14,7 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use crate::Callbacks;
 use crate::capture::RowContents;
 use crate::cell::CONTENT_BYTES;
-use crate::screen::{CursorStyle, Screen};
+use crate::screen::{CursorStyle, Screen, sanitize_grid_wide_chars, sanitize_row_wide_chars};
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
@@ -124,6 +124,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             Vec::new()
         };
         self.screen.term.linefeed();
+        self.screen.clamp_display_offset();
         self.emit_evicted(&evicted, alt);
     }
 
@@ -133,6 +134,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let alt = self.screen.alternate_screen();
         let evicted = self.capture_scroll_up_evictions(lines);
         self.screen.term.scroll_up(lines);
+        self.screen.clamp_display_offset();
         self.emit_evicted(&evicted, alt);
     }
 
@@ -149,6 +151,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             Vec::new()
         };
         self.screen.term.delete_lines(lines);
+        self.screen.clamp_display_offset();
         self.emit_evicted(&evicted, alt);
     }
 
@@ -219,6 +222,15 @@ impl<CB: Callbacks> WrappedScreen<CB> {
     fn restore_cursor_keeping_hyperlink(&mut self) {
         let active = self.screen.active_hyperlink;
         self.screen.term.restore_cursor_position();
+        let (rows, cols) = self.screen.size();
+        let autowrap = self.screen.autowrap();
+        let grid = self.screen.term.grid_mut();
+        grid.cursor.point.line = Line(grid.cursor.point.line.0.clamp(0, i32::from(rows.get()) - 1));
+        grid.cursor.point.column =
+            Column(grid.cursor.point.column.0.min(usize::from(cols.get()) - 1));
+        if !autowrap {
+            grid.cursor.input_needs_wrap = false;
+        }
         self.screen.set_active_hyperlink(active);
     }
 
@@ -228,7 +240,10 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         if self.screen.alternate_screen() {
             self.screen.term.swap_alt();
             self.restore_cursor_keeping_hyperlink();
-            if let Some(saved) = self.screen.saved_primary_cursor.take() {
+            if let Some(mut saved) = self.screen.saved_primary_cursor.take() {
+                let (rows, cols) = self.screen.size();
+                saved.point.line = Line(saved.point.line.0.clamp(0, i32::from(rows.get()) - 1));
+                saved.point.column = Column(saved.point.column.0.min(usize::from(cols.get()) - 1));
                 self.screen.term.grid_mut().saved_cursor = saved;
             }
         }
@@ -248,11 +263,16 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             } else {
                 let alt_cursor = self.screen.saved_alt_cursor.clone();
                 let (rows, cols) = self.screen.size();
+                let autowrap = self.screen.autowrap();
                 let mut clamped = alt_cursor;
                 clamped.point.line = Line(clamped.point.line.0.clamp(0, i32::from(rows.get()) - 1));
                 clamped.point.column =
                     Column(clamped.point.column.0.min(usize::from(cols.get()) - 1));
+                if !autowrap {
+                    clamped.input_needs_wrap = false;
+                }
                 self.screen.term.grid_mut().cursor = clamped;
+                sanitize_grid_wide_chars(self.screen.term.grid_mut());
             }
         }
     }
@@ -270,7 +290,13 @@ impl<CB: Callbacks> WrappedScreen<CB> {
                 self.callbacks.clear_display(true);
             }
             self.screen.term.swap_alt();
-            if let Some(saved) = self.screen.saved_primary_cursor.take() {
+            if !self.screen.autowrap() {
+                self.screen.term.grid_mut().cursor.input_needs_wrap = false;
+            }
+            if let Some(mut saved) = self.screen.saved_primary_cursor.take() {
+                let (rows, cols) = self.screen.size();
+                saved.point.line = Line(saved.point.line.0.clamp(0, i32::from(rows.get()) - 1));
+                saved.point.column = Column(saved.point.column.0.min(usize::from(cols.get()) - 1));
                 self.screen.term.grid_mut().saved_cursor = saved;
             }
         }
@@ -340,9 +366,11 @@ impl<CB: Callbacks> WrappedScreen<CB> {
                     Vec::new()
                 };
                 self.screen.term.linefeed();
+                self.screen.clamp_display_offset();
                 self.emit_evicted(&evicted, alt);
 
                 let new_line = self.screen.term.grid().cursor.point.line;
+                let autowrap = self.screen.autowrap();
                 {
                     let grid = self.screen.term.grid_mut();
                     clean_wide_boundary(grid, new_line, 0);
@@ -363,10 +391,11 @@ impl<CB: Callbacks> WrappedScreen<CB> {
                         grid.cursor.input_needs_wrap = false;
                     } else {
                         grid.cursor.point.column = Column(cols - 1);
-                        grid.cursor.input_needs_wrap = true;
+                        grid.cursor.input_needs_wrap = autowrap;
                     }
                 }
             } else {
+                let autowrap = self.screen.autowrap();
                 let grid = self.screen.term.grid_mut();
                 clean_wide_boundary(grid, line, base_col + 1);
                 let link = grid[line][Column(base_col)].hyperlink();
@@ -387,7 +416,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
                     grid.cursor.input_needs_wrap = false;
                 } else {
                     grid.cursor.point.column = Column(cols - 1);
-                    grid.cursor.input_needs_wrap = true;
+                    grid.cursor.input_needs_wrap = autowrap;
                 }
             }
         } else if was_wide && !is_wide {
@@ -475,7 +504,17 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             clean_wide_boundary(grid, cur_line, cur_col);
         }
 
+        let insert_mode = self.screen.term.mode().contains(TermMode::INSERT);
         self.screen.term.input(c);
+        if insert_mode {
+            let written_line = self.screen.term.grid().cursor.point.line;
+            let grid = self.screen.term.grid_mut();
+            sanitize_row_wide_chars(&mut grid[written_line]);
+        }
+        if !autowrap {
+            self.screen.term.grid_mut().cursor.input_needs_wrap = false;
+        }
+        self.screen.clamp_display_offset();
 
         // Clear hyperlink on any LEADING_WIDE_CHAR_SPACER emitted during a wide wrap.
         if wide_wraps_from_last_col {
@@ -747,6 +786,7 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                     Vec::new()
                 };
                 self.screen.term.put_tab(1);
+                self.screen.clamp_display_offset();
                 self.emit_evicted(&evicted, alt);
             }
             0x0a..=0x0c => {
@@ -1156,7 +1196,19 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                         }
                     };
                     self.screen.last_char = None;
-                    self.screen.term.grid_mut().cursor.input_needs_wrap = false;
+                    let cols = self.screen.term.columns();
+                    let grid = self.screen.term.grid_mut();
+                    grid.cursor.input_needs_wrap = false;
+                    let point = grid.cursor.point;
+                    match mode {
+                        LineClearMode::Right => {
+                            clean_wide_boundary(grid, point.line, point.column.0)
+                        }
+                        LineClearMode::Left => {
+                            clean_wide_boundary(grid, point.line, point.column.0.min(cols - 1));
+                        }
+                        LineClearMode::All => {}
+                    }
                     self.screen.term.clear_line(mode);
                 }
                 'h' => self.dispatch_decset(params, true, intermediates, c),

@@ -169,6 +169,7 @@ fn pages_rename_inline_and_tabs_drop_onto_the_right_pane() {
     assert_eq!(runtime.state.visible_ids(), &[first, second]);
 }
 
+#[cfg(unix)]
 #[test]
 fn settings_focus_stays_in_the_form_then_returns_to_the_shell() {
     let mut rt = runtime(state_with_terminal());
@@ -513,6 +514,7 @@ fn clipboard_feedback_in_a_drawer_expires_without_moving_the_grid() {
     assert_eq!(rt.state.focused_session().unwrap().size(), size);
 }
 
+#[cfg(unix)]
 #[test]
 fn transient_feedback_expires_without_resizing_or_intercepting_input() {
     let mut rt = runtime(state_with_terminal());
@@ -996,11 +998,18 @@ fn sidebar_machine_row_shows_latency_and_bottom_status_bar_is_removed() {
         s.probes.get(&key),
         Some(Reading::Timed(_))
     )));
-    // Sidebar stays clean (health dot only); live RTT pill sits next to the top-right tools button.
+    // Sidebar stays clean (health dot only); live RTT sits inside the single top-right tools button.
     assert!(rt.find(&format!("machine-latency-{host_id}")).is_none());
     assert!(rt.find("tools-latency").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .find(|el| el.key.as_deref() == Some("tools-latency"))
+            .is_some_and(|el| el.role != "button"),
+        "latency indicator must be part of the unified toggle-tools button, not a duplicate button"
+    );
 
-    // Clicking the top-right latency pill opens the tools drawer for the active machine.
+    // Clicking the latency area of the unified button opens the tools drawer for the active machine.
     press_button(&mut rt, "tools-latency");
     rt.frame(1.0);
     assert!(rt.state.tools_open);

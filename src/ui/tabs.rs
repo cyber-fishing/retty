@@ -557,46 +557,82 @@ pub(super) fn tab_bar(
         ));
     }
     let group = state.active_group().is_some();
-    bar = bar
-        .child(
-            glyph_button(
-                ui,
-                "toggle-right",
-                if group {
-                    tr!(ui, "split.edit")
-                } else {
-                    tr!(ui, "split.create")
-                },
-                &SPLIT,
-                |s, _| s.open_split(),
-            )
-            .fill(if group {
-                ui.accent.alpha(0.12)
-            } else {
-                rune::Color::TRANSPARENT
-            }),
-        )
-        .child(el().h(16.).w(1.).mx(4.).fill(ui.border));
-    if let Some(chip) = top_latency_chip(ui, state) {
-        bar = bar.child(chip);
-    }
     bar.child(
         glyph_button(
             ui,
-            "toggle-tools",
-            tr!(ui, "tools.toggle"),
-            &TOOLS,
-            |s, _| s.toggle_tools(),
+            "toggle-right",
+            if group {
+                tr!(ui, "split.edit")
+            } else {
+                tr!(ui, "split.create")
+            },
+            &SPLIT,
+            |s, _| s.open_split(),
         )
-        .fill(if state.tools_open {
-            ui.selected_bg
+        .fill(if group {
+            ui.accent.alpha(0.12)
         } else {
             rune::Color::TRANSPARENT
         }),
     )
+    .child(el().h(16.).w(1.).mx(4.).fill(ui.border))
+    .child(tools_toggle_button(ui, state))
 }
 
-fn top_latency_chip(ui: &Ui, state: &AppState) -> Option<El> {
+struct TopLatency {
+    display: String,
+    dot_color: rune::Color,
+    text_color: rune::Color,
+    help: String,
+}
+
+fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
+    let toggle_label = tr!(ui, "tools.toggle");
+    if let Some(latency) = top_latency_info(ui, state) {
+        let help = format!("{toggle_label}\n{}", latency.help);
+        button(ui, row())
+            .key("toggle-tools")
+            .role("button")
+            .label(format!("{toggle_label} · {}", latency.display))
+            .help(help)
+            .h(28.)
+            .px(8.)
+            .gap(7.)
+            .center_y()
+            .radius(7.)
+            .fill(if state.tools_open {
+                ui.selected_bg
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(|s: &mut AppState| s.toggle_tools())
+            .child(
+                row()
+                    .key("tools-latency")
+                    .inert()
+                    .gap(5.)
+                    .center_y()
+                    .child(dot(latency.dot_color))
+                    .child(
+                        text(latency.display)
+                            .font(label_font(11., 550.).mono())
+                            .color(latency.text_color),
+                    ),
+            )
+            .child(symbol(&TOOLS, 15., ui.muted))
+    } else {
+        glyph_button(ui, "toggle-tools", toggle_label, &TOOLS, |s, _| {
+            s.toggle_tools()
+        })
+        .fill(if state.tools_open {
+            ui.selected_bg
+        } else {
+            rune::Color::TRANSPARENT
+        })
+    }
+}
+
+fn top_latency_info(ui: &Ui, state: &AppState) -> Option<TopLatency> {
     use crate::latency::{Endpoint, Reading, Service};
 
     let page = state.config.active_page();
@@ -669,30 +705,12 @@ fn top_latency_chip(ui: &Ui, state: &AppState) -> Option<El> {
     } else {
         help = format!("{machine_name} · {display}");
     }
-    Some(
-        button(ui, row())
-            .key("tools-latency")
-            .role("button")
-            .label(display.clone())
-            .help(help)
-            .h(26.)
-            .px(7.)
-            .gap(6.)
-            .center_y()
-            .radius(7.)
-            .fill(if state.tools_open {
-                ui.selected_bg
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .on_press(|s: &mut AppState| s.toggle_tools())
-            .child(dot(dot_color))
-            .child(
-                text(display)
-                    .font(label_font(11., 550.).mono())
-                    .color(text_color),
-            ),
-    )
+    Some(TopLatency {
+        display,
+        dot_color,
+        text_color,
+        help,
+    })
 }
 
 pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {

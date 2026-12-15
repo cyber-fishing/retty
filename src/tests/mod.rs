@@ -7,11 +7,14 @@ mod drop;
 mod files;
 mod groups;
 mod input;
+mod monkey;
 mod sessions;
 #[cfg(unix)]
 mod ssh;
 #[cfg(unix)]
 mod tabs;
+#[cfg(windows)]
+mod windows;
 mod workspace;
 
 use super::*;
@@ -45,7 +48,15 @@ fn local_config() -> AppConfig {
         persist_sessions: false,
         ..AppConfig::default()
     };
-    config.machines[0].shell = Some("/bin/sh".into());
+    #[cfg(unix)]
+    {
+        config.machines[0].shell = Some("/bin/sh".into());
+    }
+    #[cfg(windows)]
+    {
+        config.machines[0].shell =
+            Some(std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into()));
+    }
     config.pages[0].cwd = std::env::temp_dir();
     config
 }
@@ -111,6 +122,7 @@ fn row_of(state: &AppState, needle: &str) -> Option<u16> {
     })
 }
 
+#[cfg(unix)]
 fn print_lines(runtime: &mut Runtime<AppState>, count: u32) {
     type_text(
         runtime,

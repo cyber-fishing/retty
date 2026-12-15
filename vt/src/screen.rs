@@ -12,6 +12,8 @@ use alacritty_terminal::vte::ansi::{
     Hyperlink as VteHyperlink, NamedPrivateMode, PrivateMode,
 };
 
+use unicode_width::UnicodeWidthChar as _;
+
 use crate::capture::{BasicFormattedCaptureRange, row_wrapped};
 use crate::cell::{Attrs, Cell, Color};
 
@@ -204,6 +206,35 @@ impl Screen {
             return;
         }
         let alt = self.alternate_screen();
+        if new_cols == 1 && old_cols > 1 {
+            // Alacritty's `Grid::shrink_columns` with `reflow = true` loops infinitely
+            // if a 2-cell wide glyph is reflowed into a 1-column grid. Strip wide cells
+            // from both screens before shrinking to width 1 (a 1-column terminal cannot
+            // hold wide glyphs).
+            if alt {
+                let saved_rows: Vec<Row<AlacCell>> = (0..old_rows)
+                    .map(|r| self.term.grid()[Line(r as i32)].clone())
+                    .collect();
+                let alt_cursor = self.term.grid().cursor.clone();
+                let alt_saved = self.term.grid().saved_cursor.clone();
+                self.term.swap_alt();
+                let primary_saved = self.term.grid().saved_cursor.clone();
+                if self.saved_primary_cursor.is_none() {
+                    self.saved_primary_cursor = Some(primary_saved);
+                }
+                strip_all_wide_from_grid(self.term.grid_mut());
+                self.term.swap_alt();
+                let grid = self.term.grid_mut();
+                for (r, row) in saved_rows.into_iter().enumerate() {
+                    grid[Line(r as i32)] = row;
+                }
+                grid.cursor = alt_cursor;
+                grid.saved_cursor = alt_saved;
+                strip_all_wide_from_grid(grid);
+            } else {
+                strip_all_wide_from_grid(self.term.grid_mut());
+            }
+        }
         if !alt && new_cols < old_cols {
             let (used_rows, extra_wrapped) = self.estimate_shrink_wrap(old_rows, new_cols);
             let blank_bottom = old_rows.saturating_sub(used_rows);
@@ -252,7 +283,13 @@ impl Screen {
                         .min(new_cols.saturating_sub(1)),
                 );
                 self.term.grid_mut().saved_cursor = restored_saved;
+                self.clamp_saved_cursors(new_rows, new_cols);
+                sanitize_grid_wide_chars(self.term.grid_mut());
                 self.fix_cursor_after_wide_wrap_shrink(new_cols);
+                if !self.autowrap() {
+                    self.term.grid_mut().cursor.input_needs_wrap = false;
+                }
+                self.clamp_display_offset();
                 return;
             }
         }
@@ -260,9 +297,30 @@ impl Screen {
             rows: new_rows,
             cols: new_cols,
         });
+        self.clamp_saved_cursors(new_rows, new_cols);
+        if new_cols < old_cols {
+            sanitize_grid_wide_chars(self.term.grid_mut());
+        }
         if !alt && new_cols < old_cols {
             self.fix_cursor_after_wide_wrap_shrink(new_cols);
         }
+        if !self.autowrap() {
+            self.term.grid_mut().cursor.input_needs_wrap = false;
+        }
+        self.clamp_display_offset();
+    }
+
+    fn clamp_saved_cursors(&mut self, rows: usize, cols: usize) {
+        let max_line = (rows.saturating_sub(1)) as i32;
+        let max_col = cols.saturating_sub(1);
+        if let Some(saved) = self.saved_primary_cursor.as_mut() {
+            saved.point.line = Line(saved.point.line.0.clamp(0, max_line));
+            saved.point.column = Column(saved.point.column.0.min(max_col));
+        }
+        self.saved_alt_cursor.point.line =
+            Line(self.saved_alt_cursor.point.line.0.clamp(0, max_line));
+        self.saved_alt_cursor.point.column =
+            Column(self.saved_alt_cursor.point.column.0.min(max_col));
     }
 
     fn fix_cursor_after_wide_wrap_shrink(&mut self, cols: usize) {
@@ -360,12 +418,15 @@ impl Screen {
         let target = rows.min(self.scrollback_len());
         let current = self.term.grid().display_offset();
         if target != current {
-            let delta_i32 = if target > current {
-                (target - current).min(i32::MAX as usize) as i32
+            // Alacritty's Scroll::Delta clamps against history_size(), so passing
+            // -(current as i32) + target as i32 always lands cleanly on `target`.
+            if target == 0 {
+                self.term.scroll_display(Scroll::Bottom);
             } else {
-                -((current - target).min(i32::MAX as usize) as i32)
-            };
-            self.term.scroll_display(Scroll::Delta(delta_i32));
+                self.term.scroll_display(Scroll::Bottom);
+                self.term
+                    .scroll_display(Scroll::Delta(target.min(i32::MAX as usize) as i32));
+            }
         }
     }
 
@@ -377,7 +438,15 @@ impl Screen {
     /// Current viewport scrollback offset (`0` = live screen).
     #[must_use]
     pub fn scrollback(&self) -> usize {
-        self.term.grid().display_offset()
+        let grid = self.term.grid();
+        grid.display_offset().min(grid.history_size())
+    }
+
+    pub(crate) fn clamp_display_offset(&mut self) {
+        let history = self.term.grid().history_size();
+        if self.term.grid().display_offset() > history {
+            self.set_scrollback(history);
+        }
     }
 
     #[inline]
@@ -386,14 +455,14 @@ impl Screen {
         if usize::from(row) >= rows {
             return None;
         }
-        let offset = self.term.grid().display_offset() as i32;
+        let offset = self.scrollback() as i32;
         Some(Line(i32::from(row) - offset))
     }
 
     pub(crate) fn visible_alac_rows(&self) -> impl Iterator<Item = &Row<AlacCell>> {
         let grid = self.term.grid();
         let rows = grid.screen_lines();
-        let offset = grid.display_offset() as i32;
+        let offset = grid.display_offset().min(grid.history_size()) as i32;
         (0..rows).map(move |r| &grid[Line(r as i32 - offset)])
     }
 
@@ -408,11 +477,14 @@ impl Screen {
     #[must_use]
     pub fn contents(&self) -> String {
         let mut contents = String::new();
-        let cols = self.size().1.get();
+        let (rows, cols) = self.size();
+        let rows = usize::from(rows.get());
+        let cols = cols.get();
         let mut wrapping = false;
-        for row in self.visible_alac_rows() {
+        for (idx, row) in self.visible_alac_rows().enumerate() {
             let is_wrapped = row_wrapped(row);
-            write_row_plain(row, &mut contents, 0, cols, wrapping, is_wrapped);
+            let keep_trailing = is_wrapped && idx + 1 < rows;
+            write_row_plain(row, &mut contents, 0, cols, wrapping, keep_trailing);
             if !is_wrapped {
                 contents.push('\n');
             }
@@ -853,9 +925,9 @@ impl Screen {
             copy.term.swap_alt();
         }
 
-        // Copy visible rows (honoring display_offset) directly.
+        // Copy visible rows (honoring clamped display_offset) directly.
         let src_grid = self.term.grid();
-        let offset = src_grid.display_offset() as i32;
+        let offset = src_grid.display_offset().min(src_grid.history_size()) as i32;
         for r in 0..usize::from(rows.get()) {
             copy.term.grid_mut()[Line(r as i32)] = src_grid[Line(r as i32 - offset)].clone();
         }
@@ -1077,5 +1149,78 @@ fn write_row_plain(
 
     if !wrote_any && wrapping {
         contents.push('\n');
+    }
+}
+
+pub(crate) fn sanitize_row_wide_chars(row: &mut Row<AlacCell>) {
+    let cols = row.len();
+    if cols == 0 {
+        return;
+    }
+    if cols == 1 {
+        let cell = &mut row[Column(0)];
+        if cell.flags.intersects(
+            Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+        ) || cell.c.width().unwrap_or(1) > 1
+        {
+            cell.clear_wide();
+            cell.flags
+                .remove(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            cell.c = ' ';
+            cell.set_hyperlink(None);
+        }
+        return;
+    }
+    let mut c = 0;
+    while c < cols {
+        let flags = row[Column(c)].flags;
+        if flags.contains(Flags::WIDE_CHAR) {
+            if c + 1 < cols && row[Column(c + 1)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                c += 2;
+            } else {
+                let cell = &mut row[Column(c)];
+                cell.clear_wide();
+                cell.set_hyperlink(None);
+                c += 1;
+            }
+        } else if flags.contains(Flags::WIDE_CHAR_SPACER) {
+            let cell = &mut row[Column(c)];
+            cell.flags.remove(Flags::WIDE_CHAR_SPACER);
+            cell.c = ' ';
+            cell.set_hyperlink(None);
+            c += 1;
+        } else {
+            c += 1;
+        }
+    }
+}
+
+pub(crate) fn sanitize_grid_wide_chars(grid: &mut alacritty_terminal::grid::Grid<AlacCell>) {
+    let history = grid.history_size() as i32;
+    let rows = grid.screen_lines() as i32;
+    for l in -history..rows {
+        sanitize_row_wide_chars(&mut grid[Line(l)]);
+    }
+}
+
+fn strip_all_wide_from_grid(grid: &mut alacritty_terminal::grid::Grid<AlacCell>) {
+    let history = grid.history_size() as i32;
+    let rows = grid.screen_lines() as i32;
+    let cols = grid.columns();
+    for l in -history..rows {
+        let row = &mut grid[Line(l)];
+        for c in 0..cols {
+            let cell = &mut row[Column(c)];
+            if cell.flags.intersects(
+                Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+            ) || cell.c.width().unwrap_or(1) > 1
+            {
+                cell.clear_wide();
+                cell.flags
+                    .remove(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+                cell.c = ' ';
+                cell.set_hyperlink(None);
+            }
+        }
     }
 }

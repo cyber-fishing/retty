@@ -1227,6 +1227,23 @@ impl AppState {
             SessionStatus::Lost(reason) => Some(reason.clone()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn stuck_drag_state(&self) -> Option<&'static str> {
+        if self.divider_start.is_some() {
+            Some("divider_start")
+        } else if self.selection_scroll.is_some() {
+            Some("selection_scroll")
+        } else if self.pressed_link.is_some() {
+            Some("pressed_link")
+        } else if self.mouse_report.is_some() {
+            Some("mouse_report")
+        } else if self.tab_drag.is_some() {
+            Some("tab_drag")
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

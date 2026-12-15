@@ -1,6 +1,6 @@
 use alacritty_terminal::term::cell::{Cell as AlacCell, Flags};
 use alacritty_terminal::vte::ansi::{Color as AlacColor, NamedColor, Rgb};
-use unicode_width::UnicodeWidthChar as _;
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 /// Maximum UTF-8 byte length retained in a single cell (matches Retty's DEC 2027 bound).
 pub(crate) const CONTENT_BYTES: usize = 22;
@@ -218,22 +218,34 @@ impl Cell {
         self.attrs
     }
 
-    /// Whether replaying this cell requires DEC 2027 grapheme cluster mode.
+    /// Whether replaying this cell requires DEC 2027 grapheme cluster mode to
+    /// reproduce both its text and its occupied cell width (`1` vs `2`).
     #[must_use]
-    pub(crate) fn needs_grapheme_cluster(&self) -> bool {
+    pub(crate) fn needs_grapheme_cluster(&self, cols: u16) -> bool {
         let mut chars = self.contents().chars();
         let Some(first) = chars.next() else {
             return false;
         };
+        let first_wide = cols >= 2 && first.width().unwrap_or(1) > 1;
         let mut has_extra = false;
         for c in chars {
             has_extra = true;
-            if c.width().unwrap_or(0) > 0 || matches!(c, '\u{fe0e}' | '\u{fe0f}') {
+            if c.width().unwrap_or(0) > 0 {
                 return true;
             }
         }
-        let _ = (first, has_extra);
-        false
+        has_extra && self.is_wide != first_wide
+    }
+
+    /// Whether replaying this cell with DEC 2027 enabled would alter its occupied
+    /// width compared to the stored cell (e.g. `⚠\u{fe0f}` written in legacy mode).
+    #[must_use]
+    pub(crate) fn conflicts_with_grapheme_cluster(&self, cols: u16) -> bool {
+        if !self.has_contents {
+            return false;
+        }
+        let grapheme_wide = cols >= 2 && self.contents().width() > 1;
+        grapheme_wide != self.is_wide
     }
 
     #[must_use]

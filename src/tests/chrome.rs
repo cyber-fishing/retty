@@ -144,6 +144,7 @@ fn sidebar_connecting_dot_does_not_stretch_across_machine_row() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn terminal_cursor_glides_with_spring_and_respects_reduce_motion() {
     let mut rt = runtime(state_with_terminal());
@@ -179,6 +180,7 @@ fn terminal_cursor_glides_with_spring_and_respects_reduce_motion() {
     assert!(rt.presented("terminal-cursor-0").is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn focused_terminal_bell_triggers_inner_pulse_and_tab_switch_flies_pill() {
     let mut rt = runtime(state_with_terminal());

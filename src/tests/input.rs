@@ -1034,6 +1034,7 @@ fn terminal_output_performance_budget() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn switch_tabs_closes_search_and_restores_input() {
     let mut rt = runtime(state_with_terminal());
@@ -1054,6 +1055,7 @@ fn switch_tabs_closes_search_and_restores_input() {
     assert!(wait(&mut rt, |s| has_result_line(&screen(s), "OK_7")));
 }
 
+#[cfg(unix)]
 #[test]
 fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
     let mut rt = runtime(state_with_terminal());
@@ -1140,6 +1142,7 @@ fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
     assert!(!screen(&rt.state).contains("DELAYED_18"));
 }
 
+#[cfg(unix)]
 #[test]
 fn arrow_shortcuts_move_focus_and_resize_without_changing_the_tab_order() {
     let mut rt = runtime(state_with_terminal());
@@ -1412,6 +1415,7 @@ fn osc133_navigation_and_context_copy_do_not_write_to_the_terminal() {
     assert_eq!(rt.state.session(id).unwrap().input_version(), input);
 }
 
+#[cfg(unix)]
 #[test]
 fn copy_soft_wrapped_url_preserves_the_next_hard_break() {
     let mut rt = runtime(state_with_terminal());
@@ -1437,6 +1441,7 @@ fn copy_soft_wrapped_url_preserves_the_next_hard_break() {
     assert_eq!(rt.state.recent_output(2).unwrap(), expected);
 }
 
+#[cfg(unix)]
 #[test]
 fn drag_selection_auto_scrolls_up_and_down_across_multiple_pages() {
     let mut rt = runtime(state_with_terminal());
