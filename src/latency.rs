@@ -712,7 +712,7 @@ impl AppState {
         if let Some(target) = self.status_endpoint() {
             self.probes.retry(&target);
         }
-        if self.tools_open {
+        if self.connections_open() {
             let machine_id = self
                 .tools_machine
                 .as_deref()
@@ -746,7 +746,7 @@ impl AppState {
                 }
             }
         }
-        if self.tools_open {
+        if self.connections_open() {
             let machine_id = self
                 .tools_machine
                 .as_deref()

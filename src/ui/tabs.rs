@@ -427,15 +427,6 @@ pub(super) fn tab_bar(
                 s.save()
             },
         ));
-        #[cfg(unix)]
-        if state.inbox.unread() + state.inbox.pending() > 0 {
-            bar = bar.child(
-                glyph_button(ui, "quick-inbox", tr!(ui, "inbox.title"), &INBOX, |s, _| {
-                    s.open_inbox()
-                })
-                .fill(ui.accent.alpha(0.12)),
-            );
-        }
         let active_machine_id = &state.config.active_page().machine_id;
         bar = bar.children(tools::network_badges(ui, state, active_machine_id, false));
     }
@@ -587,7 +578,33 @@ struct TopLatency {
 }
 
 fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
-    let toggle_label = tr!(ui, "tools.toggle");
+    let toggle_label = if cfg!(unix) {
+        tr!(ui, "tools.toggleDrawer")
+    } else {
+        tr!(ui, "tools.toggle")
+    };
+    #[cfg(unix)]
+    let inbox_count = state.inbox.unread() + state.inbox.pending();
+    #[cfg(not(unix))]
+    let inbox_count = 0usize;
+    let badge = || {
+        (inbox_count > 0).then(|| {
+            row()
+                .key("unread-count")
+                .inert()
+                .min_w(17.)
+                .px(4.5)
+                .h(17.)
+                .center()
+                .radius(5.5)
+                .fill(ui.accent.alpha(0.18))
+                .child(
+                    text(inbox_count.to_string())
+                        .font(label_font(10.5, 700.))
+                        .color(ui.accent),
+                )
+        })
+    };
     if let Some(latency) = top_latency_info(ui, state) {
         let help = format!("{toggle_label}\n{}", latency.help);
         button(ui, row())
@@ -597,6 +614,7 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
             .help(help)
             .h(26.)
             .px(9.)
+            .gap(6.)
             .center_y()
             .radius(7.)
             .fill(if state.tools_open {
@@ -626,6 +644,34 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
                             .color(latency.text_color),
                     ),
             )
+            .children(badge())
+    } else if inbox_count > 0 {
+        button(ui, row())
+            .key("toggle-tools")
+            .role("button")
+            .label(format!("{toggle_label} · {inbox_count}"))
+            .help(toggle_label)
+            .h(26.)
+            .px(8.)
+            .gap(5.)
+            .center_y()
+            .radius(7.)
+            .fill(if state.tools_open {
+                ui.selected_bg
+            } else {
+                ui.foreground.alpha(0.05)
+            })
+            .border(
+                1.,
+                if state.tools_open {
+                    ui.accent.alpha(0.4)
+                } else {
+                    ui.border
+                },
+            )
+            .on_press(|s: &mut AppState| s.toggle_tools())
+            .child(symbol(&TOOLS, 15., ui.body))
+            .children(badge())
     } else {
         glyph_button(ui, "toggle-tools", toggle_label, &TOOLS, |s, _| {
             s.toggle_tools()

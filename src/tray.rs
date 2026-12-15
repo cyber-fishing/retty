@@ -113,11 +113,7 @@ impl AppState {
         match action {
             "inbox" => self.open_inbox(),
             "settings" => self.open_settings(),
-            "tools" => {
-                if !self.tools_open {
-                    self.toggle_tools();
-                }
-            }
+            "tools" => self.select_drawer_tab(crate::app::DrawerTab::Connections),
             _ => {
                 if let Some(id) = action.strip_prefix("server:")
                     && self.config.machine(id).is_some()
@@ -216,6 +212,7 @@ mod tests {
             (summary.terminals, summary.servers, summary.unread),
             (1, 0, 0)
         );
+        #[cfg(unix)]
         assert!(
             summary
                 .items()
@@ -228,8 +225,13 @@ mod tests {
         assert!(matches!(state.panel, Panel::Settings(_)));
         assert_eq!(state.form_field(0).text, "18");
         state.close_panel();
-        state.tray_action("inbox");
-        assert!(matches!(state.panel, Panel::Inbox));
+        #[cfg(unix)]
+        {
+            state.tray_action("inbox");
+            assert!(state.inbox_open());
+        }
+        state.tray_action("tools");
+        assert!(state.connections_open());
         // Headless runs never publish a status item.
         state.config.show_tray = true;
         assert!(state.tray.handle.is_none());

@@ -959,10 +959,6 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         Panel::MachineMenu(_) | Panel::PageMenu(_) => return super::sidebar::menu(ui, state),
         Panel::CommandMenu { .. } => return super::commands::menu(ui, state),
         Panel::TerminalMenu(_) => return super::tabs::menu(ui, state),
-        #[cfg(unix)]
-        Panel::Inbox => return Some(drawer(ui, state, super::inbox::view(ui, state, overlays))),
-        #[cfg(not(unix))]
-        Panel::Inbox => return None,
         Panel::RenameTerminal(form) => (
             tr!(ui, "terminal.rename"),
             col()

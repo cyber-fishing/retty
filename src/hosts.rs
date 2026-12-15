@@ -230,6 +230,9 @@ struct Update {
 
 pub struct Hosts {
     direct: HashMap<String, direct::DirectShare>,
+    /// Shared desktop-side mixed proxy reused across retries and hosts so OpenSSH's
+    /// ControlMaster never retains a stale `permitted_opens` target after a refused `-O forward`.
+    share_proxy: Arc<Mutex<Option<Arc<retty_net::MixedProxy>>>>,
     last_share_error: Option<(String, String)>,
     entries: HashMap<String, Shared>,
     pending: HashMap<usize, Arc<()>>,
@@ -246,6 +249,7 @@ impl Default for Hosts {
         let (tx, rx) = mpsc::channel();
         Self {
             direct: HashMap::new(),
+            share_proxy: Arc::new(Mutex::new(None)),
             last_share_error: None,
             entries: HashMap::new(),
             pending: HashMap::new(),
@@ -275,6 +279,18 @@ impl retty_net::Connector for Network {
 }
 
 impl Hosts {
+    pub(super) fn ensure_share_proxy(
+        slot: &Mutex<Option<Arc<retty_net::MixedProxy>>>,
+    ) -> std::io::Result<Arc<retty_net::MixedProxy>> {
+        let mut guard = slot.lock().unwrap();
+        if let Some(proxy) = guard.as_ref() {
+            return Ok(Arc::clone(proxy));
+        }
+        let proxy = Arc::new(retty_net::MixedProxy::start_system()?);
+        *guard = Some(Arc::clone(&proxy));
+        Ok(proxy)
+    }
+
     pub fn network(&self, host: &str) -> Option<Arc<dyn retty_net::Connector>> {
         self.entries
             .get(host)

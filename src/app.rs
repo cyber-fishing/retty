@@ -226,8 +226,9 @@ pub struct AppState {
     pub(crate) server_other_tab: Option<Panel>,
     pub(crate) settings_parent: Option<Box<crate::manage::SettingsForm>>,
     pub(crate) focus_form: bool,
-    /// The right-hand tool sidebar (connection, forwards, network sharing).
+    /// The unified right-hand floating drawer (connections, forwards, inbox).
     pub tools_open: bool,
+    pub drawer_tab: DrawerTab,
     pub tools_machine: Option<String>,
     pub forwards: ForwardManager,
     /// Last URL per active mapping. Query strings may contain tokens. Never save these to disk.
@@ -369,6 +370,15 @@ pub enum SwitchMode {
     Connect,
 }
 
+/// Active section inside the unified right-hand floating drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrawerTab {
+    #[default]
+    Connections,
+    #[cfg(unix)]
+    Inbox,
+}
+
 /// Mutually exclusive forms and popovers.
 pub enum Panel {
     None,
@@ -388,7 +398,6 @@ pub enum Panel {
     },
     TerminalMenu(usize),
     RenameTerminal(Box<TerminalRename>),
-    Inbox,
     Machine(Box<crate::manage::MachineForm>),
     Page(Box<crate::manage::PageForm>),
     Settings(Box<crate::manage::SettingsForm>),
@@ -578,6 +587,7 @@ impl AppState {
             server_other_tab: None,
             focus_form: false,
             tools_open: false,
+            drawer_tab: DrawerTab::Connections,
             tools_machine: None,
             forwards: ForwardManager::new(Duration::from_secs(forward_idle * 60)),
             forward_urls: HashMap::new(),
@@ -1107,7 +1117,7 @@ impl AppState {
             changed |= self.poll_hosts();
             changed |= self.poll_close();
             changed |= self.poll_history(tx);
-            self.inbox.set_visible(matches!(self.panel, Panel::Inbox));
+            self.inbox.set_visible(self.inbox_open());
             let mut issue = None;
             changed |= self
                 .inbox

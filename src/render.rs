@@ -322,6 +322,9 @@ pub struct Overlay<'a> {
     /// Per-glyph letter spacing (in logical points) applied to wide CJK cells so each spans
     /// exactly `2.0 * cell_width` instead of drifting at the fallback CJK font's natural advance.
     pub wide_letter_spacing: f32,
+    /// Measured monospace single-cell advance in logical points, used to pad bundled single-cell
+    /// glyphs whose Unicode display width is 2 (such as `⚡`, `｛`, `｝`) to `2.0 * cell_width`.
+    pub cell_width: f32,
 }
 
 fn selected(selection: Option<(Point, Point)>, row: i32, col: u16) -> bool {
@@ -415,16 +418,27 @@ impl RenderCell<'_> {
         }
     }
 
-    fn is_cjk_wide(&self) -> bool {
+    fn wide_spacing(&self, overlay: &Overlay<'_>) -> Option<f32> {
         let Self::Cell(cell) = self else {
-            return false;
+            return None;
         };
         if !cell.is_wide() {
-            return false;
+            return None;
         }
-        let Some(ch) = cell.contents().chars().next() else {
-            return false;
-        };
+        let text = cell.contents();
+        let mut chars = text.chars();
+        let ch = chars.next()?;
+        let has_vs16 = chars.any(|c| c == '\u{FE0F}');
+        // East Asian Wide/Fullwidth codepoints present directly in bundled JetBrainsMonoNL
+        // render at `1.0 * cell_width` unless VS16 selects a color emoji fallback; pad them
+        // by one full cell so the following glyphs stay locked to the terminal column grid.
+        if !has_vs16 && matches!(ch, '\u{26A1}' | '\u{FE62}' | '\u{FF5B}' | '\u{FF5D}') {
+            return (overlay.cell_width.is_finite() && overlay.cell_width > 0.05)
+                .then_some(overlay.cell_width);
+        }
+        if !overlay.wide_letter_spacing.is_finite() || overlay.wide_letter_spacing.abs() <= 0.05 {
+            return None;
+        }
         matches!(
             ch,
             '\u{1100}'..='\u{115F}'
@@ -442,6 +456,7 @@ impl RenderCell<'_> {
                 | '\u{FFE0}'..='\u{FFE6}'
                 | '\u{20000}'..='\u{3FFFF}'
         )
+        .then_some(overlay.wide_letter_spacing)
     }
 }
 
@@ -576,10 +591,8 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
         if row > 0 {
             out.text.push('\n');
         }
-        let pin_wide =
-            overlay.wide_letter_spacing.is_finite() && overlay.wide_letter_spacing.abs() > 0.05;
         let mut run: Option<(usize, Style)> = None;
-        let mut wide_run: Option<usize> = None;
+        let mut wide_run: Option<(usize, f32)> = None;
         for (text, style) in &cells[..keep] {
             match run {
                 Some((_, current)) if current == *style => {}
@@ -598,14 +611,14 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
                     run = Some((out.text.len(), *style));
                 }
             }
-            if pin_wide {
-                if text.is_cjk_wide() {
-                    wide_run.get_or_insert(out.text.len());
-                } else if let Some(start) = wide_run.take() {
-                    out.span_styles.push(
-                        SpanStyle::new(start, out.text.len())
-                            .letter_spacing(overlay.wide_letter_spacing),
-                    );
+            match (wide_run, text.wide_spacing(&overlay)) {
+                (Some((_, active)), Some(spacing)) if (active - spacing).abs() <= 0.001 => {}
+                (prev, next) => {
+                    if let Some((start, spacing)) = prev {
+                        out.span_styles
+                            .push(SpanStyle::new(start, out.text.len()).letter_spacing(spacing));
+                    }
+                    wide_run = next.map(|spacing| (out.text.len(), spacing));
                 }
             }
             match text {
@@ -641,10 +654,9 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
             }
             current.write_decorations(start, out.text.len(), palette, &mut out.decorations);
         }
-        if let Some(start) = wide_run {
-            out.span_styles.push(
-                SpanStyle::new(start, out.text.len()).letter_spacing(overlay.wide_letter_spacing),
-            );
+        if let Some((start, spacing)) = wide_run {
+            out.span_styles
+                .push(SpanStyle::new(start, out.text.len()).letter_spacing(spacing));
         }
     }
     out.cursor = cursor;
@@ -1076,35 +1088,47 @@ mod tests {
 
     #[test]
     fn cjk_wide_runs_receive_pinning_letter_spacing_only_for_cjk_cells() {
-        let parser = screen("ab中文，x─🚀好".as_bytes());
+        let parser = screen("ab中文，x─🚀⚡｛好".as_bytes());
         let rendered = render(
             parser.screen(),
             &Palette::default(),
             Overlay {
                 wide_letter_spacing: 2.6,
+                cell_width: 8.4,
                 ..Overlay::default()
             },
         );
-        let pinned: Vec<&str> = rendered
+        let pinned: Vec<(&str, Option<f32>)> = rendered
             .span_styles
             .iter()
-            .map(|style| {
-                assert_eq!(style.span_letter_spacing(), Some(2.6));
-                &rendered.text[style.range()]
-            })
+            .map(|style| (&rendered.text[style.range()], style.span_letter_spacing()))
             .collect();
-        assert_eq!(pinned, ["中文，", "好"]);
+        assert_eq!(
+            pinned,
+            [
+                ("中文，", Some(2.6)),
+                ("⚡｛", Some(8.4)),
+                ("好", Some(2.6)),
+            ]
+        );
 
-        // Strict 2:1 dual-width fonts need zero extra SpanStyle overrides.
+        // Strict 2:1 dual-width fonts need zero CJK overrides, while bundled 1-cell EAW-wide
+        // glyphs (`⚡`, `｛`) still receive one cell width of padding.
         let unpinned = render(
             parser.screen(),
             &Palette::default(),
             Overlay {
                 wide_letter_spacing: 0.0,
+                cell_width: 8.4,
                 ..Overlay::default()
             },
         );
-        assert!(unpinned.span_styles.is_empty());
+        let unpinned_runs: Vec<(&str, Option<f32>)> = unpinned
+            .span_styles
+            .iter()
+            .map(|style| (&unpinned.text[style.range()], style.span_letter_spacing()))
+            .collect();
+        assert_eq!(unpinned_runs, [("⚡｛", Some(8.4))]);
     }
 
     #[test]

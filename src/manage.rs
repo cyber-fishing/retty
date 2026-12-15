@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use rune::{TextEdit, Tx};
 
-use crate::app::{AppState, Panel, SwitchMode};
+use crate::app::{AppState, DrawerTab, Panel, SwitchMode};
 use crate::config::{Machine, Route, RoutePolicy, home_dir, unique_id};
 use crate::import::{ImportForm, expand_home, valid_host, valid_user};
 
@@ -234,9 +234,24 @@ impl AppState {
         self.focus_requested = true;
     }
 
+    pub fn inbox_open(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.tools_open && matches!(self.drawer_tab, DrawerTab::Inbox)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub fn connections_open(&self) -> bool {
+        self.tools_open && matches!(self.drawer_tab, DrawerTab::Connections)
+    }
+
     pub(crate) fn confirming_removal(&self) -> bool {
         #[cfg(unix)]
-        if matches!(self.panel, Panel::Inbox) && self.inbox.confirming() {
+        if self.inbox_open() && self.inbox.confirming() {
             return true;
         }
         self.confirm_delete.is_some() || self.closing.is_some()
@@ -265,7 +280,7 @@ impl AppState {
             return;
         }
         #[cfg(unix)]
-        if matches!(self.panel, Panel::Inbox) {
+        if self.inbox_open() {
             self.inbox.finish_remove();
             return;
         }
@@ -294,7 +309,7 @@ impl AppState {
             return;
         }
         #[cfg(unix)]
-        if matches!(self.panel, Panel::Inbox) {
+        if self.inbox_open() {
             if self.inbox.actions.take().is_some() {
                 self.inbox.clear_confirmations();
                 return;
@@ -313,6 +328,12 @@ impl AppState {
                 self.inbox.clear_search();
                 return;
             }
+            self.close_drawer();
+            return;
+        }
+        if self.tools_open {
+            self.close_drawer();
+            return;
         }
         self.dismiss_panel();
     }
@@ -361,26 +382,58 @@ impl AppState {
         };
     }
 
+    pub fn select_drawer_tab(&mut self, tab: DrawerTab) {
+        if !self.tools_open {
+            self.begin_panel();
+            self.panel = Panel::None;
+            self.focus_form = false;
+            self.tools_open = true;
+        } else {
+            #[cfg(unix)]
+            {
+                self.inbox.actions = None;
+                self.inbox.clear_confirmations();
+            }
+        }
+        self.drawer_tab = tab;
+        self.save();
+    }
+
+    pub fn close_drawer(&mut self) {
+        if !self.tools_open {
+            return;
+        }
+        self.tools_open = false;
+        self.tools_machine = None;
+        #[cfg(unix)]
+        {
+            self.inbox.actions = None;
+            self.inbox.clear_confirmations();
+        }
+        self.focus_requested = true;
+        self.save();
+    }
+
     pub fn machine_tools(&mut self, id: &str) {
         self.begin_panel();
         self.panel = Panel::None;
         self.focus_form = false;
         self.tools_open = true;
+        self.drawer_tab = DrawerTab::Connections;
         self.tools_machine = Some(id.to_owned());
     }
 
     pub fn toggle_tools(&mut self) {
         if self.tools_open {
-            self.tools_open = false;
-            self.tools_machine = None;
-            self.focus_requested = true;
+            self.close_drawer();
         } else {
             self.begin_panel();
             self.focus_form = false;
             self.panel = Panel::None;
+            self.drawer_tab = DrawerTab::Connections;
             self.tools_open = true;
+            self.save();
         }
-        self.save();
     }
 
     pub fn dismiss_panel(&mut self) {
@@ -390,8 +443,13 @@ impl AppState {
             self.focus_form = false;
             self.confirm_delete = None;
         } else if matches!(&self.panel, Panel::Settings(form) if form.return_to_inbox) {
-            self.panel = Panel::Inbox;
+            self.panel = Panel::None;
             self.focus_form = false;
+            #[cfg(unix)]
+            {
+                self.tools_open = true;
+                self.drawer_tab = DrawerTab::Inbox;
+            }
         } else {
             self.close_panel();
         }
@@ -437,7 +495,6 @@ impl AppState {
             }
             Panel::Import(_) => self.import_selected(),
             Panel::None
-            | Panel::Inbox
             | Panel::Switcher { .. }
             | Panel::MachineMenu(_)
             | Panel::PageMenu(_)
@@ -446,14 +503,13 @@ impl AppState {
         }
     }
     pub fn open_inbox(&mut self) {
-        if !cfg!(unix) {
-            return;
-        }
-        self.begin_panel();
-        self.focus_form = false;
-        self.panel = Panel::Inbox;
         #[cfg(unix)]
         {
+            self.begin_panel();
+            self.focus_form = false;
+            self.panel = Panel::None;
+            self.tools_open = true;
+            self.drawer_tab = DrawerTab::Inbox;
             self.inbox.select(crate::inbox::Filter::All);
             self.inbox.search_open = false;
             self.inbox.clear_search();
@@ -461,8 +517,8 @@ impl AppState {
     }
 
     pub fn open_settings(&mut self) {
+        let return_to_inbox = self.inbox_open();
         self.begin_panel();
-        let return_to_inbox = matches!(self.panel, Panel::Inbox);
         self.focus_form = !return_to_inbox && self.window_width >= 680.0;
         self.font_pickers = Default::default();
         self.language_picker = Default::default();

@@ -505,27 +505,30 @@ impl AppState {
             return true;
         }
         if self.tools_open {
-            if event.key == Key::Escape || event.is_command('b') || event.is_command('w') {
-                self.toggle_tools();
-                return true;
-            }
-            if event.is_command(',') {
-                self.open_settings();
-                return true;
-            }
-            return false;
-        }
-        #[cfg(unix)]
-        if matches!(self.panel, Panel::Inbox) {
             if event.key == Key::Escape || event.is_command('w') {
                 self.back();
                 return true;
             }
+            if event.is_command('b') {
+                self.close_drawer();
+                return true;
+            }
+            #[cfg(unix)]
+            if event.is_command('i') && event.mods.shift {
+                if self.inbox_open() {
+                    self.close_drawer();
+                } else {
+                    self.select_drawer_tab(crate::app::DrawerTab::Inbox);
+                }
+                return true;
+            }
             if event.is_command(',') {
                 self.open_settings();
                 return true;
             }
-            if event.is_command('f')
+            #[cfg(unix)]
+            if self.inbox_open()
+                && event.is_command('f')
                 && !(self.inbox.entries.is_empty() && self.inbox.sent.is_empty())
             {
                 if self.inbox.filter == crate::inbox::Filter::Servers {
@@ -535,6 +538,7 @@ impl AppState {
                 tx.focus("inbox-find", false);
                 return true;
             }
+            return false;
         }
         if let Panel::Import(form) = &self.panel
             && event.is_command('f')

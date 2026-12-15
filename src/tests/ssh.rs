@@ -29,7 +29,9 @@ fn loopback_ssh_inbox_only_never_starts_a_shell() {
     rt.frame(0.0);
     let original = rt.state.focused_id();
     assert!(!rt.state.inbox.watching(&host));
-    press_button(&mut rt, "inbox");
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.3);
+    press_button(&mut rt, "drawer-tab-inbox");
     rt.frame(0.5);
     rt.frame(0.5);
     press_button(&mut rt, "inbox-servers");
@@ -168,7 +170,9 @@ fn loopback_ssh_inbox_receives_agent_files_and_recovers_offline() {
         .iter()
         .any(|e| e.phase == Phase::Waiting)));
     assert_eq!(rt.state.inbox.unread(), 1);
-    press_button(&mut rt, "inbox");
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.2);
+    press_button(&mut rt, "drawer-tab-inbox");
     rt.frame(0.2);
     rt.frame(0.2);
     assert!(rt.find("inbox-panel").is_some());
@@ -598,7 +602,9 @@ fn loopback_ssh_interrupted_transfer_resumes_without_suspending_terminal_input()
     assert!(wait(&mut rt, |_| partial
         .metadata()
         .is_ok_and(|m| m.len() > 0)));
-    press_button(&mut rt, "inbox");
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.3);
+    press_button(&mut rt, "drawer-tab-inbox");
     rt.frame(0.5);
     rt.frame(0.5);
     assert!(wait(

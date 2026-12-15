@@ -194,3 +194,65 @@ fn extreme_narrow_dimensions_never_panic_with_wide_chars_and_reflow() {
         );
     }
 }
+
+#[test]
+fn csi_1j_clears_row_zero_when_cursor_is_on_row_one() {
+    // Regression for alacritty_terminal #9096 (`cursor.line > 1` skipped row 0).
+    let mut p = parser(4, 10, 0);
+    p.process(b"row0\r\nrow1\r\nrow2\r\nrow3");
+    p.process(b"\x1b[2;3H\x1b[1J");
+    assert_eq!(p.screen().contents(), "\n   1\nrow2\nrow3");
+}
+
+#[test]
+fn ht_at_pending_wrap_stays_at_right_margin_without_scrolling() {
+    let mut p = parser(3, 10, 10);
+    p.process(b"0123456789\r\nabcdefghij\r\nABCDEFGHIJ");
+    assert_eq!(p.screen().cursor_position(), (2, 10));
+    assert_eq!(p.screen().scrollback_len(), 0);
+    // HT at pending wrap must not wrap or scroll the viewport.
+    p.process(b"\t");
+    assert_eq!(p.screen().cursor_position(), (2, 9));
+    assert_eq!(p.screen().scrollback_len(), 0);
+    assert_eq!(p.screen().contents(), "0123456789\nabcdefghij\nABCDEFGHIJ");
+}
+
+#[test]
+fn cuu_cud_cnl_cpl_cha_and_il_dl_respect_decstbm_and_origin_mode() {
+    let mut p = parser(6, 12, 0);
+    p.process(b"r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5");
+    // Set scroll region to rows 2..5 (1-based) => 1..=4 (0-based).
+    p.process(b"\x1b[2;5r");
+    // CUU/CUD inside scroll region clamp to top/bottom margins.
+    p.process(b"\x1b[3;5H\x1b[10A");
+    assert_eq!(p.screen().cursor_position(), (1, 4));
+    p.process(b"\x1b[10B");
+    assert_eq!(p.screen().cursor_position(), (4, 4));
+    p.process(b"\x1b[10F");
+    assert_eq!(p.screen().cursor_position(), (1, 0));
+    p.process(b"\x1b[10E");
+    assert_eq!(p.screen().cursor_position(), (4, 0));
+
+    // Outside the margins, CUU/CUD can still move within the outer rows.
+    p.process(b"\x1b[1;4H\x1b[1A");
+    assert_eq!(p.screen().cursor_position(), (0, 3));
+    p.process(b"\x1b[6;4H\x1b[1B");
+    assert_eq!(p.screen().cursor_position(), (5, 3));
+
+    // Under DECOM (origin mode), CUU/CUD/CHA must not double-add scroll_region.start.
+    p.process(b"\x1b[?6h");
+    assert_eq!(p.screen().cursor_position(), (1, 0));
+    p.process(b"\x1b[5G");
+    assert_eq!(p.screen().cursor_position(), (1, 4));
+    p.process(b"\x1b[1B");
+    assert_eq!(p.screen().cursor_position(), (2, 4));
+    p.process(b"\x1b[1A");
+    assert_eq!(p.screen().cursor_position(), (1, 4));
+    p.process(b"\x1b[?6l");
+
+    // IL and DL inside scroll region reset cursor column to left margin (column 0).
+    p.process(b"\x1b[3;6H\x1b[1L");
+    assert_eq!(p.screen().cursor_position(), (2, 0));
+    p.process(b"\x1b[3;6H\x1b[1M");
+    assert_eq!(p.screen().cursor_position(), (2, 0));
+}

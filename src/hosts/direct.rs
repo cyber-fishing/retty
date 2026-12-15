@@ -13,13 +13,17 @@ pub(super) struct DirectShare {
 }
 
 impl DirectShare {
-    fn start(machine: &Machine, waker: SharedWaker) -> Self {
+    fn start(
+        machine: &Machine,
+        share_proxy: Arc<Mutex<Option<Arc<retty_net::MixedProxy>>>>,
+        waker: SharedWaker,
+    ) -> Self {
         let (commands, receive) = mpsc::channel::<ShareRequest>();
         let (reply, results) = mpsc::channel();
         let path = machine.control_path();
         let share = NetworkShare::for_machine(&machine.id);
         std::thread::spawn(move || {
-            let mut active: Option<(retty_net::MixedProxy, NetworkShare)> = None;
+            let mut active: Option<(Arc<retty_net::MixedProxy>, NetworkShare)> = None;
             let mut waiting = None;
             loop {
                 let request = if let Some(previous) = waiting.take() {
@@ -43,7 +47,7 @@ impl DirectShare {
                     if active.is_some() {
                         Ok(())
                     } else {
-                        match retty_net::MixedProxy::start_system() {
+                        match Hosts::ensure_share_proxy(&share_proxy) {
                             Ok(proxy) => {
                                 let bound = share.bound_to(proxy.port());
                                 match crate::deploy::plain_forward(&path, bound, true) {
@@ -127,7 +131,11 @@ impl AppState {
                 if machine.share_network && !self.hosts.direct.contains_key(&machine.id) {
                     self.hosts.direct.insert(
                         machine.id.clone(),
-                        DirectShare::start(machine, self.wake.clone()),
+                        DirectShare::start(
+                            machine,
+                            Arc::clone(&self.hosts.share_proxy),
+                            self.wake.clone(),
+                        ),
                     );
                 }
             }

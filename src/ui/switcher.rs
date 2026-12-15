@@ -7,6 +7,8 @@ use rune::Key;
 enum Target {
     Page(String),
     Machine(String),
+    #[cfg(unix)]
+    Disconnect(String),
     Action(fn(&mut AppState)),
 }
 
@@ -18,6 +20,11 @@ impl Target {
                 state.select_page(id);
             }
             Self::Machine(id) => state.connect_machine(id),
+            #[cfg(unix)]
+            Self::Disconnect(id) => {
+                state.close_panel();
+                state.disconnect_host(id);
+            }
             Self::Action(run) => {
                 state.close_panel();
                 run(state)
@@ -157,6 +164,24 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
                 title: title.into(),
                 detail: hint.into(),
                 target: Target::Action(run),
+            });
+        }
+    }
+    #[cfg(unix)]
+    if let Some(machine) = state
+        .config
+        .machine(&state.config.active_page().machine_id)
+        .filter(|m| !m.is_local() && m.remote_daemon && state.machine_active(&m.id))
+    {
+        let name = machine.display_name(ui.messages);
+        let title = tr!(ui, "switch.disconnect", name = name);
+        let detail = machine.destination().unwrap_or_default();
+        if matches(&title, &detail) {
+            list.push(Choice {
+                icon: &UNPLUG,
+                title,
+                detail,
+                target: Target::Disconnect(machine.id.clone()),
             });
         }
     }

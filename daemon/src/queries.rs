@@ -230,6 +230,9 @@ impl Replies {
             }
             (None, None, 0, 'c') => out.extend_from_slice(b"\x1b[?1;0c"),
             (Some(b'>'), None, 0, 'c') => out.extend_from_slice(b"\x1b[>0;1;0c"),
+            (Some(b'>'), None, 0, 'q') => {
+                let _ = write!(out, "\x1bP>|retty {}\x1b\\", env!("CARGO_PKG_VERSION"));
+            }
             (None, None, 18, 't') => {
                 let (rows, cols) = s.size();
                 let _ = write!(out, "\x1b[8;{rows};{cols}t");
@@ -809,5 +812,16 @@ mod tests {
         p.process(text.as_bytes());
         assert!(p.screen().row_wrapped(0));
         assert_eq!(p.screen().history_text(None, true).last().unwrap(), text);
+    }
+
+    #[test]
+    fn xtversion_reports_retty_version() {
+        let mut p = parser();
+        p.process(b"\x1b[>q\x1b[>0q");
+        let expected = format!(
+            "\x1bP>|retty {v}\x1b\\\x1bP>|retty {v}\x1b\\",
+            v = env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(p.callbacks_mut().replies.take(), expected.as_bytes());
     }
 }

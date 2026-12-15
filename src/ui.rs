@@ -21,7 +21,7 @@ use panes::search_bar;
 use sidebar::sidebar;
 use tabs::{link_preview, tab_bar};
 use theme::Ui;
-use tools::tools;
+use tools::drawer_view;
 
 use rune::tok::type_;
 use rune::{
@@ -353,13 +353,7 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
             .key(if drawer { "drawer" } else { "dialog" })
             .absolute(x, y)
             .size(w, h)
-            .modal(true, |s: &mut AppState| {
-                if s.tools_open {
-                    s.toggle_tools();
-                } else {
-                    s.back();
-                }
-            })
+            .modal(true, |s: &mut AppState| s.back())
             .child(body),
         if drawer { 13. } else { 17. },
     );
@@ -483,7 +477,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let overlay = if let Some(prompt) = confirm::view(ui, state) {
         Some(prompt)
     } else if state.tools_open && matches!(state.panel, Panel::None) {
-        Some(drawer(ui, state, tools(ui, state)))
+        Some(drawer(ui, state, drawer_view(ui, state, &mut overlays)))
     } else {
         panel(ui, state, &mut overlays)
     };

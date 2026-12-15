@@ -306,6 +306,7 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         pending,
     );
 
+    let menu_id = id.clone();
     let mut header = button(ui, row())
         .key(format!("machine-open-{id}"))
         .role("button")
@@ -323,7 +324,12 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         } else {
             rune::Color::TRANSPARENT
         })
-        .on_press(move |s: &mut AppState| s.connect_machine(&id));
+        .on_press(move |s: &mut AppState| s.connect_machine(&id))
+        .on_secondary_press(move |s: &mut AppState, _, _| {
+            s.begin_panel();
+            s.focus_form = false;
+            s.panel = Panel::MachineMenu(menu_id.clone());
+        });
     let mut tooltip_lines = Vec::new();
     if display_count > 0 {
         tooltip_lines.push(tr!(
@@ -532,35 +538,6 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
         .color(ui.muted)
         .font(label_font(11.5, 550.))
     };
-    let inbox = action(
-        "inbox",
-        tr!(ui, "inbox.title"),
-        &INBOX,
-        AppState::open_inbox,
-    );
-    #[cfg(unix)]
-    let inbox = {
-        let n = state.inbox.unread() + state.inbox.pending();
-        if n == 0 {
-            inbox
-        } else {
-            inbox.child(
-                row()
-                    .key("unread-count")
-                    .min_w(19.)
-                    .px(5.)
-                    .h(19.)
-                    .center()
-                    .radius(6.)
-                    .fill(ui.accent.alpha(0.15))
-                    .child(
-                        text(n.to_string())
-                            .font(label_font(11., 700.))
-                            .color(ui.accent),
-                    ),
-            )
-        }
-    };
     let mut bar = col()
         .key("sidebar")
         .w(sidebar_width(ui.panel.width))
@@ -613,7 +590,6 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
             .mt(9.)
             .child(hint("⌘ K", "Ctrl ⇧ K")),
         )
-        .children(cfg!(unix).then_some(inbox))
         .child(el().w_full().h(1.).mt(16.).fill(ui.foreground.alpha(0.09)))
         .child(machine_list(ui, state))
         .child(el().w_full().h(1.).mb(7.).fill(ui.foreground.alpha(0.09)))
@@ -695,6 +671,21 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 &SLIDERS,
                 |s, id, _| s.open_machine_form(Some(id)),
             ));
+        #[cfg(unix)]
+        #[cfg(unix)]
+        if !m.is_local() && m.remote_daemon && state.machine_active(id) {
+            menu = menu
+                .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                .child(
+                    item(
+                        format!("machine-disconnect-{id}"),
+                        tr!(ui, "tools.disconnect"),
+                        &UNPLUG,
+                        |s, id, _| s.disconnect_host(id),
+                    )
+                    .help(tr!(ui, "tools.disconnectHelp")),
+                );
+        }
     } else {
         let page = state.config.page(id)?;
         menu = menu.child(item(

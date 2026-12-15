@@ -569,7 +569,7 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
     section
 }
 
-pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
+fn connections_body(ui: &Ui, state: &AppState) -> El {
     let page = state.config.active_page();
     let machine_id = state.tools_machine.as_deref().unwrap_or(&page.machine_id);
     let machine = state.config.machine(machine_id);
@@ -787,33 +787,35 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                     s.alive() || matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
                 });
         has_actions = true;
-        actions = actions.child(
-            text_button(
-                ui,
-                "host-connect",
+        let mut btn = text_button(
+            ui,
+            "host-connect",
+            if connected {
+                tr!(ui, "tools.disconnect")
+            } else {
+                tr!(ui, "terminal.reconnect")
+            },
+            false,
+            move |s, _| {
                 if connected {
-                    tr!(ui, "tools.disconnect")
+                    s.disconnect_host(&host);
+                } else if !current {
+                    s.toggle_tools();
+                    s.connect_machine(&host);
+                } else if let Some(id) = id {
+                    s.resume_page();
+                    s.restart_terminal(id);
                 } else {
-                    tr!(ui, "terminal.reconnect")
-                },
-                false,
-                move |s, _| {
-                    if connected {
-                        s.disconnect_host(&host);
-                    } else if !current {
-                        s.toggle_tools();
-                        s.connect_machine(&host);
-                    } else if let Some(id) = id {
-                        s.resume_page();
-                        s.restart_terminal(id);
-                    } else {
-                        s.add_terminal();
-                    }
-                },
-            )
-            .h(28.)
-            .px(10.),
-        );
+                    s.add_terminal();
+                }
+            },
+        )
+        .h(28.)
+        .px(10.);
+        if connected {
+            btn = btn.help(tr!(ui, "tools.disconnectHelp"));
+        }
+        actions = actions.child(btn);
     }
     if endpoint.is_some() {
         has_actions = true;
@@ -1029,35 +1031,12 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                     .wrap_anywhere(),
             )
     };
-    let header = row()
-        .w_full()
-        .h(34.)
-        .center_y()
-        .gap(10.)
-        .window_drag()
-        .preserve_focus_on_press(true)
-        .child(symbol(&TOOLS, 19., ui.accent))
-        .child(
-            text(tr!(ui, "tools.title"))
-                .font(label_font(17., 700.))
-                .color(ui.foreground),
-        )
-        .child(el().grow(1.))
-        .child(glyph_button(
-            ui,
-            "close-tools",
-            tr!(ui, "tools.close"),
-            &CLOSE,
-            |s, _| s.toggle_tools(),
-        ));
     col()
         .key("tools")
         .w_full()
-        .h_full()
+        .min_h(0.)
+        .grow(1.)
         .px(20.)
-        .pt(16.)
-        .gap(14.)
-        .child(header)
         .child(
             col()
                 .key("tool-scroll")
@@ -1071,6 +1050,180 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                 .children(cfg!(unix).then_some(sharing))
                 .children(show_forwards.then_some(forwards)),
         )
+}
+
+#[cfg(unix)]
+fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
+    use crate::app::DrawerTab;
+    let inbox_count = state.inbox.unread() + state.inbox.pending();
+    let mut group = row()
+        .key("drawer-tabs")
+        .grow(1.)
+        .min_w(0.)
+        .h(34.)
+        .center_y()
+        .gap(2.)
+        .px(3.)
+        .fill(ui.field_bg)
+        .radius(9.);
+    for (key, icon, label, choice, badge) in [
+        (
+            "drawer-tab-connections",
+            &TOOLS,
+            tr!(ui, "tools.tabConnections"),
+            DrawerTab::Connections,
+            0usize,
+        ),
+        (
+            "drawer-tab-inbox",
+            &INBOX,
+            tr!(ui, "inbox.title"),
+            DrawerTab::Inbox,
+            inbox_count,
+        ),
+    ] {
+        let selected = state.drawer_tab == choice;
+        let mut tab = button(ui, row())
+            .key(key)
+            .role("tab")
+            .label(label)
+            .checked(selected)
+            .h(28.)
+            .flex_basis(0.)
+            .grow(1.)
+            .min_w(0.)
+            .px(8.)
+            .gap(6.)
+            .center()
+            .radius(7.)
+            .fill(if selected && ui.reduce_motion {
+                ui.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut AppState| s.select_drawer_tab(choice));
+        if selected && !ui.reduce_motion {
+            tab = tab.child(
+                el().key(format!("{key}-pill"))
+                    .inert()
+                    .absolute(0., 0.)
+                    .w_full()
+                    .h_full()
+                    .radius(7.)
+                    .fill(ui.raised)
+                    .matched("drawer-tab-pill")
+                    .matched_in_place()
+                    .matched_motion(Spring::snappy(0.22, 0.04)),
+            );
+        }
+        tab = tab
+            .child(symbol(
+                icon,
+                14.,
+                if selected { ui.accent } else { ui.muted },
+            ))
+            .child(
+                text(label)
+                    .key(format!("{key}-label"))
+                    .font(label_font(12.5, if selected { 650. } else { 550. }))
+                    .color(if selected { ui.foreground } else { ui.muted })
+                    .truncate_fade(),
+            );
+        if badge > 0 {
+            tab = tab.child(
+                row()
+                    .key("drawer-inbox-count")
+                    .inert()
+                    .min_w(17.)
+                    .px(4.5)
+                    .h(17.)
+                    .center()
+                    .radius(5.5)
+                    .fill(ui.accent.alpha(0.18))
+                    .child(
+                        text(badge.to_string())
+                            .font(label_font(10.5, 700.))
+                            .color(ui.accent),
+                    ),
+            );
+        }
+        group = group.child(tab);
+    }
+    group
+}
+
+pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
+    let mut header = row()
+        .key("panel-heading")
+        .w_full()
+        .h(34.)
+        .px(18.)
+        .center_y()
+        .gap(8.)
+        .window_drag()
+        .preserve_focus_on_press(true);
+    #[cfg(unix)]
+    {
+        header = header.child(drawer_tabs(ui, state));
+        if state.inbox_open() && state.inbox.filter != crate::inbox::Filter::Servers {
+            header = header.child(glyph_button(
+                ui,
+                "inbox-search-toggle",
+                tr!(ui, "inbox.search"),
+                &FIND,
+                |s, tx| {
+                    s.inbox.search_open = !s.inbox.search_open;
+                    if s.inbox.search_open {
+                        tx.focus("inbox-find", false)
+                    } else {
+                        s.inbox.clear_search()
+                    }
+                },
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = overlays;
+        header = header
+            .child(symbol(&TOOLS, 19., ui.accent))
+            .child(
+                text(tr!(ui, "tools.title"))
+                    .font(label_font(17., 700.))
+                    .color(ui.foreground),
+            )
+            .child(el().grow(1.));
+    }
+    header = header.child(glyph_button(
+        ui,
+        "close-panel",
+        tr!(ui, "form.close"),
+        &CLOSE,
+        |s, _| s.close_drawer(),
+    ));
+
+    let content = {
+        #[cfg(unix)]
+        {
+            match state.drawer_tab {
+                crate::app::DrawerTab::Connections => connections_body(ui, state),
+                crate::app::DrawerTab::Inbox => super::inbox::body(ui, state, overlays),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            connections_body(ui, state)
+        }
+    };
+
+    col()
+        .key("right-drawer")
+        .w_full()
+        .h_full()
+        .pt(if ui.panel.short { 8. } else { 15. })
+        .gap(if ui.panel.short { 8. } else { 12. })
+        .child(header)
+        .child(content)
 }
 
 #[cfg(test)]

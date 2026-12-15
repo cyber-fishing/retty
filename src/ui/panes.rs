@@ -104,6 +104,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         },
         search: state.search_query(id),
         wide_letter_spacing: state.wide_letter_spacing(),
+        cell_width: state.cell_width,
     };
     let rendered = session.render(&ui.terminal, overlay);
     let _ = screen_rows;

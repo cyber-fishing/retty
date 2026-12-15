@@ -39,6 +39,7 @@ fn native_controls_clear_tabs_and_panels_at_both_scales() {
                 s.close_panel();
                 s.sidebar_open = scene == "open";
                 s.tools_open = scene == "tools";
+                s.drawer_tab = app::DrawerTab::Connections;
                 s.warn("Notice");
                 if let Some((_, init)) = SCENES.iter().find(|(name, _)| *name == scene) {
                     init(s)

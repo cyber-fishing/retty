@@ -6,7 +6,13 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
     let terminal = rt.state.focused_id();
-    press_button(&mut rt, "inbox");
+    assert!(
+        rt.find("inbox").is_none(),
+        "inbox must live in the right drawer"
+    );
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.4);
+    press_button(&mut rt, "drawer-tab-inbox");
     rt.frame(0.4);
     rt.frame(0.4);
     press_button(&mut rt, "inbox-pending");
@@ -19,7 +25,7 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     press_button(&mut rt, "form-save");
     rt.frame(0.4);
     assert!(!rt.state.config.auto_receive);
-    assert!(matches!(rt.state.panel, app::Panel::Inbox));
+    assert!(rt.state.inbox_open());
     assert!(rt.state.inbox.filter == inbox::Filter::Pending);
     rt.set_viewport((520.0, 360.0), 1.0);
     rt.frame(0.5);
@@ -41,6 +47,7 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(1.9);
     assert_eq!(terminal, rt.state.focused_id());
+    assert!(!rt.state.tools_open);
     assert!(matches!(rt.state.panel, app::Panel::None));
 }
 
@@ -88,7 +95,11 @@ fn inbox_find_reaches_older_files_and_matches_the_sending_machine() {
     state.sidebar_open = false;
     let mut rt = runtime(state);
     rt.frame(0.0);
-    press_button(&mut rt, "quick-inbox");
+    assert!(rt.find("quick-inbox").is_none());
+    assert!(rt.find("unread-count").is_some());
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.4);
+    press_button(&mut rt, "drawer-tab-inbox");
     rt.frame(0.5);
     rt.frame(0.5);
     assert!(rt.find("inbox-more").is_some());
@@ -374,9 +385,9 @@ fn file_removal_is_safe_by_default_and_only_removes_the_bound_receipt() {
     assert_eq!(
         rt.state.inbox.confirm_remove,
         Some(id),
-        "actions={:?}, panel={}",
+        "actions={:?}, inbox_open={}",
         rt.state.inbox.actions,
-        matches!(rt.state.panel, app::Panel::Inbox)
+        rt.state.inbox_open()
     );
     rt.frame(1.1);
     assert!(file.exists());

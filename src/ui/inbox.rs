@@ -582,62 +582,25 @@ fn filters(ui: &Ui, state: &AppState) -> El {
     group
 }
 
-fn header(ui: &Ui, state: &AppState) -> El {
-    let sending = state.inbox.filter == Filter::Servers;
-    let mut bar = row()
-        .key("panel-heading")
-        .h(34.)
+fn send_header(ui: &Ui) -> El {
+    row()
+        .key("send-heading")
+        .h(30.)
         .w_full()
         .gap(7.)
         .center_y()
-        .window_drag()
-        .preserve_focus_on_press(true);
-    if sending {
-        bar = bar
-            .child(glyph_button(
-                ui,
-                "send-back",
-                tr!(ui, "inbox.back"),
-                &BACK,
-                |s, _| s.back(),
-            ))
-            .child(
-                text(tr!(ui, "inbox.send"))
-                    .font(label_font(17., 700.))
-                    .color(ui.foreground),
-            )
-            .child(el().grow(1.));
-    } else {
-        bar = bar
-            .child(symbol(&INBOX, 19., ui.accent).mr(4.))
-            .child(
-                text(tr!(ui, "inbox.title"))
-                    .font(label_font(17., 700.))
-                    .color(ui.foreground),
-            )
-            .child(el().grow(1.))
-            .child(glyph_button(
-                ui,
-                "inbox-search-toggle",
-                tr!(ui, "inbox.search"),
-                &FIND,
-                |s, tx| {
-                    s.inbox.search_open = !s.inbox.search_open;
-                    if s.inbox.search_open {
-                        tx.focus("inbox-find", false)
-                    } else {
-                        s.inbox.clear_search()
-                    }
-                },
-            ));
-    }
-    bar.child(glyph_button(
-        ui,
-        "close-panel",
-        tr!(ui, "form.close"),
-        &CLOSE,
-        |s, _| s.close_panel(),
-    ))
+        .child(glyph_button(
+            ui,
+            "send-back",
+            tr!(ui, "inbox.back"),
+            &BACK,
+            |s, _| s.back(),
+        ))
+        .child(
+            text(tr!(ui, "inbox.send"))
+                .font(label_font(14., 650.))
+                .color(ui.foreground),
+        )
 }
 
 fn send_help(ui: &Ui, state: &AppState) -> El {
@@ -816,7 +779,7 @@ fn list(ui: &Ui, state: &AppState) -> El {
     list
 }
 
-pub(super) fn view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
+pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
     let inbox = &state.inbox;
     if let Some(menu) = confirm::file(ui, state).or_else(|| actions::menu(ui, state)) {
         overlays.push(menu);
@@ -828,10 +791,10 @@ pub(super) fn view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         .min_h(0.)
         .grow(1.)
         .px(18.)
-        .pt(if ui.panel.short { 8. } else { 15. })
-        .gap(if ui.panel.short { 9. } else { 13. })
-        .child(header(ui, state));
-    if !sending {
+        .gap(if ui.panel.short { 8. } else { 12. });
+    if sending {
+        page = page.child(send_header(ui));
+    } else {
         if inbox.search_open {
             page = page.child(search(ui, state))
         }
@@ -840,7 +803,8 @@ pub(super) fn view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
     let mut body = col()
         .key("inbox-panel")
         .w_full()
-        .h_full()
+        .min_h(0.)
+        .grow(1.)
         .child(page.child(list(ui, state)));
     if !sending {
         let mut footer = row()

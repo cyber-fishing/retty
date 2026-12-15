@@ -493,7 +493,9 @@ fn clipboard_feedback_in_a_drawer_expires_without_moving_the_grid() {
     rt.frame(0.);
     rt.frame(0.2);
     let size = rt.state.focused_session().unwrap().size();
-    press_button(&mut rt, "inbox");
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.4);
+    press_button(&mut rt, "drawer-tab-inbox");
     rt.frame(0.7);
     press_button(&mut rt, "inbox-servers");
     rt.frame(1.);
@@ -1024,8 +1026,20 @@ fn sidebar_machine_row_shows_latency_and_bottom_status_bar_is_removed() {
             "1.0.0 · p12 · abcdef01"
         );
         rt.state.open_update_settings();
+        rt.key(KeyEvent::from(Key::Function(1))); // trigger frame rebuild cleanly
         rt.frame(1.2);
         assert!(rt.find("update-daemon-version").is_some());
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(1.3);
+
+        // Sidebar machine menu offers one-click Disconnect for active remote machines.
+        assert!(!rt.state.tools_open);
+        press_button(&mut rt, &format!("menu-machine-{host_id}"));
+        rt.frame(1.5);
+        assert!(rt.find(&format!("machine-disconnect-{host_id}")).is_some());
+        press_button(&mut rt, &format!("machine-disconnect-{host_id}"));
+        rt.frame(1.6);
+        assert!(!rt.state.machine_active(&host_id));
     }
 }
 
@@ -1166,4 +1180,55 @@ fn jump_relay_route_picks_existing_machine_and_shares_token() {
     press_button(&mut rt, "route-jump-0");
     rt.frame(0.65);
     assert!(rt.find("gen-relay-token-0").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn unified_right_drawer_switches_between_connections_and_inbox_without_left_entry() {
+    let mut rt = runtime(state_with_terminal());
+    rt.state.sidebar_open = true;
+    rt.frame(0.0);
+
+    // No left-sidebar inbox button or collapsed quick-inbox button: one right-side entry point.
+    assert!(rt.find("inbox").is_none());
+    assert!(rt.find("quick-inbox").is_none());
+    assert!(rt.find("toggle-tools").is_some());
+
+    // Clicking the top-right toggle opens the unified right drawer on Connections.
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.3);
+    assert!(rt.state.tools_open);
+    assert!(rt.state.connections_open());
+    assert!(rt.find("tools").is_some());
+    assert!(rt.find("drawer-tab-connections").is_some());
+    assert!(rt.find("drawer-tab-inbox").is_some());
+
+    // Switching to Inbox happens in-place inside the same right drawer.
+    press_button(&mut rt, "drawer-tab-inbox");
+    rt.frame(0.5);
+    assert!(rt.state.inbox_open());
+    assert!(rt.find("inbox-panel").is_some());
+    assert!(rt.find("tools").is_none());
+
+    // Switching back to Connections works seamlessly inside the same drawer.
+    press_button(&mut rt, "drawer-tab-connections");
+    rt.frame(0.7);
+    assert!(rt.state.connections_open());
+    assert!(rt.find("tools").is_some());
+    assert!(rt.find("inbox-panel").is_none());
+
+    // Cmd+Shift+I jumps to Inbox while open, and pressing it again closes the drawer.
+    rt.key(KeyEvent {
+        key: Key::Command('i'),
+        mods: rune::Mods::CMD | rune::Mods::SHIFT,
+    });
+    rt.frame(0.9);
+    assert!(rt.state.inbox_open());
+
+    rt.key(KeyEvent {
+        key: Key::Command('i'),
+        mods: rune::Mods::CMD | rune::Mods::SHIFT,
+    });
+    rt.frame(1.1);
+    assert!(!rt.state.tools_open);
 }

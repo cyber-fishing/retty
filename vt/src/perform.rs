@@ -144,6 +144,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let alt = self.screen.alternate_screen();
         let cursor_line = self.screen.term.grid().cursor.point.line.0.max(0) as u16;
         let (top, bottom) = self.active_scroll_region();
+        let in_region = cursor_line >= top && cursor_line <= bottom;
         let evicted = if top == 0 && cursor_line == 0 && cursor_line <= bottom {
             let max_lines = usize::from(bottom) + 1;
             self.capture_scroll_up_evictions(lines.min(max_lines))
@@ -151,8 +152,52 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             Vec::new()
         };
         self.screen.term.delete_lines(lines);
+        if in_region {
+            // Per VT102/xterm/Ghostty/Kitty, DL moves the cursor to the left margin.
+            self.screen.term.grid_mut().cursor.point.column = Column(0);
+        }
         self.screen.clamp_display_offset();
         self.emit_evicted(&evicted, alt);
+    }
+
+    fn move_cursor_up(&mut self, lines: u16, carriage_return: bool) {
+        self.screen.last_char = None;
+        let (top, _) = self.active_scroll_region();
+        let grid = self.screen.term.grid_mut();
+        let cur = grid.cursor.point.line.0.max(0) as u16;
+        let target = if cur >= top {
+            cur.saturating_sub(lines).max(top)
+        } else {
+            cur.saturating_sub(lines)
+        };
+        grid.cursor.point.line = Line(i32::from(target));
+        if carriage_return {
+            grid.cursor.point.column = Column(0);
+        }
+        grid.cursor.input_needs_wrap = false;
+    }
+
+    fn move_cursor_down(&mut self, lines: u16, carriage_return: bool) {
+        self.screen.last_char = None;
+        let rows = self.screen.size().0.get();
+        let (_, bottom) = self.active_scroll_region();
+        let grid = self.screen.term.grid_mut();
+        let cur = grid.cursor.point.line.0.max(0) as u16;
+        let limit = if cur <= bottom { bottom } else { rows - 1 };
+        let target = cur.saturating_add(lines).min(limit);
+        grid.cursor.point.line = Line(i32::from(target));
+        if carriage_return {
+            grid.cursor.point.column = Column(0);
+        }
+        grid.cursor.input_needs_wrap = false;
+    }
+
+    fn move_cursor_col(&mut self, col: usize) {
+        self.screen.last_char = None;
+        let last_col = usize::from(self.screen.size().1.get()) - 1;
+        let grid = self.screen.term.grid_mut();
+        grid.cursor.point.column = Column(col.min(last_col));
+        grid.cursor.input_needs_wrap = false;
     }
 
     fn do_clear_screen(&mut self, mode: ClearMode) {
@@ -160,10 +205,20 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         self.screen.term.grid_mut().cursor.input_needs_wrap = false;
         let alt = self.screen.alternate_screen();
         match mode {
-            ClearMode::Below | ClearMode::Above => {
+            ClearMode::Below => {
                 let point = self.screen.term.grid().cursor.point;
                 clean_wide_boundary(self.screen.term.grid_mut(), point.line, point.column.0);
                 self.screen.term.clear_screen(mode);
+            }
+            ClearMode::Above => {
+                let point = self.screen.term.grid().cursor.point;
+                clean_wide_boundary(self.screen.term.grid_mut(), point.line, point.column.0);
+                self.screen.term.clear_screen(mode);
+                // Work around alacritty_terminal #9096 (`cursor.line > 1` instead of `> 0`),
+                // which skips erasing row 0 when CSI 1 J runs on row 1.
+                if point.line == Line(1) {
+                    self.screen.term.grid_mut().reset_region(..Line(1));
+                }
             }
             ClearMode::All => {
                 let grid = self.screen.term.grid_mut();
@@ -793,21 +848,14 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
             }
             0x09 => {
                 self.screen.last_char = None;
-                let alt = self.screen.alternate_screen();
-                let (top, bottom) = self.active_scroll_region();
-                let cursor = &self.screen.term.grid().cursor;
-                let will_scroll = cursor.input_needs_wrap
-                    && self.screen.autowrap()
-                    && top == 0
-                    && (cursor.point.line.0.max(0) as u16) == bottom;
-                let evicted = if will_scroll {
-                    self.capture_scroll_up_evictions(1)
+                let grid = self.screen.term.grid_mut();
+                if grid.cursor.input_needs_wrap {
+                    // Per VT100/xterm/Ghostty/Kitty, HT at the right margin never wraps or
+                    // scrolls; alacritty_terminal's `put_tab` otherwise triggers `wrapline()`.
+                    grid.cursor.input_needs_wrap = false;
                 } else {
-                    Vec::new()
-                };
-                self.screen.term.put_tab(1);
-                self.screen.clamp_display_offset();
-                self.emit_evicted(&evicted, alt);
+                    self.screen.term.put_tab(1);
+                }
             }
             0x0a..=0x0c => {
                 if self
@@ -954,14 +1002,8 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                     }
                     sanitize_row_wide_chars(&mut grid[point.line]);
                 }
-                'A' | 'k' => {
-                    self.screen.last_char = None;
-                    self.screen.term.move_up(usize::from(param1(params, 1)));
-                }
-                'B' | 'e' => {
-                    self.screen.last_char = None;
-                    self.screen.term.move_down(usize::from(param1(params, 1)));
-                }
+                'A' | 'k' => self.move_cursor_up(param1(params, 1), false),
+                'B' | 'e' => self.move_cursor_down(param1(params, 1), false),
                 'C' | 'a' => {
                     self.screen.last_char = None;
                     self.screen
@@ -974,22 +1016,11 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                         .term
                         .move_backward(usize::from(param1(params, 1)));
                 }
-                'E' => {
-                    self.screen.last_char = None;
-                    self.screen
-                        .term
-                        .move_down_and_cr(usize::from(param1(params, 1)));
-                }
-                'F' => {
-                    self.screen.last_char = None;
-                    self.screen
-                        .term
-                        .move_up_and_cr(usize::from(param1(params, 1)));
-                }
+                'E' => self.move_cursor_down(param1(params, 1), true),
+                'F' => self.move_cursor_up(param1(params, 1), true),
                 'G' | '`' => {
-                    self.screen.last_char = None;
                     let col = usize::from(param1(params, 1)) - 1;
-                    self.screen.term.goto_col(col);
+                    self.move_cursor_col(col);
                 }
                 'H' | 'f' => {
                     self.screen.last_char = None;
@@ -1039,9 +1070,16 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                 'L' => {
                     self.screen.last_char = None;
                     self.screen.term.grid_mut().cursor.input_needs_wrap = false;
+                    let cursor_line = self.screen.term.grid().cursor.point.line.0.max(0) as u16;
+                    let (top, bottom) = self.active_scroll_region();
+                    let in_region = cursor_line >= top && cursor_line <= bottom;
                     self.screen
                         .term
                         .insert_blank_lines(usize::from(param1(params, 1)));
+                    if in_region {
+                        // Per VT102/xterm/Ghostty/Kitty, IL moves the cursor to the left margin.
+                        self.screen.term.grid_mut().cursor.point.column = Column(0);
+                    }
                 }
                 'M' => self.do_delete_lines(usize::from(param1(params, 1))),
                 'P' => {

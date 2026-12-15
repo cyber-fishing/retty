@@ -3,6 +3,7 @@ use rune::{Color, El, Icon, icon};
 
 macro_rules! line {
     ($name:ident, $path:literal) => {
+        #[cfg_attr(not(unix), allow(dead_code))]
         pub static $name: Icon = Icon {
             name: concat!("retty-", stringify!($name)),
             view: 24.0,
@@ -180,4 +181,8 @@ line!(PORT_FORWARD, r#"<path d="M3 8h17l-4-4m5 12H4l4 4"/>"#);
 line!(
     TRASH,
     r#"<path d="M3 6h18M9 6V3h6v3m-10 0 1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>"#
+);
+line!(
+    UNPLUG,
+    r#"<path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/>"#
 );

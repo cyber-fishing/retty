@@ -1031,22 +1031,19 @@ impl Connection {
         if let Some(previous) = self.shared {
             self.network()?.forward(&previous.control_args(false))?;
             self.shared = None;
-            self.share_proxy = None;
         }
         if let Some(mut share) = next {
-            let proxy = if share.local_proxy_port.is_none() {
-                let p = retty_net::MixedProxy::start_system()
-                    .map_err(|e| tr!("deploy.share", error = e))?;
-                share.local_proxy_port = Some(p.port());
-                Some(p)
-            } else {
-                None
-            };
+            if share.local_proxy_port.is_none() {
+                if self.share_proxy.is_none() {
+                    let p = retty_net::MixedProxy::start_system()
+                        .map_err(|e| tr!("deploy.share", error = e))?;
+                    self.share_proxy = Some(p);
+                }
+                share.local_proxy_port = self.share_proxy.as_ref().map(|p| p.port());
+            }
             if let Err(e) = self.network()?.forward(&share.control_args(true)) {
-                drop(proxy);
                 return Err(tr!("deploy.share", error = e));
             }
-            self.share_proxy = proxy;
             self.shared = Some(share);
         }
         Ok(())
