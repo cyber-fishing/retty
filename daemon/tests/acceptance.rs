@@ -193,6 +193,12 @@ fn wait_frame(
     }
 }
 
+fn has_shell_prompt(frame: &Frame) -> bool {
+    frame
+        .screen()
+        .is_ok_and(|s| s.contents().contains('$') && s.cursor_position().1 >= 2)
+}
+
 fn wait_snapshot(client: &mut Client, id: SessionId, needle: &str) -> Frame {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -523,7 +529,19 @@ fn cwd_clipboard_and_bell_reach_frames() {
     // Without OSC 7 the directory comes from the shell process, refreshed on `list`.
     let process = retty_daemon::process_cwd(info.pid).expect("process cwd");
     assert_eq!(canonical(&process), expected);
-    wait_snapshot(&mut client, id, "$ ");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let frame = client.snapshot(id, 0).unwrap();
+        if has_shell_prompt(&frame) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for shell prompt; screen:\n{}",
+            text(&frame)
+        );
+        sleep(Duration::from_millis(50));
+    }
     let listed = client.list().unwrap().remove(0).cwd.expect("listed cwd");
     assert_eq!(canonical(&listed), expected);
     client.input(id, b"cd /\r").unwrap();
@@ -739,7 +757,7 @@ fn vim_alternate_screen_resize_paste_and_shell_restore() {
         .push(("HOME".into(), cwd.to_string_lossy().into_owned()));
     let id = client.create(launch).unwrap().id;
     let rx = frames(Client::attach(&daemon.socket, id).unwrap());
-    wait_frame(&rx, "shell prompt", |f| text(f).contains("$ "));
+    wait_frame(&rx, "shell prompt", has_shell_prompt);
     client.input(id, b"echo SHELL_$((6+3))\r").unwrap();
     wait_frame(&rx, "original shell", |f| text(f).contains("SHELL_9"));
     client

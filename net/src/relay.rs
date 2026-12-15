@@ -33,6 +33,8 @@ const NONCE_LEN: usize = 32;
 const STREAM_ID_LEN: usize = 16;
 const MAC_LEN: usize = 32;
 const MAX_NODE_LEN: usize = 64;
+const MAX_META_FIELD_LEN: usize = 32;
+const MAX_PEERS_LIST: usize = 4096;
 const MAX_PENDING_PER_NODE: usize = 64;
 const MAX_TOTAL_PENDING: usize = 512;
 
@@ -40,6 +42,8 @@ const ROLE_REGISTER: u8 = 0x01;
 const ROLE_CONNECT: u8 = 0x02;
 const ROLE_ACCEPT: u8 = 0x03;
 const ROLE_PROBE: u8 = 0x04;
+const ROLE_PEERS: u8 = 0x05;
+const ROLE_DAEMON: u8 = 0x06;
 
 const STATUS_OK: u8 = 0x00;
 const STATUS_AUTH_FAILED: u8 = 0x01;
@@ -47,12 +51,19 @@ const STATUS_OFFLINE: u8 = 0x02;
 const STATUS_BUSY: u8 = 0x03;
 const STATUS_TIMEOUT: u8 = 0x04;
 const STATUS_BAD_REQUEST: u8 = 0x05;
+const STATUS_UNSUPPORTED: u8 = 0x06;
 
 const CTRL_PING: u8 = 0x10;
 const CTRL_PONG: u8 = 0x11;
 const CTRL_PROBE_REQ: u8 = 0x12;
 const CTRL_PROBE_ACK: u8 = 0x13;
+const CTRL_META: u8 = 0x14;
 const CTRL_DIAL: u8 = 0x20;
+const CTRL_DIAL_DAEMON: u8 = 0x21;
+
+const META_FLAG_ALLOW_EXEC: u8 = 1 << 0;
+const META_FLAG_ALLOW_SEND: u8 = 1 << 1;
+const META_FLAG_DAEMON_MESH: u8 = 1 << 2;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(8);
@@ -137,8 +148,13 @@ pub fn generate_token() -> String {
     out
 }
 
+/// Generates a fresh 256-bit cryptographically random nonce.
+pub fn random_nonce() -> [u8; 32] {
+    random_32()
+}
+
 fn random_32() -> [u8; 32] {
-    // Two OS-CSPRNG UUID v4s mixed through SHA-256 produce uniform 256-bit nonces
+    // Three OS-CSPRNG UUID v4s mixed through SHA-256 produce uniform 256-bit nonces
     // across Linux (glibc/musl), macOS, and Windows with zero unsafe code.
     let a = uuid::Uuid::new_v4();
     let b = uuid::Uuid::new_v4();
@@ -155,7 +171,7 @@ fn random_16() -> [u8; STREAM_ID_LEN] {
 }
 
 /// Standard RFC 2104 HMAC-SHA256.
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; MAC_LEN] {
+pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; MAC_LEN] {
     const BLOCK: usize = 64;
     let mut key_block = [0u8; BLOCK];
     if key.len() > BLOCK {
@@ -204,7 +220,8 @@ fn handshake_mac(
     )
 }
 
-fn ct_eq(a: &[u8; MAC_LEN], b: &[u8; MAC_LEN]) -> bool {
+/// Constant-time comparison of 32-byte MAC digests.
+pub fn ct_eq(a: &[u8; MAC_LEN], b: &[u8; MAC_LEN]) -> bool {
     let mut diff = 0u8;
     for i in 0..MAC_LEN {
         diff |= a[i] ^ b[i];
@@ -252,6 +269,10 @@ fn status_error(code: u8) -> io::Error {
             "target node did not answer relay dial in time",
         ),
         STATUS_BAD_REQUEST => io::Error::new(io::ErrorKind::InvalidData, "invalid relay request"),
+        STATUS_UNSUPPORTED => io::Error::new(
+            io::ErrorKind::Unsupported,
+            "target node does not support daemon mesh",
+        ),
         other => io::Error::other(format!("relay rejected connection (status {other})")),
     }
 }
@@ -330,16 +351,131 @@ fn splice_tcp(a: TcpStream, b: TcpStream) {
     let _ = forward.join();
 }
 
+// ---- Node Metadata & Peer Discovery --------------------------------------------------------
+
+/// Platform metadata and mesh capability flags announced by a registered relay agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeMeta {
+    pub os: String,
+    pub arch: String,
+    pub allow_exec: bool,
+    pub allow_send: bool,
+    /// True when the agent hosts an in-process daemon mesh handler (`ROLE_DAEMON`).
+    pub daemon_mesh: bool,
+}
+
+impl NodeMeta {
+    pub fn current(allow_exec: bool, allow_send: bool, daemon_mesh: bool) -> Self {
+        Self {
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            allow_exec,
+            allow_send,
+            daemon_mesh,
+        }
+    }
+}
+
+/// Snapshot of one currently online node registered with a [`RelayServer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerInfo {
+    pub node: String,
+    pub os: String,
+    pub arch: String,
+    pub allow_exec: bool,
+    pub allow_send: bool,
+    pub daemon_mesh: bool,
+    pub connected_secs: u64,
+}
+
+fn sanitize_meta_field(raw: &str) -> String {
+    raw.bytes()
+        .filter(|b| b.is_ascii_graphic())
+        .take(MAX_META_FIELD_LEN)
+        .map(char::from)
+        .collect()
+}
+
+fn meta_flags(meta: &NodeMeta) -> u8 {
+    let mut flags = 0u8;
+    if meta.allow_exec {
+        flags |= META_FLAG_ALLOW_EXEC;
+    }
+    if meta.allow_send {
+        flags |= META_FLAG_ALLOW_SEND;
+    }
+    if meta.daemon_mesh {
+        flags |= META_FLAG_DAEMON_MESH;
+    }
+    flags
+}
+
+fn encode_meta_frame(meta: &NodeMeta) -> Vec<u8> {
+    let os = sanitize_meta_field(&meta.os);
+    let arch = sanitize_meta_field(&meta.arch);
+    let mut out = Vec::with_capacity(4 + os.len() + arch.len());
+    out.push(CTRL_META);
+    out.push(meta_flags(meta));
+    out.push(os.len() as u8);
+    out.extend_from_slice(os.as_bytes());
+    out.push(arch.len() as u8);
+    out.extend_from_slice(arch.as_bytes());
+    out
+}
+
+fn read_bounded_str(stream: &mut TcpStream, max_len: usize) -> io::Result<String> {
+    let mut len = [0u8; 1];
+    stream.read_exact(&mut len)?;
+    let n = usize::from(len[0]);
+    if n > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "metadata field exceeds bound",
+        ));
+    }
+    let mut buf = vec![0u8; n];
+    if n > 0 {
+        stream.read_exact(&mut buf)?;
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 metadata"))?;
+    if text.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid characters in metadata",
+        ));
+    }
+    Ok(text)
+}
+
+fn read_meta_payload(stream: &mut TcpStream) -> io::Result<NodeMeta> {
+    let mut flags = [0u8; 1];
+    stream.read_exact(&mut flags)?;
+    let os = read_bounded_str(stream, MAX_META_FIELD_LEN)?;
+    let arch = read_bounded_str(stream, MAX_META_FIELD_LEN)?;
+    Ok(NodeMeta {
+        os,
+        arch,
+        allow_exec: flags[0] & META_FLAG_ALLOW_EXEC != 0,
+        allow_send: flags[0] & META_FLAG_ALLOW_SEND != 0,
+        daemon_mesh: flags[0] & META_FLAG_DAEMON_MESH != 0,
+    })
+}
+
 // ---- Relay Server --------------------------------------------------------------------------
 
 enum ControlCmd {
     Dial([u8; STREAM_ID_LEN]),
+    DialDaemon([u8; STREAM_ID_LEN]),
     Probe([u8; STREAM_ID_LEN]),
     Close,
 }
 
 struct RegisteredNode {
     generation: u64,
+    connected_at: Instant,
+    meta: NodeMeta,
+    meta_received: bool,
     cmd_tx: mpsc::SyncSender<ControlCmd>,
 }
 
@@ -351,11 +487,30 @@ struct RelayState {
     pending_probes: HashMap<[u8; STREAM_ID_LEN], mpsc::SyncSender<()>>,
 }
 
+fn snapshot_peers(state: &RelayState) -> Vec<PeerInfo> {
+    let mut peers: Vec<PeerInfo> = state
+        .nodes
+        .iter()
+        .map(|(node, reg)| PeerInfo {
+            node: node.clone(),
+            os: reg.meta.os.clone(),
+            arch: reg.meta.arch.clone(),
+            allow_exec: reg.meta.allow_exec,
+            allow_send: reg.meta.allow_send,
+            daemon_mesh: reg.meta.daemon_mesh,
+            connected_secs: reg.connected_at.elapsed().as_secs(),
+        })
+        .collect();
+    peers.sort_by(|a, b| a.node.cmp(&b.node));
+    peers
+}
+
 /// In-process handle to a running blind relay server. Dropping or calling
 /// [`RelayServer::stop`] stops accepting new connections.
 pub struct RelayServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    state: Arc<Mutex<RelayState>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -375,6 +530,7 @@ impl RelayServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let state = Arc::new(Mutex::new(RelayState::default()));
+        let accept_state = Arc::clone(&state);
         let token = Arc::new(token);
 
         let handle = thread::Builder::new()
@@ -385,7 +541,7 @@ impl RelayServer {
                         Ok((stream, _peer)) => {
                             let _ = stream.set_nonblocking(false);
                             configure_tcp(&stream);
-                            let state = Arc::clone(&state);
+                            let state = Arc::clone(&accept_state);
                             let token = Arc::clone(&token);
                             let stop = Arc::clone(&stop_flag);
                             let _ = thread::Builder::new()
@@ -405,12 +561,18 @@ impl RelayServer {
         Ok(Self {
             addr,
             stop,
+            state,
             handle: Some(handle),
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Returns a snapshot of all nodes currently connected to this hub.
+    pub fn online_peers(&self) -> Vec<PeerInfo> {
+        snapshot_peers(&self.state.lock().unwrap())
     }
 
     /// Blocks until the server is stopped (used by `retty relay serve`).
@@ -493,9 +655,11 @@ fn handle_server_conn(
 
     match role {
         ROLE_REGISTER => serve_register(stream, node.to_owned(), state, stop),
-        ROLE_CONNECT => serve_connect(stream, node, state),
+        ROLE_CONNECT => serve_connect(stream, node, state, false),
+        ROLE_DAEMON => serve_connect(stream, node, state, true),
         ROLE_ACCEPT => serve_accept(stream, node, stream_id, state),
         ROLE_PROBE => serve_probe(stream, node, state),
+        ROLE_PEERS => serve_peers(stream, state),
         _ => send_status(&mut stream, STATUS_BAD_REQUEST),
     }
 }
@@ -516,6 +680,9 @@ fn serve_register(
             node.clone(),
             RegisteredNode {
                 generation,
+                connected_at: Instant::now(),
+                meta: NodeMeta::default(),
+                meta_received: false,
                 cmd_tx: cmd_tx.clone(),
             },
         ) {
@@ -536,6 +703,14 @@ fn serve_register(
                 Ok(ControlCmd::Dial(id)) => {
                     let mut frame = [0u8; 1 + STREAM_ID_LEN];
                     frame[0] = CTRL_DIAL;
+                    frame[1..].copy_from_slice(&id);
+                    if writer.write_all(&frame).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+                Ok(ControlCmd::DialDaemon(id)) => {
+                    let mut frame = [0u8; 1 + STREAM_ID_LEN];
+                    frame[0] = CTRL_DIAL_DAEMON;
                     frame[1..].copy_from_slice(&id);
                     if writer.write_all(&frame).is_err() || writer.flush().is_err() {
                         break;
@@ -576,6 +751,18 @@ fn serve_register(
                         let _ = waiter.try_send(());
                     }
                 }
+                CTRL_META => {
+                    let Ok(meta) = read_meta_payload(&mut stream) else {
+                        break;
+                    };
+                    let mut guard = state.lock().unwrap();
+                    if let Some(reg) = guard.nodes.get_mut(&node)
+                        && reg.generation == generation
+                    {
+                        reg.meta = meta;
+                        reg.meta_received = true;
+                    }
+                }
                 _ => break,
             },
             Err(_) => break,
@@ -599,7 +786,38 @@ fn cleanup_node(state: &Arc<Mutex<RelayState>>, node: &str, generation: u64) {
     }
 }
 
-fn serve_connect(mut desktop: TcpStream, node: &str, state: &Arc<Mutex<RelayState>>) {
+fn serve_peers(mut stream: TcpStream, state: &Arc<Mutex<RelayState>>) {
+    let peers = snapshot_peers(&state.lock().unwrap());
+    let count = peers.len().min(MAX_PEERS_LIST);
+    let mut out = Vec::with_capacity(3 + count * 48);
+    out.push(STATUS_OK);
+    out.extend_from_slice(&(count as u16).to_be_bytes());
+    for peer in peers.into_iter().take(count) {
+        let meta = NodeMeta {
+            os: peer.os,
+            arch: peer.arch,
+            allow_exec: peer.allow_exec,
+            allow_send: peer.allow_send,
+            daemon_mesh: peer.daemon_mesh,
+        };
+        let os = sanitize_meta_field(&meta.os);
+        let arch = sanitize_meta_field(&meta.arch);
+        let node_b = peer.node.as_bytes();
+        let node_len = node_b.len().min(MAX_NODE_LEN);
+        out.push(node_len as u8);
+        out.extend_from_slice(&node_b[..node_len]);
+        out.push(meta_flags(&meta));
+        out.push(os.len() as u8);
+        out.extend_from_slice(os.as_bytes());
+        out.push(arch.len() as u8);
+        out.extend_from_slice(arch.as_bytes());
+        out.extend_from_slice(&peer.connected_secs.to_be_bytes());
+    }
+    let _ = stream.write_all(&out);
+    let _ = stream.flush();
+}
+
+fn serve_connect(mut desktop: TcpStream, node: &str, state: &Arc<Mutex<RelayState>>, daemon: bool) {
     let stream_id = random_16();
     let (tx, rx) = mpsc::sync_channel::<TcpStream>(1);
     let cmd_tx = {
@@ -608,6 +826,10 @@ fn serve_connect(mut desktop: TcpStream, node: &str, state: &Arc<Mutex<RelayStat
             send_status(&mut desktop, STATUS_OFFLINE);
             return;
         };
+        if daemon && reg.meta_received && !reg.meta.daemon_mesh {
+            send_status(&mut desktop, STATUS_UNSUPPORTED);
+            return;
+        }
         let per_node = guard
             .pending_dials
             .values()
@@ -622,7 +844,12 @@ fn serve_connect(mut desktop: TcpStream, node: &str, state: &Arc<Mutex<RelayStat
         cmd_tx
     };
 
-    if cmd_tx.try_send(ControlCmd::Dial(stream_id)).is_err() {
+    let cmd = if daemon {
+        ControlCmd::DialDaemon(stream_id)
+    } else {
+        ControlCmd::Dial(stream_id)
+    };
+    if cmd_tx.try_send(cmd).is_err() {
         state.lock().unwrap().pending_dials.remove(&stream_id);
         send_status(&mut desktop, STATUS_OFFLINE);
         return;
@@ -704,14 +931,46 @@ fn serve_probe(mut stream: TcpStream, node: &str, state: &Arc<Mutex<RelayState>>
 
 // ---- Relay Agent (runs on the NAT/intranet target server) ----------------------------------
 
+/// Callback invoked when another authenticated daemon dials this node via `ROLE_DAEMON`.
+pub type DaemonStreamHandler = Arc<dyn Fn(TcpStream) + Send + Sync + 'static>;
+
 /// Configuration for [`RelayAgent`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AgentConfig {
     pub server: String,
     pub node: String,
     pub token: String,
-    /// Local TCP target to bridge incoming relay streams to (default `127.0.0.1:22`).
+    /// Local TCP target to bridge incoming SSH relay streams to (default `127.0.0.1:22`).
     pub target: String,
+    /// Platform metadata and mesh capabilities announced to the hub.
+    pub meta: NodeMeta,
+    /// Optional in-process handler for incoming daemon-to-daemon mesh streams.
+    pub on_daemon_stream: Option<DaemonStreamHandler>,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("server", &self.server)
+            .field("node", &self.node)
+            .field("target", &self.target)
+            .field("meta", &self.meta)
+            .field("daemon_mesh", &self.on_daemon_stream.is_some())
+            .finish()
+    }
+}
+
+impl AgentConfig {
+    pub fn new(server: String, node: String, token: String, target: String) -> Self {
+        Self {
+            server,
+            node,
+            token,
+            target,
+            meta: NodeMeta::current(false, false, false),
+            on_daemon_stream: None,
+        }
+    }
 }
 
 /// Outbound relay agent that keeps a NAT/intranet host permanently reachable
@@ -719,11 +978,13 @@ pub struct AgentConfig {
 pub struct RelayAgent {
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    meta: Arc<Mutex<(u64, NodeMeta)>>,
+    has_daemon_handler: bool,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RelayAgent {
-    pub fn start(config: AgentConfig) -> io::Result<Self> {
+    pub fn start(mut config: AgentConfig) -> io::Result<Self> {
         if !valid_server_addr(&config.server) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -742,24 +1003,50 @@ impl RelayAgent {
                 "relay token must not be empty",
             ));
         }
+        let has_daemon_handler = config.on_daemon_stream.is_some();
+        config.meta.daemon_mesh = has_daemon_handler;
+        if config.meta.os.is_empty() {
+            config.meta.os = std::env::consts::OS.to_owned();
+        }
+        if config.meta.arch.is_empty() {
+            config.meta.arch = std::env::consts::ARCH.to_owned();
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
+        let meta = Arc::new(Mutex::new((1u64, config.meta.clone())));
         let stop_flag = Arc::clone(&stop);
         let connected_flag = Arc::clone(&connected);
+        let meta_ref = Arc::clone(&meta);
 
         let handle = thread::Builder::new()
             .name(format!("retty-relay-agent-{}", config.node))
-            .spawn(move || agent_loop(config, stop_flag, connected_flag))?;
+            .spawn(move || agent_loop(config, stop_flag, connected_flag, meta_ref))?;
 
         Ok(Self {
             stop,
             connected,
+            meta,
+            has_daemon_handler,
             handle: Some(handle),
         })
     }
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Live-updates the metadata/policy flags announced to the hub without reconnecting.
+    pub fn update_meta(&self, mut next: NodeMeta) {
+        next.daemon_mesh = self.has_daemon_handler;
+        if next.os.is_empty() {
+            next.os = std::env::consts::OS.to_owned();
+        }
+        if next.arch.is_empty() {
+            next.arch = std::env::consts::ARCH.to_owned();
+        }
+        let mut guard = self.meta.lock().unwrap();
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = next;
     }
 
     pub fn wait(mut self) {
@@ -782,10 +1069,15 @@ impl Drop for RelayAgent {
     }
 }
 
-fn agent_loop(config: AgentConfig, stop: Arc<AtomicBool>, connected: Arc<AtomicBool>) {
+fn agent_loop(
+    config: AgentConfig,
+    stop: Arc<AtomicBool>,
+    connected: Arc<AtomicBool>,
+    meta: Arc<Mutex<(u64, NodeMeta)>>,
+) {
     let mut backoff = Duration::from_secs(1);
     while !stop.load(Ordering::Acquire) {
-        match run_agent_session(&config, &stop, &connected) {
+        match run_agent_session(&config, &stop, &connected, &meta) {
             Ok(()) => backoff = Duration::from_secs(1),
             Err(err) => {
                 connected.store(false, Ordering::Release);
@@ -811,6 +1103,7 @@ fn run_agent_session(
     config: &AgentConfig,
     stop: &Arc<AtomicBool>,
     connected: &Arc<AtomicBool>,
+    meta_state: &Arc<Mutex<(u64, NodeMeta)>>,
 ) -> io::Result<()> {
     let mut stream = connect_tcp(&config.server, HANDSHAKE_TIMEOUT)?;
     client_handshake(
@@ -821,6 +1114,22 @@ fn run_agent_session(
         &[0u8; STREAM_ID_LEN],
         HANDSHAKE_TIMEOUT,
     )?;
+
+    // Announce initial node metadata and wait for one ping/pong round-trip so the
+    // hub's peer table is guaranteed to hold our flags before `is_connected()` flips true.
+    let (mut sent_meta_ver, initial_meta) = meta_state.lock().unwrap().clone();
+    let mut init_buf = encode_meta_frame(&initial_meta);
+    init_buf.push(CTRL_PING);
+    stream.write_all(&init_buf)?;
+    stream.flush()?;
+    let mut init_pong = [0u8; 1];
+    stream.read_exact(&mut init_pong)?;
+    if init_pong[0] != CTRL_PONG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected initial control reply from relay",
+        ));
+    }
     connected.store(true, Ordering::Release);
 
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
@@ -832,10 +1141,28 @@ fn run_agent_session(
     let ping_alive = Arc::clone(&session_alive);
     let ping_stop = Arc::clone(stop);
     let ping_writer = Arc::clone(&writer);
+    let ping_meta = Arc::clone(meta_state);
     let ping_thread = thread::spawn(move || {
         let mut last_ping = Instant::now();
         while ping_alive.load(Ordering::Acquire) && !ping_stop.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(100));
+            let pending_meta = {
+                let guard = ping_meta.lock().unwrap();
+                if guard.0 != sent_meta_ver {
+                    sent_meta_ver = guard.0;
+                    Some(guard.1.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(meta) = pending_meta {
+                let frame = encode_meta_frame(&meta);
+                let mut w = ping_writer.lock().unwrap();
+                if w.write_all(&frame).is_err() || w.flush().is_err() {
+                    let _ = w.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
             if last_ping.elapsed() >= AGENT_HEARTBEAT_INTERVAL {
                 let mut w = ping_writer.lock().unwrap();
                 if w.write_all(&[CTRL_PING]).is_err() || w.flush().is_err() {
@@ -882,6 +1209,16 @@ fn run_agent_session(
                         let _ = thread::Builder::new()
                             .name("retty-relay-bridge".into())
                             .spawn(move || bridge_target(cfg, id));
+                    }
+                    CTRL_DIAL_DAEMON => {
+                        let mut id = [0u8; STREAM_ID_LEN];
+                        if let Err(err) = read_exact_with_stop(&mut stream, &mut id, stop) {
+                            break Err(err);
+                        }
+                        let cfg = config.clone();
+                        let _ = thread::Builder::new()
+                            .name("retty-relay-mesh".into())
+                            .spawn(move || bridge_daemon(cfg, id));
                     }
                     _ => {
                         break Err(io::Error::new(
@@ -968,7 +1305,102 @@ fn bridge_target(config: AgentConfig, stream_id: [u8; STREAM_ID_LEN]) {
     splice_tcp(relay, local);
 }
 
-// ---- Desktop Client Helpers (Probe + OpenSSH ProxyCommand) ---------------------------------
+fn bridge_daemon(config: AgentConfig, stream_id: [u8; STREAM_ID_LEN]) {
+    let Some(handler) = config.on_daemon_stream else {
+        return;
+    };
+    let Ok(mut relay) = connect_tcp(&config.server, HANDSHAKE_TIMEOUT) else {
+        return;
+    };
+    if client_handshake(
+        &mut relay,
+        ROLE_ACCEPT,
+        &config.node,
+        &config.token,
+        &stream_id,
+        HANDSHAKE_TIMEOUT,
+    )
+    .is_err()
+    {
+        return;
+    }
+    let _ = relay.set_read_timeout(None);
+    let _ = relay.set_write_timeout(None);
+    handler(relay);
+}
+
+// ---- Desktop & Mesh Client Helpers (Probe, Peer Discovery, ProxyCommand, Daemon Stream) ----
+
+/// Lists all nodes currently registered and online on `server`.
+pub fn list_peers(server: &str, token: &str, timeout: Duration) -> io::Result<Vec<PeerInfo>> {
+    let started = Instant::now();
+    let mut stream = connect_tcp(server, timeout)?;
+    let remaining = timeout
+        .checked_sub(started.elapsed())
+        .unwrap_or(Duration::from_millis(250));
+    client_handshake(
+        &mut stream,
+        ROLE_PEERS,
+        "_",
+        token,
+        &[0u8; STREAM_ID_LEN],
+        remaining,
+    )?;
+    let mut count_buf = [0u8; 2];
+    stream.read_exact(&mut count_buf)?;
+    let count = usize::from(u16::from_be_bytes(count_buf));
+    if count > MAX_PEERS_LIST {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "relay returned too many peers",
+        ));
+    }
+    let mut peers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let node = read_bounded_str(&mut stream, MAX_NODE_LEN)?;
+        if !valid_node_id(&node) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay returned invalid peer node id",
+            ));
+        }
+        let meta = read_meta_payload(&mut stream)?;
+        let mut secs_buf = [0u8; 8];
+        stream.read_exact(&mut secs_buf)?;
+        peers.push(PeerInfo {
+            node,
+            os: meta.os,
+            arch: meta.arch,
+            allow_exec: meta.allow_exec,
+            allow_send: meta.allow_send,
+            daemon_mesh: meta.daemon_mesh,
+            connected_secs: u64::from_be_bytes(secs_buf),
+        });
+    }
+    Ok(peers)
+}
+
+/// Opens a direct bidirectional stream through `server` to `node`'s in-process
+/// `retty-daemon` mesh handler (`ROLE_DAEMON`), bypassing `sshd` completely.
+pub fn connect_daemon(
+    server: &str,
+    node: &str,
+    token: &str,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let mut stream = connect_tcp(server, timeout)?;
+    client_handshake(
+        &mut stream,
+        ROLE_DAEMON,
+        node,
+        token,
+        &[0u8; STREAM_ID_LEN],
+        timeout,
+    )?;
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+    Ok(stream)
+}
 
 /// Probes whether `node` is currently online at `server` and returns the real
 /// end-to-end round-trip latency (Desktop → Relay → NAT Agent → Relay → Desktop)
@@ -1067,7 +1499,7 @@ pub fn connect_stdio(server: &str, node: &str, token: &str) -> io::Result<()> {
 pub fn agent_command(server: &str, node: &str, token: &str) -> String {
     let server = normalize_server_addr(server).unwrap_or_else(|| server.trim().to_owned());
     format!(
-        "RETTY_RELAY_TOKEN={} ~/.retty/daemon relay join --server {} --node {}",
+        "RETTY_RELAY_TOKEN={} ~/.retty/remote/daemon relay join --server {} --node {}",
         crate::share::shell_quote(token),
         crate::share::shell_quote(&server),
         crate::share::shell_quote(node),
@@ -1186,12 +1618,12 @@ pub fn run_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing --node ID"))?;
             let target = take_flag("--target")?.unwrap_or_else(|| "127.0.0.1:22".to_owned());
             let token = resolve_token()?;
-            let agent = RelayAgent::start(AgentConfig {
-                server: server.clone(),
-                node: node.clone(),
+            let agent = RelayAgent::start(AgentConfig::new(
+                server.clone(),
+                node.clone(),
                 token,
-                target: target.clone(),
-            })?;
+                target.clone(),
+            ))?;
             eprintln!("retty relay agent registering node '{node}' -> {server} (target {target})");
             agent.wait();
             Ok(true)
@@ -1280,12 +1712,12 @@ mod tests {
         });
 
         // 4. Start outbound RelayAgent pointing at the relay and echo service.
-        let mut agent = RelayAgent::start(AgentConfig {
-            server: relay_addr.clone(),
-            node: "gpu-box".into(),
-            token: token.clone(),
-            target: target_addr,
-        })
+        let mut agent = RelayAgent::start(AgentConfig::new(
+            relay_addr.clone(),
+            "gpu-box".into(),
+            token.clone(),
+            target_addr,
+        ))
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !agent.is_connected() && Instant::now() < deadline {
@@ -1321,5 +1753,101 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotConnected
         );
+    }
+
+    #[test]
+    fn relay_lists_peers_updates_metadata_and_routes_daemon_streams() {
+        let token = generate_token();
+        let server = RelayServer::start("127.0.0.1:0", token.clone()).unwrap();
+        let relay_addr = server.local_addr().to_string();
+
+        assert!(server.online_peers().is_empty());
+        assert!(
+            list_peers(&relay_addr, &token, Duration::from_secs(2))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Agent A: plain SSH-only agent (no daemon stream handler).
+        let mut ssh_only = RelayAgent::start(AgentConfig::new(
+            relay_addr.clone(),
+            "ssh-only".into(),
+            token.clone(),
+            "127.0.0.1:1".into(),
+        ))
+        .unwrap();
+
+        // Agent B: daemon mesh agent that echoes with a MESH: prefix without touching any TCP port.
+        let mut mesh_cfg = AgentConfig::new(
+            relay_addr.clone(),
+            "worker-b".into(),
+            token.clone(),
+            "127.0.0.1:1".into(),
+        );
+        mesh_cfg.meta = NodeMeta::current(false, true, true);
+        mesh_cfg.on_daemon_stream = Some(Arc::new(|mut stream: TcpStream| {
+            let mut buf = [0u8; 32];
+            if let Ok(n) = stream.read(&mut buf) {
+                let _ = stream.write_all(b"MESH:");
+                let _ = stream.write_all(&buf[..n]);
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+        }));
+        let mut worker_b = RelayAgent::start(mesh_cfg).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (!ssh_only.is_connected() || !worker_b.is_connected()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(ssh_only.is_connected() && worker_b.is_connected());
+
+        // Hub sees both peers with exact announced capabilities.
+        let peers = list_peers(&relay_addr, &token, Duration::from_secs(2)).unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].node, "ssh-only");
+        assert!(!peers[0].daemon_mesh);
+        assert_eq!(peers[1].node, "worker-b");
+        assert!(peers[1].daemon_mesh);
+        assert!(!peers[1].allow_exec);
+        assert!(peers[1].allow_send);
+        assert_eq!(peers[1].os, std::env::consts::OS);
+        assert_eq!(peers[1].arch, std::env::consts::ARCH);
+        assert_eq!(server.online_peers().len(), 2);
+
+        // Live metadata update propagates without disconnecting the agent.
+        worker_b.update_meta(NodeMeta::current(true, true, true));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server
+            .online_peers()
+            .iter()
+            .any(|p| p.node == "worker-b" && p.allow_exec)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let updated = list_peers(&relay_addr, &token, Duration::from_secs(2)).unwrap();
+        assert!(
+            updated
+                .iter()
+                .any(|p| p.node == "worker-b" && p.allow_exec && p.daemon_mesh)
+        );
+
+        // Dialing daemon stream to an SSH-only node fails fast with Unsupported.
+        let unsupported =
+            connect_daemon(&relay_addr, "ssh-only", &token, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(unsupported.kind(), io::ErrorKind::Unsupported);
+
+        // Dialing daemon stream to worker-b reaches its in-process handler directly.
+        let mut mesh_conn =
+            connect_daemon(&relay_addr, "worker-b", &token, Duration::from_secs(2)).unwrap();
+        mesh_conn.write_all(b"ping-daemon").unwrap();
+        mesh_conn.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        mesh_conn.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"MESH:ping-daemon");
+
+        worker_b.stop();
+        ssh_only.stop();
     }
 }

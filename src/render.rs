@@ -86,11 +86,11 @@ const LIGHT_ANSI: [u32; 16] = [
 
 use crate::queries::indexed;
 
-fn resolve(color: vt100::Color, palette: &Palette) -> Option<u32> {
+fn resolve(color: retty_vt::Color, palette: &Palette) -> Option<u32> {
     match color {
-        vt100::Color::Default => None,
-        vt100::Color::Idx(index) => Some(indexed(index, palette.ansi)),
-        vt100::Color::Rgb(r, g, b) => {
+        retty_vt::Color::Default => None,
+        retty_vt::Color::Idx(index) => Some(indexed(index, palette.ansi)),
+        retty_vt::Color::Rgb(r, g, b) => {
             Some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
         }
     }
@@ -250,8 +250,8 @@ pub enum CursorShape {
     Bar,
 }
 
-pub fn cursor_shape(style: vt100::CursorStyle) -> CursorShape {
-    use vt100::CursorStyle as Style;
+pub fn cursor_shape(style: retty_vt::CursorStyle) -> CursorShape {
+    use retty_vt::CursorStyle as Style;
     match style {
         Style::Default | Style::BlinkBlock | Style::SteadyBlock => CursorShape::Block,
         Style::BlinkUnderline | Style::SteadyUnderline => CursorShape::Underline,
@@ -259,8 +259,8 @@ pub fn cursor_shape(style: vt100::CursorStyle) -> CursorShape {
     }
 }
 
-pub fn cursor_blinks(style: vt100::CursorStyle) -> bool {
-    use vt100::CursorStyle as Style;
+pub fn cursor_blinks(style: retty_vt::CursorStyle) -> bool {
+    use retty_vt::CursorStyle as Style;
     matches!(
         style,
         Style::Default | Style::BlinkBlock | Style::BlinkUnderline | Style::BlinkVerticalBar
@@ -274,7 +274,7 @@ pub struct Cursor {
     pub col: u16,
     /// Width in terminal cells (two for a wide character).
     pub cells: u16,
-    pub style: vt100::CursorStyle,
+    pub style: retty_vt::CursorStyle,
 }
 
 impl Cursor {
@@ -309,7 +309,7 @@ pub struct Overlay<'a> {
     /// Invert foreground ink on the block cursor cell while the animated cursor is bright.
     pub cursor_invert: bool,
     /// DECSCUSR style requested by the program.
-    pub cursor_style: vt100::CursorStyle,
+    pub cursor_style: retty_vt::CursorStyle,
     /// Uncommitted input-method text, drawn at the cursor.
     pub preedit: &'a str,
     /// Selected cells from start to end inclusive, in reading order.
@@ -327,7 +327,7 @@ fn selected(selection: Option<(Point, Point)>, row: i32, col: u16) -> bool {
 /// A lowercase character can span multiple bytes or originate in a wide
 /// cell. Track its column while matching and reuse scratch space across rows.
 fn match_columns(
-    screen: &vt100::Screen,
+    screen: &retty_vt::Screen,
     row: u16,
     needle: &[char],
     chars: &mut Vec<(u16, char)>,
@@ -366,12 +366,12 @@ fn match_columns(
 /// Cursor cell shared by cursor painting and the IME candidate anchor.
 /// A pending wrap stays in the last cell, and a cursor on the second half of a
 /// wide grapheme is painted at its base cell.
-pub fn cursor_cell(screen: &vt100::Screen) -> (u16, u16) {
+pub fn cursor_cell(screen: &retty_vt::Screen) -> (u16, u16) {
     let (cursor_row, cursor_col) = screen.cursor_position();
     let cursor_col = cursor_col.min(screen.size().1.get() - 1);
     let cursor_col = if screen
         .cell(cursor_row, cursor_col)
-        .is_some_and(vt100::Cell::is_wide_continuation)
+        .is_some_and(|cell| cell.is_wide_continuation())
     {
         cursor_col.saturating_sub(1)
     } else {
@@ -380,8 +380,23 @@ pub fn cursor_cell(screen: &vt100::Screen) -> (u16, u16) {
     (cursor_row, cursor_col)
 }
 
+enum RenderCell<'a> {
+    Cell(retty_vt::Cell),
+    Preedit(&'a str),
+}
+
+impl RenderCell<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Cell(cell) if cell.has_contents() => cell.contents(),
+            Self::Cell(_) => " ",
+            Self::Preedit(text) => text,
+        }
+    }
+}
+
 /// Renders the visible viewport of `screen` (honoring its scrollback offset).
-pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
+pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
     let (rows, cols) = screen.size();
     let (rows, cols) = (rows.get(), cols.get());
     let (cursor_row, cursor_col) = cursor_cell(screen);
@@ -392,7 +407,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
     let shape = cursor_shape(overlay.cursor_style);
     let mut cursor = None;
     let mut out = Rendered::default();
-    let mut cells: Vec<(&str, Style)> = Vec::with_capacity(cols as usize);
+    let mut cells: Vec<(RenderCell<'_>, Style)> = Vec::with_capacity(cols as usize);
     let needle: Vec<_> = overlay
         .search
         .chars()
@@ -424,7 +439,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
             let mut fg = resolve(cell.fgcolor(), palette);
             let mut bg = resolve(cell.bgcolor(), palette);
             if cell.bold()
-                && let vt100::Color::Idx(index @ 0..=7) = cell.fgcolor()
+                && let retty_vt::Color::Idx(index @ 0..=7) = cell.fgcolor()
             {
                 fg = Some(indexed(index + 8, palette.ansi));
             }
@@ -462,7 +477,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
             }
             if preedit_at_cursor {
                 cells.push((
-                    overlay.preedit,
+                    RenderCell::Preedit(overlay.preedit),
                     Style {
                         fg: Some(palette.preedit),
                         underline: 1,
@@ -497,17 +512,14 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
             if let Some(bg) = style.bg {
                 push_background(&mut out.backgrounds, row, col, width, bg);
             }
-            let contents = if cell.has_contents() {
-                cell.contents()
-            } else {
-                " "
-            };
-            cells.push((contents, style));
+            cells.push((RenderCell::Cell(cell), style));
         }
         // Trailing blanks without a background or decoration carry no information.
         let keep = cells
             .iter()
-            .rposition(|(text, style)| *text != " " || style.bg.is_some() || style.has_decoration())
+            .rposition(|(text, style)| {
+                text.as_str() != " " || style.bg.is_some() || style.has_decoration()
+            })
             .map_or(0, |index| index + 1)
             .max(cursor_index.map_or(0, |index| index + 1));
 
@@ -533,7 +545,7 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
                     run = Some((out.text.len(), *style));
                 }
             }
-            out.text.push_str(text);
+            out.text.push_str(text.as_str());
         }
         if let Some((start, current)) = run {
             if let Some(span) = current.span(start, out.text.len(), palette) {
@@ -550,8 +562,8 @@ pub fn render(screen: &vt100::Screen, palette: &Palette, overlay: Overlay<'_>) -
 mod tests {
     use super::*;
 
-    fn screen(bytes: &[u8]) -> vt100::Parser {
-        let mut parser = vt100::Parser::new(4.try_into().unwrap(), 20.try_into().unwrap(), 10);
+    fn screen(bytes: &[u8]) -> retty_vt::Parser {
+        let mut parser = retty_vt::Parser::new(4.try_into().unwrap(), 20.try_into().unwrap(), 10);
         parser.process(bytes);
         parser
     }
@@ -737,7 +749,7 @@ mod tests {
 
     #[test]
     fn decscusr_styles_select_shape_and_blinking() {
-        use vt100::CursorStyle as Style;
+        use retty_vt::CursorStyle as Style;
         let cases = [
             (0, Style::Default, CursorShape::Block, true),
             (1, Style::BlinkBlock, CursorShape::Block, true),
@@ -934,7 +946,8 @@ mod tests {
     #[test]
     #[ignore = "release-mode render baseline"]
     fn perf_render() {
-        let mut parser = vt100::Parser::new(40.try_into().unwrap(), 120.try_into().unwrap(), 1000);
+        let mut parser =
+            retty_vt::Parser::new(40.try_into().unwrap(), 120.try_into().unwrap(), 1000);
         let line = format!("\x1b[32mINFO\x1b[0m 任务 {}\r\n", "output=42 ".repeat(10));
         parser.process(line.repeat(80).as_bytes());
         for search in ["", "output"] {

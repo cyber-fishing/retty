@@ -1,0 +1,12 @@
+[package]
+name = "retty-vt"
+version = "1.0.0"
+edition = "2024"
+publish = false
+description = "Retty terminal emulation layer powered by alacritty_terminal"
+
+[dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
+itoa = "1.0.18"
+unicode-segmentation = "1.14.0"
+unicode-width = "0.2.2"

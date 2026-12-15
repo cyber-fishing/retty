@@ -104,7 +104,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/daemons" "$stage/$name/docs" "$stage/$name/daemon" "$stage/$name/net"
 mkdir -p "$stage/$name/assets" "$stage/$name/licenses/JetBrainsMonoNLNerdFontMono"
 cp assets/icon.svg assets/icon.png assets/brand.md assets/tray.svg assets/tray-18.png assets/tray-36.png "$stage/$name/assets/"
-cp vendor/vt100/LICENSE "$stage/$name/licenses/vt100-LICENSE.txt"
+cp vt/LICENSE-APACHE.txt "$stage/$name/licenses/alacritty_terminal-LICENSE-APACHE.txt"
 cp assets/fonts/Manrope-OFL.txt assets/Lucide-LICENSE.txt "$stage/$name/licenses/"
 cp assets/fonts/OFL.txt assets/fonts/README.md "$stage/$name/licenses/JetBrainsMonoNLNerdFontMono/"
 cp docs/design.md docs/progress.md docs/terminal-compatibility.md "$stage/$name/docs/"

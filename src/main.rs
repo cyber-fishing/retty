@@ -169,6 +169,15 @@ fn run_daemon(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Re
 }
 
 fn main() {
+    #[cfg(unix)]
+    match retty_daemon::relay_cli(std::env::args_os().skip(1), |_| Ok(())) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("retty relay: {e}");
+            std::process::exit(1);
+        }
+    }
     match retty_net::relay::run_cli(std::env::args_os().skip(1)) {
         Ok(true) => return,
         Ok(false) => {}

@@ -6,13 +6,14 @@
 pub mod cache;
 mod cli;
 mod client;
-pub use cli::{FILE_HELP, file_cli};
+pub use cli::{FILE_HELP, file_cli, relay_cli};
 mod events;
 mod flow_control;
 pub mod graphics;
 mod holder;
 pub mod hyperlinks;
 pub mod locale;
+mod mesh;
 pub mod program;
 mod protocol;
 pub mod queries;
@@ -25,6 +26,7 @@ mod transfer;
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{AttachOptions, Attachment, Client, FileSubscription, ShutdownHandle};
+pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{
     DaemonInfo, Frame, PROTOCOL_VERSION, SessionCapabilities, SessionId, SessionInfo, Size, Status,
     TextRange, build_id,

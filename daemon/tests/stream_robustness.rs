@@ -1,12 +1,12 @@
-//! Streaming regressions for the public vt100 parser API.
+//! Streaming regressions for the public retty-vt parser API.
 //!
 //! These tests deliberately avoid daemon internals and external fuzzing crates.
 
+use retty_vt::{Callbacks, Parser, Screen};
 use std::num::NonZeroU16;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-use vt100::{Callbacks, Parser, Screen};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Event {
@@ -78,9 +78,9 @@ impl Callbacks for Events {
         self.log.push(Event::OscCancelled);
     }
 
-    fn on_scroll(&mut self, contents: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+    fn on_scroll(&mut self, contents: retty_vt::capture::RowContents<'_>, alternate_screen: bool) {
         let mut row = String::new();
-        let mut state = vt100::capture::BasicFormattedCaptureState::default();
+        let mut state = retty_vt::capture::BasicFormattedCaptureState::default();
         contents
             .write_formatted_basic(&mut row, &mut state)
             .unwrap();
@@ -96,7 +96,7 @@ struct Snapshot {
     history: Vec<String>,
     logical_history: Vec<String>,
     wrapped: Vec<bool>,
-    cells: Vec<Vec<vt100::Cell>>,
+    cells: Vec<Vec<retty_vt::Cell>>,
     scrollback: (usize, usize),
 }
 
@@ -112,7 +112,7 @@ fn snapshot(screen: &Screen) -> Snapshot {
         cells: (0..rows.get())
             .map(|row| {
                 (0..cols.get())
-                    .map(|col| screen.cell(row, col).unwrap().clone())
+                    .map(|col| screen.cell(row, col).unwrap())
                     .collect()
             })
             .collect(),
@@ -215,8 +215,8 @@ fn assert_rich_stream(parser: &Parser<Events>) {
     let combined = screen.cell(0, 0).unwrap();
     assert_eq!(combined.contents(), "e\u{301}");
     assert!(combined.bold() && combined.italic() && combined.underline());
-    assert_eq!(combined.fgcolor(), vt100::Color::Idx(203));
-    assert_eq!(combined.bgcolor(), vt100::Color::Rgb(10, 20, 30));
+    assert_eq!(combined.fgcolor(), retty_vt::Color::Idx(203));
+    assert_eq!(combined.bgcolor(), retty_vt::Color::Rgb(10, 20, 30));
     assert_eq!(screen.cell(0, 2).unwrap().contents(), "é");
     assert_eq!(screen.cell(0, 4).unwrap().contents(), "🙂");
     assert!(screen.row_wrapped(0));

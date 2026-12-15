@@ -1,4 +1,4 @@
-use vt100::Parser;
+use retty_vt::Parser;
 
 fn parser(rows: u16, cols: u16, history: usize) -> Parser {
     Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), history)
@@ -49,12 +49,13 @@ fn reflow_keeps_an_empty_continuation_after_an_exact_width_boundary() {
 }
 
 #[test]
-fn reflow_retains_lost_history_count_when_growing_the_viewport() {
+fn reflow_pulls_retained_history_and_adds_blank_rows_at_bottom_when_growing() {
     let mut p = parser(2, 4, 1);
     p.process(b"a\r\nb\r\nc\r\nd");
     resize(&mut p, 2, 3);
     assert_eq!(p.screen().scrollback_len(), 1);
     resize(&mut p, 4, 2);
-    assert_eq!(p.screen().history_text(None, false), ["", "b", "c", "d"]);
+    // Alacritty pulls retained history ("b") to the top and appends blank rows at the bottom.
+    assert_eq!(p.screen().history_text(None, false), ["b", "c", "d", ""]);
     assert_eq!(p.screen().scrollback_len(), 0);
 }

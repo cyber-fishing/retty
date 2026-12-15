@@ -1,9 +1,9 @@
 //! Inline images have bounded, session-local storage. A stream sends a bitmap
 //! once per visible run. Public snapshots and reconnects are self-contained.
 use crate::queries::Replies;
+use retty_vt::Screen;
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
-use vt100::Screen;
 
 mod iterm;
 mod kitty;
@@ -436,13 +436,13 @@ mod tests {
     #[test]
     fn sixel_scroll_and_alternate_screen_isolation() {
         use crate::events::Events;
-        let mut p = vt100::Parser::new_with_callbacks(
+        let mut p = retty_vt::Parser::new_with_callbacks(
             4.try_into().unwrap(),
             20.try_into().unwrap(),
             4,
             Events::default(),
         );
-        let images = |p: &vt100::Parser<Events>| p.callbacks().graphics.visible(p.screen());
+        let images = |p: &retty_vt::Parser<Events>| p.callbacks().graphics.visible(p.screen());
         p.process(b"\x1b[2;2H\x1bPq#1;2;100;0;0!8~\x1b\\");
         let visible = images(&p);
         assert_eq!((visible[0].row, visible[0].col), (1, 1));
@@ -480,7 +480,7 @@ mod tests {
             (sixel, (2, 6), (2.0, 6.0), (2.0, 6.0)),
             (iterm, (1, 1), (16.0, 16.0), (16.0, 16.0)),
         ] {
-            let mut parser = vt100::Parser::new_with_callbacks(
+            let mut parser = retty_vt::Parser::new_with_callbacks(
                 6.try_into().unwrap(),
                 20.try_into().unwrap(),
                 8,
@@ -523,7 +523,7 @@ mod tests {
     fn kitty_placements_are_independent_and_delete_without_residue() {
         use crate::events::Events;
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        let mut parser = vt100::Parser::new_with_callbacks(
+        let mut parser = retty_vt::Parser::new_with_callbacks(
             5.try_into().unwrap(),
             20.try_into().unwrap(),
             0,
@@ -599,7 +599,7 @@ mod tests {
             // CAN aborts a truncated graphics string; the next bytes are text.
             &b"\x1b_Ga=T,f=100;truncated\x18after"[..],
         ] {
-            let mut parser = vt100::Parser::new_with_callbacks(
+            let mut parser = retty_vt::Parser::new_with_callbacks(
                 4.try_into().unwrap(),
                 20.try_into().unwrap(),
                 0,
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn consecutive_images_obey_the_shared_position_limit() {
         use crate::events::Events;
-        let mut parser = vt100::Parser::new_with_callbacks(
+        let mut parser = retty_vt::Parser::new_with_callbacks(
             8.try_into().unwrap(),
             40.try_into().unwrap(),
             0,

@@ -36,6 +36,7 @@
 
 pub mod forward;
 pub mod links;
+pub mod proxy;
 pub mod relay;
 pub mod share;
 
@@ -44,6 +45,7 @@ pub use forward::{
     SshConnector, StreamControl, TcpConnector,
 };
 pub use links::{Link, Target};
+pub use proxy::{MixedProxy, UpstreamConfig, UpstreamProxy};
 pub use share::NetworkShare;
 
 /// Negotiate compression once, when OpenSSH opens the transport. Multiplexed

@@ -19,7 +19,7 @@ impl DirectShare {
         let path = machine.control_path();
         let share = NetworkShare::for_machine(&machine.id);
         std::thread::spawn(move || {
-            let mut installed = false;
+            let mut active: Option<(retty_net::MixedProxy, NetworkShare)> = None;
             let mut waiting = None;
             loop {
                 let request = if let Some(previous) = waiting.take() {
@@ -35,18 +35,47 @@ impl DirectShare {
                 // There may be no socket for the entire duration of an interactive
                 // login. Never call a second SSH login or read from the terminal.
                 let enable = request.enabled;
-                if enable && !installed && !path.exists() {
+                if enable && active.is_none() && !path.exists() {
                     waiting = Some(request);
                     continue;
                 }
-                let result = if enable == installed || (!enable && !path.exists()) {
-                    Ok(())
+                let result = if enable {
+                    if active.is_some() {
+                        Ok(())
+                    } else {
+                        match retty_net::MixedProxy::start_system() {
+                            Ok(proxy) => {
+                                let bound = share.bound_to(proxy.port());
+                                match crate::deploy::plain_forward(&path, bound, true) {
+                                    Ok(()) => {
+                                        active = Some((proxy, bound));
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                } else if let Some((proxy, bound)) = active.take() {
+                    if !path.exists() {
+                        drop(proxy);
+                        Ok(())
+                    } else {
+                        match crate::deploy::plain_forward(&path, bound, false) {
+                            Ok(()) => {
+                                drop(proxy);
+                                Ok(())
+                            }
+                            Err(e) => {
+                                active = Some((proxy, bound));
+                                Err(e)
+                            }
+                        }
+                    }
                 } else {
-                    crate::deploy::plain_forward(&path, share, enable)
+                    Ok(())
                 };
-                if result.is_ok() {
-                    installed = enable;
-                }
                 if reply.send((request, result)).is_err() {
                     break;
                 }

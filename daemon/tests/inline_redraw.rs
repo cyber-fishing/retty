@@ -1,7 +1,7 @@
 //! Regressions for inline TUI redraw primitives, pending wrap, DEC 2027 edge
 //! cases, and scrollback snapshot replay (#23).
 
-use vt100::{Callbacks, Parser, Screen};
+use retty_vt::{Callbacks, Parser, Screen};
 
 fn parser(rows: u16, cols: u16, history: usize) -> Parser {
     Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), history)
@@ -50,7 +50,7 @@ fn scosc_scorc_and_dec_1048_save_and_restore_cursor_without_stacking() {
     assert_eq!(p.screen().contents(), "\n  frame 4\nbottom 4");
     assert_eq!(
         p.screen().cell(1, 2).unwrap().fgcolor(),
-        vt100::Color::Idx(1)
+        retty_vt::Color::Idx(1)
     );
     assert!(p.callbacks().unhandled.is_empty());
 
@@ -437,7 +437,7 @@ fn rep_resets_after_non_text_ops_and_ri_outside_scroll_region_does_not_scroll() 
     assert_eq!(p.screen().contents(), "aaa");
     assert_eq!(
         p.screen().cell(0, 1).unwrap().fgcolor(),
-        vt100::Color::Idx(1)
+        retty_vt::Color::Idx(1)
     );
     p.process(b"\x1b[1;5H\x1b[3b");
     assert_eq!(p.screen().contents(), "aaa");

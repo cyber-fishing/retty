@@ -318,7 +318,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             session
                 .screen()
                 .cell(hit.row, col)
-                .is_some_and(vt100::Cell::underline)
+                .is_some_and(|cell| cell.underline())
         });
         let underline = if underlined { 0. } else { 1. };
         let mut feedback = el()

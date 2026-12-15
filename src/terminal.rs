@@ -279,15 +279,15 @@ pub struct Tracker {
     program: Option<retty_daemon::program::Signal>,
 }
 
-impl vt100::Callbacks for Tracker {
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+impl retty_vt::Callbacks for Tracker {
+    fn set_window_title(&mut self, _: &mut retty_vt::Screen, title: &[u8]) {
         let title = String::from_utf8_lossy(title).trim().to_owned();
         self.title = (!title.is_empty()).then_some(title);
     }
 
     fn unhandled_csi(
         &mut self,
-        screen: &mut vt100::Screen,
+        screen: &mut retty_vt::Screen,
         a: Option<u8>,
         b: Option<u8>,
         params: &[&[u16]],
@@ -296,11 +296,11 @@ impl vt100::Callbacks for Tracker {
         self.replies.csi(screen, a, b, params, op);
     }
 
-    fn unhandled_dcs(&mut self, screen: &mut vt100::Screen, kind: u8, data: &[u8]) {
+    fn unhandled_dcs(&mut self, screen: &mut retty_vt::Screen, kind: u8, data: &[u8]) {
         self.replies.dcs(screen, kind, data);
     }
 
-    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+    fn on_scroll(&mut self, _: retty_vt::capture::RowContents<'_>, alternate_screen: bool) {
         self.shell.scroll(alternate_screen);
         #[cfg(unix)]
         self.graphics.scroll(alternate_screen, 1);
@@ -312,20 +312,20 @@ impl vt100::Callbacks for Tracker {
     }
 
     #[cfg(unix)]
-    fn kitty_graphics(&mut self, screen: &mut vt100::Screen, data: &[u8]) {
+    fn kitty_graphics(&mut self, screen: &mut retty_vt::Screen, data: &[u8]) {
         self.graphics.kitty(screen, data, &mut self.replies);
     }
 
     #[cfg(unix)]
-    fn sixel(&mut self, screen: &mut vt100::Screen, params: &[u16], data: &[u8]) {
+    fn sixel(&mut self, screen: &mut retty_vt::Screen, params: &[u16], data: &[u8]) {
         self.graphics.sixel(screen, params, data);
     }
 
-    fn osc_cancelled(&mut self, screen: &mut vt100::Screen) {
+    fn osc_cancelled(&mut self, screen: &mut retty_vt::Screen) {
         self.links.cancel(screen);
     }
 
-    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, screen: &mut retty_vt::Screen, params: &[&[u8]]) {
         #[cfg(unix)]
         self.graphics.osc(screen, params);
         self.links.osc(screen, params);
@@ -343,18 +343,18 @@ impl vt100::Callbacks for Tracker {
         }
     }
 
-    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+    fn copy_to_clipboard(&mut self, _: &mut retty_vt::Screen, _ty: &[u8], data: &[u8]) {
         if let Some(text) = base64_decode(data).and_then(|bytes| String::from_utf8(bytes).ok()) {
             let seq = self.clipboard.as_ref().map_or(1, |(seq, _)| seq + 1);
             self.clipboard = Some((seq, text));
         }
     }
 
-    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8]) {
+    fn paste_from_clipboard(&mut self, _: &mut retty_vt::Screen, _ty: &[u8]) {
         // Clipboard reads are deliberately never answered.
     }
 
-    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+    fn audible_bell(&mut self, _: &mut retty_vt::Screen) {
         self.bell += 1;
     }
 }
@@ -410,8 +410,8 @@ fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn parser(rows: u16, cols: u16, scrollback: usize) -> vt100::Parser<Tracker> {
-    vt100::Parser::new_with_callbacks(
+fn parser(rows: u16, cols: u16, scrollback: usize) -> retty_vt::Parser<Tracker> {
+    retty_vt::Parser::new_with_callbacks(
         NonZeroU16::new(rows.max(1)).expect("rows are positive"),
         NonZeroU16::new(cols.max(1)).expect("cols are positive"),
         scrollback,
@@ -453,11 +453,11 @@ pub struct TerminalSession {
     pub page_id: String,
     pub cwd: PathBuf,
     pub shell_name: String,
-    parser: vt100::Parser<Tracker>,
+    parser: retty_vt::Parser<Tracker>,
     backend: Backend,
     events: mpsc::Receiver<Event>,
     /// A read is split at an arbitrary byte offset when it exceeds a drain budget.
-    /// vt100 is incremental, so this does not align or discard control sequences.
+    /// retty_vt is incremental, so this does not align or discard control sequences.
     pending_output: Option<(Vec<u8>, usize)>,
     queued_output: Arc<AtomicUsize>,
     input_version: std::cell::Cell<u64>,
@@ -504,7 +504,7 @@ pub type CellText = (u16, String);
 /// Inclusive grid bounds of the grapheme under `col`. DEC 2027 stores a whole
 /// cluster in one (possibly wide) cell. Snapping continuation cells gives both
 /// modes the same wide-character hit testing and copy behavior.
-pub fn grapheme_bounds(screen: &vt100::Screen, row: u16, col: u16) -> (u16, u16) {
+pub fn grapheme_bounds(screen: &retty_vt::Screen, row: u16, col: u16) -> (u16, u16) {
     let Some(cell) = screen.cell(row, col) else {
         return (col, col);
     };
@@ -513,7 +513,7 @@ pub fn grapheme_bounds(screen: &vt100::Screen, row: u16, col: u16) -> (u16, u16)
     } else {
         col
     };
-    let end = if screen.cell(row, start).is_some_and(vt100::Cell::is_wide) {
+    let end = if screen.cell(row, start).is_some_and(|cell| cell.is_wide()) {
         start.saturating_add(1).min(screen.size().1.get() - 1)
     } else {
         start
@@ -522,7 +522,7 @@ pub fn grapheme_bounds(screen: &vt100::Screen, row: u16, col: u16) -> (u16, u16)
 }
 
 /// The cells of a screen row, without trailing blanks.
-pub fn row_cells(screen: &vt100::Screen, row: u16) -> Vec<CellText> {
+pub fn row_cells(screen: &retty_vt::Screen, row: u16) -> Vec<CellText> {
     let (_, cols) = screen.size();
     let mut cells: Vec<CellText> = (0..cols.get())
         .filter_map(|col| screen.cell(row, col).map(|cell| (col, cell)))
@@ -988,7 +988,7 @@ impl TerminalSession {
         {
             self.parser.callbacks_mut().replies.release();
             if self.last_size.1 != cols {
-                // vt100 reflow changes physical row/column coordinates. Old OSC 133 positions
+                // retty_vt reflow changes physical row/column coordinates. Old OSC 133 positions
                 // cannot be mapped reliably without a marker-aware reflow pass.
                 self.command_generation = self.command_generation.wrapping_add(1);
                 self.parser.callbacks_mut().shell = Default::default();
@@ -1185,7 +1185,7 @@ impl TerminalSession {
     }
 
     fn process_output(&mut self, bytes: &[u8]) {
-        // vt100's offset is relative to the live bottom. Compensate for newly
+        // retty_vt's offset is relative to the live bottom. Compensate for newly
         // appended rows so reading retained history does not drift under flood.
         let previous_history = (self.scroll != 0).then(|| self.parser.screen().scrollback_len());
         self.parser.callbacks_mut().replies.begin_batch();
@@ -1413,7 +1413,7 @@ impl TerminalSession {
 
     /// The rows of the viewport scrolled `offset` rows back, and the offset actually reached.
     fn rows_at(&mut self, offset: usize) -> Option<(usize, Vec<Vec<CellText>>)> {
-        let collect = |screen: &vt100::Screen| {
+        let collect = |screen: &retty_vt::Screen| {
             let rows = screen.size().0.get();
             (0..rows)
                 .map(|row| row_cells(screen, row))
@@ -1502,7 +1502,7 @@ impl TerminalSession {
         }
     }
 
-    pub fn screen(&self) -> &vt100::Screen {
+    pub fn screen(&self) -> &retty_vt::Screen {
         self.parser
             .callbacks()
             .replies
@@ -1688,7 +1688,7 @@ pub struct KeyModes {
 }
 
 impl KeyModes {
-    pub fn of(screen: &vt100::Screen) -> Self {
+    pub fn of(screen: &retty_vt::Screen) -> Self {
         let flags = screen.keyboard_flags();
         Self {
             application_cursor: screen.application_cursor(),
@@ -1932,13 +1932,13 @@ pub enum MouseKind {
 /// Encodes a mouse event for the program's requested protocol, or `None` when it doesn't want it.
 /// `row` and `col` are zero-based cells.
 pub fn encode_mouse(
-    screen: &vt100::Screen,
+    screen: &retty_vt::Screen,
     kind: MouseKind,
     row: u16,
     col: u16,
     mods: rune::Mods,
 ) -> Option<Vec<u8>> {
-    use vt100::{MouseProtocolEncoding as Enc, MouseProtocolMode as Mode};
+    use retty_vt::{MouseProtocolEncoding as Enc, MouseProtocolMode as Mode};
     let mode = screen.mouse_protocol_mode();
     let wanted = match kind {
         MouseKind::Press(_) | MouseKind::WheelUp | MouseKind::WheelDown => mode != Mode::None,
@@ -2448,7 +2448,7 @@ mod tests {
         term.status = SessionStatus::Running;
         assert_eq!(
             term.screen().cursor_style(),
-            vt100::CursorStyle::BlinkUnderline
+            retty_vt::CursorStyle::BlinkUnderline
         );
         let rendered = term.render(
             &Palette::default(),
@@ -2459,7 +2459,7 @@ mod tests {
         );
         assert_eq!(
             rendered.cursor.unwrap().style,
-            vt100::CursorStyle::BlinkUnderline
+            retty_vt::CursorStyle::BlinkUnderline
         );
     }
 
@@ -2525,7 +2525,7 @@ mod tests {
 
     #[test]
     fn width_only_resize_preserves_position_after_scrolling_and_clearing() {
-        let mut vt = vt100::Parser::new(32.try_into().unwrap(), 124.try_into().unwrap(), 80);
+        let mut vt = retty_vt::Parser::new(32.try_into().unwrap(), 124.try_into().unwrap(), 80);
         vt.process(b"example\x1b[6S\x1b[2J\x1b[6;9Hanchor");
         for cols in [112, 124] {
             vt.set_size(32.try_into().unwrap(), cols.try_into().unwrap());

@@ -1,0 +1,606 @@
+use std::fmt::Write as _;
+
+use alacritty_terminal::grid::Row;
+use alacritty_terminal::index::Column;
+use alacritty_terminal::term::cell::{Cell as AlacCell, Flags};
+
+use crate::capture::{BasicFormattedCaptureRange, BasicFormattedCaptureState, row_wrapped};
+use crate::cell::{Attrs, Cell, Color};
+use crate::screen::{CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen};
+
+fn push_u8(buf: &mut String, n: u8) {
+    let mut tmp = itoa::Buffer::new();
+    buf.push_str(tmp.format(n));
+}
+
+fn push_u16(buf: &mut String, n: u16) {
+    let mut tmp = itoa::Buffer::new();
+    buf.push_str(tmp.format(n));
+}
+
+impl Attrs {
+    /// Append minimal SGR escape sequence(s) to transition from `other` to `self`.
+    pub(crate) fn write_escape_code_diff(self, buf: &mut String, other: &Self) {
+        if self == *other {
+            return;
+        }
+
+        let need_reset = (other.bold && !self.bold)
+            || (other.dim && !self.dim)
+            || (other.italic && !self.italic)
+            || (other.underline_style != 0 && self.underline_style == 0)
+            || (other.concealed && !self.concealed)
+            || (other.strikethrough && !self.strikethrough)
+            || (other.inverse && !self.inverse)
+            || (other.fgcolor != Color::Default && self.fgcolor == Color::Default)
+            || (other.bgcolor != Color::Default && self.bgcolor == Color::Default);
+
+        let base = if need_reset {
+            buf.push_str("\x1b[m");
+            if self == Self::default() {
+                return;
+            }
+            Self::default()
+        } else {
+            *other
+        };
+
+        let mut first = true;
+        let mut sep = |buf: &mut String| {
+            if first {
+                buf.push_str("\x1b[");
+                first = false;
+            } else {
+                buf.push(';');
+            }
+        };
+
+        if self.fgcolor != base.fgcolor {
+            sep(buf);
+            match self.fgcolor {
+                Color::Default => buf.push_str("39"),
+                Color::Idx(i @ 0..=7) => push_u8(buf, 30 + i),
+                Color::Idx(i @ 8..=15) => push_u8(buf, 90 + (i - 8)),
+                Color::Idx(i) => {
+                    buf.push_str("38;5;");
+                    push_u8(buf, i);
+                }
+                Color::Rgb(r, g, b) => {
+                    buf.push_str("38;2;");
+                    push_u8(buf, r);
+                    buf.push(';');
+                    push_u8(buf, g);
+                    buf.push(';');
+                    push_u8(buf, b);
+                }
+            }
+        }
+        if self.bgcolor != base.bgcolor {
+            sep(buf);
+            match self.bgcolor {
+                Color::Default => buf.push_str("49"),
+                Color::Idx(i @ 0..=7) => push_u8(buf, 40 + i),
+                Color::Idx(i @ 8..=15) => push_u8(buf, 100 + (i - 8)),
+                Color::Idx(i) => {
+                    buf.push_str("48;5;");
+                    push_u8(buf, i);
+                }
+                Color::Rgb(r, g, b) => {
+                    buf.push_str("48;2;");
+                    push_u8(buf, r);
+                    buf.push(';');
+                    push_u8(buf, g);
+                    buf.push(';');
+                    push_u8(buf, b);
+                }
+            }
+        }
+        if self.bold && !base.bold {
+            sep(buf);
+            buf.push('1');
+        }
+        if self.dim && !base.dim {
+            sep(buf);
+            buf.push('2');
+        }
+        if self.italic && !base.italic {
+            sep(buf);
+            buf.push('3');
+        }
+        if self.underline_style != base.underline_style && self.underline_style != 0 {
+            sep(buf);
+            match self.underline_style {
+                1 => buf.push('4'),
+                n => {
+                    buf.push_str("4:");
+                    push_u8(buf, n);
+                }
+            }
+        }
+        if self.inverse && !base.inverse {
+            sep(buf);
+            buf.push('7');
+        }
+        if self.concealed && !base.concealed {
+            sep(buf);
+            buf.push('8');
+        }
+        if self.strikethrough && !base.strikethrough {
+            sep(buf);
+            buf.push('9');
+        }
+        if !first {
+            buf.push('m');
+        }
+    }
+}
+
+fn push_cup(buf: &mut String, row: u16, col: u16) {
+    buf.push_str("\x1b[");
+    if row != 0 || col != 0 {
+        push_u16(buf, row + 1);
+        if col != 0 {
+            buf.push(';');
+            push_u16(buf, col + 1);
+        }
+    }
+    buf.push('H');
+}
+
+fn cell_is_default_blank(cell: &Cell) -> bool {
+    !cell.has_contents() && !cell.is_wide_continuation() && !cell.attrs().has_visible_style()
+}
+
+pub(crate) fn write_row_formatted_basic(
+    row: &Row<AlacCell>,
+    writer: &mut impl std::fmt::Write,
+    attrs: &mut Attrs,
+) -> std::fmt::Result {
+    let wrapped = row_wrapped(row);
+    let cols = row.len();
+    let end = if wrapped {
+        cols
+    } else {
+        let mut last = 0;
+        for c in (0..cols).rev() {
+            let cell = Cell::from_alac(&row[Column(c)]);
+            if cell.has_contents() || cell.attrs().has_visible_style() {
+                last = c + 1;
+                break;
+            }
+        }
+        last
+    };
+
+    let mut sgr = String::new();
+    for c in 0..end {
+        let alac = &row[Column(c)];
+        if alac
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let cell = Cell::from_alac(alac);
+        let cell_attrs = cell.attrs();
+        if cell_attrs != *attrs {
+            sgr.clear();
+            cell_attrs.write_escape_code_diff(&mut sgr, attrs);
+            writer.write_str(&sgr)?;
+            *attrs = cell_attrs;
+        }
+        if cell.has_contents() {
+            writer.write_str(cell.contents())?;
+        } else {
+            writer.write_char(' ')?;
+        }
+    }
+    Ok(())
+}
+
+impl Screen {
+    fn needs_grapheme_cluster_for_replay(&self) -> bool {
+        let (rows, cols) = self.size();
+        for row in 0..rows.get() {
+            for col in 0..cols.get() {
+                if self
+                    .cell(row, col)
+                    .is_some_and(|c| c.needs_grapheme_cluster())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn write_contents_formatted(&self, contents: &mut String) {
+        let grapheme_cluster =
+            self.grapheme_cluster_mode() || self.needs_grapheme_cluster_for_replay();
+        if grapheme_cluster {
+            contents.push_str("\x1b[?2027h");
+        }
+        contents.push_str(if self.hide_cursor() {
+            "\x1b[?25l"
+        } else {
+            "\x1b[?25h"
+        });
+        contents.push_str("\x1b[m\x1b[H\x1b[J");
+
+        let (rows, cols) = self.size();
+        let (rows, cols) = (rows.get(), cols.get());
+
+        let mut cur_row = 0u16;
+        let mut cur_col = 0u16;
+        let mut cur_pending_wrap = false;
+        let mut cur_attrs = Attrs::default();
+        let mut prev_wrapped = false;
+        let mut prev_ended_with_wide_spacer = false;
+
+        for r in 0..rows {
+            let wrapped = self.row_wrapped(r);
+            let row_ends_with_wide_spacer = wrapped
+                && cols >= 2
+                && self
+                    .cell(r, cols - 1)
+                    .is_some_and(|c| c.is_leading_wide_spacer());
+
+            let end_col = if wrapped {
+                if row_ends_with_wide_spacer {
+                    cols - 1
+                } else {
+                    cols
+                }
+            } else {
+                let mut last = 0u16;
+                for c in (0..cols).rev() {
+                    if let Some(cell) = self.cell(r, c)
+                        && !cell_is_default_blank(&cell)
+                    {
+                        last = c + 1;
+                        break;
+                    }
+                }
+                last
+            };
+
+            let start_col = if prev_wrapped {
+                0
+            } else {
+                let mut first = end_col;
+                for c in 0..end_col {
+                    if let Some(cell) = self.cell(r, c)
+                        && !cell_is_default_blank(&cell)
+                    {
+                        first = c;
+                        break;
+                    }
+                }
+                first
+            };
+
+            if prev_wrapped {
+                // Preserve soft-wrap flag on row r - 1 without issuing CUP in between.
+                if prev_ended_with_wide_spacer {
+                    let first_is_wide = self.cell(r, 0).is_some_and(|c| c.is_wide());
+                    if !first_is_wide {
+                        // Row r - 1 ended at cols - 1 without pending wrap, and row r no longer
+                        // starts with a wide char. Emit a blank at (r - 1, cols - 1) first to enter
+                        // pending wrap so emitting (r, 0) sets WRAPLINE cleanly.
+                        let pad_attrs = self
+                            .cell(r - 1, cols - 1)
+                            .map(|c| c.attrs())
+                            .unwrap_or_default();
+                        pad_attrs.write_escape_code_diff(contents, &cur_attrs);
+                        cur_attrs = pad_attrs;
+                        contents.push(' ');
+                        cur_pending_wrap = true;
+                    }
+                }
+                if end_col == 0 {
+                    // Empty wrapped continuation row: write a single blank cell at (r, 0) so
+                    // wrapline() marks row r - 1 as wrapped.
+                    let blank_attrs = self.cell(r, 0).map(|c| c.attrs()).unwrap_or_default();
+                    blank_attrs.write_escape_code_diff(contents, &cur_attrs);
+                    cur_attrs = blank_attrs;
+                    contents.push(' ');
+                    cur_row = r;
+                    cur_col = if cols > 1 { 1 } else { 0 };
+                    cur_pending_wrap = cols == 1;
+                    prev_wrapped = wrapped;
+                    prev_ended_with_wide_spacer = row_ends_with_wide_spacer;
+                    continue;
+                }
+            } else if start_col < end_col {
+                if cur_row != r || cur_col != start_col || cur_pending_wrap {
+                    push_cup(contents, r, start_col);
+                    cur_row = r;
+                    cur_col = start_col;
+                    cur_pending_wrap = false;
+                }
+            } else {
+                prev_wrapped = wrapped;
+                prev_ended_with_wide_spacer = row_ends_with_wide_spacer;
+                continue;
+            }
+
+            let mut c = start_col;
+            while c < end_col {
+                let Some(cell) = self.cell(r, c) else {
+                    c += 1;
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    c += 1;
+                    continue;
+                }
+                let cell_attrs = cell.attrs();
+                cell_attrs.write_escape_code_diff(contents, &cur_attrs);
+                cur_attrs = cell_attrs;
+                let text = if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    " "
+                };
+                contents.push_str(text);
+                let width = if cell.is_wide() && c + 1 < cols { 2 } else { 1 };
+                cur_row = r;
+                if c + width >= cols {
+                    cur_col = cols - 1;
+                    cur_pending_wrap = true;
+                } else {
+                    cur_col = c + width;
+                    cur_pending_wrap = false;
+                }
+                c += width;
+            }
+
+            prev_wrapped = wrapped;
+            prev_ended_with_wide_spacer = row_ends_with_wide_spacer;
+        }
+
+        // Restore cursor position.
+        let (target_row, target_col_raw) = self.cursor_position();
+        if self.scrollback() > 0 {
+            let target_col = target_col_raw.min(cols - 1);
+            if cur_row != target_row || cur_col != target_col || cur_pending_wrap {
+                push_cup(contents, target_row, target_col);
+            }
+        } else if target_col_raw >= cols {
+            // Pending wrap on live screen.
+            if cur_row != target_row || !cur_pending_wrap {
+                let mut pos_col = cols - 1;
+                if self
+                    .cell(target_row, pos_col)
+                    .is_some_and(|c| c.is_wide_continuation())
+                {
+                    pos_col = cols.saturating_sub(2);
+                }
+                let end_cell = self.cell(target_row, pos_col);
+                if let Some(cell) = end_cell
+                    && cell.has_contents()
+                {
+                    push_cup(contents, target_row, pos_col);
+                    let cell_attrs = cell.attrs();
+                    cell_attrs.write_escape_code_diff(contents, &cur_attrs);
+                    cur_attrs = cell_attrs;
+                    contents.push_str(cell.contents());
+                } else {
+                    // Pending wrap over an empty rightmost cell: write a space to enter
+                    // pending wrap, save cursor, erase that space via ECH, then restore cursor.
+                    push_cup(contents, target_row, cols - 1);
+                    let cell_attrs = self
+                        .cell(target_row, cols - 1)
+                        .map(|c| c.attrs())
+                        .unwrap_or_default();
+                    cell_attrs.write_escape_code_diff(contents, &cur_attrs);
+                    cur_attrs = cell_attrs;
+                    contents.push_str(" \x1b7\x1b[1X\x1b8");
+                }
+            }
+        } else if cur_row != target_row || cur_col != target_col_raw || cur_pending_wrap {
+            push_cup(contents, target_row, target_col_raw);
+        }
+
+        // Restore active template SGR attributes.
+        let active_attrs = self.template_attrs();
+        active_attrs.write_escape_code_diff(contents, &cur_attrs);
+
+        if grapheme_cluster && !self.grapheme_cluster_mode() {
+            contents.push_str("\x1b[?2027l");
+        }
+    }
+
+    pub(crate) fn write_contents_diff(&self, contents: &mut String, _prev: &Self) {
+        self.write_contents_formatted(contents);
+    }
+
+    pub(crate) fn write_attributes_formatted(&self, contents: &mut String) {
+        contents.push_str("\x1b[m");
+        let active = self.template_attrs();
+        active.write_escape_code_diff(contents, &Attrs::default());
+    }
+
+    pub(crate) fn write_input_mode_formatted(&self, contents: &mut String) {
+        if !self.alternate_scroll() {
+            contents.push_str("\x1b[?1007l");
+        }
+        if self.report_focus() {
+            contents.push_str("\x1b[?1004h");
+        }
+        if self.report_color_scheme() {
+            contents.push_str("\x1b[?2031h");
+        }
+        if self.keyboard_flags() != 0 {
+            let _ = write!(contents, "\x1b[={}u", self.keyboard_flags());
+        }
+        if self.modify_other_keys() != 0 {
+            let _ = write!(contents, "\x1b[>4;{}m", self.modify_other_keys());
+        }
+        if !self.autowrap() {
+            contents.push_str("\x1b[?7l");
+        }
+        if self.application_keypad() {
+            contents.push_str("\x1b=");
+        }
+        if self.application_cursor() {
+            contents.push_str("\x1b[?1h");
+        }
+        if self.bracketed_paste() {
+            contents.push_str("\x1b[?2004h");
+        }
+        write_mouse_mode(
+            contents,
+            self.mouse_protocol_mode(),
+            MouseProtocolMode::None,
+        );
+        write_mouse_encoding(
+            contents,
+            self.mouse_protocol_encoding(),
+            MouseProtocolEncoding::Default,
+        );
+        write_cursor_style(contents, self.cursor_style(), CursorStyle::Default);
+    }
+
+    pub(crate) fn write_input_mode_diff(&self, contents: &mut String, prev: &Self) {
+        if self.alternate_scroll() != prev.alternate_scroll() {
+            contents.push_str(if self.alternate_scroll() {
+                "\x1b[?1007h"
+            } else {
+                "\x1b[?1007l"
+            });
+        }
+        if self.report_focus() != prev.report_focus() {
+            contents.push_str(if self.report_focus() {
+                "\x1b[?1004h"
+            } else {
+                "\x1b[?1004l"
+            });
+        }
+        if self.report_color_scheme() != prev.report_color_scheme() {
+            contents.push_str(if self.report_color_scheme() {
+                "\x1b[?2031h"
+            } else {
+                "\x1b[?2031l"
+            });
+        }
+        if self.keyboard_flags() != prev.keyboard_flags() {
+            let _ = write!(contents, "\x1b[={}u", self.keyboard_flags());
+        }
+        if self.modify_other_keys() != prev.modify_other_keys() {
+            let _ = write!(contents, "\x1b[>4;{}m", self.modify_other_keys());
+        }
+        if self.autowrap() != prev.autowrap() {
+            contents.push_str(if self.autowrap() {
+                "\x1b[?7h"
+            } else {
+                "\x1b[?7l"
+            });
+        }
+        if self.application_keypad() != prev.application_keypad() {
+            contents.push_str(if self.application_keypad() {
+                "\x1b="
+            } else {
+                "\x1b>"
+            });
+        }
+        if self.application_cursor() != prev.application_cursor() {
+            contents.push_str(if self.application_cursor() {
+                "\x1b[?1h"
+            } else {
+                "\x1b[?1l"
+            });
+        }
+        if self.bracketed_paste() != prev.bracketed_paste() {
+            contents.push_str(if self.bracketed_paste() {
+                "\x1b[?2004h"
+            } else {
+                "\x1b[?2004l"
+            });
+        }
+        write_mouse_mode(
+            contents,
+            self.mouse_protocol_mode(),
+            prev.mouse_protocol_mode(),
+        );
+        write_mouse_encoding(
+            contents,
+            self.mouse_protocol_encoding(),
+            prev.mouse_protocol_encoding(),
+        );
+        write_cursor_style(contents, self.cursor_style(), prev.cursor_style());
+    }
+
+    pub(crate) fn write_contents_formatted_basic_impl(
+        &self,
+        writer: &mut impl std::fmt::Write,
+        range: BasicFormattedCaptureRange<'_>,
+    ) -> std::fmt::Result {
+        match range {
+            BasicFormattedCaptureRange::Visible => {
+                let mut state = BasicFormattedCaptureState::default();
+                for row in self.visible_alac_rows() {
+                    crate::capture::RowContents(row).write_formatted_basic(writer, &mut state)?;
+                }
+            }
+            BasicFormattedCaptureRange::Full(state) => {
+                for row in self.all_alac_rows() {
+                    crate::capture::RowContents(row).write_formatted_basic(writer, state)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_mouse_mode(buf: &mut String, cur: MouseProtocolMode, prev: MouseProtocolMode) {
+    if cur == prev {
+        return;
+    }
+    match prev {
+        MouseProtocolMode::None => {}
+        MouseProtocolMode::Press => buf.push_str("\x1b[?9l"),
+        MouseProtocolMode::PressRelease => buf.push_str("\x1b[?1000l"),
+        MouseProtocolMode::ButtonMotion => buf.push_str("\x1b[?1002l"),
+        MouseProtocolMode::AnyMotion => buf.push_str("\x1b[?1003l"),
+    }
+    match cur {
+        MouseProtocolMode::None => {}
+        MouseProtocolMode::Press => buf.push_str("\x1b[?9h"),
+        MouseProtocolMode::PressRelease => buf.push_str("\x1b[?1000h"),
+        MouseProtocolMode::ButtonMotion => buf.push_str("\x1b[?1002h"),
+        MouseProtocolMode::AnyMotion => buf.push_str("\x1b[?1003h"),
+    }
+}
+
+fn write_mouse_encoding(buf: &mut String, cur: MouseProtocolEncoding, prev: MouseProtocolEncoding) {
+    if cur == prev {
+        return;
+    }
+    match prev {
+        MouseProtocolEncoding::Default => {}
+        MouseProtocolEncoding::Utf8 => buf.push_str("\x1b[?1005l"),
+        MouseProtocolEncoding::Sgr => buf.push_str("\x1b[?1006l"),
+    }
+    match cur {
+        MouseProtocolEncoding::Default => {}
+        MouseProtocolEncoding::Utf8 => buf.push_str("\x1b[?1005h"),
+        MouseProtocolEncoding::Sgr => buf.push_str("\x1b[?1006h"),
+    }
+}
+
+fn write_cursor_style(buf: &mut String, cur: CursorStyle, prev: CursorStyle) {
+    if cur == prev {
+        return;
+    }
+    let code = match cur {
+        CursorStyle::Default => "\x1b[0 q",
+        CursorStyle::BlinkBlock => "\x1b[1 q",
+        CursorStyle::SteadyBlock => "\x1b[2 q",
+        CursorStyle::BlinkUnderline => "\x1b[3 q",
+        CursorStyle::SteadyUnderline => "\x1b[4 q",
+        CursorStyle::BlinkVerticalBar => "\x1b[5 q",
+        CursorStyle::SteadyVerticalBar => "\x1b[6 q",
+    };
+    buf.push_str(code);
+}

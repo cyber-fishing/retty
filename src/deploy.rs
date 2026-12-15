@@ -667,6 +667,7 @@ pub struct Connection {
     pub route_id: String,
     pub route_label: String,
     shared: Option<NetworkShare>,
+    share_proxy: Option<retty_net::MixedProxy>,
 }
 
 impl Connection {
@@ -779,6 +780,7 @@ impl Connection {
             route_id: route.id.clone(),
             route_label: route.display_label(&crate::i18n::APP),
             shared: None,
+            share_proxy: None,
         };
         connection.share(routed.network_share())?;
         Ok(connection)
@@ -855,6 +857,7 @@ impl Connection {
             route_id: route.id.clone(),
             route_label: route.display_label(&crate::i18n::APP),
             shared: None,
+            share_proxy: None,
         }))
     }
 
@@ -882,6 +885,7 @@ impl Connection {
         {
             self.network = None;
             self.shared = None;
+            self.share_proxy = None;
         }
     }
 
@@ -947,18 +951,29 @@ impl Connection {
     }
     pub fn share(&mut self, next: Option<NetworkShare>) -> Result<()> {
         self.check_network();
-        if next == self.shared {
+        if next.map(|s| s.remote_port) == self.shared.map(|s| s.remote_port) {
             return Ok(());
         }
         if let Some(previous) = self.shared {
             self.network()?.forward(&previous.control_args(false))?;
             self.shared = None;
+            self.share_proxy = None;
         }
-        if let Some(share) = next {
-            self.network()?
-                .forward(&share.control_args(true))
-                .map_err(|e| tr!("deploy.share", error = e))?;
-            self.shared = next;
+        if let Some(mut share) = next {
+            let proxy = if share.local_proxy_port.is_none() {
+                let p = retty_net::MixedProxy::start_system()
+                    .map_err(|e| tr!("deploy.share", error = e))?;
+                share.local_proxy_port = Some(p.port());
+                Some(p)
+            } else {
+                None
+            };
+            if let Err(e) = self.network()?.forward(&share.control_args(true)) {
+                drop(proxy);
+                return Err(tr!("deploy.share", error = e));
+            }
+            self.share_proxy = proxy;
+            self.shared = Some(share);
         }
         Ok(())
     }
@@ -1097,6 +1112,59 @@ mod ssh_tests {
         socks.read_exact(&mut reply).unwrap();
         assert_eq!(reply, [5, 0]);
         drop(socks);
+
+        // Verify the exact same SSH reverse-forwarded port also serves HTTP CONNECT
+        // (for pip, npm, apt, wget, node, go, etc.) and SOCKS4a.
+        let echo_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut conn, _) = echo_listener.accept().unwrap();
+                let mut buf = [0u8; 32];
+                let n = conn.read(&mut buf).unwrap();
+                std::io::Write::write_all(&mut conn, b"OK:").unwrap();
+                std::io::Write::write_all(&mut conn, &buf[..n]).unwrap();
+                let _ = conn.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        let mut http_conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        http_conn
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        std::io::Write::write_all(
+            &mut http_conn,
+            format!(
+                "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut ok_head = [0u8; 39];
+        http_conn.read_exact(&mut ok_head).unwrap();
+        assert_eq!(&ok_head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        std::io::Write::write_all(&mut http_conn, b"http-ssh").unwrap();
+        http_conn.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        http_conn.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"OK:http-ssh");
+
+        let mut s4 = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s4.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut req4 = vec![4u8, 1];
+        req4.extend_from_slice(&echo_port.to_be_bytes());
+        req4.extend_from_slice(&[0, 0, 0, 1, 0]);
+        req4.extend_from_slice(b"localhost\0");
+        std::io::Write::write_all(&mut s4, &req4).unwrap();
+        let mut rep4 = [0u8; 8];
+        s4.read_exact(&mut rep4).unwrap();
+        assert_eq!(&rep4[..2], &[0, 0x5A]);
+        std::io::Write::write_all(&mut s4, b"s4a-ssh").unwrap();
+        s4.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut got4 = Vec::new();
+        s4.read_to_end(&mut got4).unwrap();
+        assert_eq!(got4, b"OK:s4a-ssh");
+        echo_t.join().unwrap();
+
         second.share(None).unwrap();
         c.close(session.id).unwrap();
         assert!(c.list().unwrap().is_empty());

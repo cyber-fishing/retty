@@ -143,7 +143,7 @@ fn shortcut(mods: rune::Mods) -> bool {
 
 /// Follow soft wraps only. Notebook URLs commonly split across three or more
 /// visual rows. A hard line break must never become part of the token.
-fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<LinkHit> {
+fn link_at_cell(screen: &retty_vt::Screen, row: u16, col: u16) -> Option<LinkHit> {
     let (rows, cols) = screen.size();
     let col = if screen.cell(row, col)?.is_wide_continuation() {
         col.checked_sub(1)?
@@ -172,7 +172,7 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<LinkHit> {
                 || (c + 1 == cols.get()
                     && !cell.has_contents()
                     && screen.row_wrapped(r)
-                    && screen.cell(r + 1, 0).is_some_and(vt100::Cell::is_wide))
+                    && screen.cell(r + 1, 0).is_some_and(|next| next.is_wide()))
             {
                 continue;
             }
@@ -224,14 +224,16 @@ fn link_at_cell(screen: &vt100::Screen, row: u16, col: u16) -> Option<LinkHit> {
     })
 }
 
-fn osc8_label(screen: &vt100::Screen, row: u16, cols: &std::ops::Range<u16>) -> String {
-    cols.clone()
-        .filter_map(|c| screen.cell(row, c))
-        .filter(|cell| !cell.is_wide_continuation())
-        .map(vt100::Cell::contents)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+fn osc8_label(screen: &retty_vt::Screen, row: u16, cols: &std::ops::Range<u16>) -> String {
+    let mut text = String::new();
+    for c in cols.clone() {
+        if let Some(cell) = screen.cell(row, c)
+            && !cell.is_wide_continuation()
+        {
+            text.push_str(cell.contents());
+        }
+    }
+    text.trim().to_owned()
 }
 
 #[cfg(unix)]
@@ -354,7 +356,7 @@ impl AppState {
         };
         let active = shortcut(mods)
             || (mods == rune::Mods::NONE
-                && session.screen().mouse_protocol_mode() == vt100::MouseProtocolMode::None);
+                && session.screen().mouse_protocol_mode() == retty_vt::MouseProtocolMode::None);
         let key = (id, row, col);
         if !active {
             self.link_hover = None;
@@ -1147,7 +1149,7 @@ mod tests {
 
     #[test]
     fn wrapped_link_preserves_token_and_obeys_real_newlines() {
-        let mut p = vt100::Parser::new(8.try_into().unwrap(), 22.try_into().unwrap(), 50);
+        let mut p = retty_vt::Parser::new(8.try_into().unwrap(), 22.try_into().unwrap(), 50);
         let url = "https://localhost:9999/lab/tree?token=abcdef123456#section";
         p.process(format!("地址 {url}\r\nnext").as_bytes());
         for (row, col) in [(0, 5), (1, 12), (2, 3)] {
@@ -1157,7 +1159,7 @@ mod tests {
             );
         }
         assert!(link_at_cell(p.screen(), 3, 1).is_none());
-        let mut restored = vt100::Parser::new(8.try_into().unwrap(), 22.try_into().unwrap(), 0);
+        let mut restored = retty_vt::Parser::new(8.try_into().unwrap(), 22.try_into().unwrap(), 0);
         restored.process(p.screen().state_formatted().as_bytes());
         assert_eq!(
             link_at_cell(restored.screen(), 1, 12).unwrap().target,
@@ -1167,7 +1169,7 @@ mod tests {
 
     #[test]
     fn link_hit_testing_respects_wide_cells_and_grid_bounds() {
-        let mut p = vt100::Parser::new(6.try_into().unwrap(), 40.try_into().unwrap(), 0);
+        let mut p = retty_vt::Parser::new(6.try_into().unwrap(), 40.try_into().unwrap(), 0);
         let url = "https://example.org/文";
         p.process(
             format!("中{url}。\r\n>\r\n)\r\nfile:///tmp/x\r\nmailto:a@example.org").as_bytes(),
@@ -1240,7 +1242,7 @@ mod tests {
     #[test]
     fn clipped_wrap_does_not_open_a_truncated_url() {
         for cols in [16u16, 17] {
-            let mut p = vt100::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 10);
+            let mut p = retty_vt::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 10);
             p.process(b"first\r\nhttp://localhost:8888/lab");
             assert!(link_at_cell(p.screen(), 0, 0).is_some());
             p.screen_mut().set_scrollback(1);

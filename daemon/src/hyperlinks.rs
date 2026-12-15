@@ -1,8 +1,8 @@
 //! OSC 8 links belong to displayed cells, not to matching strings elsewhere.
-//! vt100 carries opaque hyperlink identifiers beside cells without changing Cell.
+//! retty-vt carries opaque hyperlink identifiers beside cells via alacritty_terminal.
+use retty_vt::Screen;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use vt100::{Cell, Screen};
 
 const MAX_URL: usize = 8192;
 const MAX_SPANS: usize = 128;
@@ -166,10 +166,12 @@ impl Links {
     }
 
     fn label_allows(screen: &Screen, row: u16, start: u16, end: u16, url: &str) -> bool {
-        let label = (start..end)
-            .filter_map(|col| screen.cell(row, col))
-            .map(Cell::contents)
-            .collect::<String>();
+        let mut label = String::new();
+        for col in start..end {
+            if let Some(cell) = screen.cell(row, col) {
+                label.push_str(cell.contents());
+            }
+        }
         let label = label.trim();
         !allowed(label) || url.starts_with(label)
     }
@@ -263,8 +265,8 @@ impl Links {
 mod tests {
     use super::*;
     use crate::events::Events;
-    fn parser() -> vt100::Parser<Events> {
-        vt100::Parser::new_with_callbacks(
+    fn parser() -> retty_vt::Parser<Events> {
+        retty_vt::Parser::new_with_callbacks(
             3.try_into().unwrap(),
             12.try_into().unwrap(),
             2,

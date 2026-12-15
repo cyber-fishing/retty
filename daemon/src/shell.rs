@@ -3,9 +3,9 @@
 //! Lines are absolute for the lifetime of the terminal. `State::first_line` maps them to the
 //! currently retained history, whose row zero is at that line. This keeps snapshots stable while
 //! output scrolls and lets a client discard boundaries that are no longer in scrollback.
+use retty_vt::Screen;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use vt100::Screen;
 
 pub const COMMAND_LIMIT: usize = 128;
 
@@ -159,7 +159,7 @@ impl Commands {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vt100::Parser;
+    use retty_vt::Parser;
 
     #[test]
     fn records_all_boundaries_and_exit_status() {

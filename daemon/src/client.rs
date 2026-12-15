@@ -252,6 +252,87 @@ impl Client {
         }
     }
 
+    /// Updates this daemon's persisted mesh security policy (`allow_exec`, `allow_send`).
+    pub fn set_relay_policy(
+        &mut self,
+        allow_exec: Option<bool>,
+        allow_send: Option<bool>,
+    ) -> io::Result<crate::RelayStatus> {
+        match self.call(&Request::RelayPolicy {
+            allow_exec,
+            allow_send,
+        })? {
+            Response::RelayStatus(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Lists online daemon peers reachable through connected relay hubs or this daemon's local hub.
+    pub fn mesh_peers(&mut self) -> io::Result<Vec<crate::MeshPeer>> {
+        match self.call(&Request::MeshPeers)? {
+            Response::MeshPeers(peers) => Ok(peers),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Executes a command directly on a remote peer's `retty-daemon` via relay hub (no SSH).
+    pub fn mesh_exec(
+        &mut self,
+        node: String,
+        command: String,
+        args: Vec<String>,
+        cwd: Option<std::path::PathBuf>,
+        timeout_secs: Option<u64>,
+    ) -> io::Result<crate::MeshExecResult> {
+        let clamped = crate::mesh::clamp_timeout_secs(timeout_secs);
+        let _ = self
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(clamped.saturating_add(30))));
+        let res = self.call(&Request::MeshExec {
+            node,
+            command,
+            args,
+            cwd,
+            timeout_secs: Some(clamped),
+        });
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(15)));
+        match res? {
+            Response::MeshExec(out) => Ok(out),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Streams an already-open regular file directly to a peer daemon via relay hub (no SSH).
+    pub fn mesh_send_file(
+        path: &Path,
+        node: String,
+        name: String,
+        file: &mut std::fs::File,
+    ) -> io::Result<crate::MeshSendResult> {
+        use std::io::{Read, Seek};
+        crate::Transfer::check_name(&name)?;
+        let bytes = crate::Transfer::input_size(file)?;
+        file.rewind()?;
+        let mut client = Self::connect(path)?;
+        client
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(60)))?;
+        client
+            .stream
+            .set_write_timeout(Some(Duration::from_secs(60)))?;
+        client.ack(&Request::MeshSend { node, name, bytes })?;
+        if io::copy(&mut file.take(bytes), &mut client.stream)? != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "source changed while sending",
+            ));
+        }
+        match check(read_message(&mut client.stream, RESPONSE_LIMIT)?)? {
+            Response::MeshSent(result) => Ok(result),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Opens a dedicated connection that streams frames. Unknown ids fail with `NotFound`.
     pub fn attach(path: &Path, id: SessionId) -> io::Result<Attachment> {
         Self::attach_with(path, id, AttachOptions::default())

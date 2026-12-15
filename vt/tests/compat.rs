@@ -1,0 +1,168 @@
+//! Compatibility tests for Alacritty-backed `retty-vt`: Bubble Tea v2 / ultraviolet
+//! inline diff redraws, wrapped OSC 8 + CJK, IRM/LNM/tabstops, DECRC hyperlink isolation,
+//! `state_formatted` round-trips, and extreme narrow dimensions.
+
+use std::num::NonZeroU16;
+
+use retty_vt::{Color, Parser};
+
+fn parser(rows: u16, cols: u16, history: usize) -> Parser {
+    Parser::new(
+        NonZeroU16::new(rows).unwrap(),
+        NonZeroU16::new(cols).unwrap(),
+        history,
+    )
+}
+
+#[test]
+fn bubble_tea_inline_streaming_with_cjk_wrapped_links_and_spinner_stays_aligned() {
+    // Reproduces the exact Bubble Tea v2 / ultraviolet inline pattern:
+    // - Streaming CJK prose interspersed with wrapped OSC 8 hyperlinks
+    // - Below the prose: a dynamic status/spinner footer redrawn via CUU + CR + EL/ED
+    //   and horizontal jumps using HT / CHT / CHA / ECH / REP.
+    let mut p = parser(12, 48, 200);
+    p.process(b"\x1b[?2027h");
+
+    // Step 1: print wrapped markdown bullet with a wrapped link and CJK text.
+    p.process("• ".as_bytes());
+    p.screen_mut().set_active_hyperlink(10);
+    p.process("\x1b[4;38;2;133;185;250mcrates/pica-ui/src/workbench_chrome/dock_view/pane.rs:69-98\x1b[0m".as_bytes());
+    p.screen_mut().set_active_hyperlink(0);
+    p.process("：标签拖拽状态没有清理\r\n\r\n".as_bytes());
+
+    // Step 2: 20 frames of inline status + input box redraw using relative moves, tabs, REP, EL.
+    let rule = "─".repeat(48);
+    let mut first_footer = true;
+    for step in 0..20usize {
+        if !first_footer {
+            // Move up 4 lines from bottom of footer, clear to end of screen, redraw cleanly.
+            p.process(b"\x1b[4A\r\x1b[0J");
+        }
+        first_footer = false;
+        let streamed = match step {
+            0..=4 => "你想把哪",
+            5..=9 => "你想把哪些提成 Issue，",
+            10..=14 => "你想把哪些提成 Issue，还是部分直接",
+            _ => "你想把哪些提成 Issue，还是部分直接一起修？",
+        };
+        let spinner = ['⠋', '⠙', '⠹', '⠸'][step % 4];
+        p.process(
+            format!(
+                "{streamed}\r\n{spinner} Working...\x1b[1G\x1b[20Cstep {step:02}\x1b[K\r\n{rule}\r\n> 输入测试\x1b[2K\r> 输入测试 {step:02}\r\n{rule}"
+            )
+            .as_bytes(),
+        );
+    }
+
+    let rendered = p.screen().contents();
+    // No duplicated path stamps or vertical stair-stepping!
+    assert_eq!(
+        rendered.matches("pane.rs:69-98").count(),
+        1,
+        "wrapped hyperlink must appear exactly once:\n{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("Working...").count(),
+        1,
+        "spinner line must never duplicate:\n{rendered}"
+    );
+    assert!(rendered.contains("你想把哪些提成 Issue，还是部分直接一起修？"));
+    assert!(rendered.contains("> 输入测试 19"));
+    assert_eq!(p.screen().scrollback_len(), 0);
+
+    // Hyperlink covers the wrapped path and stops immediately at the Chinese punctuation.
+    assert_eq!(p.screen().hyperlink(0, 2), 10);
+    assert_eq!(p.screen().hyperlink(1, 0), 10);
+    assert_eq!(p.screen().hyperlink(0, 0), 0);
+
+    // Replay through state_formatted must reproduce every visible line and cursor identically.
+    let snapshot = p.screen().state_formatted();
+    let mut replay = parser(12, 48, 0);
+    replay.process(snapshot.as_bytes());
+    assert_eq!(replay.screen().contents(), rendered);
+    assert_eq!(
+        replay.screen().cursor_position(),
+        p.screen().cursor_position()
+    );
+}
+
+#[test]
+fn decrc_does_not_resurrect_closed_osc8_hyperlink() {
+    let mut p = parser(3, 16, 0);
+    p.screen_mut().set_active_hyperlink(77);
+    p.process(b"link\x1b7");
+    p.screen_mut().set_active_hyperlink(0);
+    p.process(b" plain\x1b8X");
+    assert_eq!(p.screen().hyperlink(0, 0), 77);
+    assert_eq!(p.screen().hyperlink(0, 3), 77);
+    assert_eq!(p.screen().hyperlink(0, 4), 0);
+    assert_eq!(p.screen().cell(0, 4).unwrap().contents(), "X");
+}
+
+#[test]
+fn irm_insert_mode_lnm_and_custom_tabstops_work() {
+    // IRM (CSI 4 h / l) inserts characters in place instead of overwriting.
+    let mut p = parser(4, 16, 0);
+    p.process(b"ac\x1b[1;2H\x1b[4hb\x1b[4ld");
+    assert_eq!(p.screen().contents(), "abd");
+
+    // LNM (CSI 20 h / l) turns LF into CR+LF.
+    let mut p2 = parser(4, 16, 0);
+    p2.process(b"\x1b[20hab\ncd\x1b[20l\nef");
+    assert_eq!(p2.screen().contents(), "ab\ncd\n  ef");
+
+    // Custom tabstops via TBC (CSI 3 g) + HTS (ESC H).
+    let mut p3 = parser(2, 20, 0);
+    p3.process(b"\x1b[3g\x1b[1;5H\x1bH\x1b[1;12H\x1bH\x1b[1;1H\tA\tB");
+    assert_eq!(p3.screen().cell(0, 4).unwrap().contents(), "A");
+    assert_eq!(p3.screen().cell(0, 11).unwrap().contents(), "B");
+}
+
+#[test]
+fn state_formatted_round_trips_styles_undercurl_truecolor_and_wide_wraps() {
+    let mut p = parser(4, 10, 10);
+    p.process(b"\x1b[?2027h");
+    p.process(
+        "\x1b[1;3;4:3;38;2;12;34;56;48;5;236m123456789中\x1b[0m\r\n👩\u{200d}💻🇫🇷".as_bytes(),
+    );
+
+    let snapshot = p.screen().state_formatted();
+    let mut replay = parser(4, 10, 0);
+    replay.process(snapshot.as_bytes());
+
+    assert_eq!(replay.screen().contents(), p.screen().contents());
+    assert_eq!(
+        replay.screen().cursor_position(),
+        p.screen().cursor_position()
+    );
+    assert!(replay.screen().row_wrapped(0));
+    let lead = replay.screen().cell(0, 0).unwrap();
+    assert!(lead.bold() && lead.italic());
+    assert_eq!(lead.underline_style(), 3);
+    assert_eq!(lead.fgcolor(), Color::Rgb(12, 34, 56));
+    assert_eq!(lead.bgcolor(), Color::Idx(236));
+    assert_eq!(replay.screen().cell(1, 0).unwrap().contents(), "中");
+    assert!(replay.screen().cell(1, 0).unwrap().is_wide());
+    assert_eq!(
+        replay.screen().cell(2, 0).unwrap().contents(),
+        "👩\u{200d}💻"
+    );
+    assert_eq!(replay.screen().cell(2, 2).unwrap().contents(), "🇫🇷");
+}
+
+#[test]
+fn extreme_narrow_dimensions_never_panic_with_wide_chars_and_reflow() {
+    for (rows, cols) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+        let mut p = parser(rows, cols, 4);
+        p.process(b"\x1b[?2027h");
+        p.process("a中👩\u{200d}💻\u{26a0}\u{fe0f}\u{26a1}\u{fe0e}b\r\nc".as_bytes());
+        let _ = p.screen().contents();
+        let _ = p.screen().state_formatted();
+        let _ = p.screen().history_text(None, true);
+        p.set_size(NonZeroU16::new(3).unwrap(), NonZeroU16::new(4).unwrap());
+        p.set_size(
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
+        );
+    }
+}

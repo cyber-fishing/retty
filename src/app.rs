@@ -833,7 +833,7 @@ impl AppState {
         self.reduce_motion() || self.system_reduced_motion.get()
     }
 
-    pub(crate) fn cursor_visible(&self, style: vt100::CursorStyle) -> bool {
+    pub(crate) fn cursor_visible(&self, style: retty_vt::CursorStyle) -> bool {
         !crate::render::cursor_blinks(style)
             || self.cursor_reduce_motion()
             || self.cursor_blink.visible
@@ -1267,10 +1267,10 @@ mod cursor_tests {
     fn reduced_motion_keeps_a_blinking_cursor_steady() {
         let mut state = AppState::with_config(AppConfig::default());
         state.cursor_blink.visible = false;
-        assert!(!state.cursor_visible(vt100::CursorStyle::BlinkBlock));
-        assert!(state.cursor_visible(vt100::CursorStyle::SteadyBlock));
+        assert!(!state.cursor_visible(retty_vt::CursorStyle::BlinkBlock));
+        assert!(state.cursor_visible(retty_vt::CursorStyle::SteadyBlock));
         state.system_reduced_motion.set(true);
-        assert!(state.cursor_visible(vt100::CursorStyle::BlinkBlock));
+        assert!(state.cursor_visible(retty_vt::CursorStyle::BlinkBlock));
     }
 
     #[test]

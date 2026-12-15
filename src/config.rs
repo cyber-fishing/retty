@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use retty_net::share::{NetworkShare, default_share_port};
+use retty_net::share::NetworkShare;
 use rune_i18n::I18n;
 use serde::{Deserialize, Serialize};
 
@@ -374,11 +374,10 @@ impl Machine {
         }
     }
 
-    /// The reverse SOCKS entry remote programs use when network sharing is on.
+    /// The reverse multi-protocol proxy entry remote programs use when network sharing is on.
     pub fn network_share(&self) -> Option<NetworkShare> {
-        (cfg!(unix) && self.share_network && !self.is_local()).then(|| NetworkShare {
-            remote_port: default_share_port(&self.id),
-        })
+        (cfg!(unix) && self.share_network && !self.is_local())
+            .then(|| NetworkShare::for_machine(&self.id))
     }
 
     /// Where new work pages start: the configured directory, else home (`~` remotely).

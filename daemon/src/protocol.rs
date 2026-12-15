@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        11
+        12
     };
 }
 
@@ -156,7 +156,7 @@ pub struct Frame {
     pub bracketed_paste: bool,
     /// VT escape sequences that reproduce the viewport in a fresh parser of `session.size`.
     pub vt: String,
-    /// OSC 8 destinations omitted by vt100's formatted text.
+    /// OSC 8 destinations omitted by formatted VT text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::hyperlinks::Hyperlink>,
     /// Images intersecting the viewport. The stream reader resolves cached pixels.
@@ -181,15 +181,15 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn screen(&self) -> io::Result<vt100::Screen> {
+    pub fn screen(&self) -> io::Result<retty_vt::Screen> {
         let size = self.session.size.validate()?;
         let (rows, cols) = (size.rows.try_into().unwrap(), size.cols.try_into().unwrap());
-        let mut parser = vt100::Parser::new(rows, cols, 0);
+        let mut parser = retty_vt::Parser::new(rows, cols, 0);
         if self.alternate_screen {
             parser.process(b"\x1b[?1049h");
         }
         parser.process(self.vt.as_bytes());
-        Ok(parser.screen().clone())
+        Ok(parser.into_screen())
     }
 }
 
@@ -306,6 +306,33 @@ pub(crate) enum Request {
     },
     /// Queries built-in relay server & outbound agent status on this daemon.
     RelayStatus,
+    /// Updates this daemon's persisted mesh security policy (`allow_exec`, `allow_send`).
+    RelayPolicy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_exec: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_send: Option<bool>,
+    },
+    /// Discovers online daemon peers across connected relay hubs and any local hub server.
+    MeshPeers,
+    /// Executes a command on a remote daemon via relay hub (`ROLE_DAEMON`), bypassing SSH.
+    MeshExec {
+        node: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
+    /// Streams a file directly to a remote daemon via relay hub (`ROLE_DAEMON`).
+    /// After `Response::Ack`, the caller streams exact `bytes` over this socket.
+    MeshSend {
+        node: String,
+        name: String,
+        bytes: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,6 +343,10 @@ pub(crate) enum ErrorCode {
     InvalidData,
     BrokenPipe,
     Busy,
+    PermissionDenied,
+    TimedOut,
+    NotConnected,
+    Unsupported,
     Other,
 }
 
@@ -327,6 +358,10 @@ impl From<io::ErrorKind> for ErrorCode {
             io::ErrorKind::InvalidData => Self::InvalidData,
             io::ErrorKind::BrokenPipe => Self::BrokenPipe,
             io::ErrorKind::ResourceBusy => Self::Busy,
+            io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            io::ErrorKind::TimedOut => Self::TimedOut,
+            io::ErrorKind::NotConnected => Self::NotConnected,
+            io::ErrorKind::Unsupported => Self::Unsupported,
             _ => Self::Other,
         }
     }
@@ -340,6 +375,10 @@ impl From<ErrorCode> for io::ErrorKind {
             ErrorCode::InvalidData => Self::InvalidData,
             ErrorCode::BrokenPipe => Self::BrokenPipe,
             ErrorCode::Busy => Self::ResourceBusy,
+            ErrorCode::PermissionDenied => Self::PermissionDenied,
+            ErrorCode::TimedOut => Self::TimedOut,
+            ErrorCode::NotConnected => Self::NotConnected,
+            ErrorCode::Unsupported => Self::Unsupported,
             ErrorCode::Other => Self::Other,
         }
     }
@@ -357,6 +396,9 @@ pub(crate) enum Response {
     Created(SessionInfo),
     Frame(Box<Frame>),
     RelayStatus(crate::RelayStatus),
+    MeshPeers(Vec<crate::MeshPeer>),
+    MeshExec(crate::MeshExecResult),
+    MeshSent(crate::MeshSendResult),
     Ack,
     Error { code: ErrorCode, message: String },
 }
@@ -579,7 +621,23 @@ mod tests {
             panic!()
         };
         assert_eq!(io::ErrorKind::from(code), io::ErrorKind::NotFound);
-        assert_eq!(ErrorCode::from(io::ErrorKind::TimedOut), ErrorCode::Other);
+        assert_eq!(
+            ErrorCode::from(io::ErrorKind::TimedOut),
+            ErrorCode::TimedOut
+        );
+        assert_eq!(
+            ErrorCode::from(io::ErrorKind::PermissionDenied),
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            ErrorCode::from(io::ErrorKind::NotConnected),
+            ErrorCode::NotConnected
+        );
+        assert_eq!(
+            ErrorCode::from(io::ErrorKind::Unsupported),
+            ErrorCode::Unsupported
+        );
+        assert_eq!(ErrorCode::from(io::ErrorKind::WouldBlock), ErrorCode::Other);
         assert_eq!(
             Size { rows: 1, cols: 80 }.validate().unwrap_err().kind(),
             io::ErrorKind::InvalidInput

@@ -272,7 +272,7 @@ impl View {
         ))
     }
 
-    pub fn read(&self, screen: &vt100::Screen, range: Option<TextRange>) -> String {
+    pub fn read(&self, screen: &retty_vt::Screen, range: Option<TextRange>) -> String {
         range.map_or_else(String::new, |range| {
             screen.history_text(Some(range), true).join("\n")
         })
@@ -428,8 +428,8 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use retty_vt::Parser;
     use rune::Mods;
-    use vt100::Parser;
 
     fn position(line: u64, column: u16) -> Position {
         Position { line, column }

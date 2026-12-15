@@ -344,6 +344,14 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     .into_std()?;
                 return blocking(move || state.outbox.serve(socket, req)).await;
             }
+            Ok(Request::MeshSend { node, name, bytes }) => {
+                let socket = reader
+                    .reunite(writer)
+                    .map_err(io::Error::other)?
+                    .into_std()?;
+                return blocking(move || state.relay.serve_mesh_send(socket, node, name, bytes))
+                    .await;
+            }
             Ok(Request::Outbox { watch: true }) => {
                 // The initial list and each change are pushed over one SSH
                 // channel. An idle inbox sends no polling traffic.
@@ -493,6 +501,36 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             Response::RelayStatus(status)
         }
         Request::RelayStatus => Response::RelayStatus(state.relay.status()),
+        Request::RelayPolicy {
+            allow_exec,
+            allow_send,
+        } => {
+            let state = state.clone();
+            let status =
+                blocking(move || state.relay.configure_policy(allow_exec, allow_send)).await?;
+            Response::RelayStatus(status)
+        }
+        Request::MeshPeers => {
+            let state = state.clone();
+            let peers = blocking(move || state.relay.mesh_peers()).await?;
+            Response::MeshPeers(peers)
+        }
+        Request::MeshExec {
+            node,
+            command,
+            args,
+            cwd,
+            timeout_secs,
+        } => {
+            let state = state.clone();
+            let result = blocking(move || {
+                state
+                    .relay
+                    .mesh_exec(node, command, args, cwd, timeout_secs)
+            })
+            .await?;
+            Response::MeshExec(result)
+        }
         Request::Inspect { id } => Response::Busy(find(state, id)?.busy()),
         Request::List => {
             let all: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();
@@ -619,6 +657,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::Shutdown { .. }
         | Request::Offer { .. }
         | Request::Fetch { .. }
+        | Request::MeshSend { .. }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }

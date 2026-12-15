@@ -32,9 +32,9 @@ pub(crate) fn valid_file_name(name: &str) -> bool {
 
 /// Cells styled with foreground color, background color, or underline indicate
 /// syntax-highlighted inline code or file references in agent output.
-pub(crate) fn is_highlighted(cell: &vt100::Cell) -> bool {
-    cell.fgcolor() != vt100::Color::Default
-        || cell.bgcolor() != vt100::Color::Default
+pub(crate) fn is_highlighted(cell: retty_vt::Cell) -> bool {
+    cell.fgcolor() != retty_vt::Color::Default
+        || cell.bgcolor() != retty_vt::Color::Default
         || cell.underline()
 }
 
@@ -412,7 +412,7 @@ fn is_plausible_file_path(path: &str, has_location: bool) -> bool {
 /// Finds a syntax-highlighted file link covering `(row, col)` on `screen`.
 /// Soft-wrapped rows are joined; hard line breaks always terminate the token.
 pub(crate) fn styled_file_at_cell(
-    screen: &vt100::Screen,
+    screen: &retty_vt::Screen,
     row: u16,
     col: u16,
 ) -> Option<(FileLink, Range<u16>)> {
@@ -446,7 +446,7 @@ pub(crate) fn styled_file_at_cell(
                 || (c + 1 == cols.get()
                     && !cell.has_contents()
                     && screen.row_wrapped(r)
-                    && screen.cell(r + 1, 0).is_some_and(vt100::Cell::is_wide))
+                    && screen.cell(r + 1, 0).is_some_and(|next| next.is_wide()))
             {
                 continue;
             }
@@ -644,8 +644,8 @@ pub(crate) fn resolve_file_path(
 mod tests {
     use super::*;
 
-    fn parser(rows: u16, cols: u16) -> vt100::Parser {
-        vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0)
+    fn parser(rows: u16, cols: u16) -> retty_vt::Parser {
+        retty_vt::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0)
     }
 
     #[test]
@@ -703,7 +703,7 @@ mod tests {
         assert_eq!(cols2, 0..17);
 
         // If the wrapped token runs off the bottom edge, do not match a truncated path.
-        let mut clipped = vt100::Parser::new(2.try_into().unwrap(), 20.try_into().unwrap(), 10);
+        let mut clipped = retty_vt::Parser::new(2.try_into().unwrap(), 20.try_into().unwrap(), 10);
         clipped.process(b"first\r\nsee \x1b[34mcogsci2027/main.pdf\x1b[0m");
         assert!(styled_file_at_cell(clipped.screen(), 0, 10).is_some());
         clipped.screen_mut().set_scrollback(1);

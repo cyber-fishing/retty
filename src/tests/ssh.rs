@@ -1446,12 +1446,12 @@ fn loopback_ssh_blind_relay_failover_and_seamless_switch() {
     let token = generate_token();
     let relay_server = RelayServer::start("127.0.0.1:0", token.clone()).unwrap();
     let relay_addr = relay_server.local_addr().to_string();
-    let mut relay_agent = RelayAgent::start(AgentConfig {
-        server: relay_addr.clone(),
-        node: "office-gpu".into(),
-        token: token.clone(),
-        target: format!("127.0.0.1:{sshd_port}"),
-    })
+    let mut relay_agent = RelayAgent::start(AgentConfig::new(
+        relay_addr.clone(),
+        "office-gpu".into(),
+        token.clone(),
+        format!("127.0.0.1:{sshd_port}"),
+    ))
     .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !relay_agent.is_connected() && std::time::Instant::now() < deadline {

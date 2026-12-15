@@ -88,7 +88,7 @@ fn parse_lsof_cwd(stdout: &[u8]) -> Option<PathBuf> {
 }
 
 struct Term {
-    parser: vt100::Parser<Events>,
+    parser: retty_vt::Parser<Events>,
     info: SessionInfo,
     /// Last value of [`process_cwd`], refreshed only on demand.
     process_cwd: Option<PathBuf>,
@@ -207,7 +207,7 @@ impl Session {
         };
         let session = Arc::new(Self {
             term: Mutex::new(Term {
-                parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, events),
+                parser: retty_vt::Parser::new_with_callbacks(rows, cols, SCROLLBACK, events),
                 info,
                 process_cwd: Some(cwd),
             }),
@@ -552,8 +552,14 @@ mod tests {
         assert_eq!(frame.session.args, ["-c", script]);
         let screen = frame.screen().unwrap();
         assert!(screen.contents().starts_with("RED plain"));
-        assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
-        assert_eq!(screen.cell(0, 4).unwrap().fgcolor(), vt100::Color::Default);
+        assert_eq!(
+            screen.cell(0, 0).unwrap().fgcolor(),
+            retty_vt::Color::Idx(1)
+        );
+        assert_eq!(
+            screen.cell(0, 4).unwrap().fgcolor(),
+            retty_vt::Color::Default
+        );
         assert_eq!(screen.cursor_position(), (0, 9));
 
         session.close();

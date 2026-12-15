@@ -216,7 +216,7 @@ fn mouse_reporting_keeps_plain_clicks_and_shortcut_opens_the_link() {
 #[cfg(unix)]
 #[test]
 fn no_button_motion_stays_out_of_press_and_button_motion_modes() {
-    use vt100::MouseProtocolMode;
+    use retty_vt::MouseProtocolMode;
 
     for (mode, expected, drag_reports) in [
         (1000, MouseProtocolMode::PressRelease, false),
@@ -232,7 +232,7 @@ fn no_button_motion_stays_out_of_press_and_button_motion_modes() {
             s.focused_session().is_some_and(|session| {
                 session.screen().mouse_protocol_mode() == expected
                     && session.screen().mouse_protocol_encoding()
-                        == vt100::MouseProtocolEncoding::Sgr
+                        == retty_vt::MouseProtocolEncoding::Sgr
             })
         }));
 
@@ -519,7 +519,7 @@ fn ime_anchor_uses_the_same_wide_cursor_cell_as_rendering() {
                     && session
                         .screen()
                         .cell(0, 1)
-                        .is_some_and(vt100::Cell::is_wide_continuation)
+                        .is_some_and(|cell| cell.is_wide_continuation())
             })
         }),
         "cursor={:?}, cells={:?}, screen={:?}",

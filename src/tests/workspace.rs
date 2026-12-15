@@ -1018,12 +1018,12 @@ fn relay_route_editor_copies_agent_command_and_probes_live_relay_rtt() {
     let token = generate_token();
     let server = RelayServer::start("127.0.0.1:0", token.clone()).unwrap();
     let relay_addr = server.local_addr().to_string();
-    let mut agent = RelayAgent::start(AgentConfig {
-        server: relay_addr.clone(),
-        node: "office-gpu".into(),
-        token: token.clone(),
-        target: "127.0.0.1:1".into(),
-    })
+    let mut agent = RelayAgent::start(AgentConfig::new(
+        relay_addr.clone(),
+        "office-gpu".into(),
+        token.clone(),
+        "127.0.0.1:1".into(),
+    ))
     .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !agent.is_connected() && std::time::Instant::now() < deadline {

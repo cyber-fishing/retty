@@ -1,8 +1,8 @@
 //! Terminal replies are generated exactly where the PTY output is parsed.
 //! The UI and read-only observers never answer a replayed frame.
+use retty_vt::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mouse, Screen};
 use std::io::Write;
 use std::time::{Duration, Instant};
-use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mouse, Screen};
 
 /// Foreground, background, cursor and the first 16 palette entries, in sRGB.
 pub type Colors = [u32; 19];
@@ -394,8 +394,8 @@ mod tests {
     use super::*;
     use crate::events::Events;
 
-    fn parser() -> vt100::Parser<Events> {
-        vt100::Parser::new_with_callbacks(
+    fn parser() -> retty_vt::Parser<Events> {
+        retty_vt::Parser::new_with_callbacks(
             5.try_into().unwrap(),
             20.try_into().unwrap(),
             20,
@@ -403,7 +403,7 @@ mod tests {
         )
     }
 
-    fn process_batch(p: &mut vt100::Parser<Events>, bytes: &[u8]) {
+    fn process_batch(p: &mut retty_vt::Parser<Events>, bytes: &[u8]) {
         p.callbacks_mut().replies.begin_batch();
         p.process(bytes);
         p.callbacks_mut().replies.end_batch();
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn dec_2027_vs16_at_right_edge_and_reflow_keep_cells_intact() {
-        let mut p = vt100::Parser::new_with_callbacks(
+        let mut p = retty_vt::Parser::new_with_callbacks(
             4.try_into().unwrap(),
             4.try_into().unwrap(),
             20,
@@ -553,7 +553,8 @@ mod tests {
         p.process(b"\x1b[?2027h");
         p.process("e".as_bytes());
         p.process("\u{301}".repeat(1024).as_bytes());
-        let contents = p.screen().cell(0, 0).unwrap().contents();
+        let cell = p.screen().cell(0, 0).unwrap();
+        let contents = cell.contents();
         assert!(contents.starts_with('e'));
         assert!(contents.len() <= 22);
         assert_eq!(p.screen().cursor_position(), (0, 1));
@@ -743,7 +744,7 @@ mod tests {
 
     #[test]
     fn color_scheme_queries_and_notifications_track_dec_2031() {
-        fn set_colors(p: &mut vt100::Parser<Events>, colors: Colors) -> Vec<u8> {
+        fn set_colors(p: &mut retty_vt::Parser<Events>, colors: Colors) -> Vec<u8> {
             let (screen, events) = p.screen_and_callbacks_mut();
             events.replies.set_colors(screen, colors);
             events.replies.take()
@@ -802,7 +803,7 @@ mod tests {
             let start = if width == 10 { 0 } else { 9 };
             let glyph = p.screen().cell(0, start).unwrap();
             assert!(glyph.is_wide());
-            assert_eq!(glyph.fgcolor(), vt100::Color::Idx(1));
+            assert_eq!(glyph.fgcolor(), retty_vt::Color::Idx(1));
         }
         p.process(b"\x1b[H\x1b[2J");
         p.process(text.as_bytes());

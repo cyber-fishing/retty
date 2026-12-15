@@ -1,6 +1,6 @@
 use std::num::NonZeroU16;
 
-use vt100::{Callbacks, Parser, Screen};
+use retty_vt::{Callbacks, Parser, Screen};
 
 const GRAPHICS_LIMIT: usize = 2 * 1024 * 1024;
 const ST: &[u8] = b"\x1b\\";

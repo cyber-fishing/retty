@@ -1,4 +1,4 @@
-//! Terminal requests that `vt100` reports through callbacks: title, OSC 7 cwd, OSC 52,
+//! Terminal requests that `retty-vt` reports through callbacks: title, OSC 7 cwd, OSC 52,
 //! OSC 133 command boundaries, bell.
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -21,16 +21,16 @@ pub(crate) struct Events {
     pub(crate) shell: crate::shell::Commands,
 }
 
-impl vt100::Callbacks for Events {
-    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+impl retty_vt::Callbacks for Events {
+    fn audible_bell(&mut self, _: &mut retty_vt::Screen) {
         self.bell += 1;
     }
 
-    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+    fn set_window_title(&mut self, _: &mut retty_vt::Screen, title: &[u8]) {
         self.title = String::from_utf8_lossy(title).into_owned();
     }
 
-    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+    fn copy_to_clipboard(&mut self, _: &mut retty_vt::Screen, _ty: &[u8], data: &[u8]) {
         let Some(bytes) = base64_decode(data) else {
             return;
         };
@@ -41,13 +41,13 @@ impl vt100::Callbacks for Events {
         self.clipboard = Some((seq, String::from_utf8_lossy(&bytes).into_owned()));
     }
 
-    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8]) {
+    fn paste_from_clipboard(&mut self, _: &mut retty_vt::Screen, _ty: &[u8]) {
         // Clipboard reads are deliberately never answered.
     }
 
     fn unhandled_csi(
         &mut self,
-        screen: &mut vt100::Screen,
+        screen: &mut retty_vt::Screen,
         a: Option<u8>,
         b: Option<u8>,
         params: &[&[u16]],
@@ -56,11 +56,11 @@ impl vt100::Callbacks for Events {
         self.replies.csi(screen, a, b, params, op);
     }
 
-    fn unhandled_dcs(&mut self, screen: &mut vt100::Screen, kind: u8, data: &[u8]) {
+    fn unhandled_dcs(&mut self, screen: &mut retty_vt::Screen, kind: u8, data: &[u8]) {
         self.replies.dcs(screen, kind, data);
     }
 
-    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+    fn on_scroll(&mut self, _: retty_vt::capture::RowContents<'_>, alternate_screen: bool) {
         self.shell.scroll(alternate_screen);
         #[cfg(unix)]
         self.graphics.scroll(alternate_screen, 1);
@@ -72,20 +72,20 @@ impl vt100::Callbacks for Events {
     }
 
     #[cfg(unix)]
-    fn kitty_graphics(&mut self, screen: &mut vt100::Screen, data: &[u8]) {
+    fn kitty_graphics(&mut self, screen: &mut retty_vt::Screen, data: &[u8]) {
         self.graphics.kitty(screen, data, &mut self.replies);
     }
 
     #[cfg(unix)]
-    fn sixel(&mut self, screen: &mut vt100::Screen, params: &[u16], data: &[u8]) {
+    fn sixel(&mut self, screen: &mut retty_vt::Screen, params: &[u16], data: &[u8]) {
         self.graphics.sixel(screen, params, data);
     }
 
-    fn osc_cancelled(&mut self, screen: &mut vt100::Screen) {
+    fn osc_cancelled(&mut self, screen: &mut retty_vt::Screen) {
         self.links.cancel(screen);
     }
 
-    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, screen: &mut retty_vt::Screen, params: &[&[u8]]) {
         #[cfg(unix)]
         self.graphics.osc(screen, params);
         self.links.osc(screen, params);
@@ -165,7 +165,7 @@ pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vt100::Parser;
+    use retty_vt::Parser;
 
     #[test]
     fn decoders() {
