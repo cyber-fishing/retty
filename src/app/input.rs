@@ -132,6 +132,7 @@ impl AppState {
             self.ime_cancelled = true;
         }
         self.preedit.clear();
+        self.preedit_cursor = None;
     }
 
     fn request_ime_reset(&mut self, tx: Option<&mut Tx>) {
@@ -146,14 +147,16 @@ impl AppState {
         if text.is_empty() {
             return;
         }
+        // A newline in dictation would execute a command in an unbracketed
+        // shell. Apply the same confirmation policy as for a multiline paste.
+        if text.contains(['\r', '\n']) {
+            self.paste_for(id, text);
+            return;
+        }
         self.selections.remove(&id);
         if let Some(session) = self.session_mut(id).filter(|s| s.alive()) {
             session.scroll_to(0);
-            if text.contains(['\r', '\n']) {
-                session.paste(text);
-            } else {
-                session.send(text.as_bytes().to_vec());
-            }
+            session.send(text.as_bytes().to_vec());
         }
     }
 
@@ -165,6 +168,7 @@ impl AppState {
             return false;
         }
         let text = std::mem::take(&mut self.preedit);
+        self.preedit_cursor = None;
         self.ime_cancelled = true;
         self.ime_owner = None;
         self.request_ime_reset(tx);
@@ -206,7 +210,7 @@ impl AppState {
             // Explicit recovery shortcuts work for any stuck dictation or composition.
             // Note: Rune swallows Enter/Escape globally while AppComposition is active, so
             // Cmd+J / Ctrl+J (commit) and Cmd+. / Ctrl+G (discard) provide guaranteed keyboard
-            // recovery alongside clicking the floating card's Insert button.
+            // recovery while the host owns the composition.
             if event.is_command('j')
                 || ctrl_letter("j")
                 || (event.key == Key::Enter
@@ -416,6 +420,25 @@ impl AppState {
         true
     }
 
+    /// AppKit can finish a composition and dispatch its click in one frame.
+    /// Rune can rebuild the view between those events. Keep that click from
+    /// activating a link or reporting a mouse press under the visible text.
+    pub(crate) fn on_ime(&mut self, event: &rune::Ime, tx: &mut Tx) -> bool {
+        let active = self.ime_owner.filter(|_| !self.preedit.is_empty());
+        let handled = self.ime(event);
+        if let Some(id) = active
+            && self.preedit.is_empty()
+        {
+            self.ime_finished = Some((id, tx.clock()));
+        }
+        handled
+    }
+
+    pub(crate) fn ime_owns_pointer(&self, id: usize, tx: &Tx) -> bool {
+        (self.ime_owner == Some(id) && !self.preedit.is_empty())
+            || self.ime_finished == Some((id, tx.clock()))
+    }
+
     /// Input-method events for the terminal that opened the composition.
     pub fn ime(&mut self, event: &rune::Ime) -> bool {
         if self.pending_paste.is_some()
@@ -430,9 +453,10 @@ impl AppState {
                 // Keep the owner until Commit: several platforms clear marked
                 // text immediately before committing the selected candidate.
                 self.preedit.clear();
+                self.preedit_cursor = None;
                 true
             }
-            rune::Ime::Preedit(text, ..) => {
+            rune::Ime::Preedit(text, cursor, _) => {
                 let id = self.focused_id().filter(|id| {
                     self.terminal_active() && self.session(*id).is_some_and(|s| s.alive())
                 });
@@ -445,6 +469,7 @@ impl AppState {
                     self.ime_cancelled = false;
                 }
                 self.preedit.clone_from(text);
+                self.preedit_cursor = cursor.map(|(start, _)| start);
                 if let Some(session) = self.session_mut(id) {
                     session.scroll_to(0);
                 }
@@ -454,6 +479,7 @@ impl AppState {
                 let owner = self.ime_owner.take();
                 let cancelled = std::mem::take(&mut self.ime_cancelled);
                 self.preedit.clear();
+                self.preedit_cursor = None;
                 let focused = self.focused_id();
                 if cancelled
                     || !self.terminal_active()
@@ -468,6 +494,7 @@ impl AppState {
             }
             rune::Ime::Disabled => {
                 self.preedit.clear();
+                self.preedit_cursor = None;
                 self.ime_owner = None;
                 self.ime_cancelled = false;
                 true

@@ -249,7 +249,7 @@ fn run_monkey_seed(seed: u64, steps: usize) {
                 rt.key(KeyEvent::from(cmd));
             }
             // IME composition sequences including mid-preedit tab/focus changes and
-            // long / multi-line voice dictation overlays
+            // long / multi-line voice dictation
             30..=39 => match rng.range(6) {
                 0 => {
                     rt.ime(Ime::Enabled);

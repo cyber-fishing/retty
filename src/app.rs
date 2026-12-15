@@ -168,9 +168,13 @@ pub struct AppState {
     pub wide_width: Option<f32>,
     /// Input-method composition in progress.
     pub preedit: String,
+    /// UTF-8 byte offset within the active preedit, if supplied by the host.
+    pub(crate) preedit_cursor: Option<usize>,
     /// Terminal that opened the current OS composition. Rune keeps routing that
     /// composition here after focus moves, so a commit must not follow the new pane.
     ime_owner: Option<usize>,
+    /// The terminal and Rune frame in which the host cleared its marked text.
+    ime_finished: Option<(usize, f64)>,
     ime_cancelled: bool,
     /// Temporarily withdraws `ime_cursor` for one frame so the host clears wedged marked text.
     pub(crate) ime_reset_pending: bool,
@@ -544,7 +548,9 @@ impl AppState {
             cell_width: 7.8,
             wide_width: None,
             preedit: String::new(),
+            preedit_cursor: None,
             ime_owner: None,
+            ime_finished: None,
             ime_cancelled: false,
             ime_reset_pending: false,
             ime_reset_shown: std::cell::Cell::new(false),

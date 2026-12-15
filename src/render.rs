@@ -3,6 +3,9 @@
 //! Each terminal row becomes one line of a single monospace text element. Colors, bold, italic,
 //! underline, inverse video and the cursor are expressed as byte-range [`Span`]s over that text.
 
+mod preedit;
+
+use preedit::Mark;
 use rune::{Color, DecorationStyle, Span, SpanStyle, TextDecoration};
 
 /// Colors the renderer needs from the surrounding theme.
@@ -227,6 +230,10 @@ pub struct Rendered {
     pub backgrounds: Vec<CellBackground>,
     /// Geometry for cursor shapes that cannot be represented by a text span.
     pub cursor: Option<Cursor>,
+    /// Visible insertion point in the IME composition. At the right edge, col can equal cols.
+    pub preedit_caret: Option<(u16, u16)>,
+    /// Temporary vertical offset of the screen under a multiline composition.
+    pub row_shift: u16,
 }
 
 impl Rendered {
@@ -313,6 +320,7 @@ pub struct Overlay<'a> {
     pub cursor_style: retty_vt::CursorStyle,
     /// Uncommitted input-method text, drawn at the cursor.
     pub preedit: &'a str,
+    pub preedit_cursor: Option<usize>,
     /// Selected cells from start to end inclusive, in reading order.
     pub selection: Option<(Point, Point)>,
     /// A transient OSC 133 command-block location, without changing the real selection.
@@ -370,23 +378,6 @@ fn match_columns(
     }
 }
 
-/// Returns whether active IME / voice-dictation marked text should be presented in a wrapped
-/// floating overlay card instead of spliced inline into the non-wrapping terminal grid.
-///
-/// Multi-line compositions (such as macOS Dictation paragraphs) or compositions wider than the
-/// remaining columns on the cursor row would otherwise clip off the right edge or insert extra
-/// line breaks that shift subsequent rows out of alignment with cell backgrounds.
-pub fn preedit_uses_overlay(preedit: &str, cursor_col: u16, cols: u16) -> bool {
-    if preedit.is_empty() {
-        return false;
-    }
-    if preedit.contains(['\n', '\r']) {
-        return true;
-    }
-    let remaining = usize::from(cols.saturating_sub(cursor_col));
-    retty_vt::display_width(preedit) > remaining
-}
-
 /// Cursor cell shared by cursor painting and the IME candidate anchor.
 /// A pending wrap stays in the last cell, and a cursor on the second half of a
 /// wide grapheme is painted at its base cell.
@@ -406,7 +397,7 @@ pub fn cursor_cell(screen: &retty_vt::Screen) -> (u16, u16) {
 
 enum RenderCell<'a> {
     Cell(retty_vt::Cell),
-    Preedit(&'a str),
+    Literal(&'a str, u16),
 }
 
 impl RenderCell<'_> {
@@ -414,18 +405,16 @@ impl RenderCell<'_> {
         match self {
             Self::Cell(cell) if cell.has_contents() => cell.contents(),
             Self::Cell(_) => " ",
-            Self::Preedit(text) => text,
+            Self::Literal(text, _) => text,
         }
     }
 
     fn wide_spacing(&self, overlay: &Overlay<'_>) -> Option<f32> {
-        let Self::Cell(cell) = self else {
-            return None;
+        let text = match self {
+            Self::Cell(cell) if cell.is_wide() => cell.contents(),
+            Self::Literal(text, 2) => *text,
+            _ => return None,
         };
-        if !cell.is_wide() {
-            return None;
-        }
-        let text = cell.contents();
         let mut chars = text.chars();
         let ch = chars.next()?;
         let has_vs16 = chars.any(|c| c == '\u{FE0F}');
@@ -465,13 +454,18 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
     let (rows, cols) = screen.size();
     let (rows, cols) = (rows.get(), cols.get());
     let (cursor_row, cursor_col) = cursor_cell(screen);
-    let show_cursor = overlay.cursor && !screen.hide_cursor() && screen.scrollback() == 0;
-    // Marked text must remain visible throughout cursor blink and even in a
-    // program that hides its cursor. It is still viewport text, not scrollback.
-    let show_preedit = !overlay.preedit.is_empty() && screen.scrollback() == 0;
+    let layout = preedit::Layout::new(screen, overlay.preedit, overlay.preedit_cursor);
+    let show_cursor = overlay.cursor
+        && layout.caret.is_none()
+        && !screen.hide_cursor()
+        && screen.scrollback() == 0;
     let shape = cursor_shape(overlay.cursor_style);
     let mut cursor = None;
-    let mut out = Rendered::default();
+    let mut out = Rendered {
+        preedit_caret: layout.caret,
+        row_shift: layout.shift,
+        ..Rendered::default()
+    };
     let mut cells: Vec<(RenderCell<'_>, Style)> = Vec::with_capacity(cols as usize);
     let needle: Vec<_> = overlay
         .search
@@ -491,14 +485,44 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
     for row in 0..rows {
         cells.clear();
         let mut cursor_index = None;
-        if !needle.is_empty() {
-            match_columns(screen, row, &needle, &mut chars, &mut matches);
+        let source = row.saturating_add(layout.shift);
+        let marks = layout.line(row);
+        if !needle.is_empty() && source < rows {
+            match_columns(screen, source, &needle, &mut chars, &mut matches);
         }
         for col in 0..cols {
-            let Some(cell) = screen.cell(row, col) else {
+            // Replace only the grid cells occupied by the composition. Cells
+            // after it keep their column and the VT screen remains untouched.
+            match marks.get(usize::from(col)) {
+                Some(Mark::Text(text, width)) => {
+                    cells.push((
+                        RenderCell::Literal(text, *width),
+                        Style {
+                            fg: Some(palette.preedit),
+                            underline: 1,
+                            ..Style::default()
+                        },
+                    ));
+                    continue;
+                }
+                Some(Mark::Continuation) => continue,
+                Some(Mark::Blank) => {
+                    cells.push((RenderCell::Literal(" ", 1), Style::default()));
+                    continue;
+                }
+                Some(Mark::Unmarked) | None => {}
+            }
+            let Some(cell) = screen.cell(source, col) else {
                 continue;
             };
             if cell.is_wide_continuation() {
+                // A one-cell preedit may cover only the left half of a wide
+                // terminal glyph. Leave a blank under its former right half.
+                if usize::from(col) == marks.len()
+                    && matches!(marks.last(), Some(Mark::Text(..) | Mark::Continuation))
+                {
+                    cells.push((RenderCell::Literal(" ", 1), Style::default()));
+                }
                 continue;
             }
             let mut fg = resolve(cell.fgcolor(), palette);
@@ -523,7 +547,11 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
                 bg = Some(palette.search);
                 fg = Some(palette.foreground);
             }
-            if selected(overlay.selection.or(overlay.command), i32::from(row), col) {
+            if selected(
+                overlay.selection.or(overlay.command),
+                i32::from(source),
+                col,
+            ) {
                 bg = Some(palette.selection);
             }
             let mut style = Style {
@@ -536,20 +564,8 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
                 concealed: cell.concealed(),
             };
             let at_cursor = row == cursor_row && col == cursor_col;
-            let preedit_at_cursor = at_cursor && show_preedit;
-            if at_cursor && (show_cursor || preedit_at_cursor) {
+            if at_cursor && show_cursor {
                 cursor_index = Some(cells.len());
-            }
-            if preedit_at_cursor {
-                cells.push((
-                    RenderCell::Preedit(overlay.preedit),
-                    Style {
-                        fg: Some(palette.preedit),
-                        underline: 1,
-                        ..Style::default()
-                    },
-                ));
-            } else if at_cursor && show_cursor {
                 cursor = Some(Cursor {
                     row,
                     col,
@@ -621,32 +637,7 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
                     wide_run = next.map(|spacing| (out.text.len(), spacing));
                 }
             }
-            match text {
-                RenderCell::Preedit(raw) if raw.contains(['\n', '\r']) => {
-                    // Never let an inline preedit inject extra newlines that desync text rows
-                    // from cell backgrounds.
-                    let mut prev_cr = false;
-                    for ch in raw.chars() {
-                        match ch {
-                            '\r' => {
-                                out.text.push(' ');
-                                prev_cr = true;
-                            }
-                            '\n' => {
-                                if !prev_cr {
-                                    out.text.push(' ');
-                                }
-                                prev_cr = false;
-                            }
-                            _ => {
-                                out.text.push(ch);
-                                prev_cr = false;
-                            }
-                        }
-                    }
-                }
-                _ => out.text.push_str(text.as_str()),
-            }
+            out.text.push_str(text.as_str());
         }
         if let Some((start, current)) = run {
             if let Some(span) = current.span(start, out.text.len(), palette) {
@@ -1131,25 +1122,128 @@ mod tests {
         assert_eq!(unpinned_runs, [("⚡｛", Some(8.4))]);
     }
 
-    #[test]
-    fn preedit_overlay_threshold_and_inline_newline_sanitization() {
-        assert!(!preedit_uses_overlay("", 0, 20));
-        assert!(!preedit_uses_overlay("中文", 2, 20));
-        assert!(preedit_uses_overlay("中文测试很长一段话", 10, 20));
-        assert!(preedit_uses_overlay("第一段\n第二段", 2, 80));
-        assert!(preedit_uses_overlay("第一段\r\n第二段", 2, 80));
-
-        // Even if a caller passes multi-line preedit inline, rendered.text keeps exact `rows` lines.
-        let parser = screen(b"\x1b[48;2;49;49;58m>                   \x1b[0m\x1b[1;3H");
-        let rendered = render(
+    fn compose(parser: &retty_vt::Parser, text: &str, cursor: Option<usize>) -> Rendered {
+        render(
             parser.screen(),
             &Palette::default(),
             Overlay {
-                preedit: "第一段\r\n第二段\n第三段",
+                cursor: true,
+                preedit: text,
+                preedit_cursor: cursor,
+                wide_letter_spacing: 2.6,
                 ..Overlay::default()
             },
+        )
+    }
+
+    #[test]
+    fn preedit_wraps_whole_graphemes_and_tracks_byte_offsets() {
+        let parser = screen(b"\x1b[1;19H");
+        let text = "e\u{301}中👩\u{200d}💻🇨🇳";
+        let preview = compose(&parser, text, None);
+        assert_eq!(
+            preview.text,
+            format!("{}e\u{301}\n中👩\u{200d}💻🇨🇳\n\n", " ".repeat(18))
         );
-        assert_eq!(rendered.text.matches('\n').count(), 3);
-        assert!(rendered.text.starts_with("> 第一段 第二段 第三段"));
+        assert_eq!(preview.preedit_caret, Some((1, 6)));
+        assert_eq!(preview.span_styles.len(), 1);
+        assert_eq!(&preview.text[preview.span_styles[0].range()], "中");
+        for (index, position) in [
+            (0, (0, 18)),
+            (1, (0, 18)),
+            (3, (1, 0)),
+            (6, (1, 2)),
+            (usize::MAX, (1, 6)),
+        ] {
+            assert_eq!(
+                compose(&parser, text, Some(index)).preedit_caret,
+                Some(position)
+            );
+        }
+        assert_eq!(parser.screen().cursor_position(), (0, 18));
+    }
+
+    #[test]
+    fn preedit_hard_breaks_do_not_double_wrap_and_pending_wrap_keeps_last_glyph() {
+        let parser = screen(b"12345678901234567890");
+        assert_eq!(parser.screen().cursor_position(), (0, 20));
+        let preview = compose(&parser, "中", None);
+        assert_eq!(preview.text, "12345678901234567890\n中\n\n");
+        assert_eq!(preview.preedit_caret, Some((1, 2)));
+        let parser = screen(b"123456789012345678");
+        for br in ["\r", "\n", "\r\n"] {
+            let text = format!("中{br}次{br}{br}尾");
+            let preview = compose(&parser, &text, None);
+            assert_eq!(preview.text, "123456789012345678中\n次\n\n尾");
+            assert_eq!(preview.preedit_caret, Some((3, 2)));
+            assert_eq!(preview.row_shift, 0);
+        }
+        assert_eq!(compose(&parser, "中", None).preedit_caret, Some((0, 20)));
+        assert_eq!(compose(&parser, "中\n", None).preedit_caret, Some((1, 0)));
+    }
+
+    #[test]
+    fn preedit_scrolls_only_the_view_and_restores_cells_on_shrink_or_cancel() {
+        let parser = screen(b"top\r\n\x1b[41mred\x1b[0m\r\nmiddle\r\n> ");
+        let before = compose(&parser, "", None);
+        let preview = compose(&parser, "第一段\r\n第二段", None);
+        assert_eq!(preview.text, "red\nmiddle\n> 第一段\n第二段");
+        assert_eq!(preview.row_shift, 1);
+        assert_eq!(preview.preedit_caret, Some((3, 6)));
+        assert_eq!(preview.backgrounds[0].row, 0);
+        assert_eq!(preview.backgrounds[0].cells, 3);
+        let short = compose(&parser, "a", None);
+        assert_eq!(short.text, "top\nred\nmiddle\n> a");
+        assert_eq!(short.row_shift, 0);
+        assert_eq!(short.backgrounds[0].row, 1);
+        let after = compose(&parser, "", None);
+        assert_eq!(before.text, after.text);
+        assert_eq!(before.backgrounds, after.backgrounds);
+        assert_eq!(after.preedit_caret, None);
+        assert_eq!(parser.screen().cursor_position(), (3, 2));
+        assert_eq!(parser.screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn preedit_reflows_after_resize_without_changing_history() {
+        let mut parser = screen(b"prompt> ");
+        let text = "test中文";
+        assert_eq!(compose(&parser, text, None).preedit_caret, Some((0, 16)));
+        parser.set_size(4.try_into().unwrap(), 13.try_into().unwrap());
+        let narrow = compose(&parser, text, None);
+        assert_eq!(narrow.text, "prompt> test\n中文\n\n");
+        assert_eq!(narrow.preedit_caret, Some((1, 4)));
+        parser.set_size(4.try_into().unwrap(), 20.try_into().unwrap());
+        assert_eq!(compose(&parser, text, None).text, "prompt> test中文\n\n\n");
+        parser.process(b"\r\n1\r\n2\r\n3\r\n4");
+        let count = parser.screen().scrollback_len();
+        parser.screen_mut().set_scrollback(1);
+        let scrolled = compose(&parser, text, None);
+        assert_eq!(scrolled.preedit_caret, None);
+        assert!(!scrolled.text.contains(text));
+        assert_eq!(parser.screen().scrollback_len(), count);
+        assert_eq!(parser.screen().scrollback(), 1);
+    }
+
+    #[test]
+    fn preedit_longer_than_viewport_keeps_insertion_point_visible() {
+        let parser = screen(b"\x1b[4;1H");
+        let text = format!("a\nb\nc\nd\ne\n{}尾", "x\n".repeat(10_000));
+        let preview = compose(&parser, &text, None);
+        assert_eq!(preview.text, "x\nx\nx\n尾");
+        assert_eq!(preview.preedit_caret, Some((3, 2)));
+        let earlier = compose(&parser, &text, Some(2));
+        assert_eq!(earlier.text, "b\nc\nd\ne");
+        assert_eq!(earlier.preedit_caret, Some((0, 0)));
+        assert_eq!(compose(&parser, "", None).text, "\n\n\n ");
+    }
+
+    #[test]
+    fn preedit_covers_cells_without_moving_following_text_or_leaving_half_a_glyph() {
+        let parser = screen("a中bc\x1b[1;2H".as_bytes());
+        assert_eq!(compose(&parser, "x", None).text, "ax bc\n\n\n");
+        assert_eq!(compose(&parser, "宽", None).text, "a宽bc\n\n\n");
+        assert_eq!(compose(&parser, "yz", None).text, "ayzbc\n\n\n");
+        assert_eq!(compose(&parser, "", None).text, "a中bc\n\n\n");
     }
 }

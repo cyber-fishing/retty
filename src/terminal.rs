@@ -1469,7 +1469,13 @@ impl TerminalSession {
     }
 
     #[cfg(unix)]
-    pub fn display_pictures(&self, body: rune::El, cell: f32, height: f32) -> rune::El {
+    pub fn display_pictures(
+        &self,
+        body: rune::El,
+        cell: f32,
+        height: f32,
+        row_shift: u16,
+    ) -> rune::El {
         if !self.capabilities.graphics {
             return body;
         }
@@ -1479,10 +1485,17 @@ impl TerminalSession {
         };
         if matches!(self.backend, Backend::Direct(_)) {
             let images = self.parser.callbacks().graphics.visible(self.screen());
-            self.pictures.draw(body, &images, cell, height, viewport)
-        } else {
             self.pictures
-                .draw(body, &self.pictures.remote, cell, height, viewport)
+                .draw(body, &images, cell, height, viewport, row_shift)
+        } else {
+            self.pictures.draw(
+                body,
+                &self.pictures.remote,
+                cell,
+                height,
+                viewport,
+                row_shift,
+            )
         }
     }
 
