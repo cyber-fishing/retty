@@ -96,13 +96,13 @@ impl Row {
             return;
         }
 
-        let is_wide_continuation = self.get_mut(i).is_some_and(|cell| {
-            let is_wc = cell.is_wide_continuation();
-            if is_wc {
-                cell.set_wide_continuation(false);
-            }
-            is_wc
-        });
+        // Inserting onto the continuation half of a wide character splits it:
+        // clear the leading half and its hyperlink before shifting right, so
+        // the wide pair and hyperlink metadata stay consistent.
+        if self.cells[usize::from(i)].is_wide_continuation() {
+            self.clear_wide(i);
+            self.cells[usize::from(i)] = crate::Cell::new();
+        }
 
         let slice = &mut self.cells[usize::from(i)..];
         slice.rotate_right(count);
@@ -111,9 +111,6 @@ impl Row {
             let slice = &mut ids[usize::from(i)..];
             slice.rotate_right(count);
             slice[..count].fill(0);
-        }
-        if is_wide_continuation {
-            self.get_mut(i).unwrap().set_wide_continuation(true);
         }
         self.set_truncated();
     }
@@ -254,7 +251,13 @@ impl Row {
             }
             next
         } else if cell.is_wide_continuation() {
-            usize::from(col - 1)
+            let Some(prev) = col.checked_sub(1) else {
+                let attrs = *self.cells[col_idx].attrs();
+                self.cells[col_idx].clear(attrs);
+                self.set_hyperlink(col..col + 1, 0);
+                return;
+            };
+            usize::from(prev)
         } else {
             return;
         };

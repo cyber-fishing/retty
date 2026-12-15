@@ -1040,12 +1040,14 @@ impl Screen {
     fn enter_alternate_grid(&mut self) {
         self.grid_mut().set_scrollback(0);
         self.set_active_hyperlink(0);
+        self.last_char = None;
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
     }
 
     fn exit_alternate_grid(&mut self) {
         self.set_active_hyperlink(0);
+        self.last_char = None;
         self.clear_mode(MODE_ALTERNATE_SCREEN);
     }
 
@@ -1404,6 +1406,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             } else {
                 cell.append(c);
             }
+            screen.last_char = None;
             if screen.grid().size().cols() < 2 {
                 screen
                     .grid_mut()
@@ -1495,14 +1498,17 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     // control codes
 
     pub fn bs(&mut self) {
+        self.screen.last_char = None;
         self.screen.grid_mut().col_dec(1);
     }
 
     pub fn tab(&mut self) {
+        self.screen.last_char = None;
         self.screen.grid_mut().col_tab();
     }
 
     pub fn lf(&mut self) {
+        self.screen.last_char = None;
         let on_row = Self::on_row(&self.screen, &mut self.callbacks);
         self.screen.grid_mut().row_inc_scroll(1, on_row);
     }
@@ -1516,6 +1522,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     }
 
     pub fn cr(&mut self) {
+        self.screen.last_char = None;
         self.screen.grid_mut().col_set(0);
     }
 
@@ -1523,11 +1530,13 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // ESC 7
     pub fn decsc(&mut self) {
+        self.screen.last_char = None;
         self.screen.save_cursor();
     }
 
     // ESC 8
     pub fn decrc(&mut self) {
+        self.screen.last_char = None;
         self.screen.restore_cursor();
     }
 
@@ -1543,6 +1552,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // ESC M
     pub fn ri(&mut self) {
+        self.screen.last_char = None;
         self.screen.grid_mut().row_dec_scroll(1);
     }
 
@@ -1578,49 +1588,89 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI @
     pub fn ich(&mut self, count: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().insert_cells(count);
     }
 
     // CSI A
     pub fn cuu(&mut self, offset: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().row_dec_clamp(offset);
     }
 
     // CSI B
     pub fn cud(&mut self, offset: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().row_inc_clamp(offset);
     }
 
     // CSI C
     pub fn cuf(&mut self, offset: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().col_inc_clamp(offset);
     }
 
     // CSI D
     pub fn cub(&mut self, offset: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().col_dec(offset);
     }
 
     // CSI E
     pub fn cnl(&mut self, offset: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().col_set(0);
         self.screen.grid_mut().row_inc_clamp(offset);
     }
 
     // CSI F
     pub fn cpl(&mut self, offset: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().col_set(0);
         self.screen.grid_mut().row_dec_clamp(offset);
     }
 
     // CSI G
     pub fn cha(&mut self, col: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().col_set(col - 1);
     }
 
     // CSI `  (HPA - Horizontal Position Absolute, equivalent to CHA)
     pub(crate) fn hpa(&mut self, col: u16) {
         self.cha(col);
+    }
+
+    // CSI a (HPR - Horizontal Position Relative, equivalent to CUF)
+    pub(crate) fn hpr(&mut self, offset: u16) {
+        self.cuf(offset);
+    }
+
+    // CSI e (VPR - Vertical Position Relative, equivalent to CUD)
+    pub(crate) fn vpr(&mut self, offset: u16) {
+        self.cud(offset);
+    }
+
+    // CSI j (HPB - Character Position Backward, equivalent to CUB)
+    pub(crate) fn hpb(&mut self, offset: u16) {
+        self.cub(offset);
+    }
+
+    // CSI k (VPB - Line Position Backward, equivalent to CUU)
+    pub(crate) fn vpb(&mut self, offset: u16) {
+        self.cuu(offset);
+    }
+
+    // CSI I (CHT - Cursor Forward Tabulation)
+    pub(crate) fn cht(&mut self, count: u16) {
+        self.screen.last_char = None;
+        self.screen.grid_mut().col_tab_forward(count);
+    }
+
+    // CSI Z (CBT - Cursor Backward Tabulation)
+    pub(crate) fn cbt(&mut self, count: u16) {
+        self.screen.last_char = None;
+        self.screen.grid_mut().col_tab_backward(count);
     }
 
     // CSI b (REP - Repeat last printed character)
@@ -1634,6 +1684,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI H
     pub fn cup(&mut self, (row, col): (u16, u16)) {
+        self.screen.last_char = None;
         self.screen.grid_mut().set_pos(crate::grid::Pos {
             row: row - 1,
             col: col - 1,
@@ -1642,6 +1693,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI J
     pub fn ed(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
+        self.screen.last_char = None;
         if mode == 2 || (mode == 0 && self.screen.cursor_position() == (0, 0)) {
             self.callbacks.clear_display(self.screen.alternate_screen());
         }
@@ -1665,6 +1717,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI K
     pub fn el(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
+        self.screen.last_char = None;
         let attrs = self.screen.attrs;
         match mode {
             0 => self.screen.grid_mut().erase_row_forward(attrs),
@@ -1681,38 +1734,45 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI L
     pub fn il(&mut self, count: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().insert_lines(count);
     }
 
     // CSI M
     pub fn dl(&mut self, count: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().delete_lines(count);
     }
 
     // CSI P
     pub fn dch(&mut self, count: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().delete_cells(count);
     }
 
     // CSI S
     pub fn su(&mut self, count: u16) {
+        self.screen.last_char = None;
         let on_row = Self::on_row(&self.screen, &mut self.callbacks);
         self.screen.grid_mut().scroll_up(count, on_row);
     }
 
     // CSI T
     pub fn sd(&mut self, count: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().scroll_down(count);
     }
 
     // CSI X
     pub fn ech(&mut self, count: u16) {
+        self.screen.last_char = None;
         let attrs = self.screen.attrs;
         self.screen.grid_mut().erase_cells(count, attrs);
     }
 
     // CSI d
     pub fn vpa(&mut self, row: u16) {
+        self.screen.last_char = None;
         self.screen.grid_mut().row_set(row - 1);
     }
 
@@ -1960,6 +2020,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI r
     pub fn decstbm(&mut self, (top, bottom): (u16, u16)) {
+        self.screen.last_char = None;
         let rows = self.screen.grid().size().rows();
         let top = top - 1;
         let bottom = (bottom - 1).min(rows - 1);

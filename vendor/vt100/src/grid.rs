@@ -622,7 +622,6 @@ impl Grid {
                         .attrs()
                         .write_escape_code_diff(contents, &prev_attrs);
                     crate::term::SaveCursor.write_buf(contents);
-                    crate::term::Backspace.write_buf(contents);
                     crate::term::EraseChar::new(1).write_buf(contents);
                     crate::term::RestoreCursor.write_buf(contents);
                     prev_attrs
@@ -669,6 +668,7 @@ impl Grid {
 
     pub fn erase_all_backward(&mut self, attrs: crate::attrs::Attrs) {
         self.col_clamp();
+        self.break_history_wrap();
         let pos = self.pos;
         for row in self.drawing_rows_mut().take(usize::from(pos.row)) {
             row.clear(attrs);
@@ -925,7 +925,9 @@ impl Grid {
         let extra_lines = count.saturating_sub(self.pos.row);
         self.pos.row = self.pos.row.saturating_sub(count);
         let lines = self.row_clamp_top(in_scroll_region);
-        self.scroll_down(lines + extra_lines);
+        if in_scroll_region {
+            self.scroll_down(lines + extra_lines);
+        }
     }
 
     pub fn row_set(&mut self, i: u16) {
@@ -944,13 +946,32 @@ impl Grid {
     }
 
     pub fn col_dec(&mut self, count: u16) {
+        self.col_clamp();
         self.pos.col = self.pos.col.saturating_sub(count);
     }
 
     pub fn col_tab(&mut self) {
-        self.pos.col -= self.pos.col % 8;
-        self.pos.col = self.pos.col.saturating_add(8);
+        self.col_tab_forward(1);
+    }
+
+    pub fn col_tab_forward(&mut self, count: u16) {
         self.col_clamp();
+        if count == 0 {
+            return;
+        }
+        let base = self.pos.col - (self.pos.col % 8);
+        self.pos.col = base.saturating_add(count.saturating_mul(8));
+        self.col_clamp();
+    }
+
+    pub fn col_tab_backward(&mut self, count: u16) {
+        self.col_clamp();
+        if count == 0 || self.pos.col == 0 {
+            return;
+        }
+        let first = (self.pos.col - 1) - ((self.pos.col - 1) % 8);
+        self.pos.col =
+            first.saturating_sub(count.saturating_sub(1).saturating_mul(8));
     }
 
     pub fn col_set(&mut self, i: u16) {
@@ -965,6 +986,15 @@ impl Grid {
         if self.pos.col <= self.size.cols() - width {
             // we haven't reached the end of the row yet
             return;
+        }
+
+        // A wide character at the rightmost column wraps before drawing; clear
+        // the skipped cell (and any split wide pair / hyperlink) so old
+        // content never lingers or confuses reflow padding detection.
+        if self.pos.col < self.size.cols() {
+            let col = self.pos.col;
+            self.current_row_mut()
+                .erase(col, crate::attrs::Attrs::default());
         }
 
         let mut prev_pos = self.pos;
