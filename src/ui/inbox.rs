@@ -633,13 +633,6 @@ fn header(ui: &Ui, state: &AppState) -> El {
     }
     bar.child(glyph_button(
         ui,
-        "inbox-settings",
-        tr!(ui, "inbox.settings"),
-        &SETTINGS,
-        |s, _| s.open_settings(),
-    ))
-    .child(glyph_button(
-        ui,
         "close-panel",
         tr!(ui, "form.close"),
         &CLOSE,

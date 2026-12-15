@@ -105,6 +105,7 @@ impl Callbacks for EventTrace {
     }
 }
 
+#[derive(Debug)]
 enum Action {
     Bytes(Vec<u8>),
     Resize(u16, u16),
@@ -211,6 +212,7 @@ fn gen_action(rng: &mut Rng) -> Action {
                 b"\x1bH",
                 b"\x1b[0g",
                 b"\x1b[3g",
+                b"\x1b[?5W",
                 b"\x1b[1I",
                 b"\x1b[1Z",
                 b"\x1b(0",
@@ -440,8 +442,17 @@ fn run_seed(seed: u64, steps: usize) {
     let mut whole = Parser::new_with_callbacks(nz(8), nz(24), 16, EventTrace::default());
     let mut chunked = Parser::new_with_callbacks(nz(8), nz(24), 16, EventTrace::default());
 
+    let trace = std::env::var_os("RETTY_FUZZ_TRACE").is_some();
     for step in 0..steps {
-        match gen_action(&mut rng) {
+        let action = gen_action(&mut rng);
+        if trace {
+            eprintln!(
+                "step={step} before_size={:?} before_cursor={:?} action={action:?}",
+                whole.screen().size(),
+                whole.screen().cursor_position()
+            );
+        }
+        match action {
             Action::Bytes(bytes) => {
                 whole.process(&bytes);
                 let mut offset = 0;

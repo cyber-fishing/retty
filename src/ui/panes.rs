@@ -81,16 +81,21 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let cursor_on = state.cursor_visible(cursor_style);
     let animate_cursor = !ui.reduce_motion;
     let command_flash = state.command_flash_in_view(id);
+    let (screen_rows, screen_cols) = session.screen().size();
+    let (cursor_row, cursor_col) = crate::render::cursor_cell(session.screen());
+    let active_preedit = if focused && session.alive() && session.scroll_offset() == 0 {
+        state.preedit.as_str()
+    } else {
+        ""
+    };
+    let floating_preedit =
+        crate::render::preedit_uses_overlay(active_preedit, cursor_col, screen_cols.get());
     let overlay = Overlay {
-        cursor: focused && (animate_cursor || cursor_on),
+        cursor: focused && !floating_preedit && (animate_cursor || cursor_on),
         cursor_layer: animate_cursor,
         cursor_invert: cursor_on,
         cursor_style,
-        preedit: if focused && session.alive() {
-            state.preedit.as_str()
-        } else {
-            ""
-        },
+        preedit: if floating_preedit { "" } else { active_preedit },
         selection: state.selection_in_view(id),
         command: if ui.reduce_motion {
             command_flash
@@ -98,9 +103,10 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             None
         },
         search: state.search_query(id),
+        wide_letter_spacing: state.wide_letter_spacing(),
     };
     let rendered = session.render(&ui.terminal, overlay);
-    let (cursor_row, cursor_col) = crate::render::cursor_cell(session.screen());
+    let _ = screen_rows;
     let cell = state.cell_width;
     let line_height = state.line_height();
     let session_grid = session.size();
@@ -182,14 +188,24 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         None
     };
 
-    // Zero-height rows that take no space: one measures the font's cell advance, the other
-    // anchors the input method's candidate window at the cursor.
+    // Zero-height rows that take no space: two measure ASCII and CJK cell advances so wide
+    // glyphs stay pinned to 2× cell_width, and the third anchors the IME candidate window.
     let probe = row().key(format!("cell-probe-{slot}")).h(0.0).child(
         text("M".repeat(PROBE_CELLS))
             .font(terminal_font(state))
+            .nowrap()
             .color(rune::Color::srgba(0))
             .on_layout(|s: &mut AppState, rect| {
                 s.set_cell_width(rect[2] / PROBE_CELLS as f32);
+            }),
+    );
+    let wide_probe = row().key(format!("wide-probe-{slot}")).h(0.0).child(
+        text("中".repeat(PROBE_CELLS))
+            .font(terminal_font(state))
+            .nowrap()
+            .color(rune::Color::srgba(0))
+            .on_layout(|s: &mut AppState, rect| {
+                s.set_wide_width(rect[2] / PROBE_CELLS as f32);
             }),
     );
     let mut caret = el()
@@ -198,7 +214,9 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         .size(cell.max(1.0), line_height)
         .ml(f32::from(cursor_col) * cell)
         .mt(f32::from(cursor_row) * line_height);
-    if focused && session.alive() && session.scroll_offset() == 0 && state.search.is_none() {
+    if state.ime_reset_pending {
+        state.ime_reset_shown.set(true);
+    } else if focused && session.alive() && session.scroll_offset() == 0 && state.search.is_none() {
         caret = caret.ime_cursor().ime_purpose(ImePurpose::Terminal);
     }
 
@@ -237,6 +255,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             s.open_command_menu(id, press.x, press.y);
         })
         .child(probe)
+        .child(wide_probe)
         .child(row().h(0.0).child(caret));
     let blank = rendered.text.trim().is_empty();
     if !blank || session.alive() {
@@ -297,6 +316,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                         s.open_command_menu(id, press.x, press.y);
                     })
                     .spans(rendered.spans)
+                    .span_styles(rendered.span_styles)
                     .text_decorations(rendered.decorations)
                     .font(terminal_font(state))
                     .nowrap()
@@ -416,6 +436,98 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         body = body.child(glow.sequence(rune::Sequence::new(LOCATE)));
     }
     let (w, h) = state.pane_size(slot);
+    if floating_preedit {
+        let card_w = (w - 16.0).clamp(80.0, 640.0).min((w - 8.0).max(80.0));
+        let normalized = active_preedit.replace("\r\n", "\n").replace('\r', "\n");
+        let inner_cols = ((card_w - 24.0) / cell.max(1.0)).floor().max(12.0) as usize;
+        let wrapped_lines: usize = normalized
+            .split('\n')
+            .map(|line| retty_vt::display_width(line).max(1).div_ceil(inner_cols))
+            .sum::<usize>()
+            .clamp(1, 8);
+        let text_max_h = (wrapped_lines as f32 * line_height).min((h - 56.0).max(line_height));
+        let footer_h = 26.0;
+        let card_h = (text_max_h + footer_h + 22.0).min((h - 12.0).max(58.0));
+        let x = (f32::from(cursor_col) * cell).clamp(8.0, (w - card_w - 8.0).max(8.0));
+        let cursor_y = f32::from(cursor_row) * line_height;
+        let y = if cursor_y + card_h <= h - 6.0 {
+            cursor_y.max(6.0)
+        } else if cursor_y + line_height >= card_h + 6.0 {
+            (cursor_y + line_height - card_h).max(6.0)
+        } else {
+            (h - card_h - 6.0).max(6.0)
+        };
+        let hint = if cfg!(target_os = "macos") {
+            tr!(ui, "terminal.preeditHintMac")
+        } else {
+            tr!(ui, "terminal.preeditHint")
+        };
+        let text_len = normalized.len();
+        let card = col()
+            .key(format!("terminal-preedit-{slot}"))
+            .motion(Spring::NONE)
+            .transition(Transition::none())
+            .absolute(x, y)
+            .w(card_w)
+            .max_h(card_h)
+            .px(12.0)
+            .py(8.0)
+            .gap(6.0)
+            .radius(9.0)
+            .fill(ui.raised)
+            .border(1.0, c(ui.terminal.preedit).alpha(0.45))
+            .box_shadow(rune::Shadow {
+                y: 4.0,
+                blur: 16.0,
+                color: c(0x050615).alpha(0.26),
+                ..Default::default()
+            })
+            .child(
+                col()
+                    .w_full()
+                    .max_h(text_max_h)
+                    .scroll(rune::ScrollSpec::default())
+                    .child(
+                        text(normalized)
+                            .key(format!("terminal-preedit-text-{slot}"))
+                            .w_full()
+                            .wrap_anywhere()
+                            .font(terminal_font(state))
+                            .color(c(ui.terminal.preedit))
+                            .spans([rune::Span::new(0, text_len)
+                                .underline(c(ui.terminal.preedit).alpha(0.75))]),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .h(footer_h)
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text(hint.to_owned())
+                            .font(label_font(11.0, 500.0))
+                            .color(ui.muted)
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .truncate_fade(),
+                    )
+                    .child(
+                        text_button(
+                            ui,
+                            format!("preedit-commit-{slot}"),
+                            tr!(ui, "terminal.preeditCommit"),
+                            true,
+                            move |s: &mut AppState, tx: &mut Tx| {
+                                s.commit_preedit(Some(tx));
+                            },
+                        )
+                        .h(22.0)
+                        .px(9.0),
+                    ),
+            );
+        body = body.child(card);
+    }
     if let Some(label) = AppState::status_label(session) {
         use crate::terminal::SessionStatus;
         let connecting = matches!(session.status(), SessionStatus::Connecting(_));
@@ -505,7 +617,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                             ui,
                             format!("edit-host-{slot}"),
                             tr!(ui, "machine.settings"),
-                            &SETTINGS,
+                            &EDIT,
                             move |s, _| s.open_machine_form(Some(&host)),
                         )
                         .size(24., 24.),

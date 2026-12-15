@@ -116,6 +116,34 @@ fn irm_insert_mode_lnm_and_custom_tabstops_work() {
     p3.process(b"\x1b[3g\x1b[1;5H\x1bH\x1b[1;12H\x1bH\x1b[1;1H\tA\tB");
     assert_eq!(p3.screen().cell(0, 4).unwrap().contents(), "A");
     assert_eq!(p3.screen().cell(0, 11).unwrap().contents(), "B");
+
+    // DECST8C (CSI ? 5 W) restores 8-column tabstops without moving the cursor.
+    p3.process(b"\x1b[2;3H\x1b[?5W");
+    assert_eq!(p3.screen().cursor_position(), (1, 2));
+    p3.process(b"\tX\tY");
+    assert_eq!(p3.screen().cell(1, 8).unwrap().contents(), "X");
+    assert_eq!(p3.screen().cell(1, 16).unwrap().contents(), "Y");
+
+    // DCH (CSI n P) near the right margin must clamp to remaining columns and never erase
+    // cells or wide continuations to the left of the cursor.
+    let mut p4 = parser(2, 12, 0);
+    p4.process("abcdefgh中XY\x1b[1;12H\x1b[5P".as_bytes());
+    assert_eq!(p4.screen().cell(0, 8).unwrap().contents(), "中");
+    assert!(p4.screen().cell(0, 8).unwrap().is_wide());
+    assert!(p4.screen().cell(0, 9).unwrap().is_wide_continuation());
+    assert_eq!(p4.screen().cell(0, 10).unwrap().contents(), "X");
+    assert!(!p4.screen().cell(0, 11).unwrap().has_contents());
+
+    // Resizing wider or deleting chars must strip any LEADING_WIDE_CHAR_SPACER that moves
+    // off the wrapped right margin so state_formatted round-trips identically.
+    let mut p5 = parser(3, 5, 0);
+    p5.process("abcd中".as_bytes());
+    p5.set_size(NonZeroU16::new(3).unwrap(), NonZeroU16::new(10).unwrap());
+    p5.process(b"\x1b[1;8H!");
+    let snap = p5.screen().state_formatted();
+    let mut replay5 = parser(3, 10, 0);
+    replay5.process(snap.as_bytes());
+    assert_eq!(replay5.screen().contents(), p5.screen().contents());
 }
 
 #[test]

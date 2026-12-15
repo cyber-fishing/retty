@@ -664,13 +664,78 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                 ui,
                 "tools-machine",
                 tr!(ui, "machine.edit"),
-                &SETTINGS,
+                &EDIT,
                 move |s, _| s.open_machine_form(Some(&id)),
             )
             .size(24., 24.),
         );
         connection = connection.child(head);
 
+        if let Some(summary) = state.daemon_summary(&machine.id) {
+            let mut tip = format!(
+                "{}\nDaemon: {}\nPID: {}",
+                summary.platform, summary.build, summary.pid
+            );
+            if !summary.up_to_date {
+                tip.push_str(&format!("\nRetty: {}", summary.expected_short_build));
+                if !summary.has_payload {
+                    tip.push('\n');
+                    tip.push_str(&tr!(ui, "daemon.noPayload", platform = summary.platform));
+                }
+            }
+            let mut daemon_row = row()
+                .key("tools-daemon-version")
+                .w_full()
+                .center_y()
+                .gap(6.)
+                .help(tip)
+                .child(text("Daemon").font(label_font(11.5, 550.)).color(ui.faint))
+                .child(
+                    text(summary.short_build)
+                        .font(label_font(11., 500.).mono())
+                        .color(if summary.up_to_date {
+                            ui.muted
+                        } else {
+                            ui.warning
+                        })
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate_fade(),
+                );
+            if summary.up_to_date {
+                daemon_row = daemon_row.child(
+                    text(tr!(ui, "daemon.current"))
+                        .font(label_font(10.5, 600.))
+                        .color(ui.online),
+                );
+            } else if summary.upgrading {
+                daemon_row = daemon_row.child(spinner(ui, 12., ui.accent)).child(
+                    text(tr!(ui, "daemon.upgrading"))
+                        .font(label_font(10.5, 550.))
+                        .color(ui.accent),
+                );
+            } else if summary.can_upgrade {
+                let upgrade_host = machine.id.clone();
+                daemon_row = daemon_row.child(
+                    text_button(
+                        ui,
+                        "tools-daemon-upgrade",
+                        tr!(ui, "daemon.upgradeNow"),
+                        true,
+                        move |s, _| s.upgrade_daemon(&upgrade_host),
+                    )
+                    .h(22.)
+                    .px(8.),
+                );
+            } else {
+                daemon_row = daemon_row.child(
+                    text(tr!(ui, "daemon.outdated"))
+                        .font(label_font(10.5, 600.))
+                        .color(ui.warning),
+                );
+            }
+            connection = connection.child(daemon_row);
+        }
         if let Some(snap) = snapshot.as_ref()
             && let Some(history) = latency_history(ui, snap)
         {

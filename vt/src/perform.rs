@@ -328,6 +328,12 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         if !cell_has_visible_content(base_cell) || !cell_extends_grapheme(base_cell, c) {
             return false;
         }
+        if cols < 2 && cell_extended_grapheme_width(base_cell, c) > cols {
+            // Never squeeze a 2-column grapheme cluster into a 1-column terminal:
+            // drop zero-width widening selectors (e.g. VS16) and let printable chars
+            // fall through to their own cell.
+            return c.width().unwrap_or(1) == 0;
+        }
 
         // Enforce the 22-byte per-cell grapheme cap without moving the cursor.
         let current_bytes = cell_utf8_len(base_cell);
@@ -615,6 +621,20 @@ impl<CB: Callbacks> WrappedScreen<CB> {
                 self.screen.term.terminal_attribute(attr);
             }
         }
+    }
+
+    fn reset_tabstops_every_8(&mut self) {
+        let cols = self.screen.term.columns();
+        let saved_col = self.screen.term.grid().cursor.point.column;
+        let saved_wrap = self.screen.term.grid().cursor.input_needs_wrap;
+        self.screen.term.clear_tabs(TabulationClearMode::All);
+        for col in (0..cols).step_by(8) {
+            self.screen.term.grid_mut().cursor.point.column = Column(col);
+            self.screen.term.set_horizontal_tabstop();
+        }
+        let grid = self.screen.term.grid_mut();
+        grid.cursor.point.column = saved_col;
+        grid.cursor.input_needs_wrap = saved_wrap;
     }
 
     fn dispatch_decset(&mut self, params: &Params, enable: bool, intermediates: &[u8], op: char) {
@@ -932,6 +952,7 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                         let bg = grid.cursor.template.bg;
                         grid[point.line][Column(cols - 1)] = bg.into();
                     }
+                    sanitize_row_wide_chars(&mut grid[point.line]);
                 }
                 'A' | 'k' => {
                     self.screen.last_char = None;
@@ -1025,17 +1046,25 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                 'M' => self.do_delete_lines(usize::from(param1(params, 1))),
                 'P' => {
                     self.screen.last_char = None;
-                    let count = usize::from(param1(params, 1));
                     let cols = self.screen.term.columns();
                     let grid = self.screen.term.grid_mut();
                     grid.cursor.input_needs_wrap = false;
                     let point = grid.cursor.point;
-                    clean_wide_boundary(grid, point.line, point.column.0);
-                    let end = (point.column.0 + count).min(cols);
-                    if end > 0 && end < cols {
-                        clean_wide_boundary(grid, point.line, end - 1);
+                    // Clamp count to remaining columns on the row: alacritty_terminal's
+                    // `delete_chars` clamps only to `cols`, which would otherwise erase
+                    // cells to the left of the cursor when `col + count > cols`.
+                    let count =
+                        usize::from(param1(params, 1)).min(cols.saturating_sub(point.column.0));
+                    if count > 0 {
+                        clean_wide_boundary(grid, point.line, point.column.0);
+                        let end = point.column.0 + count;
+                        if end < cols {
+                            clean_wide_boundary(grid, point.line, end - 1);
+                        }
+                        self.screen.term.delete_chars(count);
+                        let grid = self.screen.term.grid_mut();
+                        sanitize_row_wide_chars(&mut grid[point.line]);
                     }
-                    self.screen.term.delete_chars(count);
                 }
                 'S' => self.do_scroll_up(usize::from(param1(params, 1))),
                 'T' => {
@@ -1211,6 +1240,14 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                     }
                     self.screen.term.clear_line(mode);
                 }
+                'W' => {
+                    let mut iter = params.iter();
+                    if matches!((iter.next(), iter.next()), (Some(&[5]), None)) {
+                        self.reset_tabstops_every_8();
+                    } else {
+                        unhandled(self);
+                    }
+                }
                 'h' => self.dispatch_decset(params, true, intermediates, c),
                 'l' => self.dispatch_decset(params, false, intermediates, c),
                 _ => unhandled(self),
@@ -1331,6 +1368,34 @@ fn cell_grapheme_width(cell: &AlacCell) -> usize {
             ch.encode_utf8(&mut buf[len..]);
             len += k;
         }
+    }
+    std::str::from_utf8(&buf[..len])
+        .map(str::width)
+        .unwrap_or(1)
+}
+
+fn cell_extended_grapheme_width(cell: &AlacCell, c: char) -> usize {
+    let mut buf = [0u8; CONTENT_BYTES + 8];
+    let mut len = 0usize;
+    let n = cell.c.len_utf8();
+    if n <= CONTENT_BYTES {
+        cell.c.encode_utf8(&mut buf[..]);
+        len += n;
+    }
+    if let Some(extra) = cell.zerowidth() {
+        for &ch in extra {
+            let k = ch.len_utf8();
+            if len + k > CONTENT_BYTES {
+                break;
+            }
+            ch.encode_utf8(&mut buf[len..]);
+            len += k;
+        }
+    }
+    let k = c.len_utf8();
+    if len + k <= buf.len() {
+        c.encode_utf8(&mut buf[len..]);
+        len += k;
     }
     std::str::from_utf8(&buf[..len])
         .map(str::width)

@@ -1174,6 +1174,20 @@ pub(crate) fn sanitize_row_wide_chars(row: &mut Row<AlacCell>) {
     let mut c = 0;
     while c < cols {
         let flags = row[Column(c)].flags;
+        if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            && (c + 1 < cols || !flags.contains(Flags::WRAPLINE))
+        {
+            let cell = &mut row[Column(c)];
+            cell.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+            if !cell
+                .flags
+                .intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER)
+            {
+                cell.c = ' ';
+            }
+            cell.set_hyperlink(None);
+        }
+        let flags = row[Column(c)].flags;
         if flags.contains(Flags::WIDE_CHAR) {
             if c + 1 < cols && row[Column(c + 1)].flags.contains(Flags::WIDE_CHAR_SPACER) {
                 c += 2;

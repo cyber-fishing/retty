@@ -232,6 +232,21 @@ fn update_card(ui: &Ui, state: &AppState) -> El {
         }
     }
 
+    #[cfg(unix)]
+    let daemon_line = {
+        let bundled = if crate::deploy::has_embedded_linux_payloads() {
+            tr!(ui, "daemon.remoteBundled")
+        } else {
+            tr!(ui, "daemon.remoteNotBundled")
+        };
+        Some(format!(
+            "Daemon {} · {bundled}",
+            retty_daemon::short_build_id(retty_daemon::build_id())
+        ))
+    };
+    #[cfg(not(unix))]
+    let daemon_line: Option<String> = None;
+
     row()
         .key("update-card")
         .w_full()
@@ -257,7 +272,14 @@ fn update_card(ui: &Ui, state: &AppState) -> El {
                         .font(label_font(11.5, 500.))
                         .color(detail_color)
                         .wrap_anywhere(),
-                ),
+                )
+                .children(daemon_line.map(|line| {
+                    text(line)
+                        .key("update-daemon-version")
+                        .font(label_font(10.5, 500.).mono())
+                        .color(ui.faint)
+                        .wrap_anywhere()
+                })),
         )
         .child(actions)
 }

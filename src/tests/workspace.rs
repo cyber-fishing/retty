@@ -1009,12 +1009,24 @@ fn sidebar_machine_row_shows_latency_and_bottom_status_bar_is_removed() {
         "latency indicator must be part of the unified toggle-tools button, not a duplicate button"
     );
 
-    // Clicking the latency area of the unified button opens the tools drawer for the active machine.
+    // Clicking the latency pill button opens the tools drawer for the active machine.
     press_button(&mut rt, "tools-latency");
     rt.frame(1.0);
     assert!(rt.state.tools_open);
     assert!(rt.find("tools").is_some());
     assert_eq!(rt.state.config.active_page().machine_id, host_id);
+
+    // Settings -> General displays the desktop's built-in daemon fingerprint & payload status.
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            retty_daemon::short_build_id("1.0.0+protocol.12+abcdef0123456789"),
+            "1.0.0 · p12 · abcdef01"
+        );
+        rt.state.open_update_settings();
+        rt.frame(1.2);
+        assert!(rt.find("update-daemon-version").is_some());
+    }
 }
 
 #[test]

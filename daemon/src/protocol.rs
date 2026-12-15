@@ -31,6 +31,27 @@ pub fn build_id() -> &'static str {
     )
 }
 
+/// Compact human-readable form of [`build_id`] (e.g. `1.0.0 · p12 · 8f3c2a1b`).
+pub fn short_build_id(build: &str) -> String {
+    let mut parts = build.split('+');
+    let version = parts.next().unwrap_or(build);
+    let mut proto = None;
+    let mut hash = None;
+    for part in parts {
+        if let Some(p) = part.strip_prefix("protocol.") {
+            proto = Some(p);
+        } else if !part.is_empty() {
+            hash = Some(&part[..part.len().min(8)]);
+        }
+    }
+    match (proto, hash) {
+        (Some(p), Some(h)) => format!("{version} · p{p} · {h}"),
+        (Some(p), None) => format!("{version} · p{p}"),
+        (None, Some(h)) => format!("{version} · {h}"),
+        (None, None) => version.to_owned(),
+    }
+}
+
 /// Answer to `hello`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonInfo {

@@ -25,6 +25,8 @@ fn main() -> io::Result<()> {
     sources(&manifest.join("src"), &mut files)?;
     sources(&workspace.join("vt/src"), &mut files)?;
     files.push(workspace.join("vt/Cargo.toml"));
+    sources(&workspace.join("net/src"), &mut files)?;
+    files.push(workspace.join("net/Cargo.toml"));
     let lock = workspace.join("Cargo.lock");
     if lock.is_file() {
         files.push(lock);

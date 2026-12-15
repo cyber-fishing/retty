@@ -131,6 +131,23 @@ impl Platform {
     }
 }
 
+/// Whether this desktop build can supply a daemon binary for `(os, arch)`.
+pub(crate) fn has_payload_for(os: &str, arch: &str) -> bool {
+    let os = match os {
+        "linux" | "Linux" => "Linux",
+        "macos" | "Darwin" => "Darwin",
+        _ => return false,
+    };
+    Platform::parse(os, arch)
+        .and_then(|platform| platform.binary())
+        .is_ok_and(|payload| payload.is_some())
+}
+
+/// Whether embedded Linux daemon payloads were compiled into this desktop binary.
+pub(crate) fn has_embedded_linux_payloads() -> bool {
+    !embedded::LINUX_X86_64.is_empty() || !embedded::LINUX_AARCH64.is_empty()
+}
+
 fn err(e: io::Error) -> String {
     e.to_string()
 }
@@ -663,6 +680,10 @@ pub struct Connection {
     network: Option<Master>,
     pub link: DaemonLink,
     pub home: PathBuf,
+    base: PathBuf,
+    local_socket: PathBuf,
+    pub platform_os: &'static str,
+    pub platform_arch: &'static str,
     pub description: String,
     pub route_id: String,
     pub route_label: String,
@@ -761,7 +782,7 @@ impl Connection {
         let state = daemon_state(running.as_ref().and_then(|link| link.info.as_ref()));
         master.install(&base, &platform, state, progress)?;
         progress(tr!("deploy.tunnel"));
-        let link = DaemonLink::connect(local)?;
+        let link = DaemonLink::connect(local.clone())?;
         let info = link
             .info
             .as_ref()
@@ -776,6 +797,10 @@ impl Connection {
             network: None,
             link,
             home,
+            base,
+            local_socket: local,
+            platform_os: platform.os,
+            platform_arch: platform.arch,
             description,
             route_id: route.id.clone(),
             route_label: route.display_label(&crate::i18n::APP),
@@ -838,9 +863,24 @@ impl Connection {
             "-L".into(),
             format!("{}:{remote}", local.display()),
         ])?;
-        let Ok(link) = DaemonLink::connect(local) else {
+        let Ok(mut link) = DaemonLink::connect(local.clone()) else {
             return Ok(None);
         };
+        if !link.info.as_ref().is_some_and(|i| i.compatible()) {
+            return Ok(None);
+        }
+        // Automatically upgrade an outdated compatible remote daemon on startup when
+        // this desktop carries a matching payload; live PTYs survive via `retire()`.
+        if daemon_state(link.info.as_ref()) == DaemonState::Upgrade
+            && platform.binary().ok().flatten().is_some()
+            && master
+                .install(&base, &platform, DaemonState::Upgrade, &|_| {})
+                .is_ok()
+            && let Ok(upgraded) = DaemonLink::connect(local.clone())
+            && upgraded.info.as_ref().is_some_and(|i| i.compatible())
+        {
+            link = upgraded;
+        }
         let Some(info) = link.info.as_ref().filter(|i| i.compatible()) else {
             return Ok(None);
         };
@@ -853,12 +893,46 @@ impl Connection {
             network: None,
             link,
             home,
+            base,
+            local_socket: local,
+            platform_os: platform.os,
+            platform_arch: platform.arch,
             description,
             route_id: route.id.clone(),
             route_label: route.display_label(&crate::i18n::APP),
             shared: None,
             share_proxy: None,
         }))
+    }
+
+    /// Non-destructively upgrades the remote daemon over the active SSH master.
+    /// Live PTYs remain running in their holder while the public daemon restarts on the new build.
+    pub fn upgrade_daemon(&mut self) -> Result<DaemonInfo> {
+        let platform = Platform {
+            os: self.platform_os,
+            arch: self.platform_arch,
+        };
+        if platform.binary()?.is_none() {
+            return Err(tr!(
+                "deploy.payload",
+                os = platform.os,
+                arch = platform.arch
+            ));
+        }
+        self.master
+            .install(&self.base, &platform, DaemonState::Upgrade, &|_| {})?;
+        let link = DaemonLink::connect(self.local_socket.clone())?;
+        let info = link
+            .info
+            .clone()
+            .filter(|i| i.compatible())
+            .ok_or_else(|| tr!("deploy.handshake").to_owned())?;
+        self.description = format!(
+            "{} · {} · daemon {}",
+            platform.os, platform.arch, info.build
+        );
+        self.link = link;
+        Ok(info)
     }
 
     pub fn logout_risk(&self) -> bool {

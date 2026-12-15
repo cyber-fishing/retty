@@ -134,6 +134,59 @@ impl AppState {
         self.preedit.clear();
     }
 
+    fn request_ime_reset(&mut self, tx: Option<&mut Tx>) {
+        self.ime_reset_pending = true;
+        self.ime_reset_shown.set(false);
+        if let Some(tx) = tx {
+            tx.wake_after(Duration::from_millis(16));
+        }
+    }
+
+    fn send_committed_text(&mut self, id: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.selections.remove(&id);
+        if let Some(session) = self.session_mut(id).filter(|s| s.alive()) {
+            session.scroll_to(0);
+            if text.contains(['\r', '\n']) {
+                session.paste(text);
+            } else {
+                session.send(text.as_bytes().to_vec());
+            }
+        }
+    }
+
+    /// Commits active marked text directly to the focused terminal and resets host IME state.
+    /// Recovers from macOS Dictation / IME sessions where `insertText:` was dropped (e.g.
+    /// multi-line dictation containing `\n`) and left marked text stuck in preedit.
+    pub fn commit_preedit(&mut self, tx: Option<&mut Tx>) -> bool {
+        if self.preedit.is_empty() {
+            return false;
+        }
+        let text = std::mem::take(&mut self.preedit);
+        self.ime_cancelled = true;
+        self.ime_owner = None;
+        self.request_ime_reset(tx);
+        if self.terminal_active()
+            && let Some(id) = self.focused_id()
+        {
+            self.send_committed_text(id, &text);
+        }
+        true
+    }
+
+    /// Discards active marked text without sending it and resets host IME state.
+    pub fn discard_preedit(&mut self, tx: Option<&mut Tx>) -> bool {
+        if self.preedit.is_empty() && self.ime_owner.is_none() {
+            return false;
+        }
+        self.cancel_ime();
+        self.ime_owner = None;
+        self.request_ime_reset(tx);
+        true
+    }
+
     /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
     pub fn pane_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.closing.is_some() {
@@ -142,25 +195,53 @@ impl AppState {
         if self.paste_key(event) {
             return true;
         }
-        // Native hosts normally keep these keys inside an active composition.
-        // Also enforce that boundary here so a platform event race cannot run a
-        // command or erase shell input while the candidate window owns the key.
-        if !self.preedit.is_empty()
-            && event.mods == rune::Mods::NONE
-            && matches!(
-                event.key,
-                Key::Text(_)
-                    | Key::Enter
-                    | Key::Backspace
-                    | Key::Escape
-                    | Key::Tab
-                    | Key::Up
-                    | Key::Down
-                    | Key::Left
-                    | Key::Right
-            )
-        {
-            return true;
+        if !self.preedit.is_empty() {
+            let multiline = self.preedit.contains(['\n', '\r']);
+            let ctrl_letter = |ch: &str| {
+                event.mods.ctrl
+                    && !event.mods.alt
+                    && !event.mods.shift
+                    && matches!(&event.key, Key::Text(text) if text.eq_ignore_ascii_case(ch))
+            };
+            // Explicit recovery shortcuts work for any stuck dictation or composition.
+            // Note: Rune swallows Enter/Escape globally while AppComposition is active, so
+            // Cmd+J / Ctrl+J (commit) and Cmd+. / Ctrl+G (discard) provide guaranteed keyboard
+            // recovery alongside clicking the floating card's Insert button.
+            if event.is_command('j')
+                || ctrl_letter("j")
+                || (event.key == Key::Enter
+                    && (event.mods.cmd
+                        || event.mods.ctrl
+                        || (multiline && event.mods == rune::Mods::NONE)))
+            {
+                return self.commit_preedit(Some(tx));
+            }
+            if event.is_command('.')
+                || ctrl_letter("g")
+                || (event.key == Key::Escape
+                    && (event.mods.shift || (multiline && event.mods == rune::Mods::NONE)))
+            {
+                return self.discard_preedit(Some(tx));
+            }
+            // Native hosts normally keep these keys inside an active composition.
+            // Also enforce that boundary here so a platform event race cannot run a
+            // command or erase shell input while the candidate window owns the key.
+            if event.mods == rune::Mods::NONE
+                && matches!(
+                    event.key,
+                    Key::Text(_)
+                        | Key::Enter
+                        | Key::Backspace
+                        | Key::Escape
+                        | Key::Tab
+                        | Key::Up
+                        | Key::Down
+                        | Key::Left
+                        | Key::Right
+                )
+            {
+                return true;
+            }
         }
         // An empty preedit can immediately precede its Commit. Once an ordinary
         // key arrives instead, that composition has really ended.
@@ -381,11 +462,7 @@ impl AppState {
                     return true;
                 }
                 if let Some(id) = focused {
-                    self.selections.remove(&id);
-                    if let Some(session) = self.session_mut(id).filter(|s| s.alive()) {
-                        session.scroll_to(0);
-                        session.send(text.as_bytes().to_vec());
-                    }
+                    self.send_committed_text(id, text);
                 }
                 true
             }
@@ -442,6 +519,10 @@ impl AppState {
         if matches!(self.panel, Panel::Inbox) {
             if event.key == Key::Escape || event.is_command('w') {
                 self.back();
+                return true;
+            }
+            if event.is_command(',') {
+                self.open_settings();
                 return true;
             }
             if event.is_command('f')

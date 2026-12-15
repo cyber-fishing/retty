@@ -35,16 +35,27 @@ struct PublishedHost {
     home: PathBuf,
     route_id: String,
     route_label: String,
+    daemon_build: Option<String>,
+    daemon_protocol: Option<u32>,
+    daemon_pid: Option<u32>,
+    platform_os: &'static str,
+    platform_arch: &'static str,
 }
 
 impl PublishedHost {
     fn from_connection(connection: &Connection) -> Self {
+        let info = connection.link.info.as_ref();
         Self {
             control: connection.control(),
             description: connection.description.clone(),
             home: connection.home.clone(),
             route_id: connection.route_id.clone(),
             route_label: connection.route_label.clone(),
+            daemon_build: info.map(|i| i.build.clone()),
+            daemon_protocol: info.map(|i| i.protocol),
+            daemon_pid: info.map(|i| i.pid),
+            platform_os: connection.platform_os,
+            platform_arch: connection.platform_arch,
         }
     }
 }
@@ -196,6 +207,7 @@ enum Event {
         ok: bool,
         message: String,
     },
+    DaemonUpgraded(Result<String, String>),
     Health {
         probe: u64,
         connection: u64,
@@ -223,6 +235,7 @@ pub struct Hosts {
     pending: HashMap<usize, Arc<()>>,
     discovery: HashMap<String, Arc<()>>,
     route_switches: HashMap<String, (String, Arc<()>)>,
+    upgrading: HashSet<String>,
     startup_reconcile: HashSet<String>,
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<Update>,
@@ -238,6 +251,7 @@ impl Default for Hosts {
             pending: HashMap::new(),
             discovery: HashMap::new(),
             route_switches: HashMap::new(),
+            upgrading: HashSet::new(),
             startup_reconcile: HashSet::new(),
             tx,
             rx,
@@ -303,6 +317,25 @@ impl Hosts {
                 .description
                 .clone(),
         )
+    }
+
+    pub fn daemon_info(
+        &self,
+        host: &str,
+    ) -> Option<(String, u32, u32, &'static str, &'static str)> {
+        let guard = self.entries.get(host)?.published.lock().ok()?;
+        let pub_host = guard.as_ref()?;
+        Some((
+            pub_host.daemon_build.clone()?,
+            pub_host.daemon_protocol?,
+            pub_host.daemon_pid?,
+            pub_host.platform_os,
+            pub_host.platform_arch,
+        ))
+    }
+
+    pub fn is_upgrading(&self, host: &str) -> bool {
+        self.upgrading.contains(host)
     }
 
     pub fn home(&self, host: &str) -> Option<PathBuf> {
@@ -1000,11 +1033,49 @@ impl AppState {
             });
     }
 
+    pub(crate) fn upgrade_remote_daemon(&mut self, host: &str) {
+        if self.hosts.upgrading.contains(host) {
+            return;
+        }
+        let Some(source) = self.hosts.entries.get(host).cloned() else {
+            return;
+        };
+        self.hosts.upgrading.insert(host.to_owned());
+        let host = host.to_owned();
+        let tx = self.hosts.tx.clone();
+        let waker = self.wake.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("retty-upgrade-{host}"))
+            .spawn(move || {
+                let result = (|| {
+                    let mut slot = source
+                        .connection
+                        .lock()
+                        .map_err(|_| tr!("host.interrupted").to_owned())?;
+                    let conn = slot
+                        .as_mut()
+                        .ok_or_else(|| tr!("session.disconnected").to_owned())?;
+                    let info = conn.upgrade_daemon()?;
+                    *source.published.lock().unwrap() = Some(PublishedHost::from_connection(conn));
+                    Ok(retty_daemon::short_build_id(&info.build))
+                })();
+                let _ = tx.send(Update {
+                    host,
+                    source,
+                    id: 0,
+                    request: Weak::new(),
+                    event: Event::DaemonUpgraded(result),
+                });
+                wake(&waker);
+            });
+    }
+
     pub fn disconnect_host(&mut self, host: &str) {
         self.inbox.disconnect(host);
         self.cancel_host_recovery(host);
         self.hosts.discovery.remove(host);
         self.hosts.route_switches.remove(host);
+        self.hosts.upgrading.remove(host);
         self.hosts.startup_reconcile.remove(host);
         self.hosts.entries.remove(host);
         self.forwards.close_machine(host);
@@ -1364,6 +1435,14 @@ impl AppState {
                 }
                 continue;
             }
+            if let Event::DaemonUpgraded(result) = event {
+                self.hosts.upgrading.remove(&host);
+                match result {
+                    Ok(version) => self.acknowledge(tr!("daemon.upgraded", version = version)),
+                    Err(error) => self.warn(error),
+                }
+                continue;
+            }
             if let Event::RouteSwitched(switched) = event {
                 let valid = self
                     .hosts
@@ -1542,6 +1621,7 @@ impl AppState {
                 | Event::RouteSwitched(_)
                 | Event::RouteSwitchFailed { .. }
                 | Event::RelayProvisioned { .. }
+                | Event::DaemonUpgraded(_)
                 | Event::Health { .. } => unreachable!(),
             }
         }

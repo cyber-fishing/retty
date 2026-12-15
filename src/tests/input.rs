@@ -548,6 +548,198 @@ fn ime_anchor_uses_the_same_wide_cursor_cell_as_rendering() {
 
 #[cfg(unix)]
 #[test]
+fn cjk_wide_glyphs_stay_pinned_to_two_cells_in_headless_layout() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    rt.frame(0.05);
+    assert!(
+        rt.state.wide_width.is_some(),
+        "wide-probe-0 should measure CJK glyph advance"
+    );
+    let (wide_probe, _) = rt.presented("wide-probe-0").unwrap();
+    assert!(wide_probe[2] > 0.0);
+
+    // Changing font size via Cmd+= triggers wide-probe re-layout at the new size.
+    let before_wide = rt.state.wide_width.unwrap();
+    rt.key(KeyEvent::from(Key::Command('=')));
+    rt.frame(0.1);
+    rt.frame(0.15);
+    assert!(
+        rt.state.wide_width.unwrap() > before_wide,
+        "wide_width should grow after zoom: before={before_wide}, after={:?}",
+        rt.state.wide_width
+    );
+
+    // Typical JetBrainsMonoNL (0.60 em = 7.8pt) + PingFang SC / Noto Sans CJK (1.00 em = 13.0pt)
+    // yields exact +2.6pt per CJK glyph so 20 CJK chars span 40.00 cells with zero cursor drift.
+    rt.state.set_cell_width(7.8);
+    rt.state.set_wide_width(13.0);
+    assert!((rt.state.wide_letter_spacing() - 2.6).abs() < 0.001);
+
+    // Strict 2:1 dual-width CJK fonts (e.g. Sarasa Mono) need zero extra spacing.
+    rt.state.set_wide_width(15.6);
+    assert_eq!(rt.state.wide_letter_spacing(), 0.0);
+}
+
+#[cfg(unix)]
+#[test]
+fn multiline_and_long_voice_dictation_uses_floating_overlay_and_recovers_cleanly() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    // Enable bracketed paste and place the cursor near the bottom row, matching an AI CLI prompt.
+    let rows = rt.state.focused_session().unwrap().size().0;
+    type_text(
+        &mut rt,
+        &format!(
+            "printf '\\033[?2004h\\033[{};3H'; sleep 5",
+            rows.saturating_sub(1)
+        ),
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |state| {
+        state.focused_session().is_some_and(|session| {
+            session.screen().bracketed_paste()
+                && session.screen().cursor_position().0 == rows.saturating_sub(2)
+        })
+    }));
+    rt.frame(0.2);
+
+    let dictation = "那其实我用这个词去试探其他位置的发音，这个我觉得就很不合理啊。\n那么假设你现在有一个音，它是黄色的，对吧，是橙色。";
+    rt.ime(rune::Ime::Preedit(dictation.into(), None, Vec::new()));
+    rt.frame(0.25);
+
+    // Floating preedit card renders inside the pane without overflowing the bottom or right edge.
+    let (pane, _) = rt.presented(app::PRIMARY_PANE).unwrap();
+    let (card, _) = rt
+        .presented("terminal-preedit-0")
+        .expect("multi-line dictation should open floating preedit card");
+    assert!(
+        card[0] >= pane[0] - 0.5 && card[0] + card[2] <= pane[0] + pane[2] + 0.5,
+        "floating preedit horizontally escaped pane: card={card:?}, pane={pane:?}"
+    );
+    assert!(
+        card[1] >= pane[1] - 0.5 && card[1] + card[3] <= pane[1] + pane[3] + 0.5,
+        "floating preedit vertically escaped pane: card={card:?}, pane={pane:?}"
+    );
+
+    // Clicking the Insert button finishes the OS composition cleanly via Rune's press hook.
+    let id = rt.state.focused_id().unwrap();
+    let before_click = rt.state.session(id).unwrap().input_version();
+    let (btn_x, btn_y) = rt.find("preedit-commit-0").expect("commit button");
+    rt.pointer_down(btn_x, btn_y);
+    rt.pointer_up(btn_x, btn_y);
+    rt.frame(0.28);
+    assert!(rt.state.preedit.is_empty());
+    assert_ne!(rt.state.session(id).unwrap().input_version(), before_click);
+    assert!(
+        rt.presented("terminal-preedit-0").is_none(),
+        "preedit card still presented: {:?}, find={:?}",
+        rt.presented("terminal-preedit-0"),
+        rt.find("terminal-preedit-0")
+    );
+
+    // Keyboard commit via Ctrl+J works even while Rune's AppComposition is active, arms a 1-frame
+    // IME reset, and suppresses any delayed duplicate OS commit.
+    rt.ime(rune::Ime::Preedit(dictation.into(), None, Vec::new()));
+    rt.frame(0.32);
+    let before_ctrl_j = rt.state.session(id).unwrap().input_version();
+    rt.key(KeyEvent {
+        key: Key::Text("j".into()),
+        mods: rune::Mods {
+            ctrl: true,
+            ..rune::Mods::NONE
+        },
+    });
+    rt.frame(0.34);
+    assert!(rt.state.preedit.is_empty());
+    assert!(rt.state.ime_reset_pending);
+    assert!(rt.state.ime_reset_shown.get());
+    assert!(rt.presented("terminal-preedit-0").is_none());
+    assert_ne!(rt.state.session(id).unwrap().input_version(), before_ctrl_j);
+
+    // A delayed OS commit after manual recovery must not double-send the text.
+    let after_commit = rt.state.session(id).unwrap().input_version();
+    rt.ime(rune::Ime::Commit(dictation.into()));
+    rt.frame(0.36);
+    assert_eq!(rt.state.session(id).unwrap().input_version(), after_commit);
+    // Subsequent poll clears ime_reset_pending and restores ime_cursor.
+    assert!(!rt.state.ime_reset_pending);
+
+    // Keyboard discard via Ctrl+G cancels stuck long dictation without writing to PTY.
+    let long_single = "这是一段很长的单行语音听写测试内容".repeat(4);
+    rt.ime(rune::Ime::Preedit(long_single.clone(), None, Vec::new()));
+    rt.frame(0.45);
+    assert!(rt.presented("terminal-preedit-0").is_some());
+    let before_cancel = rt.state.session(id).unwrap().input_version();
+    rt.key(KeyEvent {
+        key: Key::Text("g".into()),
+        mods: rune::Mods {
+            ctrl: true,
+            ..rune::Mods::NONE
+        },
+    });
+    rt.frame(0.47);
+    assert!(rt.state.preedit.is_empty());
+    assert!(rt.state.ime_reset_pending);
+    assert_eq!(rt.state.session(id).unwrap().input_version(), before_cancel);
+    rt.ime(rune::Ime::Disabled);
+    rt.frame(0.50);
+    assert!(!rt.state.ime_reset_pending);
+
+    // Direct pane_key multiline Enter / Escape fallback also works when AppComposition is idle.
+    let mut direct = state_with_terminal();
+    let did = direct.focused_id().unwrap();
+    direct.ime(&rune::Ime::Preedit(
+        "第一行\n第二行".into(),
+        None,
+        Vec::new(),
+    ));
+    let d_before = direct.session(did).unwrap().input_version();
+    assert!(direct.pane_key(&KeyEvent::from(Key::Enter), &mut rune::Tx::default()));
+    assert!(direct.preedit.is_empty());
+    assert_ne!(direct.session(did).unwrap().input_version(), d_before);
+
+    direct.ime(&rune::Ime::Preedit(
+        "第一行\n第二行".into(),
+        None,
+        Vec::new(),
+    ));
+    let d_before_esc = direct.session(did).unwrap().input_version();
+    assert!(direct.pane_key(&KeyEvent::from(Key::Escape), &mut rune::Tx::default()));
+    assert!(direct.preedit.is_empty());
+    assert_eq!(direct.session(did).unwrap().input_version(), d_before_esc);
+}
+
+#[cfg(unix)]
+#[test]
+fn multiline_ime_commit_respects_bracketed_paste() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    // Start a tiny reader that echoes raw bytes (showing ESC as ^[) after enabling bracketed paste.
+    type_text(
+        &mut rt,
+        "printf '\\033[?2004h'; python3 -c 'import sys,termios,tty; fd=0; old=termios.tcgetattr(fd); tty.setraw(fd); data=sys.stdin.buffer.read(28); termios.tcsetattr(fd,termios.TCSADRAIN,old); print(\"RAW=\"+repr(data))'",
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |state| {
+        state
+            .focused_session()
+            .is_some_and(|session| session.screen().bracketed_paste())
+    }));
+
+    // Multi-line Ime::Commit must arrive wrapped in \x1b[200~ ... \x1b[201~ (6 + 16 + 6 = 28 bytes).
+    rt.ime(rune::Ime::Commit("hello\nworld_test".into()));
+    assert!(
+        wait(&mut rt, |state| {
+            screen(state).contains(r"RAW=b'\x1b[200~hello\nworld_test\x1b[201~'")
+        }),
+        "bracketed paste missing in multiline IME commit:\n{}",
+        screen(&rt.state)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn wide_grapheme_selection_from_continuation_copies_the_whole_character() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);

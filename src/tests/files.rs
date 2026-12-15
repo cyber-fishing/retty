@@ -11,7 +11,7 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     rt.frame(0.4);
     press_button(&mut rt, "inbox-pending");
     rt.frame(0.4);
-    press_button(&mut rt, "inbox-settings");
+    rt.key(KeyEvent::from(Key::Command(',')));
     rt.frame(0.4);
     rt.frame(0.4);
     press_button(&mut rt, "setting-receive");
@@ -27,13 +27,8 @@ fn inbox_settings_keep_the_selected_filter_and_focus() {
     press_button(&mut rt, "inbox-servers");
     rt.frame(1.0);
     rt.frame(1.2);
-    for key in [
-        "copy-agent",
-        "copy-send",
-        "inbox-settings",
-        "send-back",
-        "close-panel",
-    ] {
+    assert!(rt.find("inbox-settings").is_none());
+    for key in ["copy-agent", "copy-send", "send-back", "close-panel"] {
         let (x, y) = rt.find(key).unwrap();
         assert!(
             x > 0.0 && x < 520.0 && y > 0.0 && y < 360.0,

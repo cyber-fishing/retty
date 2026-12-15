@@ -595,16 +595,23 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
             .role("button")
             .label(format!("{toggle_label} · {}", latency.display))
             .help(help)
-            .h(28.)
-            .px(8.)
-            .gap(7.)
+            .h(26.)
+            .px(9.)
             .center_y()
             .radius(7.)
             .fill(if state.tools_open {
                 ui.selected_bg
             } else {
-                rune::Color::TRANSPARENT
+                ui.foreground.alpha(0.05)
             })
+            .border(
+                1.,
+                if state.tools_open {
+                    ui.accent.alpha(0.4)
+                } else {
+                    ui.border
+                },
+            )
             .on_press(|s: &mut AppState| s.toggle_tools())
             .child(
                 row()
@@ -615,11 +622,10 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
                     .child(dot(latency.dot_color))
                     .child(
                         text(latency.display)
-                            .font(label_font(11., 550.).mono())
+                            .font(label_font(11.5, 550.).mono())
                             .color(latency.text_color),
                     ),
             )
-            .child(symbol(&TOOLS, 15., ui.muted))
     } else {
         glyph_button(ui, "toggle-tools", toggle_label, &TOOLS, |s, _| {
             s.toggle_tools()

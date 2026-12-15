@@ -3,7 +3,7 @@
 //! Each terminal row becomes one line of a single monospace text element. Colors, bold, italic,
 //! underline, inverse video and the cursor are expressed as byte-range [`Span`]s over that text.
 
-use rune::{Color, DecorationStyle, Span, TextDecoration};
+use rune::{Color, DecorationStyle, Span, SpanStyle, TextDecoration};
 
 /// Colors the renderer needs from the surrounding theme.
 #[derive(Clone, Copy, Debug)]
@@ -221,6 +221,7 @@ fn push_background(
 pub struct Rendered {
     pub text: String,
     pub spans: Vec<Span>,
+    pub span_styles: Vec<SpanStyle>,
     pub decorations: Vec<TextDecoration>,
     /// Draw these in one square-cornered canvas below the glyphs.
     pub backgrounds: Vec<CellBackground>,
@@ -318,6 +319,9 @@ pub struct Overlay<'a> {
     pub command: Option<(Point, Point)>,
     /// Highlight every case-insensitive occurrence of this text.
     pub search: &'a str,
+    /// Per-glyph letter spacing (in logical points) applied to wide CJK cells so each spans
+    /// exactly `2.0 * cell_width` instead of drifting at the fallback CJK font's natural advance.
+    pub wide_letter_spacing: f32,
 }
 
 fn selected(selection: Option<(Point, Point)>, row: i32, col: u16) -> bool {
@@ -363,6 +367,23 @@ fn match_columns(
     }
 }
 
+/// Returns whether active IME / voice-dictation marked text should be presented in a wrapped
+/// floating overlay card instead of spliced inline into the non-wrapping terminal grid.
+///
+/// Multi-line compositions (such as macOS Dictation paragraphs) or compositions wider than the
+/// remaining columns on the cursor row would otherwise clip off the right edge or insert extra
+/// line breaks that shift subsequent rows out of alignment with cell backgrounds.
+pub fn preedit_uses_overlay(preedit: &str, cursor_col: u16, cols: u16) -> bool {
+    if preedit.is_empty() {
+        return false;
+    }
+    if preedit.contains(['\n', '\r']) {
+        return true;
+    }
+    let remaining = usize::from(cols.saturating_sub(cursor_col));
+    retty_vt::display_width(preedit) > remaining
+}
+
 /// Cursor cell shared by cursor painting and the IME candidate anchor.
 /// A pending wrap stays in the last cell, and a cursor on the second half of a
 /// wide grapheme is painted at its base cell.
@@ -392,6 +413,35 @@ impl RenderCell<'_> {
             Self::Cell(_) => " ",
             Self::Preedit(text) => text,
         }
+    }
+
+    fn is_cjk_wide(&self) -> bool {
+        let Self::Cell(cell) = self else {
+            return false;
+        };
+        if !cell.is_wide() {
+            return false;
+        }
+        let Some(ch) = cell.contents().chars().next() else {
+            return false;
+        };
+        matches!(
+            ch,
+            '\u{1100}'..='\u{115F}'
+                | '\u{2E80}'..='\u{303E}'
+                | '\u{3040}'..='\u{33FF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{A000}'..='\u{A4CF}'
+                | '\u{A960}'..='\u{A97F}'
+                | '\u{AC00}'..='\u{D7A3}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{FE10}'..='\u{FE19}'
+                | '\u{FE30}'..='\u{FE6F}'
+                | '\u{FF01}'..='\u{FF60}'
+                | '\u{FFE0}'..='\u{FFE6}'
+                | '\u{20000}'..='\u{3FFFF}'
+        )
     }
 }
 
@@ -526,7 +576,10 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
         if row > 0 {
             out.text.push('\n');
         }
+        let pin_wide =
+            overlay.wide_letter_spacing.is_finite() && overlay.wide_letter_spacing.abs() > 0.05;
         let mut run: Option<(usize, Style)> = None;
+        let mut wide_run: Option<usize> = None;
         for (text, style) in &cells[..keep] {
             match run {
                 Some((_, current)) if current == *style => {}
@@ -545,13 +598,53 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
                     run = Some((out.text.len(), *style));
                 }
             }
-            out.text.push_str(text.as_str());
+            if pin_wide {
+                if text.is_cjk_wide() {
+                    wide_run.get_or_insert(out.text.len());
+                } else if let Some(start) = wide_run.take() {
+                    out.span_styles.push(
+                        SpanStyle::new(start, out.text.len())
+                            .letter_spacing(overlay.wide_letter_spacing),
+                    );
+                }
+            }
+            match text {
+                RenderCell::Preedit(raw) if raw.contains(['\n', '\r']) => {
+                    // Never let an inline preedit inject extra newlines that desync text rows
+                    // from cell backgrounds.
+                    let mut prev_cr = false;
+                    for ch in raw.chars() {
+                        match ch {
+                            '\r' => {
+                                out.text.push(' ');
+                                prev_cr = true;
+                            }
+                            '\n' => {
+                                if !prev_cr {
+                                    out.text.push(' ');
+                                }
+                                prev_cr = false;
+                            }
+                            _ => {
+                                out.text.push(ch);
+                                prev_cr = false;
+                            }
+                        }
+                    }
+                }
+                _ => out.text.push_str(text.as_str()),
+            }
         }
         if let Some((start, current)) = run {
             if let Some(span) = current.span(start, out.text.len(), palette) {
                 out.spans.push(span);
             }
             current.write_decorations(start, out.text.len(), palette, &mut out.decorations);
+        }
+        if let Some(start) = wide_run {
+            out.span_styles.push(
+                SpanStyle::new(start, out.text.len()).letter_spacing(overlay.wide_letter_spacing),
+            );
         }
     }
     out.cursor = cursor;
@@ -979,5 +1072,60 @@ mod tests {
         assert_eq!(indexed(16, &ANSI), 0x000000);
         assert_eq!(indexed(231, &ANSI), 0xffffff);
         assert_eq!(indexed(232, &ANSI), 0x080808);
+    }
+
+    #[test]
+    fn cjk_wide_runs_receive_pinning_letter_spacing_only_for_cjk_cells() {
+        let parser = screen("ab中文，x─🚀好".as_bytes());
+        let rendered = render(
+            parser.screen(),
+            &Palette::default(),
+            Overlay {
+                wide_letter_spacing: 2.6,
+                ..Overlay::default()
+            },
+        );
+        let pinned: Vec<&str> = rendered
+            .span_styles
+            .iter()
+            .map(|style| {
+                assert_eq!(style.span_letter_spacing(), Some(2.6));
+                &rendered.text[style.range()]
+            })
+            .collect();
+        assert_eq!(pinned, ["中文，", "好"]);
+
+        // Strict 2:1 dual-width fonts need zero extra SpanStyle overrides.
+        let unpinned = render(
+            parser.screen(),
+            &Palette::default(),
+            Overlay {
+                wide_letter_spacing: 0.0,
+                ..Overlay::default()
+            },
+        );
+        assert!(unpinned.span_styles.is_empty());
+    }
+
+    #[test]
+    fn preedit_overlay_threshold_and_inline_newline_sanitization() {
+        assert!(!preedit_uses_overlay("", 0, 20));
+        assert!(!preedit_uses_overlay("中文", 2, 20));
+        assert!(preedit_uses_overlay("中文测试很长一段话", 10, 20));
+        assert!(preedit_uses_overlay("第一段\n第二段", 2, 80));
+        assert!(preedit_uses_overlay("第一段\r\n第二段", 2, 80));
+
+        // Even if a caller passes multi-line preedit inline, rendered.text keeps exact `rows` lines.
+        let parser = screen(b"\x1b[48;2;49;49;58m>                   \x1b[0m\x1b[1;3H");
+        let rendered = render(
+            parser.screen(),
+            &Palette::default(),
+            Overlay {
+                preedit: "第一段\r\n第二段\n第三段",
+                ..Overlay::default()
+            },
+        );
+        assert_eq!(rendered.text.matches('\n').count(), 3);
+        assert!(rendered.text.starts_with("> 第一段 第二段 第三段"));
     }
 }

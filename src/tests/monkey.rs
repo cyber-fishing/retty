@@ -248,8 +248,9 @@ fn run_monkey_seed(seed: u64, steps: usize) {
                 };
                 rt.key(KeyEvent::from(cmd));
             }
-            // IME composition sequences including mid-preedit tab/focus changes
-            30..=39 => match rng.range(5) {
+            // IME composition sequences including mid-preedit tab/focus changes and
+            // long / multi-line voice dictation overlays
+            30..=39 => match rng.range(6) {
                 0 => {
                     rt.ime(Ime::Enabled);
                     rt.ime(Ime::Preedit("zhong".into(), Some((0, 5)), Vec::new()));
@@ -260,6 +261,15 @@ fn run_monkey_seed(seed: u64, steps: usize) {
                     in_preedit = true;
                 }
                 2 => {
+                    rt.ime(Ime::Preedit(
+                        "第一段语音听写内容比较长，用来验证自动换行浮层。\n第二段语音听写内容测试。"
+                            .into(),
+                        None,
+                        Vec::new(),
+                    ));
+                    in_preedit = true;
+                }
+                3 => {
                     rt.ime(Ime::Commit("中文测试".into()));
                     rt.frame(1.0 / 60.0);
                     in_preedit = false;
@@ -269,7 +279,7 @@ fn run_monkey_seed(seed: u64, steps: usize) {
                         rt.state.preedit
                     );
                 }
-                3 => {
+                4 => {
                     rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
                     rt.frame(1.0 / 60.0);
                     in_preedit = false;

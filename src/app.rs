@@ -164,12 +164,17 @@ pub struct AppState {
     pane_rects: Vec<Option<[f32; 4]>>,
     /// Measured advance of one monospace cell.
     pub cell_width: f32,
+    /// Measured advance of one double-width CJK glyph in the active terminal font.
+    pub wide_width: Option<f32>,
     /// Input-method composition in progress.
     pub preedit: String,
     /// Terminal that opened the current OS composition. Rune keeps routing that
     /// composition here after focus moves, so a commit must not follow the new pane.
     ime_owner: Option<usize>,
     ime_cancelled: bool,
+    /// Temporarily withdraws `ime_cursor` for one frame so the host clears wedged marked text.
+    pub(crate) ime_reset_pending: bool,
+    pub(crate) ime_reset_shown: std::cell::Cell<bool>,
     cursor_blink: CursorBlink,
     /// Per-pane live spring tracks for smooth cursor gliding.
     pub(crate) cursor_tracks: std::cell::RefCell<HashMap<usize, CursorTrack>>,
@@ -237,6 +242,20 @@ pub struct AppState {
     pub(crate) scratch: TextEdit,
     pub updater: crate::update::Manager,
     last_tools_tick: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonSummary {
+    pub build: String,
+    pub short_build: String,
+    pub expected_short_build: String,
+    pub protocol: u32,
+    pub pid: u32,
+    pub platform: String,
+    pub up_to_date: bool,
+    pub can_upgrade: bool,
+    pub upgrading: bool,
+    pub has_payload: bool,
 }
 
 pub struct PendingFileSend {
@@ -514,9 +533,12 @@ impl AppState {
             grid: vec![(INITIAL_ROWS, INITIAL_COLS); 2],
             pane_rects: vec![None; 2],
             cell_width: 7.8,
+            wide_width: None,
             preedit: String::new(),
             ime_owner: None,
             ime_cancelled: false,
+            ime_reset_pending: false,
+            ime_reset_shown: std::cell::Cell::new(false),
             cursor_blink: CursorBlink::default(),
             cursor_tracks: std::cell::RefCell::new(HashMap::new()),
             bell_flash: HashMap::new(),
@@ -689,6 +711,87 @@ impl AppState {
         }
     }
 
+    /// Structured daemon version and upgrade state for the local machine or a connected remote host.
+    pub fn daemon_summary(&self, machine_id: &str) -> Option<DaemonSummary> {
+        #[cfg(unix)]
+        {
+            let machine = self.config.machine(machine_id)?;
+            let expected = retty_daemon::build_id();
+            let expected_short = retty_daemon::short_build_id(expected);
+            if machine.is_local() {
+                let info = self.daemon.as_ref()?.info.as_ref()?;
+                let up_to_date =
+                    info.build == expected && info.protocol == retty_daemon::PROTOCOL_VERSION;
+                return Some(DaemonSummary {
+                    short_build: retty_daemon::short_build_id(&info.build),
+                    build: info.build.clone(),
+                    expected_short_build: expected_short,
+                    protocol: info.protocol,
+                    pid: info.pid,
+                    platform: format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH),
+                    up_to_date,
+                    can_upgrade: !up_to_date,
+                    upgrading: false,
+                    has_payload: true,
+                });
+            }
+            let (build, protocol, pid, os, arch) = self.hosts.daemon_info(machine_id)?;
+            let up_to_date = build == expected && protocol == retty_daemon::PROTOCOL_VERSION;
+            let has_payload = crate::deploy::has_payload_for(os, arch);
+            let upgrading = self.hosts.is_upgrading(machine_id);
+            Some(DaemonSummary {
+                short_build: retty_daemon::short_build_id(&build),
+                build,
+                expected_short_build: expected_short,
+                protocol,
+                pid,
+                platform: format!("{os} · {arch}"),
+                up_to_date,
+                can_upgrade: !up_to_date && has_payload && !upgrading,
+                upgrading,
+                has_payload,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = machine_id;
+            None
+        }
+    }
+
+    /// Triggers a non-destructive daemon upgrade (`retire()` + restart) for the local machine
+    /// or a connected remote host, keeping existing PTYs alive.
+    pub fn upgrade_daemon(&mut self, machine_id: &str) {
+        #[cfg(unix)]
+        {
+            let Some(machine) = self.config.machine(machine_id) else {
+                return;
+            };
+            if machine.is_local() {
+                match DaemonLink::connect_or_start() {
+                    Ok(link) => {
+                        let version = link
+                            .info
+                            .as_ref()
+                            .map(|i| retty_daemon::short_build_id(&i.build))
+                            .unwrap_or_else(|| {
+                                retty_daemon::short_build_id(retty_daemon::build_id())
+                            });
+                        self.daemon = Some(link);
+                        self.acknowledge(tr!("daemon.upgraded", version = version));
+                    }
+                    Err(error) => self.warn(error),
+                }
+                return;
+            }
+            self.upgrade_remote_daemon(machine_id);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = machine_id;
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn local_daemon_socket(&self) -> Option<PathBuf> {
         self.daemon.as_ref().map(|link| link.socket.clone())
@@ -757,6 +860,32 @@ impl AppState {
             }
             self.fit_visible();
         }
+    }
+
+    /// Records the measured advance of one CJK wide glyph in the terminal font.
+    pub fn set_wide_width(&mut self, width: f32) {
+        if width.is_finite()
+            && width > 2.0
+            && self
+                .wide_width
+                .is_none_or(|prev| (width - prev).abs() > 0.01)
+        {
+            self.wide_width = Some(width);
+        }
+    }
+
+    /// Extra letter spacing (in logical points) needed so each CJK wide glyph occupies
+    /// exactly two monospace cells instead of drifting against cursor, selection, and backgrounds.
+    pub fn wide_letter_spacing(&self) -> f32 {
+        let Some(wide) = self.wide_width else {
+            return 0.0;
+        };
+        let target = 2.0 * self.cell_width;
+        let delta = target - wide;
+        if delta.abs() <= 0.05 || wide > self.cell_width * 2.5 {
+            return 0.0;
+        }
+        delta.clamp(-self.cell_width * 0.5, self.cell_width * 1.2)
     }
 
     pub fn pane_size(&self, slot: usize) -> (f32, f32) {
@@ -841,6 +970,15 @@ impl AppState {
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = self.font_catalog.poll();
+        if self.ime_reset_pending {
+            if self.ime_reset_shown.get() {
+                self.ime_reset_pending = false;
+                self.ime_reset_shown.set(false);
+                changed = true;
+            } else {
+                tx.wake_after(Duration::from_millis(16));
+            }
+        }
         changed |= self.poll_latency(clock, tx);
         #[cfg(unix)]
         while let Ok(done) = self.file_send_rx.try_recv() {
