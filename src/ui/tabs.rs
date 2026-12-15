@@ -436,6 +436,8 @@ pub(super) fn tab_bar(
                 .fill(ui.accent.alpha(0.12)),
             );
         }
+        let active_machine_id = &state.config.active_page().machine_id;
+        bar = bar.children(tools::network_badges(ui, state, active_machine_id, false));
     }
     let mut strip = row()
         .key("tab-strip")
@@ -461,6 +463,61 @@ pub(super) fn tab_bar(
             |s, _| s.add_terminal(),
         ))
         .child(el().grow(1.));
+    if let Some(session) = state.focused_session() {
+        #[cfg(unix)]
+        if state.uploading.contains(&session.id) {
+            let id = session.id;
+            let cancelling = state
+                .upload_jobs
+                .get(&id)
+                .is_some_and(|active| active.cancelled);
+            let help = if cancelling {
+                tr!(ui, "upload.cancelling")
+            } else {
+                tr!(ui, "paste.uploading")
+            };
+            let mut progress = row()
+                .key("paste-progress")
+                .gap(4.)
+                .center_y()
+                .help(help)
+                .child(spinner(ui, 14., ui.accent));
+            if !cancelling {
+                progress = progress.child(
+                    glyph_button(
+                        ui,
+                        "cancel-upload",
+                        tr!(ui, "upload.cancel"),
+                        &CLOSE,
+                        move |s, _| s.cancel_upload(id),
+                    )
+                    .size(22., 22.),
+                );
+            }
+            bar = bar.child(progress);
+        }
+        #[cfg(unix)]
+        if state.deferred.contains_key(&session.id) {
+            let id = session.id;
+            bar = bar.child(
+                glyph_button(
+                    ui,
+                    "insert-path",
+                    tr!(ui, "paste.insert"),
+                    &SEND,
+                    move |s, _| {
+                        if s.can_paste(id)
+                            && s.preedit.is_empty()
+                            && let Some(text) = s.deferred.remove(&id)
+                        {
+                            s.paste_for(id, &text);
+                        }
+                    },
+                )
+                .size(24., 24.),
+            );
+        }
+    }
     if let Some(update) = state.updater.available() {
         let label = format!("v{}", update.version);
         let hint = tr!(ui, "update.badge", version = update.version);
@@ -535,171 +592,36 @@ pub(super) fn tab_bar(
     )
 }
 
-pub(super) fn status_bar(ui: &Ui, state: &AppState) -> El {
-    let page = state.config.active_page();
-    let machine = state.config.machine(&page.machine_id).unwrap();
-    let name = machine.display_name(ui.messages);
-    let name = machine
-        .user
-        .as_ref()
-        .map_or_else(|| name.to_owned(), |user| format!("{user}@{name}"));
-    let mut breadcrumb = if page.is_root() {
-        name.clone()
-    } else {
-        format!("{}  /  {}", name, page.display_name(ui.messages))
-    };
-    let mut color = ui.faint;
-    if let Some(s) = state.focused_session() {
-        let cwd = s.display_cwd();
-        color = match s.status() {
-            crate::terminal::SessionStatus::Running => ui.online,
-            crate::terminal::SessionStatus::Connecting(_) => ui.warning,
-            _ => ui.faint,
-        };
-        breadcrumb.push_str(&format!("\n{}", cwd.display()));
-    }
-    if let Some(notice) = state.notice.as_ref().filter(|n| n.warning) {
-        breadcrumb.push('\n');
-        breadcrumb.push_str(&notice.message);
-    }
-    let network = if state.sidebar_open {
-        None
-    } else {
-        tools::network_badges(ui, state, &machine.id, false)
-    };
-    let endpoint = state.status_endpoint();
-    match endpoint.as_ref().and_then(|key| state.probes.get(key)) {
-        Some(crate::latency::Reading::Unreachable | crate::latency::Reading::TimedOut) => {
-            color = ui.danger
-        }
-        Some(crate::latency::Reading::Timed(_))
-            if endpoint
-                .as_ref()
-                .is_some_and(|key| state.probes.service(key) == crate::latency::Service::Other) =>
-        {
-            color = ui.warning;
-        }
-        _ => {}
-    }
-    let mut bar = row()
-        .key("status-bar")
-        .w_full()
-        .h(32.)
-        .pl(16.)
-        .pr(19.)
-        .center_y()
-        .gap(15.)
-        .fill(ui.bg)
-        .border_sides([1., 0., 0., 0.], ui.hairline)
-        .child(
-            button(ui, row())
-                .key("status-context")
-                .role("button")
-                .label(breadcrumb.clone())
-                .help(breadcrumb)
-                .min_w(0.)
-                .shrink()
-                .px(7.)
-                .h(24.)
-                .radius(6.)
-                .center_y()
-                .gap(8.)
-                .on_press(|s: &mut AppState| s.toggle_tools())
-                .child(dot(color))
-                .child(
-                    text(name)
-                        .shrink()
-                        .min_w(0.)
-                        .truncate_fade()
-                        .font(label_font(11.5, 550.))
-                        .color(ui.muted),
-                )
-                .children(latency(ui, state, endpoint, "status-latency")),
-        )
-        .children(network)
-        .child(el().grow(1.));
-    if let Some(preview) = state.link_preview() {
-        bar = bar.child(
-            text(preview.to_owned())
-                .key("link-preview")
-                .max_w((state.main_width * 0.32).clamp(120., 360.))
-                .min_w(0.)
-                .shrink()
-                .truncate_fade()
-                .font(label_font(11., 500.).mono())
-                .color(ui.muted),
-        );
-    }
-    if let Some(session) = state.focused_session() {
-        #[cfg(unix)]
-        if state.uploading.contains(&session.id) {
-            let id = session.id;
-            let cancelling = state
-                .upload_jobs
-                .get(&id)
-                .is_some_and(|active| active.cancelled);
-            let help = if cancelling {
-                tr!(ui, "upload.cancelling")
-            } else {
-                tr!(ui, "paste.uploading")
-            };
-            let mut progress = row()
-                .key("paste-progress")
-                .gap(4.)
-                .center_y()
-                .help(help)
-                .child(spinner(ui, 14., ui.accent));
-            if !cancelling {
-                progress = progress.child(
-                    glyph_button(
-                        ui,
-                        "cancel-upload",
-                        tr!(ui, "upload.cancel"),
-                        &CLOSE,
-                        move |s, _| s.cancel_upload(id),
-                    )
-                    .size(22., 22.),
-                );
-            }
-            bar = bar.child(progress);
-        }
-        #[cfg(unix)]
-        if state.deferred.contains_key(&session.id) {
-            let id = session.id;
-            bar = bar.child(
-                glyph_button(
-                    ui,
-                    "insert-path",
-                    tr!(ui, "paste.insert"),
-                    &SEND,
-                    move |s, _| {
-                        if s.can_paste(id)
-                            && s.preedit.is_empty()
-                            && let Some(text) = s.deferred.remove(&id)
-                        {
-                            s.paste_for(id, &text);
-                        }
-                    },
-                )
-                .size(24., 24.),
-            );
-        }
-        let (rows, cols) = session.size();
-        if state.main_width > 410. {
-            bar = bar.child(
-                text(session.shell_name.clone())
-                    .max_w(state.main_width * 0.28)
+pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
+    let preview = state.link_preview()?;
+    let max_w = (state.main_width * 0.45).clamp(140., 420.);
+    let bottom = (ui.panel.height - TITLEBAR_HEIGHT - 34.).max(8.);
+    Some(
+        row()
+            .key("link-preview-pill")
+            .inert()
+            .absolute(12., bottom)
+            .h(24.)
+            .max_w(max_w)
+            .px(9.)
+            .center_y()
+            .radius(7.)
+            .fill(ui.raised.alpha(if ui.dark { 0.94 } else { 0.96 }))
+            .border(1., ui.foreground.alpha(0.1))
+            .box_shadow(rune::Shadow {
+                y: 2.,
+                blur: 8.,
+                color: c(0x050615).alpha(0.16),
+                ..Default::default()
+            })
+            .child(
+                text(preview.to_owned())
+                    .key("link-preview")
+                    .min_w(0.)
+                    .shrink()
                     .truncate_fade()
-                    .font(label_font(11.5, 550.))
+                    .font(label_font(11., 500.).mono())
                     .color(ui.muted),
-            );
-        }
-        bar = bar.child(
-            text(format!("{cols} × {rows}"))
-                .key("status-size")
-                .font(label_font(11., 500.).mono())
-                .color(ui.muted),
-        );
-    }
-    bar
+            ),
+    )
 }

@@ -735,7 +735,8 @@ fn latency_preview_follows_the_draft_and_picker_without_starting_a_shell() {
     let port = listener.local_addr().unwrap().port();
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.);
-    assert!(rt.find("status-latency").is_none());
+    assert!(rt.find("status-bar").is_none());
+    assert!(rt.find("machine-latency-local").is_none());
     rt.state.open_machine_form(None);
     rt.state.form_field(1).text = format!("ssh -p {port} demo@127.0.0.1");
     let key = Endpoint::Ssh("demo@127.0.0.1".into(), Some(port));
@@ -831,4 +832,175 @@ fn sidebar_shows_tab_counts_for_workspaces_and_machines() {
     rt.frame(0.6);
     assert!(rt.find(&format!("page-count-{page}")).is_none());
     assert!(rt.find("machine-count-local").is_some());
+}
+
+#[test]
+fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
+    use crate::config::{Machine, PRIMARY_ROUTE_ID, RoutePolicy, WorkPage};
+    use crate::manage::ROUTE_FIELD_BASE;
+
+    let mut cfg = local_config();
+    let mut machine = Machine::ssh("GPU", "10.0.0.10");
+    machine.user = Some("dev".into());
+    let host_id = machine.id.clone();
+    let page = WorkPage::new("训练", &machine);
+    let page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    // Simulate a dormant remote tab on this machine: adding backup routes must
+    // NOT be blocked by form.inUse because primary endpoint did not change.
+    #[cfg(unix)]
+    {
+        let mut remote_tab = terminal::TerminalSession::pending(
+            state.next_id,
+            page_id.clone(),
+            std::path::PathBuf::from("~"),
+            "dev@10.0.0.10".into(),
+            None,
+        );
+        remote_tab.hosted_remote = true;
+        remote_tab.disconnect(terminal::SessionStatus::Dormant);
+        state.sessions.push(remote_tab);
+        state.next_id += 1;
+    }
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.state.open_machine_form(Some(&host_id));
+    rt.frame(0.2);
+    assert!(rt.find("machine-routes").is_some());
+    assert!(rt.find("add-route").is_some());
+
+    // Add two backup routes and scroll the form body into view like a user.
+    press_button(&mut rt, "add-route");
+    rt.frame(0.3);
+    press_button(&mut rt, "add-route");
+    rt.frame(0.4);
+    let (px, py) = rt.find("panel").unwrap();
+    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+    rt.frame(0.45);
+    assert!(rt.find("route-policy-fastest").is_some());
+    assert!(rt.find("route-up-1").is_some());
+    assert!(rt.find("route-down-0").is_some());
+
+    rt.state.form_field(ROUTE_FIELD_BASE).text = "Tailscale".into();
+    rt.state.form_field(ROUTE_FIELD_BASE + 1).text = "100.88.1.5".into();
+    rt.state.form_field(ROUTE_FIELD_BASE + 2).text = "2222".into();
+    rt.state.form_field(ROUTE_FIELD_BASE + 3).text = "公网".into();
+    rt.state.form_field(ROUTE_FIELD_BASE + 4).text = "ops@203.0.113.9".into();
+
+    // Move route 1 ("公网") above route 0 ("Tailscale"), then select Fastest policy.
+    press_button(&mut rt, "route-up-1");
+    rt.frame(0.5);
+    press_button(&mut rt, "route-policy-fastest");
+    rt.frame(0.6);
+    assert!(rt.state.save_machine_form());
+
+    let saved = rt.state.config.machine(&host_id).unwrap().clone();
+    assert_eq!(saved.route_policy, RoutePolicy::Fastest);
+    assert_eq!(saved.routes.len(), 2);
+    assert_eq!(saved.routes[0].label, "公网");
+    assert_eq!(saved.routes[0].host, "203.0.113.9");
+    assert_eq!(saved.routes[0].user.as_deref(), Some("ops"));
+    assert_eq!(saved.routes[1].label, "Tailscale");
+    assert_eq!(saved.routes[1].host, "100.88.1.5");
+    assert_eq!(saved.routes[1].port, Some(2222));
+
+    // Reopening the machine form surfaces the per-route user@host cleanly.
+    rt.state.open_machine_form(Some(&host_id));
+    rt.frame(0.7);
+    assert_eq!(
+        rt.state.form_field(ROUTE_FIELD_BASE + 1).text,
+        "ops@203.0.113.9"
+    );
+    rt.state.dismiss_panel();
+    rt.frame(0.8);
+
+    // Open the tools drawer for this multi-route machine and toggle route policy live.
+    rt.state.tools_machine = Some(host_id.clone());
+    rt.state.tools_open = true;
+    rt.frame(1.0);
+    rt.frame(1.2);
+    assert!(rt.find("tools-routes").is_some());
+    assert!(
+        rt.find(&format!("tools-route-{PRIMARY_ROUTE_ID}"))
+            .is_some()
+    );
+    assert!(
+        rt.find(&format!("tools-route-{}", saved.routes[0].id))
+            .is_some()
+    );
+    assert!(
+        rt.find(&format!("tools-route-{}", saved.routes[1].id))
+            .is_some()
+    );
+    assert!(rt.find("tools-route-policy").is_some());
+
+    press_button(&mut rt, "tools-route-policy");
+    rt.frame(1.4);
+    assert_eq!(
+        rt.state.config.machine(&host_id).unwrap().route_policy,
+        RoutePolicy::Priority
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sidebar_machine_row_shows_latency_and_bottom_status_bar_is_removed() {
+    use crate::config::{Machine, WorkPage};
+    use crate::latency::{Endpoint, Reading};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut cfg = local_config();
+    let mut machine = Machine::ssh("forgets", "127.0.0.1");
+    machine.port = Some(port);
+    let host_id = machine.id.clone();
+    let page = WorkPage::default_for(&machine);
+    let page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let mut remote_tab = terminal::TerminalSession::pending(
+        state.next_id,
+        page_id.clone(),
+        std::path::PathBuf::from("~"),
+        "ssh forgets".into(),
+        None,
+    );
+    remote_tab.hosted_remote = true;
+    remote_tab.disconnect(terminal::SessionStatus::Connecting("connecting".into()));
+    state.sessions.push(remote_tab);
+    state
+        .pages
+        .entry(page_id)
+        .or_default()
+        .tabs
+        .push(state.next_id);
+    state.next_id += 1;
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("status-bar").is_none());
+    assert!(rt.find("status-size").is_none());
+    assert!(rt.find("machine-latency-local").is_none());
+
+    let key = Endpoint::Ssh("127.0.0.1".into(), Some(port));
+    assert!(wait(&mut rt, |s| matches!(
+        s.probes.get(&key),
+        Some(Reading::Timed(_))
+    )));
+    let latency_key = format!("machine-latency-{host_id}");
+    assert!(rt.find(&latency_key).is_some());
+
+    // Clicking the latency chip on the sidebar machine row opens its tools drawer.
+    press_button(&mut rt, &latency_key);
+    rt.frame(1.0);
+    assert!(rt.state.tools_open);
+    assert_eq!(rt.state.tools_machine.as_deref(), Some(host_id.as_str()));
 }

@@ -188,6 +188,85 @@ fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
     ))
 }
 
+fn machine_latency_chip(
+    ui: &Ui,
+    state: &AppState,
+    machine: &Machine,
+    endpoint: Option<crate::latency::Endpoint>,
+    route_label: Option<String>,
+) -> Option<El> {
+    use crate::latency::{Endpoint, Reading, Service};
+
+    let (rtt_label, color, mut help) = if let Some(target) = endpoint.as_ref()
+        && let Some(reading) = state.probes.get(target)
+    {
+        let service = state.probes.service(target);
+        let mut help = match target {
+            Endpoint::Ssh(..) => tr!(ui, "latency.tcp").to_owned(),
+            #[cfg(unix)]
+            Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel").to_owned(),
+        };
+        if matches!(target, Endpoint::Ssh(..)) {
+            help.push_str(&format!("\n{}", tr!(ui, "latency.auth")));
+        }
+        let (label, color) = match reading {
+            Reading::Timed(d) => (
+                latency_duration(d),
+                if service == Service::Other || d.as_millis() >= 250 {
+                    ui.warning
+                } else {
+                    ui.muted
+                },
+            ),
+            Reading::Pending => ("…".into(), ui.faint),
+            Reading::Unknown => (tr!(ui, "latency.unknown").to_owned(), ui.faint),
+            Reading::TimedOut => (tr!(ui, "latency.timeout").to_owned(), ui.danger),
+            Reading::Unreachable => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
+        };
+        (Some(label), color, help)
+    } else {
+        (None, ui.muted, String::new())
+    };
+
+    let display = match (&route_label, &rtt_label) {
+        (Some(route), Some(rtt)) => format!("{route} · {rtt}"),
+        (Some(route), None) => route.clone(),
+        (None, Some(rtt)) => rtt.clone(),
+        (None, None) => return None,
+    };
+    if let Some(route) = &route_label {
+        if !help.is_empty() {
+            help = format!("{route}\n{help}");
+        } else {
+            help = route.clone();
+        }
+    }
+    let host_id = machine.id.clone();
+    Some(
+        button(ui, row())
+            .key(format!("machine-latency-{}", machine.id))
+            .role("button")
+            .label(display.clone())
+            .help(help)
+            .h(20.)
+            .px(4.)
+            .center_y()
+            .radius(5.)
+            .min_w(0.)
+            .shrink()
+            .max_w(108.)
+            .on_press(move |s: &mut AppState| s.machine_tools(&host_id))
+            .child(
+                text(display)
+                    .min_w(0.)
+                    .shrink()
+                    .truncate_fade()
+                    .font(label_font(10.5, 550.).mono())
+                    .color(color),
+            ),
+    )
+}
+
 fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
     let id = machine.id.clone();
     let name = machine.display_name(ui.messages).to_owned();
@@ -222,6 +301,23 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
                 .page(&s.page_id)
                 .is_some_and(|p| p.machine_id == machine.id)
     });
+    let alive = state.sessions.iter().any(|s| {
+        s.alive()
+            && state
+                .config
+                .page(&s.page_id)
+                .is_some_and(|p| p.machine_id == machine.id)
+    });
+    let endpoint = state.machine_endpoint(machine);
+    #[cfg(unix)]
+    let route_label = if machine.has_multiple_routes() {
+        state.hosts.route_label(&machine.id)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let route_label: Option<String> = None;
+
     let mut header = button(ui, row())
         .key(format!("machine-open-{id}"))
         .role("button")
@@ -268,6 +364,40 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
                 ),
         );
     }
+    if !machine.is_local() {
+        let mut status_color = if alive {
+            ui.online
+        } else if pending {
+            ui.warning
+        } else {
+            ui.faint
+        };
+        match endpoint.as_ref().and_then(|key| state.probes.get(key)) {
+            Some(crate::latency::Reading::Unreachable | crate::latency::Reading::TimedOut) => {
+                status_color = ui.danger
+            }
+            Some(crate::latency::Reading::Timed(_))
+                if endpoint.as_ref().is_some_and(|key| {
+                    state.probes.service(key) == crate::latency::Service::Other
+                }) =>
+            {
+                status_color = ui.warning;
+            }
+            _ => {}
+        }
+        let mut indicator = dot(status_color).key(if pending {
+            format!("machine-connecting-{}", machine.id)
+        } else {
+            format!("machine-dot-{}", machine.id)
+        });
+        if pending {
+            indicator = indicator.help(tr!(ui, "session.connecting"));
+            if !ui.reduce_motion {
+                indicator = indicator.cycle(BREATHE_CYCLE);
+            }
+        }
+        header = header.child(indicator);
+    }
     header = header.child(
         text(name)
             .key(format!("machine-name-{}", machine.id))
@@ -277,6 +407,11 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
             .font(label_font(13., 650.))
             .color(ui.foreground),
     );
+    if !machine.is_local()
+        && let Some(chip) = machine_latency_chip(ui, state, machine, endpoint, route_label)
+    {
+        header = header.child(chip);
+    }
     let background = state
         .config
         .pages_of(&machine.id)
@@ -290,7 +425,7 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         format!("machine-signal-{}", machine.id),
     ) {
         header = header.child(signal);
-    } else if pending {
+    } else if pending && machine.is_local() {
         let mut connecting = dot(ui.warning)
             .key(format!("machine-connecting-{}", machine.id))
             .help(tr!(ui, "session.connecting"));

@@ -89,6 +89,29 @@ pub(crate) struct Snapshot {
     pub statistics: Statistics,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteProbe {
+    Reachable(Duration),
+    Proxied,
+    Unavailable,
+}
+
+/// Lightweight reachability + RTT pre-probe for a single route (no login).
+pub(crate) fn probe_route(route: &crate::config::ResolvedRoute) -> RouteProbe {
+    if route.proxy_jump.is_some() {
+        return RouteProbe::Proxied;
+    }
+    let Some(endpoint) = Endpoint::route(route) else {
+        return RouteProbe::Unavailable;
+    };
+    let measurement = endpoint.measure();
+    match (measurement.reading, measurement.service) {
+        (Reading::Timed(rtt), Service::Ssh | Service::Unknown) => RouteProbe::Reachable(rtt),
+        (Reading::Unknown, _) => RouteProbe::Proxied,
+        _ => RouteProbe::Unavailable,
+    }
+}
+
 impl Endpoint {
     pub fn machine(machine: &Machine) -> Option<Self> {
         if !valid_host(machine.host.as_deref()?)
@@ -97,6 +120,16 @@ impl Endpoint {
             return None;
         }
         Some(Self::Ssh(machine.destination()?, machine.port))
+    }
+
+    pub fn route(route: &crate::config::ResolvedRoute) -> Option<Self> {
+        if route.proxy_jump.is_some()
+            || !valid_host(&route.host)
+            || route.user.as_deref().is_some_and(|u| !valid_user(u))
+        {
+            return None;
+        }
+        Some(Self::Ssh(route.destination(), route.port))
     }
 
     pub fn draft(form: &crate::manage::MachineForm) -> Option<Self> {
@@ -565,6 +598,39 @@ impl Probes {
 }
 
 impl AppState {
+    pub(crate) fn machine_endpoint(&self, machine: &Machine) -> Option<Endpoint> {
+        if machine.is_local() {
+            return None;
+        }
+        let mut connecting = false;
+        for session in &self.sessions {
+            let belongs = self
+                .config
+                .page(&session.page_id)
+                .is_some_and(|p| p.machine_id == machine.id);
+            if !belongs {
+                continue;
+            }
+            #[cfg(unix)]
+            if session.hosted_remote && session.alive() {
+                return Some(Endpoint::Tunnel(session.daemon()?.socket.clone()));
+            }
+            if session.alive() {
+                return Endpoint::machine(machine);
+            }
+            if matches!(
+                session.status(),
+                crate::terminal::SessionStatus::Connecting(_)
+            ) {
+                connecting = true;
+            }
+        }
+        if connecting {
+            return Endpoint::machine(machine);
+        }
+        None
+    }
+
     pub(crate) fn status_endpoint(&self) -> Option<Endpoint> {
         let machine = self.config.machine(&self.config.active_page().machine_id)?;
         if machine.is_local() {
@@ -590,11 +656,62 @@ impl AppState {
         if let Some(target) = self.status_endpoint() {
             self.probes.retry(&target);
         }
+        if self.tools_open {
+            let machine_id = self
+                .tools_machine
+                .as_deref()
+                .unwrap_or(&self.config.active_page().machine_id);
+            if let Some(machine) = self.config.machine(machine_id).cloned() {
+                if let Some(target) = self.machine_endpoint(&machine) {
+                    self.probes.retry(&target);
+                }
+                if machine.has_multiple_routes() {
+                    for route in machine.all_routes() {
+                        if let Some(target) = Endpoint::route(&route) {
+                            self.probes.retry(&target);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn poll_latency(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
         let mut targets = Vec::new();
         targets.extend(self.status_endpoint());
+        if self.sidebar_open {
+            for machine in &self.config.machines {
+                if !machine.is_local()
+                    && self.machine_active(&machine.id)
+                    && let Some(endpoint) = self.machine_endpoint(machine)
+                    && !targets.contains(&endpoint)
+                {
+                    targets.push(endpoint);
+                }
+            }
+        }
+        if self.tools_open {
+            let machine_id = self
+                .tools_machine
+                .as_deref()
+                .unwrap_or(&self.config.active_page().machine_id);
+            if let Some(machine) = self.config.machine(machine_id) {
+                if let Some(endpoint) = self.machine_endpoint(machine)
+                    && !targets.contains(&endpoint)
+                {
+                    targets.push(endpoint);
+                }
+                if machine.has_multiple_routes() {
+                    for route in machine.all_routes() {
+                        if let Some(endpoint) = Endpoint::route(&route)
+                            && !targets.contains(&endpoint)
+                        {
+                            targets.push(endpoint);
+                        }
+                    }
+                }
+            }
+        }
         match &self.panel {
             Panel::Machine(form) => targets.extend(Endpoint::draft(form)),
             Panel::Switcher {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use rune::{TextEdit, Tx};
 
 use crate::app::{AppState, Panel, SwitchMode};
-use crate::config::{Machine, home_dir};
+use crate::config::{Machine, Route, RoutePolicy, home_dir, unique_id};
 use crate::import::{ImportForm, expand_home, valid_host, valid_user};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,11 +103,25 @@ fn edit(text: impl Into<String>) -> TextEdit {
     edit
 }
 
+pub const ROUTE_FIELD_BASE: usize = 100;
+
+/// Editable backup route row inside [`MachineForm`].
+pub struct RouteDraft {
+    pub id: String,
+    pub label: TextEdit,
+    pub host: TextEdit,
+    pub port: TextEdit,
+    pub identity_file: Option<PathBuf>,
+    pub proxy_jump: Option<String>,
+}
+
 /// Adding or editing an SSH machine.
 pub struct MachineForm {
     /// The machine being edited; `None` adds a new one.
     pub id: Option<String>,
     pub fields: [TextEdit; 7],
+    pub routes: Vec<RouteDraft>,
+    pub route_policy: RoutePolicy,
     pub advanced: bool,
     pub remote_daemon: bool,
     pub share_network: bool,
@@ -161,7 +175,26 @@ impl AppState {
             Panel::Settings(form) if index < form.fields.len() => &mut form.fields[index],
             Panel::Import(form) => &mut form.input,
             Panel::Switcher { query, .. } => query,
-            Panel::Machine(form) if index < form.fields.len() => &mut form.fields[index],
+            Panel::Machine(form) => {
+                if index < form.fields.len() {
+                    &mut form.fields[index]
+                } else if index >= ROUTE_FIELD_BASE {
+                    let offset = index - ROUTE_FIELD_BASE;
+                    let row = offset / 3;
+                    let col = offset % 3;
+                    if let Some(route) = form.routes.get_mut(row) {
+                        match col {
+                            0 => &mut route.label,
+                            1 => &mut route.host,
+                            _ => &mut route.port,
+                        }
+                    } else {
+                        &mut self.scratch
+                    }
+                } else {
+                    &mut self.scratch
+                }
+            }
             Panel::Page(form) if index < form.fields.len() => &mut form.fields[index],
             Panel::RenameTerminal(form) if index == 0 => &mut form.edit,
             _ => &mut self.scratch,
@@ -625,6 +658,25 @@ impl AppState {
                     ),
                     edit(m.shell.clone().unwrap_or_default()),
                 ],
+                routes: m
+                    .routes
+                    .iter()
+                    .map(|route| RouteDraft {
+                        id: route.id.clone(),
+                        label: edit(route.label.clone()),
+                        host: edit(match &route.user {
+                            Some(user) if route.host.contains(':') => {
+                                format!("{user}@[{}]", route.host)
+                            }
+                            Some(user) => format!("{user}@{}", route.host),
+                            None => route.host.clone(),
+                        }),
+                        port: edit(route.port.map(|p| p.to_string()).unwrap_or_default()),
+                        identity_file: route.identity_file.clone(),
+                        proxy_jump: route.proxy_jump.clone(),
+                    })
+                    .collect(),
+                route_policy: m.route_policy,
                 advanced: true,
                 remote_daemon: m.remote_daemon,
                 share_network: m.share_network,
@@ -633,6 +685,8 @@ impl AppState {
             None => MachineForm {
                 id: None,
                 fields: std::array::from_fn(|_| edit("")),
+                routes: Vec::new(),
+                route_policy: RoutePolicy::Priority,
                 advanced: false,
                 remote_daemon: cfg!(unix),
                 share_network: false,
@@ -641,6 +695,58 @@ impl AppState {
         };
         self.begin_server_panel();
         self.panel = Panel::Machine(Box::new(form));
+    }
+
+    pub fn add_machine_route(&mut self) {
+        if let Panel::Machine(form) = &mut self.panel {
+            if form.routes.len() >= 8 {
+                return;
+            }
+            form.routes.push(RouteDraft {
+                id: unique_id("route"),
+                label: edit(""),
+                host: edit(""),
+                port: edit(""),
+                identity_file: None,
+                proxy_jump: None,
+            });
+            form.advanced = true;
+            form.error = None;
+        }
+    }
+
+    pub fn remove_machine_route(&mut self, index: usize) {
+        if let Panel::Machine(form) = &mut self.panel
+            && index < form.routes.len()
+        {
+            form.routes.remove(index);
+            form.error = None;
+        }
+    }
+
+    pub fn move_machine_route(&mut self, index: usize, delta: isize) {
+        if let Panel::Machine(form) = &mut self.panel {
+            let target = index as isize + delta;
+            if target >= 0 && (target as usize) < form.routes.len() {
+                form.routes.swap(index, target as usize);
+            }
+        }
+    }
+
+    pub fn set_machine_route_policy(&mut self, policy: RoutePolicy) {
+        if let Panel::Machine(form) = &mut self.panel {
+            form.route_policy = policy;
+        }
+    }
+
+    pub fn toggle_machine_route_policy(&mut self, host: &str) {
+        if let Some(machine) = self.config.machines.iter_mut().find(|m| m.id == host) {
+            machine.route_policy = match machine.route_policy {
+                RoutePolicy::Priority => RoutePolicy::Fastest,
+                RoutePolicy::Fastest => RoutePolicy::Priority,
+            };
+            self.save();
+        }
     }
 
     pub fn toggle_form_share(&mut self) {
@@ -721,6 +827,51 @@ impl AppState {
             }
         }
         if !is_local {
+            let mut parsed_routes = Vec::new();
+            for draft in &form.routes {
+                let raw_host = draft.host.text.trim();
+                let raw_label = draft.label.text.trim();
+                let raw_port = draft.port.text.trim();
+                if raw_host.is_empty() && raw_label.is_empty() && raw_port.is_empty() {
+                    continue;
+                }
+                let Some(parsed) = crate::import::parse_address(raw_host) else {
+                    form.error = Some(tr!("machine.routeBadHost", host = raw_host));
+                    form.advanced = true;
+                    return false;
+                };
+                let Some(route_host) = parsed.host.filter(|h| valid_host(h)) else {
+                    form.error = Some(tr!("machine.routeBadHost", host = raw_host));
+                    form.advanced = true;
+                    return false;
+                };
+                let explicit_port = match raw_port {
+                    "" => None,
+                    text => match text.parse::<u16>() {
+                        Ok(p) if p > 0 => Some(p),
+                        _ => {
+                            form.error = Some(tr!("machine.routeBadPort").into());
+                            form.advanced = true;
+                            return false;
+                        }
+                    },
+                };
+                if explicit_port.is_some() && parsed.port.is_some() && explicit_port != parsed.port
+                {
+                    form.error = Some(tr!("machine.conflict").into());
+                    form.advanced = true;
+                    return false;
+                }
+                parsed_routes.push(Route {
+                    id: draft.id.clone(),
+                    label: raw_label.to_owned(),
+                    host: route_host,
+                    user: parsed.user,
+                    port: explicit_port.or(parsed.port),
+                    identity_file: draft.identity_file.clone(),
+                    proxy_jump: draft.proxy_jump.clone(),
+                });
+            }
             machine.host = Some(host);
             machine.user =
                 optional(value(2)).or_else(|| address.as_ref().and_then(|m| m.user.clone()));
@@ -728,6 +879,8 @@ impl AppState {
             machine.identity_file = optional(value(4))
                 .map(PathBuf::from)
                 .map(|p| expand_home(&p));
+            machine.routes = parsed_routes;
+            machine.route_policy = form.route_policy;
             machine.remote_daemon = form.remote_daemon;
             machine.share_network = form.share_network;
         }

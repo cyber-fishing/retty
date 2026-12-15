@@ -279,7 +279,8 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
         };
         matches!(s.probes.get(&key), Some(crate::latency::Reading::Timed(_)))
     }));
-    assert!(rt.find("status-latency").is_some());
+    assert!(rt.find("status-bar").is_none());
+    assert!(rt.find(&format!("machine-latency-{host}")).is_some());
     let control = rt.state.hosts.control(&host).unwrap();
     let child_directory = base.join("nested project");
     std::fs::create_dir_all(&child_directory).unwrap();
@@ -1298,4 +1299,125 @@ printf '\r\nTUI_ACCEPTED\r\n'
         screen(&rt.state)
     );
     super::sessions::verify_command_history(&mut rt);
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_multi_route_failover_and_seamless_live_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    // Primary route points to a closed loopback port so parallel probing skips it immediately.
+    let ssh_cfg =
+        std::fs::read_to_string(std::env::var_os("RETTY_TEST_SSH_CONFIG").unwrap()).unwrap();
+    let sshd_port: u16 = ssh_cfg
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Port ")?.trim().parse().ok())
+        .unwrap();
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut machine = config::Machine::ssh("多路由节点", "127.0.0.1");
+    machine.port = Some(closed_port);
+    let mut ts_route = config::Route::new("Tailscale", "retty-test");
+    ts_route.port = Some(sshd_port);
+    let mut lan_route = config::Route::new("内网直连", "retty-test");
+    lan_route.port = Some(sshd_port);
+    let ts_id = ts_route.id.clone();
+    let lan_id = lan_route.id.clone();
+    machine.routes = vec![ts_route, lan_route];
+    machine.route_policy = config::RoutePolicy::Priority;
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let host = machine.id.clone();
+    let mut page = config::WorkPage::new("工作区", &machine);
+    page.cwd = base.clone();
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+
+    let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
+    rt.frame(0.0);
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().alive()),
+        "failover connect failed: {:?}",
+        rt.state.focused_session().unwrap().status()
+    );
+    assert_eq!(
+        rt.state.hosts.route_id(&host).as_deref(),
+        Some(ts_id.as_str())
+    );
+    assert_eq!(
+        rt.state.hosts.route_label(&host).as_deref(),
+        Some("Tailscale")
+    );
+
+    let daemon_id = rt.state.focused_session().unwrap().daemon_id().unwrap();
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("export ROUTE_KEEP=99 && echo READY_$ROUTE_KEEP\r");
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "READY_99")));
+
+    // Enable network sharing before switching routes to verify reverse-SOCKS handoff.
+    rt.state.toggle_share(&host);
+    assert!(wait(&mut rt, |s| s.shared_port(&host).is_some()));
+    let expected_share_port = rt.state.shared_port(&host);
+
+    // Open tools drawer and trigger Make-Before-Break live route switch to "内网直连".
+    rt.state.tools_machine = Some(host.clone());
+    rt.state.tools_open = true;
+    rt.frame(0.5);
+    rt.frame(0.8);
+    assert!(rt.find(&format!("route-active-{ts_id}")).is_some());
+    assert!(rt.find(&format!("route-switch-{lan_id}")).is_some());
+    press_button(&mut rt, &format!("route-switch-{lan_id}"));
+    assert!(
+        wait(&mut rt, |s| {
+            s.hosts.route_id(&host).as_deref() == Some(lan_id.as_str())
+                && s.hosts.switching_route(&host).is_none()
+        }),
+        "route switch did not complete: route={:?} notice={:?}",
+        rt.state.hosts.route_id(&host),
+        rt.state.notice
+    );
+    assert_eq!(
+        rt.state.hosts.route_label(&host).as_deref(),
+        Some("内网直连")
+    );
+    assert!(rt.state.focused_session().unwrap().alive());
+    assert_eq!(
+        rt.state.focused_session().unwrap().daemon_id(),
+        Some(daemon_id)
+    );
+    assert_eq!(rt.state.shared_port(&host), expected_share_port);
+
+    // The exact same remote shell survived the tunnel swap with all state intact.
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("echo AFTER_SWITCH_$ROUTE_KEEP\r");
+    assert!(
+        wait(&mut rt, |s| has_result_line(&screen(s), "AFTER_SWITCH_99")),
+        "{}",
+        screen(&rt.state)
+    );
+
+    // Status bar shows the active route label alongside the machine name.
+    rt.frame(1.2);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("内网直连")))
+    );
+
+    rt.state.toggle_share(&host);
+    assert!(wait(&mut rt, |s| s.shared_port(&host).is_none()));
+    let id = rt.state.focused_id().unwrap();
+    rt.state.close_terminal(id);
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
+    client.shutdown(false).unwrap();
 }

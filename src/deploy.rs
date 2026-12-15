@@ -2,8 +2,9 @@
 //! plus a lazy one for network forwarding. Their stdin is a lifetime lease:
 //! even if the GUI dies, EOF ends the remote cat and releases our forwards.
 //! Only the remote, per-user daemon and its PTYs are meant to survive.
-use crate::config::Machine;
+use crate::config::{Machine, PRIMARY_ROUTE_ID, ResolvedRoute, RoutePolicy};
 use crate::import::{valid_host, valid_user};
+use crate::latency::RouteProbe;
 use crate::remote::DaemonLink;
 use retty_daemon::{DaemonInfo, PROTOCOL_VERSION};
 use retty_net::share::{NetworkShare, shell_quote};
@@ -150,6 +151,108 @@ pub(crate) fn needs_login(error: &str) -> bool {
     .any(|s| text.contains(s))
 }
 
+/// Validates a comma-separated OpenSSH ProxyJump (`-J`) specification.
+pub(crate) fn valid_proxy_jump(jump: &str) -> bool {
+    !jump.is_empty()
+        && jump.len() <= 512
+        && !jump.chars().any(|c| c.is_whitespace() || c.is_control())
+        && jump.split(',').all(|hop| {
+            if hop.is_empty() || hop.starts_with('-') {
+                return false;
+            }
+            let (user, rest) = match hop.split_once('@') {
+                Some((u, r)) => (Some(u), r),
+                None => (None, hop),
+            };
+            if user.is_some_and(|u| !valid_user(u)) {
+                return false;
+            }
+            let host = if let Some(bracketed) = rest.strip_prefix('[') {
+                let Some((host, tail)) = bracketed.split_once(']') else {
+                    return false;
+                };
+                if !tail.is_empty() {
+                    let Some(port) = tail.strip_prefix(':') else {
+                        return false;
+                    };
+                    if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+                        return false;
+                    }
+                }
+                host
+            } else if let Some((h, p)) = rest.rsplit_once(':')
+                && !h.contains(':')
+            {
+                if !p.parse::<u16>().is_ok_and(|port| port > 0) {
+                    return false;
+                }
+                h
+            } else {
+                rest
+            };
+            valid_host(host)
+        })
+}
+
+/// Orders route indices according to `policy` and lightweight pre-probe results.
+/// Reachable/proxied routes always come ahead of clearly unreachable routes so
+/// failover never stalls behind a dead LAN address.
+pub(crate) fn rank_routes(
+    routes: &[ResolvedRoute],
+    probes: &[RouteProbe],
+    policy: RoutePolicy,
+) -> Vec<usize> {
+    let mut reachable: Vec<(usize, Duration)> = Vec::new();
+    let mut proxied: Vec<usize> = Vec::new();
+    let mut unavailable: Vec<usize> = Vec::new();
+    for (idx, _) in routes.iter().enumerate() {
+        match probes.get(idx).copied().unwrap_or(RouteProbe::Proxied) {
+            RouteProbe::Reachable(rtt) => reachable.push((idx, rtt)),
+            RouteProbe::Proxied => proxied.push(idx),
+            RouteProbe::Unavailable => unavailable.push(idx),
+        }
+    }
+    match policy {
+        RoutePolicy::Priority => {
+            let mut active: Vec<usize> = reachable
+                .into_iter()
+                .map(|(i, _)| i)
+                .chain(proxied)
+                .collect();
+            active.sort_unstable();
+            active.extend(unavailable);
+            active
+        }
+        RoutePolicy::Fastest => {
+            reachable.sort_by_key(|&(idx, rtt)| (rtt, idx));
+            let mut ordered: Vec<usize> = reachable.into_iter().map(|(i, _)| i).collect();
+            ordered.extend(proxied);
+            ordered.extend(unavailable);
+            ordered
+        }
+    }
+}
+
+fn parallel_probe_routes(routes: &[ResolvedRoute]) -> Vec<RouteProbe> {
+    const MAX_CONCURRENT: usize = 8;
+    let count = routes.len().min(MAX_CONCURRENT);
+    let mut handles = Vec::with_capacity(count);
+    for route in routes.iter().take(count) {
+        let route = route.clone();
+        handles.push(std::thread::spawn(move || {
+            crate::latency::probe_route(&route)
+        }));
+    }
+    let mut probes = Vec::with_capacity(routes.len());
+    for handle in handles {
+        probes.push(handle.join().unwrap_or(RouteProbe::Proxied));
+    }
+    while probes.len() < routes.len() {
+        probes.push(RouteProbe::Proxied);
+    }
+    probes
+}
+
 fn ssh(machine: &Machine, control: &Path) -> Command {
     ssh_with_timeout(machine, control, 12)
 }
@@ -177,6 +280,13 @@ fn ssh_with_timeout(machine: &Machine, control: &Path, connect_timeout_secs: u64
     }
     if let Some(path) = &machine.identity_file {
         cmd.arg("-i").arg(path);
+    }
+    if let Some(jump) = machine
+        .proxy_jump
+        .as_deref()
+        .filter(|j| valid_proxy_jump(j))
+    {
+        cmd.arg("-J").arg(jump);
     }
     cmd
 }
@@ -521,20 +631,79 @@ pub struct Connection {
     pub link: DaemonLink,
     pub home: PathBuf,
     pub description: String,
+    pub route_id: String,
+    pub route_label: String,
     shared: Option<NetworkShare>,
 }
 
 impl Connection {
     pub fn connect(machine: &Machine, progress: impl Fn(&str)) -> Result<Self> {
+        Self::connect_with_route(machine, None, progress)
+    }
+
+    /// Connects explicitly through one chosen route (no fallback), used by
+    /// manual route switching and route-pinned connects.
+    pub fn connect_route(
+        machine: &Machine,
+        route: &ResolvedRoute,
+        progress: impl Fn(&str),
+    ) -> Result<Self> {
+        Self::connect_with_route(machine, Some(route), progress)
+    }
+
+    fn connect_with_route(
+        machine: &Machine,
+        explicit: Option<&ResolvedRoute>,
+        progress: impl Fn(&str),
+    ) -> Result<Self> {
+        if let Some(route) = explicit {
+            return Self::connect_single(machine, route, &progress);
+        }
+        let routes = machine.all_routes();
+        if routes.len() <= 1 {
+            let route = routes.into_iter().next().unwrap_or_else(|| ResolvedRoute {
+                id: PRIMARY_ROUTE_ID.to_owned(),
+                label: String::new(),
+                host: machine.host.clone().unwrap_or_default(),
+                user: machine.user.clone(),
+                port: machine.port,
+                identity_file: machine.identity_file.clone(),
+                proxy_jump: machine.proxy_jump.clone(),
+            });
+            return Self::connect_single(machine, &route, &progress);
+        }
+        progress(tr!("deploy.probeRoutes"));
+        let probes = parallel_probe_routes(&routes);
+        let order = rank_routes(&routes, &probes, machine.route_policy);
+        let mut last_error = None;
+        for idx in order {
+            let route = &routes[idx];
+            let label = route.display_label(&crate::i18n::APP);
+            progress(&tr!("deploy.probeRoute", route = label));
+            match Self::connect_single(machine, route, &progress) {
+                Ok(conn) => return Ok(conn),
+                Err(error) if needs_login(&error) => return Err(error),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| tr!("deploy.destination").into()))
+    }
+
+    fn connect_single(
+        machine: &Machine,
+        route: &ResolvedRoute,
+        progress: &impl Fn(&str),
+    ) -> Result<Self> {
+        let routed = machine.with_route(route);
         progress(tr!("deploy.probe"));
-        let (master, platform, base) = Master::start(machine)?;
+        let (master, platform, base) = Master::start(&routed)?;
         let home = base
             .parent()
             .and_then(Path::parent)
             .ok_or(tr!("deploy.home"))?
             .to_owned();
         #[cfg(test)]
-        let base = test_install_dir(machine).unwrap_or(base);
+        let base = test_install_dir(&routed).unwrap_or(base);
         let socket = base.join("daemon.sock");
         // Reserve two bytes for the private PTY socket suffix (.h).
         let remote = socket
@@ -555,7 +724,7 @@ impl Connection {
         ])?;
         let running = DaemonLink::connect(local.clone()).ok();
         let state = daemon_state(running.as_ref().and_then(|link| link.info.as_ref()));
-        master.install(&base, &platform, state, &progress)?;
+        master.install(&base, &platform, state, progress)?;
         progress(tr!("deploy.tunnel"));
         let link = DaemonLink::connect(local)?;
         let info = link
@@ -573,9 +742,11 @@ impl Connection {
             link,
             home,
             description,
+            route_id: route.id.clone(),
+            route_label: route.display_label(&crate::i18n::APP),
             shared: None,
         };
-        connection.share(machine.network_share())?;
+        connection.share(routed.network_share())?;
         Ok(connection)
     }
 
@@ -583,15 +754,40 @@ impl Connection {
     /// daemon without uploading binaries, creating directories, starting a new
     /// daemon, or prompting for interactive authentication.
     pub fn probe_existing(machine: &Machine) -> Result<Option<Self>> {
+        let routes = machine.all_routes();
+        if routes.len() <= 1 {
+            let Some(route) = routes.into_iter().next() else {
+                return Ok(None);
+            };
+            return Self::probe_existing_route(machine, &route);
+        }
+        let probes = parallel_probe_routes(&routes);
+        let order = rank_routes(&routes, &probes, machine.route_policy);
+        for idx in order {
+            if probes[idx] == RouteProbe::Unavailable {
+                continue;
+            }
+            match Self::probe_existing_route(machine, &routes[idx]) {
+                Ok(Some(conn)) => return Ok(Some(conn)),
+                Ok(None) => return Ok(None),
+                Err(error) if needs_login(&error) => return Err(error),
+                Err(_) => continue,
+            }
+        }
+        Ok(None)
+    }
+
+    fn probe_existing_route(machine: &Machine, route: &ResolvedRoute) -> Result<Option<Self>> {
+        let routed = machine.with_route(route);
         let (master, platform, base) =
-            Master::start_with_timeout(machine, 5, Duration::from_secs(10))?;
+            Master::start_with_timeout(&routed, 5, Duration::from_secs(10))?;
         let home = base
             .parent()
             .and_then(Path::parent)
             .ok_or(tr!("deploy.home"))?
             .to_owned();
         #[cfg(test)]
-        let base = test_install_dir(machine).unwrap_or(base);
+        let base = test_install_dir(&routed).unwrap_or(base);
         let socket = base.join("daemon.sock");
         let remote = socket
             .to_str()
@@ -622,6 +818,8 @@ impl Connection {
             link,
             home,
             description,
+            route_id: route.id.clone(),
+            route_label: route.display_label(&crate::i18n::APP),
             shared: None,
         }))
     }
@@ -869,5 +1067,75 @@ mod ssh_tests {
         c.close(session.id).unwrap();
         assert!(c.list().unwrap().is_empty());
         c.shutdown(false).unwrap();
+    }
+
+    #[test]
+    fn rank_routes_respects_priority_and_fastest_policies() {
+        use crate::config::{PRIMARY_ROUTE_ID, ResolvedRoute, RoutePolicy};
+        use crate::latency::RouteProbe;
+
+        let route = |id: &str| ResolvedRoute {
+            id: id.into(),
+            label: id.into(),
+            host: "example.invalid".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        };
+        let routes = vec![
+            route(PRIMARY_ROUTE_ID),
+            route("lan"),
+            route("ts"),
+            route("jump"),
+        ];
+        let probes = vec![
+            RouteProbe::Unavailable,
+            RouteProbe::Reachable(Duration::from_millis(45)),
+            RouteProbe::Reachable(Duration::from_millis(8)),
+            RouteProbe::Proxied,
+        ];
+
+        // Priority keeps configured order among reachable/proxied routes, pushing unavailable last.
+        assert_eq!(
+            rank_routes(&routes, &probes, RoutePolicy::Priority),
+            vec![1, 2, 3, 0]
+        );
+
+        // Fastest sorts reachable routes by ascending RTT, then proxied, then unavailable.
+        assert_eq!(
+            rank_routes(&routes, &probes, RoutePolicy::Fastest),
+            vec![2, 1, 3, 0]
+        );
+
+        // If a proxied route precedes a reachable route, Priority still preserves configured order.
+        let probes_proxied_first = vec![
+            RouteProbe::Proxied,
+            RouteProbe::Reachable(Duration::from_millis(5)),
+            RouteProbe::Unavailable,
+            RouteProbe::Reachable(Duration::from_millis(2)),
+        ];
+        assert_eq!(
+            rank_routes(&routes, &probes_proxied_first, RoutePolicy::Priority),
+            vec![0, 1, 3, 2]
+        );
+        assert_eq!(
+            rank_routes(&routes, &probes_proxied_first, RoutePolicy::Fastest),
+            vec![3, 1, 0, 2]
+        );
+    }
+
+    #[test]
+    fn valid_proxy_jump_accepts_hops_and_rejects_injection() {
+        assert!(valid_proxy_jump("bastion.example.com"));
+        assert!(valid_proxy_jump("ops@bastion.example.com:2222"));
+        assert!(valid_proxy_jump("jump1,alice@10.0.0.2:2200,[fd00::1]:22"));
+        assert!(!valid_proxy_jump(""));
+        assert!(!valid_proxy_jump("-oProxyCommand=id"));
+        assert!(!valid_proxy_jump("jump1,-oProxyCommand=id"));
+        assert!(!valid_proxy_jump("bastion.example.com;id"));
+        assert!(!valid_proxy_jump("bastion example.com"));
+        assert!(!valid_proxy_jump("bastion:0"));
+        assert!(!valid_proxy_jump("jump1,"));
     }
 }

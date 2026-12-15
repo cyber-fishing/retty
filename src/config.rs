@@ -14,6 +14,90 @@ use serde::{Deserialize, Serialize};
 
 use crate::terminal::{TerminalTarget, default_shell, ssh_control_path};
 
+pub const PRIMARY_ROUTE_ID: &str = "primary";
+
+/// How a multi-route machine selects among its configured access routes.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePolicy {
+    /// Follow the configured order (primary, then backups), using fast parallel
+    /// reachability pre-probing so unreachable routes are skipped immediately.
+    #[default]
+    Priority,
+    /// Prefer the lowest-latency reachable route across all configured routes.
+    Fastest,
+}
+
+impl RoutePolicy {
+    fn is_default(&self) -> bool {
+        *self == Self::Priority
+    }
+}
+
+/// An alternate tunnel/route reaching the same logical server (e.g., Tailscale IP,
+/// LAN IP, or an `~/.ssh/config` jump/tunnel alias).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Route {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
+}
+
+#[cfg(test)]
+impl Route {
+    pub fn new(label: impl Into<String>, host: impl Into<String>) -> Self {
+        Self {
+            id: unique_id("route"),
+            label: label.into(),
+            host: host.into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        }
+    }
+}
+
+/// A concrete SSH route ready to probe or connect, with inherited machine defaults applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRoute {
+    pub id: String,
+    pub label: String,
+    pub host: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<PathBuf>,
+    pub proxy_jump: Option<String>,
+}
+
+impl ResolvedRoute {
+    pub fn destination(&self) -> String {
+        match self.user.as_deref() {
+            Some(user) if !user.is_empty() => format!("{user}@{}", self.host),
+            _ => self.host.clone(),
+        }
+    }
+
+    pub fn display_label(&self, messages: &I18n) -> String {
+        if self.id == PRIMARY_ROUTE_ID && self.label.is_empty() {
+            tr!(@get messages, "route.primary").to_owned()
+        } else if self.label.is_empty() {
+            self.host.clone()
+        } else {
+            self.label.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Machine {
     pub id: String,
@@ -30,6 +114,16 @@ pub struct Machine {
     pub port: Option<u16>,
     #[serde(default)]
     pub identity_file: Option<PathBuf>,
+    /// Optional SSH ProxyJump (`-J`) for this host/route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
+    /// Additional access routes (e.g., Tailscale IP, LAN IP, jump alias) reaching
+    /// the same logical server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+    /// Automatic route selection strategy when multiple routes are configured.
+    #[serde(default, skip_serializing_if = "RoutePolicy::is_default")]
+    pub route_policy: RoutePolicy,
     /// Program for local terminals. Defaults to `$SHELL`.
     #[serde(default)]
     pub shell: Option<String>,
@@ -54,6 +148,9 @@ impl Machine {
             user: None,
             port: None,
             identity_file: None,
+            proxy_jump: None,
+            routes: Vec::new(),
+            route_policy: RoutePolicy::Priority,
             shell: None,
             cwd: None,
             share_network: false,
@@ -81,6 +178,62 @@ impl Machine {
 
     pub fn is_local(&self) -> bool {
         self.host.as_deref().is_none_or(str::is_empty)
+    }
+
+    pub fn has_multiple_routes(&self) -> bool {
+        !self.is_local() && !self.routes.is_empty()
+    }
+
+    /// Ordered access routes for this machine: the primary endpoint first,
+    /// followed by configured alternate routes with inherited defaults.
+    pub fn all_routes(&self) -> Vec<ResolvedRoute> {
+        let Some(host) = self.host.as_ref().filter(|h| !h.is_empty()) else {
+            return Vec::new();
+        };
+        let mut list = Vec::with_capacity(1 + self.routes.len());
+        list.push(ResolvedRoute {
+            id: PRIMARY_ROUTE_ID.to_owned(),
+            label: String::new(),
+            host: host.clone(),
+            user: self.user.clone(),
+            port: self.port,
+            identity_file: self.identity_file.clone(),
+            proxy_jump: self.proxy_jump.clone(),
+        });
+        for route in &self.routes {
+            if route.host.trim().is_empty() {
+                continue;
+            }
+            list.push(ResolvedRoute {
+                id: route.id.clone(),
+                label: route.label.clone(),
+                host: route.host.clone(),
+                user: route.user.clone().or_else(|| self.user.clone()),
+                port: route.port.or(self.port),
+                identity_file: route
+                    .identity_file
+                    .clone()
+                    .or_else(|| self.identity_file.clone()),
+                proxy_jump: route.proxy_jump.clone().or_else(|| self.proxy_jump.clone()),
+            });
+        }
+        list
+    }
+
+    pub fn route_by_id(&self, id: &str) -> Option<ResolvedRoute> {
+        self.all_routes().into_iter().find(|r| r.id == id)
+    }
+
+    /// Returns a copy of this machine targeting `route`, preserving its logical
+    /// identity (`id`, `name`, `share_network`, `remote_daemon`).
+    pub fn with_route(&self, route: &ResolvedRoute) -> Self {
+        let mut copy = self.clone();
+        copy.host = Some(route.host.clone());
+        copy.user = route.user.clone();
+        copy.port = route.port;
+        copy.identity_file = route.identity_file.clone();
+        copy.proxy_jump = route.proxy_jump.clone();
+        copy
     }
 
     pub fn destination(&self) -> Option<String> {
@@ -271,6 +424,22 @@ impl AppConfig {
         let mut seen = std::collections::HashSet::new();
         self.machines
             .retain(|machine| seen.insert(machine.id.clone()));
+        for machine in &mut self.machines {
+            if machine.is_local() {
+                machine.routes.clear();
+                machine.proxy_jump = None;
+                continue;
+            }
+            let mut route_ids = std::collections::HashSet::new();
+            route_ids.insert(PRIMARY_ROUTE_ID.to_owned());
+            machine.routes.retain(|route| !route.host.trim().is_empty());
+            for route in &mut machine.routes {
+                if route.id.trim().is_empty() || !route_ids.insert(route.id.clone()) {
+                    route.id = unique_id("route");
+                    route_ids.insert(route.id.clone());
+                }
+            }
+        }
         let machines = &self.machines;
         self.pages
             .retain(|page| machines.iter().any(|machine| machine.id == page.machine_id));
@@ -732,5 +901,115 @@ mod tests {
             }
         );
         assert!(config.persist_sessions);
+    }
+
+    #[test]
+    fn machine_multi_route_serialization_inheritance_and_repair() {
+        // Legacy JSON without routes/route_policy/proxy_jump deserializes cleanly.
+        let legacy = r#"{
+            "id": "m-gpu",
+            "name": "GPU",
+            "host": "10.0.0.5",
+            "user": "alice",
+            "port": 2222,
+            "identity_file": "/home/alice/.ssh/id_ed25519",
+            "remote_daemon": true,
+            "share_network": true
+        }"#;
+        let mut machine: Machine = serde_json::from_str(legacy).unwrap();
+        assert!(!machine.has_multiple_routes());
+        assert_eq!(machine.route_policy, RoutePolicy::Priority);
+        assert!(machine.routes.is_empty());
+        assert_eq!(machine.all_routes().len(), 1);
+        assert_eq!(machine.all_routes()[0].id, PRIMARY_ROUTE_ID);
+
+        // Backup routes inherit user/port/identity_file when omitted, and override when set.
+        machine.routes.push(Route {
+            id: "ts".into(),
+            label: "Tailscale".into(),
+            host: "100.88.1.5".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        });
+        machine.routes.push(Route {
+            id: "jump".into(),
+            label: "Bastion".into(),
+            host: "192.168.1.5".into(),
+            user: Some("ops".into()),
+            port: Some(2200),
+            identity_file: Some(PathBuf::from("/home/alice/.ssh/ops_key")),
+            proxy_jump: Some("bastion.example.com".into()),
+        });
+        assert!(machine.has_multiple_routes());
+        let resolved = machine.all_routes();
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[1].user.as_deref(), Some("alice"));
+        assert_eq!(resolved[1].port, Some(2222));
+        assert_eq!(
+            resolved[1].identity_file.as_deref(),
+            Some(std::path::Path::new("/home/alice/.ssh/id_ed25519"))
+        );
+        assert_eq!(resolved[2].user.as_deref(), Some("ops"));
+        assert_eq!(resolved[2].port, Some(2200));
+        assert_eq!(
+            resolved[2].proxy_jump.as_deref(),
+            Some("bastion.example.com")
+        );
+
+        let routed = machine.with_route(&resolved[2]);
+        assert_eq!(routed.id, machine.id);
+        assert_eq!(routed.name, machine.name);
+        assert_eq!(routed.host.as_deref(), Some("192.168.1.5"));
+        assert_eq!(routed.user.as_deref(), Some("ops"));
+        assert_eq!(routed.port, Some(2200));
+        assert_eq!(routed.proxy_jump.as_deref(), Some("bastion.example.com"));
+        assert!(routed.remote_daemon);
+        assert!(routed.share_network);
+        assert!(machine.route_by_id("ts").is_some());
+        assert!(machine.route_by_id(PRIMARY_ROUTE_ID).is_some());
+
+        // AppConfig::repair removes blank hosts, deduplicates/fixes reserved IDs, and cleans local.
+        let mut cfg = AppConfig::default();
+        cfg.machines[0].routes.push(Route::new("bad", "1.2.3.4"));
+        machine.routes.push(Route {
+            id: "".into(),
+            label: "EmptyHost".into(),
+            host: "   ".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        });
+        machine.routes.push(Route {
+            id: PRIMARY_ROUTE_ID.into(),
+            label: "ReservedId".into(),
+            host: "100.88.1.6".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        });
+        machine.routes.push(Route {
+            id: "ts".into(),
+            label: "DuplicateId".into(),
+            host: "100.88.1.7".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        });
+        cfg.upsert_machine(machine);
+        cfg.repair();
+
+        assert!(cfg.machines[0].routes.is_empty());
+        let repaired = cfg.machine("m-gpu").unwrap();
+        assert_eq!(repaired.routes.len(), 4);
+        let ids: std::collections::HashSet<&str> =
+            repaired.routes.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(!ids.contains(PRIMARY_ROUTE_ID));
+        assert!(!ids.contains(""));
     }
 }

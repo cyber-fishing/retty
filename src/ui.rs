@@ -19,7 +19,7 @@ use forms::panel;
 use icons::*;
 use panes::search_bar;
 use sidebar::sidebar;
-use tabs::{status_bar, tab_bar};
+use tabs::{link_preview, tab_bar};
 use theme::Ui;
 use tools::tools;
 
@@ -495,7 +495,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .motion(Spring::NONE)
         .fill(c(ui.terminal.background))
         .child(panes::workspace(ui, state))
-        .child(status_bar(ui, state))
+        .children(link_preview(ui, state))
         .children(search_bar(ui, state));
     let workspace = col()
         .key("workspace")

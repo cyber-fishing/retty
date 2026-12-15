@@ -255,7 +255,9 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                         .child(f(3, tr!(ui, "machine.sshHint"))),
                 )
                 .child(f(4, tr!(ui, "machine.keyHint")))
-                .child(f(5, "~"));
+                .child(f(5, "~"))
+                .child(divider(ui))
+                .child(route_section(ui, form));
         }
         if cfg!(unix) {
             body = body.child(divider(ui)).child(daemon);
@@ -265,6 +267,200 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
         }
     }
     body
+}
+
+fn route_input(ui: &Ui, index: usize, edit: &TextEdit, placeholder: &str, mono: bool) -> El {
+    let font = if mono {
+        field_font().mono()
+    } else {
+        field_font()
+    };
+    text_input(edit, font)
+        .key(format!("form-field-{index}"))
+        .single_line()
+        .h(34.)
+        .px(9.)
+        .py(6.)
+        .w_full()
+        .min_w(0.)
+        .radius(7.)
+        .fill(ui.raised)
+        .border(1., ui.border)
+        .color(ui.foreground)
+        .placeholder(placeholder, ui.faint)
+        .on_edit(move |s: &mut AppState| s.form_field(index))
+        .on_escape(|s: &mut AppState, _: &mut Tx| s.dismiss_panel())
+        .on_submit(|s: &mut AppState, _: &mut Tx| {
+            s.save_machine_form();
+        })
+}
+
+fn route_section(ui: &Ui, form: &MachineForm) -> El {
+    use crate::config::RoutePolicy;
+    use crate::manage::ROUTE_FIELD_BASE;
+
+    let mut section = col().key("machine-routes").w_full().gap(10.);
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(
+            text(tr!(ui, "machine.routes"))
+                .font(label_font(13., 600.))
+                .color(ui.foreground)
+                .grow(1.),
+        )
+        .child(
+            button(ui, row())
+                .key("add-route")
+                .role("button")
+                .label(tr!(ui, "machine.addRoute"))
+                .h(26.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.field_bg)
+                .border(1., ui.border)
+                .on_press(|s: &mut AppState| s.add_machine_route())
+                .child(symbol(&PLUS, 13., ui.body))
+                .child(
+                    text(tr!(ui, "machine.addRoute"))
+                        .font(label_font(11.5, 550.))
+                        .color(ui.body),
+                ),
+        );
+    section = section
+        .child(header)
+        .child(hint(ui, tr!(ui, "machine.routesHelp")));
+    if !form.routes.is_empty() {
+        let mut policy_bar = row()
+            .key("route-policy-bar")
+            .w_full()
+            .h(32.)
+            .px(3.)
+            .gap(2.)
+            .center_y()
+            .radius(8.)
+            .fill(ui.field_bg);
+        for (key, policy, label) in [
+            (
+                "route-policy-priority",
+                RoutePolicy::Priority,
+                tr!(ui, "route.policyPriority"),
+            ),
+            (
+                "route-policy-fastest",
+                RoutePolicy::Fastest,
+                tr!(ui, "route.policyFastest"),
+            ),
+        ] {
+            let selected = form.route_policy == policy;
+            policy_bar = policy_bar.child(
+                button(ui, row())
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .checked(selected)
+                    .h(26.)
+                    .grow(1.)
+                    .flex_basis(0.)
+                    .center()
+                    .radius(6.)
+                    .fill(if selected { ui.raised } else { ui.field_bg })
+                    .on_press(move |s: &mut AppState| s.set_machine_route_policy(policy))
+                    .child(
+                        text(label)
+                            .font(label_font(11.5, if selected { 600. } else { 500. }))
+                            .color(if selected { ui.foreground } else { ui.muted }),
+                    ),
+            );
+        }
+        section = section.child(policy_bar);
+        let count = form.routes.len();
+        for (i, draft) in form.routes.iter().enumerate() {
+            let base = ROUTE_FIELD_BASE + i * 3;
+            let mut controls = row().center_y().gap(3.);
+            if i > 0 {
+                controls = controls.child(
+                    glyph_button(
+                        ui,
+                        format!("route-up-{i}"),
+                        tr!(ui, "machine.routeUp"),
+                        &UP,
+                        move |s, _| s.move_machine_route(i, -1),
+                    )
+                    .size(24., 24.),
+                );
+            }
+            if i + 1 < count {
+                controls = controls.child(
+                    glyph_button(
+                        ui,
+                        format!("route-down-{i}"),
+                        tr!(ui, "machine.routeDown"),
+                        &DOWN,
+                        move |s, _| s.move_machine_route(i, 1),
+                    )
+                    .size(24., 24.),
+                );
+            }
+            controls = controls.child(
+                glyph_button(
+                    ui,
+                    format!("route-remove-{i}"),
+                    tr!(ui, "machine.routeRemove"),
+                    &CLOSE,
+                    move |s, _| s.remove_machine_route(i),
+                )
+                .size(24., 24.),
+            );
+            let card = col()
+                .key(format!("route-row-{i}"))
+                .w_full()
+                .px(10.)
+                .py(9.)
+                .gap(7.)
+                .radius(8.)
+                .fill(ui.field_bg)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.)
+                        .center_y()
+                        .child(el().grow(1.).min_w(0.).child(route_input(
+                            ui,
+                            base,
+                            &draft.label,
+                            tr!(ui, "machine.routeLabelHint"),
+                            false,
+                        )))
+                        .child(controls),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.)
+                        .center_y()
+                        .child(el().grow(1.).min_w(0.).child(route_input(
+                            ui,
+                            base + 1,
+                            &draft.host,
+                            tr!(ui, "machine.routeHostHint"),
+                            true,
+                        )))
+                        .child(el().w(78.).child(route_input(
+                            ui,
+                            base + 2,
+                            &draft.port,
+                            tr!(ui, "machine.routePort"),
+                            true,
+                        ))),
+                );
+            section = section.child(card);
+        }
+    }
+    section
 }
 
 fn page(ui: &Ui, form: &PageForm) -> El {

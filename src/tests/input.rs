@@ -1074,10 +1074,10 @@ fn multiline_paste_is_held_until_confirmed_and_never_crosses_tabs() {
         rt.state.grid[0], original,
         "a paste prompt cannot resize the PTY"
     );
-    let (status, _) = rt.presented("status-bar").unwrap();
+    let (main, _) = rt.presented("main").unwrap();
     assert!(
-        status[1] + status[3] <= 801.0,
-        "status bar pushed outside the window: {status:?}"
+        main[1] + main[3] <= 801.0,
+        "main pane pushed outside the window: {main:?}"
     );
     rt.key(KeyEvent::from(Key::Enter));
     rt.frame(0.1);

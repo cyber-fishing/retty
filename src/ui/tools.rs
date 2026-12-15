@@ -465,6 +465,175 @@ fn session_details(ui: &Ui, session: &crate::terminal::TerminalSession) -> Optio
     )
 }
 
+fn route_reading(
+    ui: &Ui,
+    reading: Option<crate::latency::Reading>,
+    proxied: bool,
+) -> (String, rune::Color) {
+    use crate::latency::Reading;
+    if proxied {
+        return (tr!(ui, "route.proxied").to_owned(), ui.faint);
+    }
+    match reading {
+        Some(Reading::Timed(duration)) => (latency_duration(duration), ui.online),
+        Some(Reading::TimedOut) => (tr!(ui, "latency.timeout").to_owned(), ui.warning),
+        Some(Reading::Unreachable) => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
+        Some(Reading::Unknown) => (tr!(ui, "route.proxied").to_owned(), ui.faint),
+        Some(Reading::Pending) | None => (tr!(ui, "latency.pending").to_owned(), ui.faint),
+    }
+}
+
+fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, online: bool) -> El {
+    let host_id = machine.id.clone();
+    #[cfg(unix)]
+    let active_route = state.hosts.route_id(&host_id);
+    #[cfg(not(unix))]
+    let active_route: Option<String> = None;
+    #[cfg(unix)]
+    let switching = state.hosts.switching_route(&host_id).map(str::to_owned);
+    #[cfg(not(unix))]
+    let switching: Option<String> = None;
+
+    let policy_label = match machine.route_policy {
+        crate::config::RoutePolicy::Priority => tr!(ui, "route.policyPriority"),
+        crate::config::RoutePolicy::Fastest => tr!(ui, "route.policyFastest"),
+    };
+    let toggle_host = host_id.clone();
+    let mut section = col().key("tools-routes").w_full().gap(7.).pt(3.).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .child(
+                text(tr!(ui, "tools.routes"))
+                    .font(label_font(12., 600.))
+                    .color(ui.muted)
+                    .grow(1.),
+            )
+            .child(
+                button(ui, row())
+                    .key("tools-route-policy")
+                    .role("button")
+                    .label(format!("{}: {policy_label}", tr!(ui, "route.policy")))
+                    .h(22.)
+                    .px(7.)
+                    .center_y()
+                    .radius(5.)
+                    .fill(ui.raised)
+                    .border(1., ui.border)
+                    .on_press(move |s: &mut AppState| s.toggle_machine_route_policy(&toggle_host))
+                    .child(
+                        text(policy_label)
+                            .font(label_font(10.5, 550.))
+                            .color(ui.body),
+                    ),
+            ),
+    );
+
+    for route in machine.all_routes() {
+        let is_active = online && active_route.as_deref() == Some(route.id.as_str());
+        let is_switching = switching.as_deref() == Some(route.id.as_str());
+        let endpoint = crate::latency::Endpoint::route(&route);
+        let reading = endpoint.as_ref().and_then(|e| state.probes.get(e));
+        let (rtt_text, dot_color) = route_reading(ui, reading, endpoint.is_none());
+        let dot_color = if is_active { ui.online } else { dot_color };
+        let label = route.display_label(ui.messages);
+        let mut target = route.destination();
+        if let Some(port) = route.port {
+            target.push_str(&format!(":{port}"));
+        }
+        let mut item = row()
+            .key(format!("tools-route-{}", route.id))
+            .w_full()
+            .px(9.)
+            .py(7.)
+            .gap(8.)
+            .center_y()
+            .radius(8.)
+            .fill(if is_active {
+                ui.accent.alpha(0.12)
+            } else {
+                ui.raised
+            })
+            .child(dot(dot_color))
+            .child(
+                col()
+                    .grow(1.)
+                    .min_w(0.)
+                    .gap(2.)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(6.)
+                            .child(
+                                text(label)
+                                    .font(label_font(12., 600.))
+                                    .color(ui.foreground)
+                                    .shrink()
+                                    .min_w(0.)
+                                    .truncate_fade(),
+                            )
+                            .child(
+                                text(rtt_text)
+                                    .font(label_font(10.5, 500.).mono())
+                                    .color(ui.muted),
+                            ),
+                    )
+                    .child(
+                        text(target.clone())
+                            .font(label_font(10.5, 450.).mono())
+                            .color(ui.faint)
+                            .w_full()
+                            .min_w(0.)
+                            .truncate_fade()
+                            .help(target),
+                    ),
+            );
+        if is_active {
+            item = item.child(
+                text(tr!(ui, "route.active"))
+                    .key(format!("route-active-{}", route.id))
+                    .font(label_font(10.5, 600.))
+                    .color(ui.online),
+            );
+        } else if is_switching {
+            item = item.child(
+                text(tr!(ui, "route.switching"))
+                    .key(format!("route-switching-{}", route.id))
+                    .font(label_font(10.5, 550.))
+                    .color(ui.accent),
+            );
+        } else if machine.remote_daemon {
+            let action = if online {
+                tr!(ui, "route.switch")
+            } else {
+                tr!(ui, "route.connect")
+            };
+            #[cfg(unix)]
+            {
+                let h = host_id.clone();
+                let r = route.id.clone();
+                item = item.child(
+                    text_button(
+                        ui,
+                        format!("route-switch-{}", route.id),
+                        action,
+                        false,
+                        move |s, _| s.switch_route(&h, &r),
+                    )
+                    .h(24.)
+                    .px(8.),
+                );
+            }
+            #[cfg(not(unix))]
+            let _ = action;
+        }
+        section = section.child(item);
+    }
+    section
+}
+
 pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
     let page = state.config.active_page();
     let machine_id = state.tools_machine.as_deref().unwrap_or(&page.machine_id);
@@ -522,7 +691,9 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                     .size(24., 24.),
                 ),
         );
-        if let Some(mut destination) = machine.destination() {
+        if machine.has_multiple_routes() {
+            connection = connection.child(routes_section(ui, state, machine, online));
+        } else if let Some(mut destination) = machine.destination() {
             if let Some(port) = machine.port {
                 destination.push_str(&format!(":{port}"));
             }

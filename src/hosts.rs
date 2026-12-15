@@ -28,11 +28,32 @@ impl ShareRequest {
     }
 }
 
+#[derive(Clone)]
+struct PublishedHost {
+    control: PathBuf,
+    description: String,
+    home: PathBuf,
+    route_id: String,
+    route_label: String,
+}
+
+impl PublishedHost {
+    fn from_connection(connection: &Connection) -> Self {
+        Self {
+            control: connection.control(),
+            description: connection.description.clone(),
+            home: connection.home.clone(),
+            route_id: connection.route_id.clone(),
+            route_label: connection.route_label.clone(),
+        }
+    }
+}
+
 // The UI reads published metadata only. Opening another tab must not hide
 // a live master or make a link fall back to a different SSH connection.
 struct Host {
     connection: Mutex<Option<Connection>>,
-    published: Mutex<Option<(PathBuf, String, PathBuf)>>,
+    published: Mutex<Option<PublishedHost>>,
     share: Mutex<ShareRequest>,
     shared_port: AtomicU16,
     connection_revision: AtomicU64,
@@ -88,11 +109,7 @@ impl Host {
             let risk = connection.logout_risk();
             self.logout_risk.store(risk, Ordering::Release);
             self.warn_logout.store(risk, Ordering::Release);
-            *self.published.lock().unwrap() = Some((
-                connection.control(),
-                connection.description.clone(),
-                connection.home.clone(),
-            ));
+            *self.published.lock().unwrap() = Some(PublishedHost::from_connection(&connection));
             *slot = Some(connection);
             self.connection_revision.fetch_add(1, Ordering::AcqRel);
         }
@@ -157,12 +174,24 @@ struct Discovered {
     sessions: Vec<(SessionId, Box<TerminalSession>)>,
 }
 
+struct RouteSwitched {
+    route_label: String,
+    socket: PathBuf,
+    sessions: Vec<(usize, Box<TerminalSession>)>,
+    previous: Option<Connection>,
+}
+
 enum Event {
     Progress(String),
     Ready(Opened),
     Missing,
     Inbox(Result<PathBuf, String>),
     Discovered(Discovered),
+    RouteSwitched(Box<RouteSwitched>),
+    RouteSwitchFailed {
+        route_label: String,
+        error: String,
+    },
     Health {
         probe: u64,
         connection: u64,
@@ -189,6 +218,7 @@ pub struct Hosts {
     entries: HashMap<String, Shared>,
     pending: HashMap<usize, Arc<()>>,
     discovery: HashMap<String, Arc<()>>,
+    route_switches: HashMap<String, (String, Arc<()>)>,
     startup_reconcile: HashSet<String>,
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<Update>,
@@ -203,6 +233,7 @@ impl Default for Hosts {
             entries: HashMap::new(),
             pending: HashMap::new(),
             discovery: HashMap::new(),
+            route_switches: HashMap::new(),
             startup_reconcile: HashSet::new(),
             tx,
             rx,
@@ -252,7 +283,7 @@ impl Hosts {
                 .lock()
                 .ok()?
                 .as_ref()?
-                .0
+                .control
                 .clone(),
         )
     }
@@ -265,7 +296,7 @@ impl Hosts {
                 .lock()
                 .ok()?
                 .as_ref()?
-                .1
+                .description
                 .clone(),
         )
     }
@@ -278,9 +309,41 @@ impl Hosts {
                 .lock()
                 .ok()?
                 .as_ref()?
-                .2
+                .home
                 .clone(),
         )
+    }
+
+    pub fn route_id(&self, host: &str) -> Option<String> {
+        Some(
+            self.entries
+                .get(host)?
+                .published
+                .lock()
+                .ok()?
+                .as_ref()?
+                .route_id
+                .clone(),
+        )
+    }
+
+    pub fn route_label(&self, host: &str) -> Option<String> {
+        Some(
+            self.entries
+                .get(host)?
+                .published
+                .lock()
+                .ok()?
+                .as_ref()?
+                .route_label
+                .clone(),
+        )
+    }
+
+    pub fn switching_route(&self, host: &str) -> Option<&str> {
+        self.route_switches
+            .get(host)
+            .map(|(route_id, _)| route_id.as_str())
     }
 
     pub fn shared_port(&self, host: &str) -> Option<u16> {
@@ -625,10 +688,205 @@ impl AppState {
         }) && !self.forwards.list().iter().any(|m| m.machine_id == host)
     }
 
+    /// Make-Before-Break live route switch (or explicit route connect when offline).
+    /// Builds the replacement SSH tunnel in the background, verifies it reaches the
+    /// exact same running `retty-daemon`, pre-attaches all active terminals, and swaps
+    /// atomically without closing any tab or dropping scrollback.
+    pub fn switch_route(&mut self, host: &str, route_id: &str) {
+        let Some(machine) = self.config.machine(host).cloned() else {
+            return;
+        };
+        if machine.is_local() {
+            return;
+        }
+        if !machine.remote_daemon {
+            self.warn(tr!("route.needsDaemon"));
+            return;
+        }
+        let Some(target_route) = machine.route_by_id(route_id) else {
+            return;
+        };
+        if self.hosts.connected(host)
+            && self.hosts.route_id(host).as_deref() == Some(target_route.id.as_str())
+        {
+            return;
+        }
+        let source = self
+            .hosts
+            .entries
+            .entry(host.to_owned())
+            .or_insert_with(|| Host::new(machine.share_network))
+            .clone();
+        let token = Arc::new(());
+        let request = Arc::downgrade(&token);
+        self.hosts
+            .route_switches
+            .insert(host.to_owned(), (target_route.id.clone(), token));
+        let tracked: Vec<(usize, String, SessionId)> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.hosted_remote
+                    && (s.alive()
+                        || matches!(s.status(), SessionStatus::Dormant | SessionStatus::Lost(_)))
+                    && self
+                        .config
+                        .page(&s.page_id)
+                        .is_some_and(|p| p.machine_id == host)
+            })
+            .filter_map(|s| Some((s.id, s.page_id.clone(), s.daemon_id()?)))
+            .collect();
+        let route_label = target_route.display_label(&crate::i18n::APP);
+        let tx = self.hosts.tx.clone();
+        let waker = self.wake.clone();
+        let host_id = host.to_owned();
+        let _ = std::thread::Builder::new()
+            .name(format!("retty-switch-{host_id}"))
+            .spawn(move || {
+                let fail = |error: String| {
+                    let _ = tx.send(Update {
+                        host: host_id.clone(),
+                        source: Arc::clone(&source),
+                        id: 0,
+                        request: request.clone(),
+                        event: Event::RouteSwitchFailed {
+                            route_label: route_label.clone(),
+                            error,
+                        },
+                    });
+                    wake(&waker);
+                };
+                if request.upgrade().is_none() {
+                    return;
+                }
+                // Defer reverse-SOCKS binding until the atomic swap below so
+                // dialing the new tunnel never collides with old_conn's listen port.
+                let mut dial_machine = machine.clone();
+                dial_machine.share_network = false;
+                let mut new_conn =
+                    match Connection::connect_route(&dial_machine, &target_route, |_| {}) {
+                        Ok(conn) => conn,
+                        Err(error) => {
+                            fail(error);
+                            return;
+                        }
+                    };
+                if request.upgrade().is_none() {
+                    return;
+                }
+                let remote_sessions = match new_conn.link.sessions() {
+                    Ok(list) => list,
+                    Err(error) => {
+                        fail(error);
+                        return;
+                    }
+                };
+                // Verify same host / same daemon before touching the live connection.
+                let mismatch = {
+                    let mut slot = source.connection.lock().unwrap();
+                    if let Some(old_conn) = slot.as_mut()
+                        && old_conn.alive()
+                    {
+                        let same_info = match (&old_conn.link.info, &new_conn.link.info) {
+                            (Some(old), Some(new)) => {
+                                old.pid == new.pid
+                                    && old.build == new.build
+                                    && old_conn.home == new_conn.home
+                            }
+                            _ => false,
+                        };
+                        let all_tracked_present = tracked
+                            .iter()
+                            .all(|(_, _, sid)| remote_sessions.iter().any(|info| info.id == *sid));
+                        !(same_info && all_tracked_present)
+                    } else {
+                        false
+                    }
+                };
+                if mismatch {
+                    fail(tr!("route.mismatch").into());
+                    return;
+                }
+                let share_enabled = source.share.lock().unwrap().enabled;
+                // Pre-attach every tracked session on the new tunnel before swapping.
+                let mut reattached = Vec::new();
+                for (local_id, page_id, sid) in &tracked {
+                    let Some(info) = remote_sessions.iter().find(|info| info.id == *sid) else {
+                        continue;
+                    };
+                    let Ok(mut session) = TerminalSession::from_daemon(
+                        *local_id,
+                        page_id.clone(),
+                        info.initial_cwd.clone(),
+                        machine.target().display_name(),
+                        (info.size.rows, info.size.cols),
+                        info.pid,
+                        true,
+                        |frames, ended| {
+                            new_conn
+                                .link
+                                .open_guarded(info, frames, ended, Arc::clone(&source))
+                        },
+                        waker.clone(),
+                    ) else {
+                        continue;
+                    };
+                    session.hosted_remote = true;
+                    reattached.push((*local_id, Box::new(session)));
+                }
+                let socket = new_conn.link.socket.clone();
+                let swapped = {
+                    let mut slot = source.connection.lock().unwrap();
+                    if request.upgrade().is_none() {
+                        None
+                    } else {
+                        // Hand off the reverse SOCKS listener before dropping the
+                        // old master so the remote listen port is freed cleanly
+                        // while terminal streams stay alive until UI reattach.
+                        if share_enabled {
+                            if let Some(old_conn) = slot.as_mut() {
+                                let _ = old_conn.share(None);
+                            }
+                            let mut share_machine = machine.clone();
+                            share_machine.share_network = true;
+                            let _ = new_conn.share(share_machine.network_share());
+                        }
+                        let risk = new_conn.logout_risk();
+                        source.logout_risk.store(risk, Ordering::Release);
+                        source
+                            .shared_port
+                            .store(new_conn.shared_port().unwrap_or(0), Ordering::Release);
+                        *source.published.lock().unwrap() =
+                            Some(PublishedHost::from_connection(&new_conn));
+                        let previous = slot.replace(new_conn);
+                        source.connection_revision.fetch_add(1, Ordering::AcqRel);
+                        Some(previous)
+                    }
+                };
+                let Some(previous) = swapped else {
+                    return;
+                };
+                let _ = tx.send(Update {
+                    host: host_id,
+                    source,
+                    id: 0,
+                    request,
+                    event: Event::RouteSwitched(Box::new(RouteSwitched {
+                        route_label,
+                        socket,
+                        sessions: reattached,
+                        previous,
+                    })),
+                });
+                wake(&waker);
+            });
+    }
+
     pub fn disconnect_host(&mut self, host: &str) {
         self.inbox.disconnect(host);
         self.cancel_host_recovery(host);
         self.hosts.discovery.remove(host);
+        self.hosts.route_switches.remove(host);
         self.hosts.startup_reconcile.remove(host);
         self.hosts.entries.remove(host);
         self.forwards.close_machine(host);
@@ -759,11 +1017,8 @@ impl AppState {
                             if slot.is_none() {
                                 let risk = connection.logout_risk();
                                 source.logout_risk.store(risk, Ordering::Release);
-                                *source.published.lock().unwrap() = Some((
-                                    connection.control(),
-                                    connection.description.clone(),
-                                    connection.home.clone(),
-                                ));
+                                *source.published.lock().unwrap() =
+                                    Some(PublishedHost::from_connection(&connection));
                                 let share_enabled = source.share.lock().unwrap().enabled;
                                 if share_enabled && has_running {
                                     let _ = connection.share(machine.network_share());
@@ -991,6 +1246,92 @@ impl AppState {
                 }
                 continue;
             }
+            if let Event::RouteSwitched(switched) = event {
+                let valid = self
+                    .hosts
+                    .route_switches
+                    .get(&host)
+                    .is_some_and(|(_, token)| {
+                        request
+                            .upgrade()
+                            .is_some_and(|req| Arc::ptr_eq(&req, token))
+                    });
+                if valid {
+                    self.hosts.route_switches.remove(&host);
+                    self.cancel_host_recovery(&host);
+                    let mut handled = HashSet::new();
+                    for (local_id, fresh) in switched.sessions {
+                        handled.insert(local_id);
+                        if let Some(slot) = self.session_mut(local_id) {
+                            let saved_scroll = slot.scroll_offset();
+                            slot.reattach(*fresh);
+                            if saved_scroll > 0 {
+                                slot.scroll_to(saved_scroll);
+                            }
+                            if self.focused_id() == Some(local_id) {
+                                self.focus_requested = true;
+                            }
+                        }
+                    }
+                    // Also resume any dormant/lost tabs on this host over the newly established tunnel.
+                    let pending_tabs: Vec<usize> = self
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            !handled.contains(&s.id)
+                                && s.hosted_remote
+                                && matches!(
+                                    s.status(),
+                                    SessionStatus::Dormant | SessionStatus::Lost(_)
+                                )
+                                && self
+                                    .config
+                                    .page(&s.page_id)
+                                    .is_some_and(|p| p.machine_id == host)
+                        })
+                        .map(|s| s.id)
+                        .collect();
+                    for tab_id in pending_tabs {
+                        self.connect_remote(tab_id);
+                    }
+                    if let Some(machine) = self.config.machine(&host) {
+                        self.inbox.watch(&host, &machine.name, switched.socket);
+                        self.acknowledge(tr!(
+                            "route.switched",
+                            name = machine.name,
+                            route = switched.route_label
+                        ));
+                    }
+                }
+                if let Some(previous) = switched.previous {
+                    // Tear down the replaced SSH master off the UI thread after
+                    // every live terminal has already reattached to the new socket.
+                    let _ = std::thread::Builder::new()
+                        .name("retty-route-close".into())
+                        .spawn(move || drop(previous));
+                }
+                continue;
+            }
+            if let Event::RouteSwitchFailed { route_label, error } = event {
+                let valid = self
+                    .hosts
+                    .route_switches
+                    .get(&host)
+                    .is_some_and(|(_, token)| {
+                        request
+                            .upgrade()
+                            .is_some_and(|req| Arc::ptr_eq(&req, token))
+                    });
+                if valid {
+                    self.hosts.route_switches.remove(&host);
+                    self.warn(tr!(
+                        "route.switchFailed",
+                        route = route_label,
+                        error = error
+                    ));
+                }
+                continue;
+            }
             if let Event::Discovered(discovered) = event {
                 let valid = self.hosts.discovery.get(&host).is_some_and(|token| {
                     request
@@ -1072,6 +1413,8 @@ impl AppState {
                 Event::Share { .. }
                 | Event::Inbox(_)
                 | Event::Discovered(_)
+                | Event::RouteSwitched(_)
+                | Event::RouteSwitchFailed { .. }
                 | Event::Health { .. } => unreachable!(),
             }
         }
