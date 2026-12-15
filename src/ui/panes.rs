@@ -82,21 +82,14 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     let cursor_on = steady_inline || state.cursor_visible(cursor_style);
     let animate_cursor = !ui.reduce_motion && !steady_inline;
     let command_flash = state.command_flash_in_view(id);
-    let (screen_rows, screen_cols) = session.screen().size();
-    let (cursor_row, cursor_col) = crate::render::cursor_cell(session.screen());
-    let active_preedit = if focused && session.alive() && session.scroll_offset() == 0 {
-        state.preedit.as_str()
-    } else {
-        ""
-    };
-    let floating_preedit =
-        crate::render::preedit_uses_overlay(active_preedit, cursor_col, screen_cols.get());
+    let active_preedit = if focused { state.preedit.as_str() } else { "" };
     let overlay = Overlay {
-        cursor: focused && !floating_preedit && (animate_cursor || cursor_on),
+        cursor: focused && (animate_cursor || cursor_on),
         cursor_layer: animate_cursor,
         cursor_invert: cursor_on,
         cursor_style,
-        preedit: if floating_preedit { "" } else { active_preedit },
+        preedit: active_preedit,
+        preedit_cursor: state.preedit_cursor,
         selection: state.selection_in_view(id),
         command: if ui.reduce_motion {
             command_flash
@@ -108,7 +101,11 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         cell_width: state.cell_width,
     };
     let rendered = session.render(&ui.terminal, overlay);
-    let _ = screen_rows;
+    let composing = rendered.preedit_caret.is_some();
+    let (cursor_row, cursor_col) = rendered
+        .preedit_caret
+        .unwrap_or_else(|| crate::render::cursor_cell(session.screen()));
+    let cols = session.screen().size().1.get();
     let cell = state.cell_width;
     let line_height = state.line_height();
     let session_grid = session.size();
@@ -215,7 +212,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         .key(format!("ime-anchor-{slot}"))
         .motion(Spring::NONE)
         .size(cell.max(1.0), line_height)
-        .ml(f32::from(cursor_col) * cell)
+        .ml(f32::from(cursor_col.min(cols - 1)) * cell)
         .mt(f32::from(cursor_row) * line_height);
     if state.ime_reset_pending {
         state.ime_reset_shown.set(true);
@@ -237,15 +234,20 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         .no_focus_ring()
         .cursor(rune::Cursor::Text)
         .on_pointer_move_local(move |s: &mut AppState, event, tx: &mut Tx| {
-            let mods = tx.mods();
-            s.pane_hover(slot, &event, mods);
+            if !s.ime_owns_pointer(id, tx) {
+                s.pane_hover(slot, &event, tx.mods());
+            }
         })
         .on_hover_change(move |s: &mut AppState, inside, _: &mut Tx| {
             if !inside {
                 s.pane_hover_leave(slot);
             }
         })
-        .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| s.pane_drag(slot, drag, tx))
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+            if !s.ime_owns_pointer(id, tx) {
+                s.pane_drag(slot, drag, tx);
+            }
+        })
         .on_wheel(move |s: &mut AppState, event: WheelEvent, _: &mut Tx| s.pane_wheel(slot, &event))
         .on_layout(move |s: &mut AppState, rect| {
             s.pane_layout(slot, rect);
@@ -253,6 +255,9 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         })
         .on_key(move |s: &mut AppState, event: &KeyEvent, tx: &mut Tx| s.pane_key(event, tx))
         .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
+            if s.ime_owns_pointer(id, tx) {
+                return;
+            }
             s.focus_slot(slot);
             tx.focus(crate::app::pane_name(slot), false);
             s.open_command_menu(id, press.x, press.y);
@@ -314,6 +319,9 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     .key(format!("terminal-output-{slot}"))
                     .motion(Spring::NONE)
                     .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
+                        if s.ime_owns_pointer(id, tx) {
+                            return;
+                        }
                         s.focus_slot(slot);
                         tx.focus(crate::app::pane_name(slot), false);
                         s.open_command_menu(id, press.x, press.y);
@@ -329,9 +337,22 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     }
     #[cfg(unix)]
     {
-        body = session.display_pictures(body, cell, line_height);
+        body = session.display_pictures(body, cell, line_height, rendered.row_shift);
     }
-    if let Some(hit) = state.link_hover.as_ref().filter(|h| h.id == id) {
+    if composing {
+        // Keep the insertion point separate from the animated shell cursor.
+        let x = (f32::from(cursor_col) * cell).min(f32::from(cols) * cell - 1.5);
+        body = body.child(
+            el().key(format!("preedit-caret-{slot}"))
+                .motion(Spring::NONE)
+                .transition(Transition::none())
+                .inert()
+                .absolute(x.max(0.), f32::from(cursor_row) * line_height)
+                .size(1.5, line_height)
+                .fill(c(ui.terminal.preedit)),
+        );
+    }
+    if !composing && let Some(hit) = state.link_hover.as_ref().filter(|h| h.id == id) {
         let active = state
             .pressed_link
             .as_ref()
@@ -381,6 +402,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         );
     }
     if !ui.reduce_motion
+        && rendered.row_shift == 0
         && let Some((start, end)) = command_flash
     {
         let rows = i32::from(session_grid.0);
@@ -439,98 +461,6 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         body = body.child(glow.sequence(rune::Sequence::new(LOCATE)));
     }
     let (w, h) = state.pane_size(slot);
-    if floating_preedit {
-        let card_w = (w - 16.0).clamp(80.0, 640.0).min((w - 8.0).max(80.0));
-        let normalized = active_preedit.replace("\r\n", "\n").replace('\r', "\n");
-        let inner_cols = ((card_w - 24.0) / cell.max(1.0)).floor().max(12.0) as usize;
-        let wrapped_lines: usize = normalized
-            .split('\n')
-            .map(|line| retty_vt::display_width(line).max(1).div_ceil(inner_cols))
-            .sum::<usize>()
-            .clamp(1, 8);
-        let text_max_h = (wrapped_lines as f32 * line_height).min((h - 56.0).max(line_height));
-        let footer_h = 26.0;
-        let card_h = (text_max_h + footer_h + 22.0).min((h - 12.0).max(58.0));
-        let x = (f32::from(cursor_col) * cell).clamp(8.0, (w - card_w - 8.0).max(8.0));
-        let cursor_y = f32::from(cursor_row) * line_height;
-        let y = if cursor_y + card_h <= h - 6.0 {
-            cursor_y.max(6.0)
-        } else if cursor_y + line_height >= card_h + 6.0 {
-            (cursor_y + line_height - card_h).max(6.0)
-        } else {
-            (h - card_h - 6.0).max(6.0)
-        };
-        let hint = if cfg!(target_os = "macos") {
-            tr!(ui, "terminal.preeditHintMac")
-        } else {
-            tr!(ui, "terminal.preeditHint")
-        };
-        let text_len = normalized.len();
-        let card = col()
-            .key(format!("terminal-preedit-{slot}"))
-            .motion(Spring::NONE)
-            .transition(Transition::none())
-            .absolute(x, y)
-            .w(card_w)
-            .max_h(card_h)
-            .px(12.0)
-            .py(8.0)
-            .gap(6.0)
-            .radius(9.0)
-            .fill(ui.raised)
-            .border(1.0, c(ui.terminal.preedit).alpha(0.45))
-            .box_shadow(rune::Shadow {
-                y: 4.0,
-                blur: 16.0,
-                color: c(0x050615).alpha(0.26),
-                ..Default::default()
-            })
-            .child(
-                col()
-                    .w_full()
-                    .max_h(text_max_h)
-                    .scroll(rune::ScrollSpec::default())
-                    .child(
-                        text(normalized)
-                            .key(format!("terminal-preedit-text-{slot}"))
-                            .w_full()
-                            .wrap_anywhere()
-                            .font(terminal_font(state))
-                            .color(c(ui.terminal.preedit))
-                            .spans([rune::Span::new(0, text_len)
-                                .underline(c(ui.terminal.preedit).alpha(0.75))]),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .h(footer_h)
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        text(hint.to_owned())
-                            .font(label_font(11.0, 500.0))
-                            .color(ui.muted)
-                            .min_w(0.0)
-                            .grow(1.0)
-                            .truncate_fade(),
-                    )
-                    .child(
-                        text_button(
-                            ui,
-                            format!("preedit-commit-{slot}"),
-                            tr!(ui, "terminal.preeditCommit"),
-                            true,
-                            move |s: &mut AppState, tx: &mut Tx| {
-                                s.commit_preedit(Some(tx));
-                            },
-                        )
-                        .h(22.0)
-                        .px(9.0),
-                    ),
-            );
-        body = body.child(card);
-    }
     if let Some(label) = AppState::status_label(session) {
         use crate::terminal::SessionStatus;
         let connecting = matches!(session.status(), SessionStatus::Connecting(_));

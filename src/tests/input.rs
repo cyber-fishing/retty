@@ -542,7 +542,8 @@ fn ime_anchor_uses_the_same_wide_cursor_cell_as_rendering() {
 
     rt.ime(rune::Ime::Preedit("中文".into(), Some((6, 6)), Vec::new()));
     rt.frame(0.3);
-    assert!(rt.presented("ime-anchor-0").is_some());
+    let (anchor, _) = rt.presented("ime-anchor-0").unwrap();
+    assert!((anchor[0] - pane[0] - 4.0 * rt.state.cell_width).abs() < 1.0);
     assert_eq!(rt.state.preedit, "中文");
 }
 
@@ -583,60 +584,71 @@ fn cjk_wide_glyphs_stay_pinned_to_two_cells_in_headless_layout() {
 
 #[cfg(unix)]
 #[test]
-fn multiline_and_long_voice_dictation_uses_floating_overlay_and_recovers_cleanly() {
+fn multiline_and_long_voice_dictation_wraps_in_place_and_recovers_cleanly() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
-    // Enable bracketed paste and place the cursor near the bottom row, matching an AI CLI prompt.
-    let rows = rt.state.focused_session().unwrap().size().0;
+    // Let the pane apply its measured font metrics before targeting the last row.
+    rt.frame(0.1);
+    rt.frame(0.1);
     type_text(
         &mut rt,
-        &format!(
-            "printf '\\033[?2004h\\033[{};3H'; sleep 5",
-            rows.saturating_sub(1)
-        ),
+        "printf '\\033[?1000h\\033[?1006h\\033[?2004h\\033[999;3H'; sleep 10",
     );
     rt.key(KeyEvent::from(Key::Enter));
     assert!(wait(&mut rt, |state| {
         state.focused_session().is_some_and(|session| {
             session.screen().bracketed_paste()
-                && session.screen().cursor_position().0 == rows.saturating_sub(2)
+                && session.screen().cursor_position() == (session.size().0 - 1, 2)
         })
     }));
     rt.frame(0.2);
-
+    let rows = rt.state.focused_session().unwrap().size().0;
+    let id = rt.state.focused_id().unwrap();
+    let before_click = rt.state.session(id).unwrap().input_version();
+    let original = screen(&rt.state);
+    let grid = rt.state.grid.clone();
     let dictation = "那其实我用这个词去试探其他位置的发音，这个我觉得就很不合理啊。\n那么假设你现在有一个音，它是黄色的，对吧，是橙色。";
     rt.ime(rune::Ime::Preedit(dictation.into(), None, Vec::new()));
     rt.frame(0.25);
 
-    // Floating preedit card renders inside the pane without overflowing the bottom or right edge.
+    assert!(rt.presented("terminal-preedit-0").is_none());
+    assert!(rt.find("preedit-commit-0").is_none());
+    let output = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("terminal-output-0"))
+        .and_then(|e| e.text)
+        .unwrap();
+    assert!(output.ends_with(dictation), "{output:?}");
+    assert_eq!(output.split('\n').count(), usize::from(rows));
+    assert_eq!(rt.state.grid, grid);
+    assert_eq!(screen(&rt.state), original);
+    assert_eq!(rt.state.session(id).unwrap().input_version(), before_click);
     let (pane, _) = rt.presented(app::PRIMARY_PANE).unwrap();
-    let (card, _) = rt
-        .presented("terminal-preedit-0")
-        .expect("multi-line dictation should open floating preedit card");
-    assert!(
-        card[0] >= pane[0] - 0.5 && card[0] + card[2] <= pane[0] + pane[2] + 0.5,
-        "floating preedit horizontally escaped pane: card={card:?}, pane={pane:?}"
-    );
-    assert!(
-        card[1] >= pane[1] - 0.5 && card[1] + card[3] <= pane[1] + pane[3] + 0.5,
-        "floating preedit vertically escaped pane: card={card:?}, pane={pane:?}"
-    );
+    let (anchor, _) = rt.presented("ime-anchor-0").unwrap();
+    let (caret, _) = rt.presented("preedit-caret-0").unwrap();
+    let last_width = retty_vt::display_width(dictation.split_once('\n').unwrap().1);
+    let x = pane[0] + last_width as f32 * rt.state.cell_width;
+    let y = pane[1] + f32::from(rows - 1) * rt.state.line_height();
+    for rect in [anchor, caret] {
+        assert!(
+            (rect[0] - x).abs() < 1.0 && (rect[1] - y).abs() < 1.0,
+            "IME rect={rect:?}, expected ({x}, {y})"
+        );
+    }
 
-    // Clicking the Insert button finishes the OS composition cleanly via Rune's press hook.
-    let id = rt.state.focused_id().unwrap();
-    let before_click = rt.state.session(id).unwrap().input_version();
-    let (btn_x, btn_y) = rt.find("preedit-commit-0").expect("commit button");
-    rt.pointer_down(btn_x, btn_y);
-    rt.pointer_up(btn_x, btn_y);
+    // The normal pane press finishes the native composition without a separate button.
+    let (x, y) = cell_point(&rt, rows - 1, 1);
+    rt.pointer_down(x, y);
+    assert!(
+        rt.state.mouse_report.is_none(),
+        "composition click reached the application"
+    );
+    rt.pointer_up(x, y);
     rt.frame(0.28);
     assert!(rt.state.preedit.is_empty());
     assert_ne!(rt.state.session(id).unwrap().input_version(), before_click);
-    assert!(
-        rt.presented("terminal-preedit-0").is_none(),
-        "preedit card still presented: {:?}, find={:?}",
-        rt.presented("terminal-preedit-0"),
-        rt.find("terminal-preedit-0")
-    );
+    assert!(rt.presented("preedit-caret-0").is_none());
 
     // Keyboard commit via Ctrl+J works even while Rune's AppComposition is active, arms a 1-frame
     // IME reset, and suppresses any delayed duplicate OS commit.
@@ -669,7 +681,7 @@ fn multiline_and_long_voice_dictation_uses_floating_overlay_and_recovers_cleanly
     let long_single = "这是一段很长的单行语音听写测试内容".repeat(4);
     rt.ime(rune::Ime::Preedit(long_single.clone(), None, Vec::new()));
     rt.frame(0.45);
-    assert!(rt.presented("terminal-preedit-0").is_some());
+    assert!(rt.presented("preedit-caret-0").is_some());
     let before_cancel = rt.state.session(id).unwrap().input_version();
     rt.key(KeyEvent {
         key: Key::Text("g".into()),
@@ -688,6 +700,7 @@ fn multiline_and_long_voice_dictation_uses_floating_overlay_and_recovers_cleanly
 
     // Direct pane_key multiline Enter / Escape fallback also works when AppComposition is idle.
     let mut direct = state_with_terminal();
+    direct.config.confirm_paste = false;
     let did = direct.focused_id().unwrap();
     direct.ime(&rune::Ime::Preedit(
         "第一行\n第二行".into(),
@@ -712,13 +725,86 @@ fn multiline_and_long_voice_dictation_uses_floating_overlay_and_recovers_cleanly
 
 #[cfg(unix)]
 #[test]
-fn multiline_ime_commit_respects_bracketed_paste() {
+fn preedit_click_cannot_open_a_link_hidden_under_the_draft() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
-    // Start a tiny reader that echoes raw bytes (showing ESC as ^[) after enabling bracketed paste.
+    let url = "https://example.org/covered";
     type_text(
         &mut rt,
-        "printf '\\033[?2004h'; python3 -c 'import sys,termios,tty; fd=0; old=termios.tcgetattr(fd); tty.setraw(fd); data=sys.stdin.buffer.read(28); termios.tcsetattr(fd,termios.TCSADRAIN,old); print(\"RAW=\"+repr(data))'",
+        &format!("stty -echo; printf '\\033[H\\033[2K{url}\\033[H'; sleep 10"),
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| row_of(s, url) == Some(0)));
+    let (x, y) = cell_point(&rt, 0, 2);
+    rt.ime(rune::Ime::Preedit("预编辑".into(), None, Vec::new()));
+    rt.frame(0.1);
+    // AppKit may deliver the commit before mouseDown, in the same frame.
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.ime(rune::Ime::Commit("预编辑".into()));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    assert!(rt.take_url_requests().is_empty());
+    assert!(rt.state.preedit.is_empty());
+
+    // A new click outside the double-click interval still opens the visible link.
+    rt.frame(1.0);
+    let (x, y) = cell_point(&rt, 0, 12);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    assert_eq!(rt.take_url_requests(), [url]);
+}
+
+#[cfg(unix)]
+#[test]
+fn multiline_dictation_waits_for_confirmation_without_bracketed_paste() {
+    let mut state = state_with_terminal();
+    let id = state.focused_id().unwrap();
+    let before = state.session(id).unwrap().input_version();
+    let text = "第一段\r\n第二段";
+    state.ime(&rune::Ime::Preedit("初稿".into(), None, Vec::new()));
+    state.ime(&rune::Ime::Preedit(String::new(), None, Vec::new()));
+    state.ime(&rune::Ime::Commit(text.into()));
+    assert!(state.preedit.is_empty());
+    let paste = state.pending_paste.as_ref().unwrap();
+    assert_eq!(paste.id, id);
+    assert_eq!(paste.preview, ["第一段", "第二段"]);
+    assert_eq!(state.session(id).unwrap().input_version(), before);
+    state.finish_paste(false);
+    assert_eq!(state.session(id).unwrap().input_version(), before);
+
+    // Manual recovery must go through the same check as an OS commit.
+    state.ime(&rune::Ime::Preedit(text.into(), None, Vec::new()));
+    assert!(state.commit_preedit(None));
+    assert!(state.pending_paste.is_some());
+    assert_eq!(state.session(id).unwrap().input_version(), before);
+    state.finish_paste(true);
+    let after = state.session(id).unwrap().input_version();
+    assert_ne!(after, before);
+    state.ime(&rune::Ime::Commit(text.into()));
+    assert_eq!(state.session(id).unwrap().input_version(), after);
+    assert!(state.pending_paste.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn multiline_ime_commit_respects_bracketed_paste() {
+    use sha2::{Digest, Sha256};
+
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let first = "这是一段很长的语音听写。".repeat(64);
+    let expected = format!("\x1b[200~{first}\n第二段定稿。\x1b[201~");
+    let digest = format!("RAW={:x}", Sha256::digest(expected.as_bytes()));
+    // Signal readiness only after raw mode is enabled. Check the entire PTY
+    // payload without echoing a long transcript into a wrapping terminal.
+    type_text(
+        &mut rt,
+        &format!(
+            "python3 -c 'import hashlib,os,sys,termios,tty; old=termios.tcgetattr(0); tty.setraw(0); os.write(1,b\"\\033[?2004h\"); data=sys.stdin.buffer.read({}); termios.tcsetattr(0,termios.TCSADRAIN,old); print(\"RAW=\"+hashlib.sha256(data).hexdigest())'",
+            expected.len()
+        ),
     );
     rt.key(KeyEvent::from(Key::Enter));
     assert!(wait(&mut rt, |state| {
@@ -727,13 +813,29 @@ fn multiline_ime_commit_respects_bracketed_paste() {
             .is_some_and(|session| session.screen().bracketed_paste())
     }));
 
-    // Multi-line Ime::Commit must arrive wrapped in \x1b[200~ ... \x1b[201~ (6 + 16 + 6 = 28 bytes).
-    rt.ime(rune::Ime::Commit("hello\nworld_test".into()));
+    // AppKit clears marked text before delivering the revised final transcript.
+    rt.ime(rune::Ime::Preedit(
+        format!("{first}\n初稿"),
+        None,
+        Vec::new(),
+    ));
+    rt.frame(0.1);
+    assert!(rt.presented("preedit-caret-0").is_some());
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.ime(rune::Ime::Commit(format!("{first}\r\n第二段定稿。")));
+    rt.frame(0.1);
+    assert!(rt.state.preedit.is_empty());
+    assert!(rt.presented("terminal-preedit-0").is_none());
+    assert!(rt.state.pending_paste.is_none());
+    let after = rt.state.focused_session().unwrap().input_version();
+    let (x, y) = cell_point(&rt, 1, 2);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    assert_eq!(rt.state.focused_session().unwrap().input_version(), after);
     assert!(
-        wait(&mut rt, |state| {
-            screen(state).contains(r"RAW=b'\x1b[200~hello\nworld_test\x1b[201~'")
-        }),
-        "bracketed paste missing in multiline IME commit:\n{}",
+        wait(&mut rt, |state| screen(state).contains(&digest)),
+        "incorrect bracketed paste bytes in multiline IME commit:\n{}",
         screen(&rt.state)
     );
 }

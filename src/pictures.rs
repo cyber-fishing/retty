@@ -29,10 +29,11 @@ fn placement(
     cell: f32,
     line_height: f32,
     viewport: (u16, u16),
+    row_shift: u16,
 ) -> Option<Placement> {
     let (image_width, image_height) = picture.display_size(cell, line_height)?;
     let image_left = f32::from(picture.col) * cell;
-    let image_top = picture.row as f32 * line_height;
+    let image_top = (picture.row as f32 - f32::from(row_shift)) * line_height;
     let viewport_width = f32::from(viewport.1) * cell;
     let viewport_height = f32::from(viewport.0) * line_height;
     let left = image_left.max(0.0);
@@ -64,6 +65,7 @@ impl Cache {
         cell: f32,
         line_height: f32,
         viewport: (u16, u16),
+        row_shift: u16,
     ) -> El {
         let mut textures = self.textures.borrow_mut();
         textures.retain(|(old, _)| {
@@ -79,7 +81,7 @@ impl Cache {
             let Some(bitmap) = p.bitmap.as_ref() else {
                 continue;
             };
-            let Some(rect) = placement(p, cell, line_height, viewport) else {
+            let Some(rect) = placement(p, cell, line_height, viewport, row_shift) else {
                 continue;
             };
             let idx = textures
@@ -142,7 +144,9 @@ mod tests {
         );
         assert_eq!(picture.display_size(8.0, 16.0), Some((72.0, 48.0)));
         assert_eq!(picture.display_size(16.0, 32.0), Some((72.0, 48.0)));
-        let clipped = placement(&picture, 16.0, 32.0, (2, 5)).unwrap();
+        let shifted = placement(&picture, 16.0, 32.0, (2, 5), 1).unwrap();
+        assert_eq!((shifted.top, shifted.image_top), (0.0, -32.0));
+        let clipped = placement(&picture, 16.0, 32.0, (2, 5), 0).unwrap();
         assert_eq!((clipped.width, clipped.height), (72.0, 48.0));
         assert_eq!((clipped.image_width, clipped.image_height), (72.0, 48.0));
     }
@@ -183,21 +187,21 @@ mod tests {
     #[test]
     fn partial_scroll_and_pane_edges_clip_pixels_without_rescaling() {
         let p = picture(-1, 8, PictureLayout::default());
-        let rect = placement(&p, 10.0, 20.0, (4, 10)).unwrap();
+        let rect = placement(&p, 10.0, 20.0, (4, 10), 0).unwrap();
         assert_eq!((rect.left, rect.top), (80.0, 0.0));
         assert_eq!((rect.width, rect.height), (20.0, 40.0));
         assert_eq!((rect.image_left, rect.image_top), (0.0, -20.0));
         assert_eq!((rect.image_width, rect.image_height), (90.0, 60.0));
 
-        assert!(placement(&p, 10.0, 20.0, (1, 8)).is_none());
+        assert!(placement(&p, 10.0, 20.0, (1, 8), 0).is_none());
         let above = picture(-4, 0, PictureLayout::default());
-        assert!(placement(&above, 10.0, 20.0, (4, 10)).is_none());
+        assert!(placement(&above, 10.0, 20.0, (4, 10), 0).is_none());
     }
 
     #[test]
     fn invalid_metrics_do_not_create_non_finite_layouts() {
         let picture = picture(0, 0, PictureLayout::default());
-        assert!(placement(&picture, 0.0, 20.0, (4, 10)).is_none());
-        assert!(placement(&picture, f32::NAN, 20.0, (4, 10)).is_none());
+        assert!(placement(&picture, 0.0, 20.0, (4, 10), 0).is_none());
+        assert!(placement(&picture, f32::NAN, 20.0, (4, 10), 0).is_none());
     }
 }

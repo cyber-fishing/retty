@@ -72,14 +72,10 @@ fn on_key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     state.shortcut(event, tx)
 }
 
-fn on_ime(state: &mut AppState, event: &rune::Ime, _: &mut Tx) -> bool {
-    state.ime(event)
-}
-
 fn app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
         .chrome(ui::CHROME)
-        .on_ime(on_ime)
+        .on_ime(AppState::on_ime)
         .on_focus(|state, focused, _| {
             #[cfg(unix)]
             let regained = focused && !state.window_focused;

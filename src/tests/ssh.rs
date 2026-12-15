@@ -1277,6 +1277,10 @@ printf '\r\nTUI_READY\r\n'
 check '\033[13;2u'
 check '\r'
 check '\033[200~one\ntwo\033[201~'
+# Measure the UTF-8 payload in bytes for dd even under a multibyte locale.
+export LC_ALL=C
+check '\033[200~第一段\n第二段\033[201~'
+check 'z'
 printf '\r\nTUI_ACCEPTED\r\n'
 "#,
     )
@@ -1300,6 +1304,17 @@ printf '\r\nTUI_ACCEPTED\r\n'
             .bracketed_paste()
     );
     rt.paste("one\ntwo");
+    rt.frame(0.1);
+    let before = rt.state.focused_session().unwrap().input_version();
+    rt.ime(rune::Ime::Preedit("听写初稿".repeat(64), None, Vec::new()));
+    rt.frame(0.1);
+    assert!(rt.presented("preedit-caret-0").is_some());
+    assert_eq!(rt.state.focused_session().unwrap().input_version(), before);
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.ime(rune::Ime::Commit("第一段\r\n第二段".into()));
+    rt.frame(0.1);
+    // The next key must follow the bracketed commit without any extra Return.
+    rt.key(KeyEvent::from(Key::Text("z".into())));
     assert!(
         wait(&mut rt, |s| has_result_line(&screen(s), "TUI_ACCEPTED")),
         "{}",
