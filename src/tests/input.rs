@@ -1752,6 +1752,75 @@ fn wheel_direction_reversal_resets_fractional_accumulation() {
 
 #[cfg(unix)]
 #[test]
+fn inline_status_cursor_stays_with_the_grid() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    verify_inline_status_cursor(&mut rt);
+}
+
+#[cfg(unix)]
+pub(super) fn verify_inline_status_cursor(rt: &mut Runtime<AppState>) {
+    // Gate each frame on input so the same assertions cover direct PTYs
+    // and the asynchronous SSH snapshot path without timing a sleep.
+    rt.state.focused_session().unwrap().send(concat!(
+        "stty -echo -opost; printf '\\033[2J\\033[?5W\\033[?2027h\\033[6;1H> /usage",
+        "\\033]7501;state=working\\007'; ",
+        "read x; printf '\\033[?2026h\\r\\033[3A⣾  \\033[90mRunning command...\\033[94m 11s",
+        "\\033[m\\n\\n\\n\\033[3Z\\033[?2026l'; ",
+        "read x; printf '\\033[?2026h中\\033[?2026l'; ",
+        "read x; printf '\\033[?2027l\\033]7501;state=done\\007'; stty sane\r",
+    ));
+    for (marker, col) in [("> /usage", 8), ("Running command...", 8), ("/usage中", 10)] {
+        assert!(wait(rt, |s| {
+            let term = s.focused_session().unwrap();
+            term.steady_inline_cursor() && term.contents().contains(marker)
+        }));
+        for reduced in [false, true] {
+            rt.update(|s, _| s.config.reduce_motion = reduced);
+            rt.frame(0.55);
+            let term = rt.state.focused_session().unwrap();
+            assert_eq!(term.screen().cursor_position(), (5, col));
+            assert!(!term.screen().hide_cursor());
+            assert!(rt.presented("terminal-background-0").is_some());
+            assert!(rt.presented("terminal-cursor-0").is_none());
+        }
+        rt.state.focused_session().unwrap().send("\r");
+    }
+    rt.update(|s, _| s.config.reduce_motion = false);
+    assert!(wait(rt, |s| !s
+        .focused_session()
+        .unwrap()
+        .steady_inline_cursor()));
+    assert!(rt.presented("terminal-cursor-0").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn distant_same_row_motion_does_not_glide_on_pending_input() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    // A read with echo disabled bumps input_version without moving the caret.
+    // The next update is a program-directed jump on that same row.
+    rt.state.focused_session().unwrap().send(
+        "stty -echo; printf '\\033[2J\\033[6;1H> /usage'; read x; printf '\\033[33G'; read x\r",
+    );
+    let at = |s: &AppState, col| {
+        s.focused_session()
+            .is_some_and(|session| session.screen().cursor_position() == (5, col))
+    };
+    assert!(wait(&mut rt, |s| at(s, 8)));
+    rt.frame(0.25);
+    rt.state.focused_session().unwrap().send("\r");
+    assert!(wait(&mut rt, |s| at(s, 32)));
+    let (pane, _) = rt.presented(app::PRIMARY_PANE).unwrap();
+    let (cursor, _) = rt.presented("terminal-cursor-0").unwrap();
+    let x = cursor[0] - pane[0];
+    let expected = 32.0 * rt.state.cell_width;
+    assert!((x - expected).abs() < 1.0, "expected {expected}, got {x}");
+}
+
+#[cfg(unix)]
+#[test]
 fn program_driven_cursor_jumps_snap_without_spring_lag() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);

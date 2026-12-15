@@ -4,6 +4,11 @@ use retty_vt::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mouse, Sc
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+// At most one foreground frame. A cursor return 5 ms after the status line
+// must not cost a full frame at the wrong column. Completed redraws release
+// immediately, even when the application writes in several small pieces.
+const INLINE_REDRAW_LIMIT: Duration = Duration::from_millis(16);
+
 /// Foreground, background, cursor and the first 16 palette entries, in sRGB.
 pub type Colors = [u32; 19];
 pub const DARK: Colors = [
@@ -29,11 +34,41 @@ pub struct Replies {
     pub colors: Option<Colors>,
     pending: Vec<u8>,
     frozen: Option<(Instant, Box<Screen>)>,
+    /// Brief presentation hold for a fragmented inline redraw. This is not
+    /// DEC 2026 and must never affect terminal replies (including DECRQM).
+    redraw: Option<(Instant, Box<Screen>)>,
     /// Released snapshots may be reused only while one parser batch is atomic to observers.
     reusable: Option<Box<Screen>>,
     parsing: bool,
     #[cfg(test)]
     viewport_copies: usize,
+}
+
+/// Some inline TUIs omit synchronized output when capability negotiation
+/// fails. A read beginning with CUU (often after CR) or DECTCEM reset can be
+/// just the first part of a redraw, even if it is only a few dozen bytes.
+fn starts_inline_redraw(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\r").unwrap_or(bytes);
+    let Some(csi) = bytes.strip_prefix(b"\x1b[") else {
+        return false;
+    };
+    csi.starts_with(b"?25l") || csi.iter().find(|b| !b.is_ascii_digit()) == Some(&b'A')
+}
+
+fn inline_redraw_finished(before: &Screen, screen: &Screen) -> bool {
+    if screen.alternate_screen() {
+        return true;
+    }
+    let (row, col) = screen.cursor_position();
+    let (old_row, old_col) = before.cursor_position();
+    if screen.hide_cursor() || row != old_row {
+        return false;
+    }
+    // Showing the cursor can precede the final column restore. On an
+    // unchanged input row wait for that restore, but let actual typing
+    // and deletion through as soon as the edited cell is visible.
+    let edit = old_col.min(col);
+    col == old_col || screen.cell(row, edit) != before.cell(row, edit)
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -106,17 +141,61 @@ fn private_mode(s: &Screen, code: u16) -> u8 {
 }
 
 impl Replies {
-    // A broken application must not freeze the terminal by omitting DECRST.
+    /// Return the actual deadline, including an elapsed one. The direct UI
+    /// must schedule a wake even if time ran out after the last drain.
     pub fn deadline(&self) -> Option<Instant> {
         self.frozen
             .as_ref()
+            .or(self.redraw.as_ref())
             .map(|(d, _)| *d)
-            .filter(|d| *d > Instant::now())
     }
 
+    /// Only expire at a frame boundary. Rechecking the clock here could
+    /// give cursor geometry and text different screens in the same draw.
     pub fn frozen(&self) -> Option<&Screen> {
-        self.deadline()?;
-        self.frozen.as_ref().map(|(_, s)| s.as_ref())
+        self.frozen
+            .as_ref()
+            .or(self.redraw.as_ref())
+            .map(|(_, s)| s.as_ref())
+    }
+
+    fn synchronized(&self) -> bool {
+        self.frozen
+            .as_ref()
+            .is_some_and(|(until, _)| *until > Instant::now())
+    }
+
+    /// Parse a PTY read atomically on both the direct and daemon paths.
+    /// Keep the deadline absolute so a busy program cannot starve the view.
+    pub fn process<CB: retty_vt::Callbacks>(
+        parser: &mut retty_vt::Parser<CB>,
+        bytes: &[u8],
+        replies: fn(&mut CB) -> &mut Self,
+    ) {
+        let (screen, events) = parser.screen_and_callbacks_mut();
+        let state = replies(events);
+        state.begin_batch();
+        if state.frozen.is_none()
+            && state.redraw.is_none()
+            && !screen.alternate_screen()
+            && !screen.hide_cursor()
+            && screen.scrollback() == 0
+            && starts_inline_redraw(bytes)
+        {
+            state.redraw = Some((
+                Instant::now() + INLINE_REDRAW_LIMIT,
+                Box::new(screen.viewport()),
+            ));
+        }
+        parser.process(bytes);
+        let (screen, events) = parser.screen_and_callbacks_mut();
+        let state = replies(events);
+        state.end_batch();
+        if let Some((_, before)) = &state.redraw
+            && inline_redraw_finished(before, screen)
+        {
+            state.redraw = None;
+        }
     }
 
     /// Parser output is atomic to the UI and daemon while a batch is being processed.
@@ -135,11 +214,16 @@ impl Replies {
 
     pub fn release(&mut self) {
         self.frozen = None;
+        self.redraw = None;
         self.reusable = None;
     }
 
     pub fn expire(&mut self) -> bool {
-        if self.frozen.is_some() && self.deadline().is_none() {
+        self.deadline().is_some() && self.expire_at(Instant::now())
+    }
+
+    pub(crate) fn expire_at(&mut self, now: Instant) -> bool {
+        if self.deadline().is_some_and(|until| until <= now) {
             self.release();
             return true;
         }
@@ -187,8 +271,11 @@ impl Replies {
 
     pub fn csi(&mut self, s: &Screen, a: Option<u8>, b: Option<u8>, params: &[&[u16]], op: char) {
         if a == Some(b'?') && b.is_none() && params.contains(&&[2026][..]) {
+            if matches!(op, 'h' | 'l') {
+                self.redraw = None;
+            }
             match op {
-                'h' if self.deadline().is_none() => {
+                'h' if !self.synchronized() => {
                     let snapshot = if let Some(snapshot) = self.reusable.take() {
                         snapshot
                     } else {
@@ -215,8 +302,8 @@ impl Replies {
             return;
         }
         let &[&[n]] = params else { return };
-        let sync = self.deadline().is_some();
         let color_scheme = self.color_scheme_reply();
+        let sync = self.synchronized();
         let out = &mut self.pending;
         match (a, b, n, op) {
             (None, None, 5, 'n') => out.extend_from_slice(b"\x1b[0n"),
@@ -407,9 +494,94 @@ mod tests {
     }
 
     fn process_batch(p: &mut retty_vt::Parser<Events>, bytes: &[u8]) {
-        p.callbacks_mut().replies.begin_batch();
-        p.process(bytes);
-        p.callbacks_mut().replies.end_batch();
+        Replies::process(p, bytes, |events| &mut events.replies);
+    }
+
+    #[test]
+    fn inline_status_redraw_does_not_publish_the_column_before_backtab() {
+        // agy 1.5.31, 104x32, 25.362 s (100 ms after the previous read).
+        // One 68-byte PTY read. Split before CBT, and exercise the same
+        // redraw without the negotiated DEC 2026 envelope.
+        let redraw = "\r\x1b[3A⣾  \x1b[90mRunning command...\x1b[94m 11s\x1b[m\n\n\n";
+        for (start, end) in [("\x1b[?2026h", "\x1b[?2026l"), ("", "")] {
+            let mut p = retty_vt::Parser::new_with_callbacks(
+                8.try_into().unwrap(),
+                48.try_into().unwrap(),
+                0,
+                Events::default(),
+            );
+            process_batch(&mut p, b"\x1b[?5W\x1b[?2027h\x1b[6;1H> /usage");
+            let started = Instant::now();
+            process_batch(&mut p, format!("{start}{redraw}").as_bytes());
+            assert_eq!(p.screen().cursor_position(), (5, 25));
+            // Check the snapshot at the read boundary, even if the test
+            // thread was descheduled for longer than the hold.
+            let replies = &p.callbacks().replies;
+            let (deadline, visible) = if start.is_empty() {
+                replies.redraw.as_ref().unwrap()
+            } else {
+                replies.frozen.as_ref().unwrap()
+            };
+            assert!(*deadline > started);
+            assert_eq!(visible.cursor_position(), (5, 8));
+            assert!(!visible.hide_cursor());
+            process_batch(&mut p, format!("\x1b[3Z{end}").as_bytes());
+            let replies = &p.callbacks().replies;
+            assert!(replies.frozen.is_none() && replies.redraw.is_none());
+            assert_eq!(p.screen().cursor_position(), (5, 8));
+            assert!(p.screen().contents().contains("Running command... 11s"));
+        }
+    }
+
+    #[test]
+    fn inline_redraw_does_not_delay_prompt_edits_or_publish_an_early_show() {
+        let mut p = parser();
+        process_batch(&mut p, b"\x1b[4;1H> ");
+        process_batch(&mut p, "\x1b[?25l中\x1b[?25h".as_bytes());
+        assert_eq!(p.screen().cursor_position(), (3, 4));
+        assert!(p.callbacks().replies.deadline().is_none());
+        process_batch(&mut p, b"\x1b[?25l\x1b[2D\x1b[K\x1b[?25h");
+        assert_eq!(p.screen().cursor_position(), (3, 2));
+        assert!(p.callbacks().replies.deadline().is_none());
+
+        process_batch(&mut p, b"\x1b[?25l\r\x1b[2Aupdating\n\n\x1b[?25h");
+        assert_eq!(p.screen().cursor_position(), (3, 8));
+        let replies = &mut p.callbacks_mut().replies;
+        assert_eq!(replies.frozen().unwrap().cursor_position(), (3, 2));
+        // Passing the deadline between text and cursor paint cannot
+        // switch screens until the next explicit expiry check.
+        replies.redraw.as_mut().unwrap().0 = Instant::now();
+        assert_eq!(replies.frozen().unwrap().cursor_position(), (3, 2));
+        assert!(replies.expire());
+        assert!(replies.frozen().is_none());
+    }
+
+    #[test]
+    fn inline_redraw_hold_is_bounded_and_does_not_change_replies() {
+        let mut p = parser();
+        process_batch(&mut p, b"\x1b[4;1H> ");
+        process_batch(&mut p, b"x");
+        assert!(p.callbacks().replies.deadline().is_none());
+        process_batch(&mut p, b"\x1b[?25l\x1b[2A\x1b[?2026$p\x1b[6n");
+        let replies = &mut p.callbacks_mut().replies;
+        assert_eq!(replies.take(), b"\x1b[?2026;2$y\x1b[2;4R");
+        let (_, before) = replies.redraw.as_ref().unwrap();
+        assert!(!before.hide_cursor());
+        assert_eq!(before.cursor_position(), (3, 3));
+        process_batch(&mut p, b"\x1b[2B\x1b[?25h");
+        assert!(p.callbacks().replies.redraw.is_none());
+
+        // A deliberate CUU, with no subsequent output, must still be shown.
+        process_batch(&mut p, b"\x1b[A");
+        let replies = &mut p.callbacks_mut().replies;
+        replies.redraw.as_mut().unwrap().0 = Instant::now();
+        assert!(replies.expire());
+        assert!(replies.frozen().is_none());
+        assert_eq!(p.screen().cursor_position(), (2, 3));
+
+        process_batch(&mut p, b"\x1b[?1049h");
+        process_batch(&mut p, b"\x1b[?25l\x1b[A");
+        assert!(p.callbacks().replies.redraw.is_none());
     }
 
     #[test]

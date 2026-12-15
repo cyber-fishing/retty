@@ -627,9 +627,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         Request::Snapshot { id, offset } => {
             let session = find(state, id)?;
             if offset > 0 && session.sync_deadline().is_some() {
-                let mut changes = session.subscribe();
-                let cap = std::time::Instant::now() + Duration::from_millis(50);
-                wait_for_sync(&session, &mut changes, Some(cap)).await;
+                wait_for_history(&session).await;
             }
             let frame = blocking(move || {
                 #[cfg(target_os = "linux")]
@@ -708,23 +706,21 @@ async fn stream_frames(
     result
 }
 
-async fn wait_for_sync(
-    session: &Session,
-    changes: &mut watch::Receiver<()>,
-    cap: Option<std::time::Instant>,
-) -> bool {
+async fn wait_for_history(session: &Session) {
+    let mut changes = session.subscribe();
+    let cap = std::time::Instant::now() + Duration::from_millis(50);
     loop {
         changes.mark_unchanged();
         let Some(until) = session.sync_deadline() else {
-            return true;
+            return;
         };
-        let deadline = cap.map_or(until, |limit| until.min(limit));
+        let deadline = until.min(cap);
         if deadline <= std::time::Instant::now() {
-            return true;
+            return;
         }
         tokio::select! {
-            _ = sleep_until(deadline.into()) => return true,
-            changed = changes.changed() => if changed.is_err() { return false },
+            _ = sleep_until(deadline.into()) => return,
+            changed = changes.changed() => if changed.is_err() { return },
         }
     }
 }
@@ -768,19 +764,27 @@ async fn send_frames(
                 }
             }
         }
-        // Hold one credit until the end of a synchronized update. Observe
-        // changes without holding the parser lock or polling on idle PTYs.
-        if !wait_for_sync(&session, &mut changes, None).await {
-            return Ok(());
-        }
-        if session.is_closed() {
-            return Ok(());
-        }
         // Linux has a cheap /proc cwd lookup. On macOS the initial refresh
         // plus OSC 7 avoids spawning lsof on each update.
         #[cfg(target_os = "linux")]
         session.refresh_cwd();
-        let mut frame = session.frame(0);
+        // Keep the credit while the cursor is away. A return wakes us
+        // immediately. Both wake paths recheck the current update under
+        // the parser lock, including updates started as a timer fired.
+        let mut frame = loop {
+            changes.mark_unchanged();
+            if session.is_closed() {
+                return Ok(());
+            }
+            let until = match session.stream_frame(std::time::Instant::now()) {
+                Ok(frame) => break frame,
+                Err(until) => until,
+            };
+            tokio::select! {
+                _ = sleep_until(until.into()) => {},
+                changed = changes.changed() => if changed.is_err() { return Ok(()) },
+            }
+        };
         // Every attachment starts with pixels. Only consecutive frames of
         // this reliable stream may refer to already delivered bitmaps.
         for image in &mut frame.pictures {

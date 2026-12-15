@@ -1205,6 +1205,7 @@ impl AppState {
                 session.alive()
                     && session.scroll_offset() == 0
                     && !session.screen().hide_cursor()
+                    && !session.steady_inline_cursor()
                     && crate::render::cursor_blinks(session.screen().cursor_style())
             });
         let (blink_changed, blink_delay) = self.cursor_blink.advance(clock, blink_active);

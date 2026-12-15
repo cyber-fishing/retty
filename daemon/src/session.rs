@@ -270,10 +270,8 @@ impl Session {
             for chunk in buf[..n].chunks(PARSE_CHUNK) {
                 let mut bytes = Vec::new();
                 self.update_quiet(|term| {
-                    term.parser.callbacks_mut().replies.begin_batch();
-                    term.parser.process(chunk);
+                    crate::queries::Replies::process(&mut term.parser, chunk, |e| &mut e.replies);
                     let events = term.parser.callbacks_mut();
-                    events.replies.end_batch();
                     if events.program.take_query() {
                         events.replies.status(crate::program::REPLY);
                     }
@@ -401,9 +399,29 @@ impl Session {
 
     pub(crate) fn frame(&self, offset: usize) -> Frame {
         let mut term = self.term();
+        term.parser.callbacks_mut().replies.expire();
+        Self::build_frame(&mut term, offset)
+    }
+
+    /// A snapshot may return the last committed view during a redraw. A
+    /// stream must keep its credit and send the completed frame instead.
+    /// Check and serialize under the same lock so a new redraw cannot slip
+    /// between the two and consume the next frame interval.
+    pub(crate) fn stream_frame(&self, now: Instant) -> Result<Frame, Instant> {
+        let mut term = self.term();
+        let replies = &mut term.parser.callbacks_mut().replies;
+        replies.expire_at(now);
+        if let Some(until) = replies.deadline()
+            && term.info.status == Status::Running
+        {
+            return Err(until);
+        }
+        Ok(Self::build_frame(&mut term, 0))
+    }
+
+    fn build_frame(term: &mut Term, offset: usize) -> Frame {
         let session = term.info();
         let parser = &mut term.parser;
-        parser.callbacks_mut().replies.expire();
         let history_rows = parser.screen().scrollback_len();
         parser.screen_mut().set_scrollback(offset);
         let events = parser.callbacks();
@@ -583,6 +601,44 @@ mod tests {
     }
 
     #[test]
+    fn stream_waits_for_the_column_restore_across_a_five_ms_gap() {
+        let session = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 30".into()],
+            size: Size { rows: 8, cols: 48 },
+            ..CreateSpec::default()
+        })
+        .unwrap();
+        let write = |bytes: &[u8]| {
+            session.update(|term| {
+                crate::queries::Replies::process(&mut term.parser, bytes, |e| &mut e.replies);
+            });
+        };
+        write(b"\x1b[?5W\x1b[?2027h\x1b[6;1H> /usage");
+        let status = "\r\x1b[3A⣾  3/4 steps · \x1b[90mRunning command...\x1b[m\n\n\n";
+        // Use the same time source for the two probes, without depending
+        // on a sub-frame sleep actually waking on time on the CI host.
+        let start = Instant::now();
+        write(status.as_bytes());
+        assert_eq!(session.term().parser.screen().cursor_position(), (5, 33));
+        let gap = start + Duration::from_millis(5);
+        let until = session.stream_frame(gap).unwrap_err();
+        assert!(until > gap);
+        write(b"\x1b[4Z");
+        let screen = session.stream_frame(gap).unwrap().screen().unwrap();
+        assert!(screen.contents().contains("3/4 steps"));
+        assert_eq!(screen.cursor_position(), (5, 8));
+        assert!(!screen.hide_cursor());
+
+        // An incomplete redraw must publish even with no further PTY wake.
+        write(status.as_bytes());
+        let until = session.stream_frame(start).unwrap_err();
+        let frame = session.stream_frame(until).unwrap();
+        assert_eq!(frame.screen().unwrap().cursor_position(), (5, 33));
+        session.close();
+    }
+
+    #[test]
     fn snapshot_reveals_unclosed_synchronized_update_after_idle_timeout() {
         let session = Session::spawn(CreateSpec {
             shell: Some("/bin/sh".into()),
@@ -592,9 +648,11 @@ mod tests {
         })
         .unwrap();
         session.update(|term| {
-            term.parser.callbacks_mut().replies.begin_batch();
-            term.parser.process(b"before\x1b[?2026h\x1b[H\x1b[Kafter");
-            term.parser.callbacks_mut().replies.end_batch();
+            crate::queries::Replies::process(
+                &mut term.parser,
+                b"before\x1b[?2026h\x1b[H\x1b[Kafter",
+                |e| &mut e.replies,
+            );
         });
         let frozen = session.frame(0);
         assert_eq!(frozen.screen().unwrap().contents(), "before");

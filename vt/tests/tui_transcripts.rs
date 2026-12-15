@@ -25,6 +25,40 @@ fn assert_replay_exact(p: &Parser) {
 }
 
 #[test]
+fn agy_inline_shimmer_returns_to_the_prompt_across_input_and_snapshot_replay() {
+    // #25, agy 1.5.31. Consecutive PTY reads at 15.962, 16.012, 16.062
+    // and 16.162 s. Typing the final 'e' changes CUB to CUF, then CBT.
+    let reads = [
+        (
+            "\x1b[?2026h\r\x1b[3A⣯  \x1b[90mRunning comma\x1b[94mnd...\x1b[m\n\n\n\x1b[14D\x1b[?2026l",
+            7,
+        ),
+        (
+            "\x1b[?2026h\x1b[3A\t\t\x1b[90mn\x1b[94md... \x1b[m\n\n\n\x1b[20D\x1b[94m/usage\x1b[m\x1b[?2026l",
+            8,
+        ),
+        ("\x1b[?2026h\r\x1b[3A⣟ \n\n\n\x1b[6C\x1b[?2026l", 8),
+        (
+            "\x1b[?2026h\r\x1b[3A⡿  \x1b[90mRunning command\x1b[94m... 1\x1b[m\n\n\n\x1b[2Z\x1b[?2026l",
+            8,
+        ),
+    ];
+    for chunk in [1, 7, 104] {
+        let mut p = Parser::new(nz(8), nz(48), 20);
+        p.process(b"\x1b[?5W\x1b[?2027h\x1b[6;1H> /usag");
+        for (read, col) in reads {
+            for bytes in read.as_bytes().chunks(chunk) {
+                p.process(bytes);
+            }
+            assert!(!p.screen().hide_cursor());
+            assert_eq!(p.screen().cursor_position(), (5, col));
+            assert_replay_exact(&p);
+        }
+        assert!(p.screen().contents().ends_with("> /usage"));
+    }
+}
+
+#[test]
 fn vim_fullscreen_split_scroll_region_resize_and_restore() {
     let mut p = Parser::new(nz(12), nz(40), 100);
     p.process(b"user@host:~$ vim main.rs\r\n");
