@@ -257,6 +257,31 @@ fn ssh(machine: &Machine, control: &Path) -> Command {
     ssh_with_timeout(machine, control, 12)
 }
 
+fn relay_proxy_command(relay: &crate::config::RelayRoute) -> Option<String> {
+    if !relay.is_valid() {
+        return None;
+    }
+    let exe = {
+        #[cfg(test)]
+        {
+            std::env::var_os("RETTY_TEST_RELAY_BIN")
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_exe().ok())
+        }
+        #[cfg(not(test))]
+        {
+            std::env::current_exe().ok()
+        }
+    }?;
+    let exe_str = exe.to_str()?;
+    Some(format!(
+        "{} relay connect --server {} --node {}",
+        shell_quote(exe_str),
+        relay.server,
+        relay.node
+    ))
+}
+
 fn ssh_with_timeout(machine: &Machine, control: &Path, connect_timeout_secs: u64) -> Command {
     let mut cmd = Command::new("ssh");
     #[cfg(test)]
@@ -281,7 +306,15 @@ fn ssh_with_timeout(machine: &Machine, control: &Path, connect_timeout_secs: u64
     if let Some(path) = &machine.identity_file {
         cmd.arg("-i").arg(path);
     }
-    if let Some(jump) = machine
+    if let Some(relay) = &machine.relay
+        && let Some(proxy_cmd) = relay_proxy_command(relay)
+    {
+        cmd.args([
+            "-oProxyJump=none".to_owned(),
+            format!("-oProxyCommand={proxy_cmd}"),
+        ]);
+        cmd.env("RETTY_RELAY_TOKEN", &relay.token);
+    } else if let Some(jump) = machine
         .proxy_jump
         .as_deref()
         .filter(|j| valid_proxy_jump(j))
@@ -669,6 +702,7 @@ impl Connection {
                 port: machine.port,
                 identity_file: machine.identity_file.clone(),
                 proxy_jump: machine.proxy_jump.clone(),
+                relay: machine.relay.clone(),
             });
             return Self::connect_single(machine, &route, &progress);
         }
@@ -1082,6 +1116,7 @@ mod ssh_tests {
             port: None,
             identity_file: None,
             proxy_jump: None,
+            relay: None,
         };
         let routes = vec![
             route(PRIMARY_ROUTE_ID),

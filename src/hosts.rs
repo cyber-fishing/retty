@@ -192,6 +192,10 @@ enum Event {
         route_label: String,
         error: String,
     },
+    RelayProvisioned {
+        ok: bool,
+        message: String,
+    },
     Health {
         probe: u64,
         connection: u64,
@@ -882,6 +886,120 @@ impl AppState {
             });
     }
 
+    /// Auto-provisions the built-in relay inside the Jump Server's `retty-daemon`
+    /// (and, if the target intranet host is currently connected, inside the target's
+    /// `retty-daemon` as well) so neither machine needs manual foreground relay commands.
+    pub fn provision_jump_relay(
+        &mut self,
+        target_host_id: &str,
+        jump_machine_id: &str,
+        relay: &crate::config::RelayRoute,
+    ) {
+        let Some(jump_machine) = self.config.machine(jump_machine_id).cloned() else {
+            return;
+        };
+        if jump_machine.is_local() || !jump_machine.remote_daemon || !relay.is_valid() {
+            return;
+        }
+        let jump_name = jump_machine.name.clone();
+        let jump_source = self
+            .hosts
+            .entries
+            .entry(jump_machine.id.clone())
+            .or_insert_with(|| Host::new(jump_machine.share_network))
+            .clone();
+        let target_source = self.hosts.entries.get(target_host_id).cloned();
+        let listen_port = relay
+            .server
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(retty_net::relay::DEFAULT_RELAY_PORT);
+        let listen = format!("0.0.0.0:{listen_port}");
+        let relay = relay.clone();
+        let tx = self.hosts.tx.clone();
+        let waker = self.wake.clone();
+        let host_id = target_host_id.to_owned();
+
+        let _ = std::thread::Builder::new()
+            .name("retty-relay-provision".into())
+            .spawn(move || {
+                let notify = |ok: bool, message: String| {
+                    let _ = tx.send(Update {
+                        host: host_id.clone(),
+                        source: Arc::clone(&jump_source),
+                        id: 0,
+                        request: Weak::new(),
+                        event: Event::RelayProvisioned { ok, message },
+                    });
+                    wake(&waker);
+                };
+
+                // 1. Enable the built-in Jump Relay Server inside the jump machine's daemon.
+                let jump_result: Result<(), String> = (|| {
+                    let existing_socket = {
+                        let mut slot = jump_source.connection.lock().unwrap();
+                        slot.as_mut()
+                            .and_then(|c| c.alive().then(|| c.link.socket.clone()))
+                    };
+                    if let Some(socket) = existing_socket {
+                        let mut client =
+                            retty_daemon::Client::connect(&socket).map_err(|e| e.to_string())?;
+                        client
+                            .set_relay_server(true, Some(listen.clone()), Some(relay.token.clone()))
+                            .map_err(|e| e.to_string())?;
+                        return Ok(());
+                    }
+                    let conn = Connection::connect(&jump_machine, |_| {})?;
+                    let mut client = conn.link.client()?;
+                    client
+                        .set_relay_server(true, Some(listen.clone()), Some(relay.token.clone()))
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+
+                if let Err(error) = jump_result {
+                    notify(
+                        false,
+                        tr!(
+                            "machine.relayProvisionFailed",
+                            jump = jump_name,
+                            error = error
+                        ),
+                    );
+                    return;
+                }
+
+                // 2. If the target intranet host is currently connected in Retty,
+                // immediately persist & start its outbound mirror agent inside its daemon too.
+                let target_ok = target_source
+                    .and_then(|src| {
+                        let mut slot = src.connection.lock().unwrap();
+                        slot.as_mut()
+                            .and_then(|c| c.alive().then(|| c.link.socket.clone()))
+                    })
+                    .is_some_and(|socket| {
+                        retty_daemon::Client::connect(&socket)
+                            .and_then(|mut client| {
+                                client.set_relay_agent(
+                                    relay.server.clone(),
+                                    relay.node.clone(),
+                                    relay.token.clone(),
+                                    None,
+                                    false,
+                                )
+                            })
+                            .is_ok()
+                    });
+
+                let message = if target_ok {
+                    tr!("machine.relayProvisionBoth", jump = jump_name)
+                } else {
+                    tr!("machine.relayProvisionJumpOnly", jump = jump_name)
+                };
+                notify(true, message);
+            });
+    }
+
     pub fn disconnect_host(&mut self, host: &str) {
         self.inbox.disconnect(host);
         self.cancel_host_recovery(host);
@@ -1332,6 +1450,14 @@ impl AppState {
                 }
                 continue;
             }
+            if let Event::RelayProvisioned { ok, message } = event {
+                if ok {
+                    self.acknowledge(message);
+                } else {
+                    self.warn(message);
+                }
+                continue;
+            }
             if let Event::Discovered(discovered) = event {
                 let valid = self.hosts.discovery.get(&host).is_some_and(|token| {
                     request
@@ -1415,6 +1541,7 @@ impl AppState {
                 | Event::Discovered(_)
                 | Event::RouteSwitched(_)
                 | Event::RouteSwitchFailed { .. }
+                | Event::RelayProvisioned { .. }
                 | Event::Health { .. } => unreachable!(),
             }
         }

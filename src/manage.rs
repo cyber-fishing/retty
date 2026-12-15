@@ -104,13 +104,19 @@ fn edit(text: impl Into<String>) -> TextEdit {
 }
 
 pub const ROUTE_FIELD_BASE: usize = 100;
+pub const ROUTE_FIELD_STRIDE: usize = 4;
 
-/// Editable backup route row inside [`MachineForm`].
+/// Editable backup route row inside [`MachineForm`] (direct/alias SSH or blind public relay).
 pub struct RouteDraft {
     pub id: String,
+    pub is_relay: bool,
+    pub jump_machine_id: Option<String>,
     pub label: TextEdit,
     pub host: TextEdit,
     pub port: TextEdit,
+    pub relay_server: TextEdit,
+    pub relay_node: TextEdit,
+    pub relay_token: TextEdit,
     pub identity_file: Option<PathBuf>,
     pub proxy_jump: Option<String>,
 }
@@ -180,13 +186,22 @@ impl AppState {
                     &mut form.fields[index]
                 } else if index >= ROUTE_FIELD_BASE {
                     let offset = index - ROUTE_FIELD_BASE;
-                    let row = offset / 3;
-                    let col = offset % 3;
+                    let row = offset / ROUTE_FIELD_STRIDE;
+                    let col = offset % ROUTE_FIELD_STRIDE;
                     if let Some(route) = form.routes.get_mut(row) {
-                        match col {
-                            0 => &mut route.label,
-                            1 => &mut route.host,
-                            _ => &mut route.port,
+                        if route.is_relay {
+                            match col {
+                                0 => &mut route.label,
+                                1 => &mut route.relay_server,
+                                2 => &mut route.relay_node,
+                                _ => &mut route.relay_token,
+                            }
+                        } else {
+                            match col {
+                                0 => &mut route.label,
+                                1 => &mut route.host,
+                                _ => &mut route.port,
+                            }
                         }
                     } else {
                         &mut self.scratch
@@ -661,19 +676,27 @@ impl AppState {
                 routes: m
                     .routes
                     .iter()
-                    .map(|route| RouteDraft {
-                        id: route.id.clone(),
-                        label: edit(route.label.clone()),
-                        host: edit(match &route.user {
-                            Some(user) if route.host.contains(':') => {
-                                format!("{user}@[{}]", route.host)
-                            }
-                            Some(user) => format!("{user}@{}", route.host),
-                            None => route.host.clone(),
-                        }),
-                        port: edit(route.port.map(|p| p.to_string()).unwrap_or_default()),
-                        identity_file: route.identity_file.clone(),
-                        proxy_jump: route.proxy_jump.clone(),
+                    .map(|route| {
+                        let relay = route.relay.as_ref();
+                        RouteDraft {
+                            id: route.id.clone(),
+                            is_relay: relay.is_some(),
+                            jump_machine_id: relay.and_then(|r| r.jump_machine_id.clone()),
+                            label: edit(route.label.clone()),
+                            host: edit(match &route.user {
+                                Some(user) if route.host.contains(':') => {
+                                    format!("{user}@[{}]", route.host)
+                                }
+                                Some(user) => format!("{user}@{}", route.host),
+                                None => route.host.clone(),
+                            }),
+                            port: edit(route.port.map(|p| p.to_string()).unwrap_or_default()),
+                            relay_server: edit(relay.map(|r| r.server.clone()).unwrap_or_default()),
+                            relay_node: edit(relay.map(|r| r.node.clone()).unwrap_or_default()),
+                            relay_token: edit(relay.map(|r| r.token.clone()).unwrap_or_default()),
+                            identity_file: route.identity_file.clone(),
+                            proxy_jump: route.proxy_jump.clone(),
+                        }
                     })
                     .collect(),
                 route_policy: m.route_policy,
@@ -704,15 +727,203 @@ impl AppState {
             }
             form.routes.push(RouteDraft {
                 id: unique_id("route"),
+                is_relay: false,
+                jump_machine_id: None,
                 label: edit(""),
                 host: edit(""),
                 port: edit(""),
+                relay_server: edit(""),
+                relay_node: edit(""),
+                relay_token: edit(""),
                 identity_file: None,
                 proxy_jump: None,
             });
             form.advanced = true;
             form.error = None;
         }
+    }
+
+    /// Other configured SSH machines eligible to serve as a Jump/Relay Server.
+    pub fn jump_candidates(&self, exclude_id: Option<&str>) -> Vec<(String, String)> {
+        self.config
+            .machines
+            .iter()
+            .filter(|m| !m.is_local() && Some(m.id.as_str()) != exclude_id)
+            .map(|m| (m.id.clone(), m.name.clone()))
+            .collect()
+    }
+
+    fn resolve_jump_relay(&self, jump_id: &str) -> Option<(String, String, String)> {
+        let jump = self.config.machine(jump_id)?;
+        let raw_host = jump.host.as_deref()?.trim();
+        if raw_host.is_empty() {
+            return None;
+        }
+        let resolved_host =
+            crate::latency::resolve_ssh_hostname(raw_host).unwrap_or_else(|| raw_host.to_owned());
+        let server = retty_net::relay::normalize_server_addr(&resolved_host)
+            .or_else(|| retty_net::relay::normalize_server_addr(raw_host))?;
+        let token = jump
+            .relay_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(retty_net::relay::generate_token);
+        Some((jump.name.clone(), server, token))
+    }
+
+    pub fn add_machine_relay_route(&mut self) {
+        let exclude = match &self.panel {
+            Panel::Machine(form) => form.id.clone(),
+            _ => return,
+        };
+        let default_jump = self
+            .jump_candidates(exclude.as_deref())
+            .into_iter()
+            .next()
+            .map(|(id, _)| id);
+        let jump_info = default_jump
+            .as_deref()
+            .and_then(|id| self.resolve_jump_relay(id));
+
+        if let Panel::Machine(form) = &mut self.panel {
+            if form.routes.len() >= 8 {
+                return;
+            }
+            let seed = if !form.fields[0].text.trim().is_empty() {
+                form.fields[0].text.trim()
+            } else {
+                form.fields[1].text.trim()
+            };
+            let slug: String = seed
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let node = slug.trim_matches('-').to_owned();
+            let node = if retty_net::relay::valid_node_id(&node) {
+                node
+            } else {
+                "node".to_owned()
+            };
+            let (jump_machine_id, label, server, token) =
+                if let (Some(jid), Some((jname, s, t))) = (default_jump, jump_info) {
+                    (Some(jid), jname, s, t)
+                } else {
+                    let existing_server = form
+                        .routes
+                        .iter()
+                        .find_map(|r| {
+                            let s = r.relay_server.text.trim();
+                            (r.is_relay && !s.is_empty()).then(|| s.to_owned())
+                        })
+                        .unwrap_or_default();
+                    let existing_token = form
+                        .routes
+                        .iter()
+                        .find_map(|r| {
+                            let t = r.relay_token.text.trim();
+                            (r.is_relay && !t.is_empty()).then(|| t.to_owned())
+                        })
+                        .unwrap_or_else(retty_net::relay::generate_token);
+                    (
+                        None,
+                        tr!("route.relay").to_owned(),
+                        existing_server,
+                        existing_token,
+                    )
+                };
+            form.routes.push(RouteDraft {
+                id: unique_id("route"),
+                is_relay: true,
+                jump_machine_id,
+                label: edit(label),
+                host: edit(""),
+                port: edit(""),
+                relay_server: edit(server),
+                relay_node: edit(node),
+                relay_token: edit(token),
+                identity_file: None,
+                proxy_jump: None,
+            });
+            form.advanced = true;
+            form.error = None;
+        }
+    }
+
+    /// Cycles a relay route between configured Jump Servers and Custom Relay mode.
+    pub fn cycle_relay_jump_machine(&mut self, index: usize) {
+        let (exclude, current) = match &self.panel {
+            Panel::Machine(form) => match form.routes.get(index) {
+                Some(route) if route.is_relay => (form.id.clone(), route.jump_machine_id.clone()),
+                _ => return,
+            },
+            _ => return,
+        };
+        let candidates = self.jump_candidates(exclude.as_deref());
+        let next_id = match current.as_deref() {
+            None => candidates.first().map(|(id, _)| id.clone()),
+            Some(cur) => match candidates.iter().position(|(id, _)| id == cur) {
+                Some(pos) if pos + 1 < candidates.len() => Some(candidates[pos + 1].0.clone()),
+                _ => None,
+            },
+        };
+        let jump_info = next_id
+            .as_deref()
+            .and_then(|id| self.resolve_jump_relay(id));
+        if let Panel::Machine(form) = &mut self.panel
+            && let Some(route) = form.routes.get_mut(index)
+        {
+            if let (Some(jid), Some((jname, server, token))) = (next_id, jump_info) {
+                route.jump_machine_id = Some(jid);
+                route.label = edit(jname);
+                route.relay_server = edit(server);
+                route.relay_token = edit(token);
+            } else {
+                route.jump_machine_id = None;
+                if route.label.text.trim().is_empty() {
+                    route.label = edit(tr!("route.relay"));
+                }
+            }
+            form.error = None;
+        }
+    }
+
+    pub fn regenerate_relay_token(&mut self, index: usize) {
+        if let Panel::Machine(form) = &mut self.panel
+            && let Some(route) = form.routes.get_mut(index)
+            && route.is_relay
+        {
+            route.relay_token = edit(retty_net::relay::generate_token());
+            form.error = None;
+        }
+    }
+
+    pub fn copy_relay_command(&mut self, index: usize, tx: &mut rune::Tx) {
+        let Panel::Machine(form) = &mut self.panel else {
+            return;
+        };
+        let Some(route) = form.routes.get(index) else {
+            return;
+        };
+        let server = route.relay_server.text.trim();
+        let node = route.relay_node.text.trim();
+        let token = route.relay_token.text.trim();
+        if !retty_net::relay::valid_server_addr(server)
+            || !retty_net::relay::valid_node_id(node)
+            || token.is_empty()
+        {
+            form.error = Some(tr!("machine.relayNeedFields").into());
+            return;
+        }
+        form.error = None;
+        let cmd = retty_net::relay::agent_command(server, node, token);
+        tx.copy(cmd);
+        self.acknowledge(tr!("machine.relayCopied"));
     }
 
     pub fn remove_machine_route(&mut self, index: usize) {
@@ -829,10 +1040,74 @@ impl AppState {
         if !is_local {
             let mut parsed_routes = Vec::new();
             for draft in &form.routes {
-                let raw_host = draft.host.text.trim();
                 let raw_label = draft.label.text.trim();
+                if draft.is_relay {
+                    let raw_server = draft.relay_server.text.trim();
+                    let raw_node = draft.relay_node.text.trim();
+                    let raw_token = draft.relay_token.text.trim();
+                    if raw_server.is_empty() && raw_node.is_empty() && raw_token.is_empty() {
+                        continue;
+                    }
+                    let Some(normalized_server) =
+                        retty_net::relay::normalize_server_addr(raw_server)
+                            .filter(|s| retty_net::relay::valid_server_addr(s))
+                    else {
+                        form.error = Some(tr!("machine.relayBadServer", server = raw_server));
+                        form.advanced = true;
+                        return false;
+                    };
+                    if !retty_net::relay::valid_node_id(raw_node) {
+                        form.error = Some(tr!("machine.relayBadNode", node = raw_node));
+                        form.advanced = true;
+                        return false;
+                    }
+                    if raw_token.is_empty() {
+                        form.error = Some(tr!("machine.relayTokenRequired").into());
+                        form.advanced = true;
+                        return false;
+                    }
+                    parsed_routes.push(Route {
+                        id: draft.id.clone(),
+                        label: raw_label.to_owned(),
+                        host: String::new(),
+                        user: None,
+                        port: None,
+                        identity_file: draft.identity_file.clone(),
+                        proxy_jump: None,
+                        relay: Some(crate::config::RelayRoute {
+                            jump_machine_id: draft.jump_machine_id.clone(),
+                            server: normalized_server,
+                            node: raw_node.to_owned(),
+                            token: raw_token.to_owned(),
+                        }),
+                    });
+                    continue;
+                }
+                let raw_host = draft.host.text.trim();
                 let raw_port = draft.port.text.trim();
                 if raw_host.is_empty() && raw_label.is_empty() && raw_port.is_empty() {
+                    continue;
+                }
+                if let Some((server, node, token)) = retty_net::relay::parse_relay_uri(raw_host) {
+                    parsed_routes.push(Route {
+                        id: draft.id.clone(),
+                        label: if raw_label.is_empty() {
+                            tr!("route.relay").into()
+                        } else {
+                            raw_label.to_owned()
+                        },
+                        host: String::new(),
+                        user: None,
+                        port: None,
+                        identity_file: draft.identity_file.clone(),
+                        proxy_jump: None,
+                        relay: Some(crate::config::RelayRoute {
+                            jump_machine_id: None,
+                            server,
+                            node,
+                            token,
+                        }),
+                    });
                     continue;
                 }
                 let Some(parsed) = crate::import::parse_address(raw_host) else {
@@ -870,6 +1145,7 @@ impl AppState {
                     port: explicit_port.or(parsed.port),
                     identity_file: draft.identity_file.clone(),
                     proxy_jump: draft.proxy_jump.clone(),
+                    relay: None,
                 });
             }
             machine.host = Some(host);
@@ -944,6 +1220,22 @@ impl AppState {
                 self.hosts.share(&machine, self.wake.clone());
             }
         }
+        let jump_provisions: Vec<(String, crate::config::RelayRoute)> = machine
+            .routes
+            .iter()
+            .filter_map(|route| {
+                let relay = route.relay.as_ref()?;
+                let jump_id = relay.jump_machine_id.clone()?;
+                Some((jump_id, relay.clone()))
+            })
+            .collect();
+        for (jump_id, relay) in &jump_provisions {
+            if let Some(jump) = self.config.machines.iter_mut().find(|m| m.id == *jump_id)
+                && jump.relay_token.is_none()
+            {
+                jump.relay_token = Some(relay.token.clone());
+            }
+        }
         self.config.upsert_machine(machine);
         if changed_endpoint {
             #[cfg(unix)]
@@ -957,6 +1249,12 @@ impl AppState {
         }
         self.dismiss_panel();
         self.save();
+        #[cfg(unix)]
+        if !cfg!(test) || std::env::var_os("RETTY_TEST_SSH_CONFIG").is_some() {
+            for (jump_id, relay) in jump_provisions {
+                self.provision_jump_relay(&id, &jump_id, &relay);
+            }
+        }
         true
     }
 

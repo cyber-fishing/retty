@@ -74,6 +74,7 @@ if test "${RETTY_PERF_MODE:-}" = ssh; then
     fi
 fi
 cargo build -p retty-daemon --locked "$@"
+export RETTY_TEST_RELAY_BIN="$(pwd)/${CARGO_TARGET_DIR:-target}/$profile/retty-daemon"
 # A release from an older checkout can be present in target/release. Default
 # the isolated fixture to the just-built native server unless testing a package.
 if test -z "${RETTY_DAEMON_DIR:-}"; then

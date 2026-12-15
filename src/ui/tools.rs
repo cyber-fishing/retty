@@ -79,24 +79,6 @@ fn idle_label(ui: &Ui, seconds: u64) -> String {
     }
 }
 
-fn detail(ui: &Ui, label: &'static str, value: String) -> El {
-    row()
-        .w_full()
-        .gap(14.)
-        .center_y()
-        .child(text(label).font(label_font(12., 550.)).color(ui.muted))
-        .child(el().grow(1.))
-        .child(
-            text(value.clone())
-                .font(label_font(12., 500.).mono())
-                .help(value)
-                .shrink()
-                .min_w(0.)
-                .truncate_fade()
-                .color(ui.body),
-        )
-}
-
 fn sample_age(ui: &Ui, at: std::time::Instant) -> String {
     let seconds = at.elapsed().as_secs();
     match seconds {
@@ -249,7 +231,7 @@ fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<El> {
             .role("img")
             .label(format!("{} · {summary}", tr!(ui, "latency.history")))
             .w_full()
-            .h(44.)
+            .h(30.)
             .fill(surface)
             .radius(6.)
             .shape_with(move |[width, height], _| {
@@ -271,125 +253,81 @@ fn latency_history(ui: &Ui, snapshot: &crate::latency::Snapshot) -> Option<El> {
     )
 }
 
-fn latency_details(
+fn latency_badge_info(
     ui: &Ui,
-    state: &AppState,
     endpoint: &crate::latency::Endpoint,
     snapshot: &crate::latency::Snapshot,
-) -> El {
+) -> (String, rune::Color, String, Option<String>) {
     use crate::latency::{Endpoint, Reading, Service};
-    #[cfg(not(unix))]
-    let _ = state;
-    let value = match snapshot.reading {
-        Reading::Timed(duration) => latency_duration(duration),
-        Reading::Pending => tr!(ui, "latency.pending").to_owned(),
-        Reading::TimedOut => tr!(ui, "latency.timeout").to_owned(),
-        Reading::Unreachable => tr!(ui, "latency.unreachable").to_owned(),
-        Reading::Unknown => tr!(ui, "latency.unknown").to_owned(),
-    };
-    let service = if snapshot.reading == Reading::Pending {
-        tr!(ui, "latency.pending").to_owned()
-    } else {
-        match (endpoint, snapshot.service) {
-            (Endpoint::Ssh(..), Service::Ssh) => tr!(ui, "latency.sshService").to_owned(),
-            (Endpoint::Ssh(..), Service::Other) => tr!(ui, "latency.nonSsh").to_owned(),
-            #[cfg(unix)]
-            (Endpoint::Tunnel(_), Service::Tunnel) => tr!(ui, "latency.tunnelService").to_owned(),
-            _ => tr!(ui, "latency.unknown").to_owned(),
-        }
+    let (value, color) = match snapshot.reading {
+        Reading::Timed(duration) => (
+            latency_duration(duration),
+            if snapshot.service == Service::Other || duration.as_millis() >= 200 {
+                ui.warning
+            } else {
+                ui.muted
+            },
+        ),
+        Reading::Pending => ("…".to_owned(), ui.faint),
+        Reading::TimedOut => (tr!(ui, "latency.timeout").to_owned(), ui.danger),
+        Reading::Unreachable => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
+        Reading::Unknown => (tr!(ui, "latency.unknown").to_owned(), ui.faint),
     };
     let stats = snapshot.statistics;
-    let jitter = stats.jitter.map_or_else(|| "—".into(), latency_duration);
-    let timeouts = stats.timeout_rate.map_or_else(
-        || "—".into(),
-        |rate| {
-            format!(
-                "{}% · {}/{}",
-                (rate * 100.).round(),
-                stats.timeout_count,
-                stats.sample_count
-            )
-        },
-    );
-    let last = snapshot
-        .history
-        .last()
-        .map_or_else(|| "—".into(), |sample| sample_age(ui, sample.at));
-    let note = match endpoint {
-        Endpoint::Ssh(..) => tr!(ui, "latency.auth"),
+    let service = match (endpoint, snapshot.service) {
+        (Endpoint::Ssh(..), Service::Ssh) => tr!(ui, "latency.sshService"),
+        (Endpoint::Ssh(..), Service::Other) => tr!(ui, "latency.nonSsh"),
         #[cfg(unix)]
-        Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel"),
+        (Endpoint::Tunnel(_), Service::Tunnel) => tr!(ui, "latency.tunnelService"),
+        (Endpoint::Relay { .. }, Service::Ssh) => tr!(ui, "latency.relayService"),
+        _ => tr!(ui, "latency.unknown"),
     };
-    let mut details = col()
-        .key("latency-details")
-        .w_full()
-        .gap(9.)
-        .pt(3.)
-        .child(detail(ui, tr!(ui, "latency.title"), value))
-        .child(detail(ui, tr!(ui, "latency.service"), service))
-        .child(detail(ui, tr!(ui, "latency.jitter"), jitter))
-        .child(detail(ui, tr!(ui, "latency.timeoutRate"), timeouts))
-        .child(detail(ui, tr!(ui, "latency.lastSample"), last))
-        .child(
-            text(note)
-                .font(label_font(11.5, 500.))
-                .color(ui.faint)
-                .w_full()
-                .wrap_anywhere(),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(6.)
-                .child(
-                    text_button(
-                        ui,
-                        "latency-retry",
-                        tr!(ui, "latency.retry"),
-                        false,
-                        |s, _| {
-                            s.retry_latency();
-                        },
-                    )
-                    .h(28.)
-                    .px(9.),
-                )
-                .child({
-                    #[cfg(unix)]
-                    if let Some(id) = state
-                        .focused_session()
-                        .filter(|s| s.daemon().is_some() && s.alive())
-                        .map(|s| s.id)
-                    {
-                        glyph_button(
-                            ui,
-                            "copy-link-stats",
-                            tr!(ui, "diagnosis.copy"),
-                            &COPY,
-                            move |state: &mut AppState, tx: &mut Tx| {
-                                if let Some(stats) = state
-                                    .focused_session()
-                                    .filter(|s| s.id == id)
-                                    .and_then(|s| s.daemon())
-                                    .and_then(|d| d.pacing_snapshot())
-                                {
-                                    tx.copy(stats.summary());
-                                    state.acknowledge(tr!("diagnosis.copied"));
-                                }
-                            },
-                        )
-                        .size(24., 24.)
-                    } else {
-                        el()
-                    }
-                    #[cfg(not(unix))]
-                    el()
-                }),
-        );
-    if let Some(history) = latency_history(ui, snapshot) {
-        details = details.child(history);
+    let mut tooltip = vec![format!("{service} · {value}")];
+    if let Some(jitter) = stats.jitter {
+        tooltip.push(format!(
+            "{}: {}",
+            tr!(ui, "latency.jitter"),
+            latency_duration(jitter)
+        ));
     }
-    details
+    if stats.sample_count > 0 {
+        let rate = stats.timeout_rate.map_or(0., |r| (r * 100.).round());
+        tooltip.push(format!(
+            "{}: {}% ({}/{})",
+            tr!(ui, "latency.timeoutRate"),
+            rate,
+            stats.timeout_count,
+            stats.sample_count
+        ));
+    }
+    if let Some(sample) = snapshot.history.last() {
+        tooltip.push(format!(
+            "{}: {}",
+            tr!(ui, "latency.lastSample"),
+            sample_age(ui, sample.at)
+        ));
+    }
+    // Only surface an inline warning when the link is actually degraded.
+    let mut warning_parts = Vec::new();
+    if stats.timeout_count > 0 {
+        warning_parts.push(format!(
+            "{} {}/{}",
+            tr!(ui, "latency.timeout"),
+            stats.timeout_count,
+            stats.sample_count
+        ));
+    }
+    if let Some(jitter) = stats.jitter
+        && jitter.as_millis() >= 40
+    {
+        warning_parts.push(format!(
+            "{} {}",
+            tr!(ui, "latency.jitter"),
+            latency_duration(jitter)
+        ));
+    }
+    let warning = (!warning_parts.is_empty()).then(|| warning_parts.join(" · "));
+    (value, color, tooltip.join("\n"), warning)
 }
 
 #[cfg(unix)]
@@ -538,10 +476,7 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
         let (rtt_text, dot_color) = route_reading(ui, reading, endpoint.is_none());
         let dot_color = if is_active { ui.online } else { dot_color };
         let label = route.display_label(ui.messages);
-        let mut target = route.destination();
-        if let Some(port) = route.port {
-            target.push_str(&format!(":{port}"));
-        }
+        let target = route.target_summary();
         let mut item = row()
             .key(format!("tools-route-{}", route.id))
             .w_full()
@@ -638,88 +573,120 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
     let page = state.config.active_page();
     let machine_id = state.tools_machine.as_deref().unwrap_or(&page.machine_id);
     let machine = state.config.machine(machine_id);
-    let running = state
-        .sessions
-        .iter()
-        .filter(|s| {
-            s.alive()
-                && state
-                    .config
-                    .page(&s.page_id)
-                    .is_some_and(|p| p.machine_id == machine_id)
-        })
-        .count();
-
     let current = machine_id == page.machine_id;
     let online = state.machine_active(machine_id);
+    let endpoint = machine.filter(|m| !m.is_local()).and_then(|m| {
+        if current {
+            state
+                .status_endpoint()
+                .or_else(|| state.machine_endpoint(m))
+        } else {
+            state.machine_endpoint(m)
+        }
+    });
+    let snapshot = endpoint.as_ref().and_then(|ep| state.probes.snapshot(ep));
+    let badge = endpoint
+        .as_ref()
+        .zip(snapshot.as_ref())
+        .map(|(ep, snap)| latency_badge_info(ui, ep, snap));
+
     let mut connection = col()
         .key("connection-card")
         .w_full()
-        .px(16.)
-        .py(13.)
+        .px(14.)
+        .py(12.)
         .radius(12.)
         .fill(ui.field_bg)
         .gap(10.);
     if let Some(machine) = machine {
         let id = machine.id.clone();
-        connection = connection.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(9.)
-                .child(dot(if online || machine.is_local() {
-                    ui.online
-                } else {
-                    ui.faint
-                }))
-                .child(
-                    text(machine.display_name(ui.messages).to_owned())
-                        .font(label_font(14., 650.))
-                        .color(ui.foreground)
-                        .min_w(0.)
-                        .grow(1.)
-                        .truncate_fade(),
-                )
-                .child(
-                    glyph_button(
-                        ui,
-                        "tools-machine",
-                        tr!(ui, "machine.edit"),
-                        &SETTINGS,
-                        move |s, _| s.open_machine_form(Some(&id)),
-                    )
-                    .size(24., 24.),
-                ),
+        let dot_color = match snapshot.as_ref().map(|s| s.reading) {
+            Some(crate::latency::Reading::TimedOut | crate::latency::Reading::Unreachable) => {
+                ui.danger
+            }
+            Some(crate::latency::Reading::Timed(d))
+                if d.as_millis() >= 200
+                    || snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.service == crate::latency::Service::Other) =>
+            {
+                ui.warning
+            }
+            _ if online || machine.is_local() => ui.online,
+            _ => ui.faint,
+        };
+        let mut name_help = Vec::new();
+        if let Some(mut dest) = machine.destination() {
+            if let Some(port) = machine.port {
+                dest.push_str(&format!(":{port}"));
+            }
+            name_help.push(dest);
+        }
+        let status = if current {
+            state.daemon_label()
+        } else if online {
+            #[cfg(unix)]
+            let info = state.hosts.label(machine_id);
+            #[cfg(not(unix))]
+            let info: Option<String> = None;
+            info.unwrap_or_else(|| tr!(ui, "session.connected").to_owned())
+        } else {
+            tr!(ui, "session.disconnected").to_owned()
+        };
+        if !status.is_empty() {
+            name_help.push(status);
+        }
+        let mut head = row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .child(dot(dot_color))
+            .child(
+                text(machine.display_name(ui.messages).to_owned())
+                    .font(label_font(14., 650.))
+                    .color(ui.foreground)
+                    .help(name_help.join("\n"))
+                    .min_w(0.)
+                    .shrink()
+                    .truncate_fade(),
+            );
+        if let Some((rtt, color, tip, _)) = &badge {
+            head = head.child(
+                text(rtt.clone())
+                    .key("tools-card-latency")
+                    .font(label_font(12., 550.).mono())
+                    .color(*color)
+                    .help(tip.clone()),
+            );
+        }
+        head = head.child(el().grow(1.)).child(
+            glyph_button(
+                ui,
+                "tools-machine",
+                tr!(ui, "machine.edit"),
+                &SETTINGS,
+                move |s, _| s.open_machine_form(Some(&id)),
+            )
+            .size(24., 24.),
         );
+        connection = connection.child(head);
+
+        if let Some(snap) = snapshot.as_ref()
+            && let Some(history) = latency_history(ui, snap)
+        {
+            connection = connection.child(history);
+        }
+        if let Some((_, color, _, Some(warning))) = &badge {
+            connection = connection.child(
+                text(warning.clone())
+                    .key("tools-latency-warning")
+                    .font(label_font(11.5, 550.).mono())
+                    .color(*color),
+            );
+        }
         if machine.has_multiple_routes() {
             connection = connection.child(routes_section(ui, state, machine, online));
-        } else if let Some(mut destination) = machine.destination() {
-            if let Some(port) = machine.port {
-                destination.push_str(&format!(":{port}"));
-            }
-            connection = connection.child(detail(ui, "SSH", destination));
         }
-    }
-    let status = if current {
-        state.daemon_label()
-    } else if online {
-        #[cfg(unix)]
-        let info = state.hosts.label(machine_id);
-        #[cfg(not(unix))]
-        let info: Option<String> = None;
-        info.unwrap_or_else(|| tr!(ui, "session.connected").to_owned())
-    } else {
-        tr!(ui, "session.disconnected").to_owned()
-    };
-    connection = connection
-        .child(detail(ui, tr!(ui, "tools.connection"), status))
-        .child(detail(ui, tr!(ui, "tools.terminals"), running.to_string()));
-    if current
-        && machine.is_some_and(|machine| !machine.is_local())
-        && let Some(endpoint) = state.status_endpoint()
-        && let Some(snapshot) = state.probes.snapshot(&endpoint)
-    {
-        connection = connection.child(latency_details(ui, state, &endpoint, &snapshot));
     }
     #[cfg(unix)]
     if state.hosts.logout_risk(machine_id) {
@@ -733,17 +700,14 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
         );
     }
     if current && let Some(session) = state.focused_session() {
-        connection = connection.child(detail(
-            ui,
-            tr!(ui, "tools.cwd"),
-            session.display_cwd().display().to_string(),
-        ));
         #[cfg(unix)]
         if let Some(details) = session_details(ui, session) {
             connection = connection.child(details);
         }
     }
 
+    let mut actions = row().w_full().center_y().gap(6.);
+    let mut has_actions = false;
     #[cfg(unix)]
     if let Some(machine) = machine
         && machine.remote_daemon
@@ -757,29 +721,77 @@ pub(super) fn tools(ui: &Ui, state: &AppState) -> El {
                 && state.focused_session().is_some_and(|s| {
                     s.alive() || matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
                 });
-        connection = connection.child(row().child(text_button(
-            ui,
-            "host-connect",
-            if connected {
-                tr!(ui, "tools.disconnect")
-            } else {
-                tr!(ui, "terminal.reconnect")
-            },
-            false,
-            move |s, _| {
+        has_actions = true;
+        actions = actions.child(
+            text_button(
+                ui,
+                "host-connect",
                 if connected {
-                    s.disconnect_host(&host);
-                } else if !current {
-                    s.toggle_tools();
-                    s.connect_machine(&host);
-                } else if let Some(id) = id {
-                    s.resume_page();
-                    s.restart_terminal(id);
+                    tr!(ui, "tools.disconnect")
                 } else {
-                    s.add_terminal();
-                }
-            },
-        )));
+                    tr!(ui, "terminal.reconnect")
+                },
+                false,
+                move |s, _| {
+                    if connected {
+                        s.disconnect_host(&host);
+                    } else if !current {
+                        s.toggle_tools();
+                        s.connect_machine(&host);
+                    } else if let Some(id) = id {
+                        s.resume_page();
+                        s.restart_terminal(id);
+                    } else {
+                        s.add_terminal();
+                    }
+                },
+            )
+            .h(28.)
+            .px(10.),
+        );
+    }
+    if endpoint.is_some() {
+        has_actions = true;
+        actions = actions.child(el().grow(1.)).child(
+            glyph_button(
+                ui,
+                "latency-retry",
+                tr!(ui, "latency.retry"),
+                &RESTORE_TAB,
+                |s, _| s.retry_latency(),
+            )
+            .size(24., 24.),
+        );
+        #[cfg(unix)]
+        if let Some(id) = state
+            .focused_session()
+            .filter(|s| s.daemon().is_some() && s.alive())
+            .map(|s| s.id)
+        {
+            actions = actions.child(
+                glyph_button(
+                    ui,
+                    "copy-link-stats",
+                    tr!(ui, "diagnosis.copy"),
+                    &COPY,
+                    move |state: &mut AppState, tx: &mut Tx| {
+                        if let Some(stats) = state
+                            .focused_session()
+                            .filter(|s| s.id == id)
+                            .and_then(|s| s.daemon())
+                            .and_then(|d| d.pacing_snapshot())
+                        {
+                            tx.copy(stats.summary());
+                            state.acknowledge(tr!("diagnosis.copied"));
+                        }
+                    },
+                )
+                .size(24., 24.),
+            );
+        }
+    }
+    if has_actions {
+        connection = connection.child(actions);
     }
     let mut forwards = col().w_full().gap(8.0).child(
         text(tr!(ui, "tools.forwards"))

@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        10
+        11
     };
 }
 
@@ -285,6 +285,27 @@ pub(crate) enum Request {
     Close {
         id: SessionId,
     },
+    /// Configures this daemon's built-in jump/relay server listener.
+    RelayServer {
+        enable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listen: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    /// Registers or removes a persisted outbound mirror agent on this daemon.
+    RelayAgent {
+        server: String,
+        node: String,
+        #[serde(default)]
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove: bool,
+    },
+    /// Queries built-in relay server & outbound agent status on this daemon.
+    RelayStatus,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +356,7 @@ pub(crate) enum Response {
     Files(Vec<crate::Transfer>),
     Created(SessionInfo),
     Frame(Box<Frame>),
+    RelayStatus(crate::RelayStatus),
     Ack,
     Error { code: ErrorCode, message: String },
 }

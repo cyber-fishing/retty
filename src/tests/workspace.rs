@@ -736,7 +736,7 @@ fn latency_preview_follows_the_draft_and_picker_without_starting_a_shell() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.);
     assert!(rt.find("status-bar").is_none());
-    assert!(rt.find("machine-latency-local").is_none());
+    assert!(rt.find("tools-latency").is_none());
     rt.state.open_machine_form(None);
     rt.state.form_field(1).text = format!("ssh -p {port} demo@127.0.0.1");
     let key = Endpoint::Ssh("demo@127.0.0.1".into(), Some(port));
@@ -837,7 +837,7 @@ fn sidebar_shows_tab_counts_for_workspaces_and_machines() {
 #[test]
 fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     use crate::config::{Machine, PRIMARY_ROUTE_ID, RoutePolicy, WorkPage};
-    use crate::manage::ROUTE_FIELD_BASE;
+    use crate::manage::{ROUTE_FIELD_BASE, ROUTE_FIELD_STRIDE};
 
     let mut cfg = local_config();
     let mut machine = Machine::ssh("GPU", "10.0.0.10");
@@ -889,8 +889,12 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     rt.state.form_field(ROUTE_FIELD_BASE).text = "Tailscale".into();
     rt.state.form_field(ROUTE_FIELD_BASE + 1).text = "100.88.1.5".into();
     rt.state.form_field(ROUTE_FIELD_BASE + 2).text = "2222".into();
-    rt.state.form_field(ROUTE_FIELD_BASE + 3).text = "公网".into();
-    rt.state.form_field(ROUTE_FIELD_BASE + 4).text = "ops@203.0.113.9".into();
+    rt.state
+        .form_field(ROUTE_FIELD_BASE + ROUTE_FIELD_STRIDE)
+        .text = "公网".into();
+    rt.state
+        .form_field(ROUTE_FIELD_BASE + ROUTE_FIELD_STRIDE + 1)
+        .text = "ops@203.0.113.9".into();
 
     // Move route 1 ("公网") above route 0 ("Tailscale"), then select Fastest policy.
     press_button(&mut rt, "route-up-1");
@@ -961,11 +965,11 @@ fn sidebar_machine_row_shows_latency_and_bottom_status_bar_is_removed() {
     let host_id = machine.id.clone();
     let page = WorkPage::default_for(&machine);
     let page_id = page.id.clone();
+    cfg.active_page_id = page_id.clone();
     cfg.upsert_machine(machine);
     cfg.pages.push(page);
 
     let mut state = AppState::with_config(cfg);
-    state.add_terminal();
     let mut remote_tab = terminal::TerminalSession::pending(
         state.next_id,
         page_id.clone(),
@@ -976,31 +980,169 @@ fn sidebar_machine_row_shows_latency_and_bottom_status_bar_is_removed() {
     remote_tab.hosted_remote = true;
     remote_tab.disconnect(terminal::SessionStatus::Connecting("connecting".into()));
     state.sessions.push(remote_tab);
-    state
-        .pages
-        .entry(page_id)
-        .or_default()
-        .tabs
-        .push(state.next_id);
+    let view = state.pages.entry(page_id).or_default();
+    view.tabs.push(state.next_id);
+    view.active = Some(state.next_id);
     state.next_id += 1;
 
     let mut rt = runtime(state);
     rt.frame(0.0);
     assert!(rt.find("status-bar").is_none());
     assert!(rt.find("status-size").is_none());
-    assert!(rt.find("machine-latency-local").is_none());
+    assert!(rt.find(&format!("machine-connecting-{host_id}")).is_some());
 
     let key = Endpoint::Ssh("127.0.0.1".into(), Some(port));
     assert!(wait(&mut rt, |s| matches!(
         s.probes.get(&key),
         Some(Reading::Timed(_))
     )));
-    let latency_key = format!("machine-latency-{host_id}");
-    assert!(rt.find(&latency_key).is_some());
+    // Sidebar stays clean (health dot only); live RTT pill sits next to the top-right tools button.
+    assert!(rt.find(&format!("machine-latency-{host_id}")).is_none());
+    assert!(rt.find("tools-latency").is_some());
 
-    // Clicking the latency chip on the sidebar machine row opens its tools drawer.
-    press_button(&mut rt, &latency_key);
+    // Clicking the top-right latency pill opens the tools drawer for the active machine.
+    press_button(&mut rt, "tools-latency");
     rt.frame(1.0);
     assert!(rt.state.tools_open);
-    assert_eq!(rt.state.tools_machine.as_deref(), Some(host_id.as_str()));
+    assert!(rt.find("tools").is_some());
+    assert_eq!(rt.state.config.active_page().machine_id, host_id);
+}
+
+#[test]
+fn relay_route_editor_copies_agent_command_and_probes_live_relay_rtt() {
+    use crate::config::{Machine, WorkPage};
+    use crate::latency::{Endpoint, Reading};
+    use crate::manage::ROUTE_FIELD_BASE;
+    use retty_net::relay::{AgentConfig, RelayAgent, RelayServer, generate_token};
+
+    let token = generate_token();
+    let server = RelayServer::start("127.0.0.1:0", token.clone()).unwrap();
+    let relay_addr = server.local_addr().to_string();
+    let mut agent = RelayAgent::start(AgentConfig {
+        server: relay_addr.clone(),
+        node: "office-gpu".into(),
+        token: token.clone(),
+        target: "127.0.0.1:1".into(),
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !agent.is_connected() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(agent.is_connected());
+
+    let mut cfg = local_config();
+    let machine = Machine::ssh("Office GPU", "10.0.0.5");
+    let host_id = machine.id.clone();
+    let page = WorkPage::new("工作区", &machine);
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.state.open_machine_form(Some(&host_id));
+    rt.frame(0.2);
+    assert!(rt.find("add-relay-route").is_some());
+
+    press_button(&mut rt, "add-relay-route");
+    rt.frame(0.3);
+    let (px, py) = rt.find("panel").unwrap();
+    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+    rt.frame(0.35);
+
+    rt.state.form_field(ROUTE_FIELD_BASE).text = "镜面中继".into();
+    rt.state.form_field(ROUTE_FIELD_BASE + 1).text = relay_addr.clone();
+    rt.state.form_field(ROUTE_FIELD_BASE + 2).text = "office-gpu".into();
+    rt.state.form_field(ROUTE_FIELD_BASE + 3).text = token.clone();
+    rt.frame(0.4);
+
+    // Clicking copy-relay-cmd-0 copies the one-line intranet agent command.
+    press_button(&mut rt, "copy-relay-cmd-0");
+    rt.frame(0.45);
+    assert!(rt.state.notice.is_some());
+    assert!(rt.state.save_machine_form());
+
+    let saved = rt.state.config.machine(&host_id).unwrap().clone();
+    assert_eq!(saved.routes.len(), 1);
+    let relay_route_id = saved.routes[0].id.clone();
+    let saved_relay = saved.routes[0].relay.as_ref().unwrap();
+    assert_eq!(saved_relay.server, relay_addr);
+    assert_eq!(saved_relay.node, "office-gpu");
+    assert_eq!(saved_relay.token, token);
+
+    // Tools drawer probes the relay route end-to-end and shows live RTT.
+    rt.state.tools_machine = Some(host_id.clone());
+    rt.state.tools_open = true;
+    let endpoint = Endpoint::Relay {
+        server: relay_addr,
+        node: "office-gpu".into(),
+        token,
+    };
+    assert!(wait(&mut rt, |s| matches!(
+        s.probes.get(&endpoint),
+        Some(Reading::Timed(_))
+    )));
+    assert!(rt.find(&format!("tools-route-{relay_route_id}")).is_some());
+    // Simplified tools drawer omits the verbose legacy telemetry table.
+    assert!(rt.find("latency-details").is_none());
+    agent.stop();
+}
+
+#[test]
+fn jump_relay_route_picks_existing_machine_and_shares_token() {
+    use crate::config::{Machine, WorkPage};
+
+    let mut cfg = local_config();
+    let vps = Machine::ssh("forgets", "203.0.113.10");
+    let vps_id = vps.id.clone();
+    let gpu = Machine::ssh("office-gpu", "192.168.1.50");
+    let gpu_id = gpu.id.clone();
+    cfg.upsert_machine(vps);
+    cfg.pages.push(WorkPage::default_for(&cfg.machines[1]));
+    cfg.upsert_machine(gpu);
+    cfg.pages.push(WorkPage::default_for(&cfg.machines[2]));
+
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Open office-gpu settings and click "经由跳板机中继".
+    rt.state.open_machine_form(Some(&gpu_id));
+    rt.frame(0.2);
+    press_button(&mut rt, "add-relay-route");
+    rt.frame(0.3);
+    let (px, py) = rt.find("panel").unwrap();
+    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+    rt.frame(0.35);
+
+    // Automatically picked `forgets` as the Jump Server (no raw server/token inputs needed).
+    assert!(rt.find("route-jump-0").is_some());
+    assert!(rt.find("gen-relay-token-0").is_none());
+
+    // Saving persists the jump relay route and stores the shared token on the jump machine.
+    assert!(rt.state.save_machine_form());
+    let saved_gpu = rt.state.config.machine(&gpu_id).unwrap();
+    assert_eq!(saved_gpu.routes.len(), 1);
+    let relay = saved_gpu.routes[0].relay.as_ref().unwrap();
+    assert_eq!(relay.jump_machine_id.as_deref(), Some(vps_id.as_str()));
+    assert_eq!(relay.server, "203.0.113.10:7443");
+    assert_eq!(relay.node, "office-gpu");
+    let saved_vps = rt.state.config.machine(&vps_id).unwrap();
+    assert_eq!(saved_vps.relay_token.as_deref(), Some(relay.token.as_str()));
+
+    // Cycling jump selector switches cleanly to custom mode and back.
+    rt.state.open_machine_form(Some(&gpu_id));
+    rt.frame(0.5);
+    let (px, py) = rt.find("panel").unwrap();
+    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+    rt.frame(0.55);
+    press_button(&mut rt, "route-jump-0");
+    rt.frame(0.6);
+    assert!(rt.find("gen-relay-token-0").is_some());
+    press_button(&mut rt, "route-jump-0");
+    rt.frame(0.65);
+    assert!(rt.find("gen-relay-token-0").is_none());
 }

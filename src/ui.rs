@@ -252,6 +252,7 @@ fn latency(
         Endpoint::Ssh(..) => tr!(ui, "latency.tcp").to_owned(),
         #[cfg(unix)]
         Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel").to_owned(),
+        Endpoint::Relay { .. } => tr!(ui, "latency.relay").to_owned(),
     };
     if matches!(target, Endpoint::Ssh(..)) {
         help.push_str(&format!("\n{}", tr!(ui, "latency.auth")));
@@ -264,6 +265,7 @@ fn latency(
                 (Endpoint::Ssh(..), _) => "TCP ",
                 #[cfg(unix)]
                 (Endpoint::Tunnel(_), _) => "",
+                (Endpoint::Relay { .. }, _) => "",
             };
             (
                 format!("{prefix}{value}"),

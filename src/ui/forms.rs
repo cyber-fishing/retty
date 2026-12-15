@@ -257,7 +257,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                 .child(f(4, tr!(ui, "machine.keyHint")))
                 .child(f(5, "~"))
                 .child(divider(ui))
-                .child(route_section(ui, form));
+                .child(route_section(ui, state, form));
         }
         if cfg!(unix) {
             body = body.child(divider(ui)).child(daemon);
@@ -295,15 +295,16 @@ fn route_input(ui: &Ui, index: usize, edit: &TextEdit, placeholder: &str, mono: 
         })
 }
 
-fn route_section(ui: &Ui, form: &MachineForm) -> El {
+fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
     use crate::config::RoutePolicy;
-    use crate::manage::ROUTE_FIELD_BASE;
+    use crate::manage::{ROUTE_FIELD_BASE, ROUTE_FIELD_STRIDE};
 
+    let jump_candidates = state.jump_candidates(form.id.as_deref());
     let mut section = col().key("machine-routes").w_full().gap(10.);
     let header = row()
         .w_full()
         .center_y()
-        .gap(8.)
+        .gap(6.)
         .child(
             text(tr!(ui, "machine.routes"))
                 .font(label_font(13., 600.))
@@ -328,6 +329,26 @@ fn route_section(ui: &Ui, form: &MachineForm) -> El {
                     text(tr!(ui, "machine.addRoute"))
                         .font(label_font(11.5, 550.))
                         .color(ui.body),
+                ),
+        )
+        .child(
+            button(ui, row())
+                .key("add-relay-route")
+                .role("button")
+                .label(tr!(ui, "machine.addRelayRoute"))
+                .h(26.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.accent.alpha(0.12))
+                .border(1., ui.accent.alpha(0.28))
+                .on_press(|s: &mut AppState| s.add_machine_relay_route())
+                .child(symbol(&GLOBE, 13., ui.accent))
+                .child(
+                    text(tr!(ui, "machine.addRelayRoute"))
+                        .font(label_font(11.5, 550.))
+                        .color(ui.accent),
                 ),
         );
     section = section
@@ -379,8 +400,20 @@ fn route_section(ui: &Ui, form: &MachineForm) -> El {
         section = section.child(policy_bar);
         let count = form.routes.len();
         for (i, draft) in form.routes.iter().enumerate() {
-            let base = ROUTE_FIELD_BASE + i * 3;
+            let base = ROUTE_FIELD_BASE + i * ROUTE_FIELD_STRIDE;
             let mut controls = row().center_y().gap(3.);
+            if draft.is_relay {
+                controls = controls.child(
+                    glyph_button(
+                        ui,
+                        format!("copy-relay-cmd-{i}"),
+                        tr!(ui, "machine.relayCopy"),
+                        &COPY,
+                        move |s, tx| s.copy_relay_command(i, tx),
+                    )
+                    .size(24., 24.),
+                );
+            }
             if i > 0 {
                 controls = controls.child(
                     glyph_button(
@@ -415,19 +448,105 @@ fn route_section(ui: &Ui, form: &MachineForm) -> El {
                 )
                 .size(24., 24.),
             );
-            let card = col()
+            let mut card = col()
                 .key(format!("route-row-{i}"))
                 .w_full()
                 .px(10.)
                 .py(9.)
                 .gap(7.)
                 .radius(8.)
-                .fill(ui.field_bg)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.)
-                        .center_y()
+                .fill(ui.field_bg);
+            if draft.is_relay {
+                let jump_name = draft
+                    .jump_machine_id
+                    .as_deref()
+                    .and_then(|jid| state.config.machine(jid))
+                    .map(|m| m.name.clone());
+                let selector_label = match &jump_name {
+                    Some(name) => format!("{}: {name}", tr!(ui, "machine.relayJumpLabel")),
+                    None => tr!(ui, "machine.relayCustom").to_owned(),
+                };
+                if jump_name.is_some() {
+                    // Upgraded Jump-Server mode: just pick the existing Retty server!
+                    let summary = format!(
+                        "{} · {}",
+                        draft.relay_server.text.trim(),
+                        draft.relay_node.text.trim()
+                    );
+                    card = card
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.)
+                                .center_y()
+                                .child(
+                                    button(ui, row())
+                                        .key(format!("route-jump-{i}"))
+                                        .role("button")
+                                        .label(selector_label.clone())
+                                        .help(tr!(ui, "machine.relayJumpCycle"))
+                                        .h(30.)
+                                        .px(9.)
+                                        .gap(6.)
+                                        .grow(1.)
+                                        .min_w(0.)
+                                        .center_y()
+                                        .radius(7.)
+                                        .fill(ui.raised)
+                                        .border(1., ui.border)
+                                        .on_press(move |s: &mut AppState| {
+                                            s.cycle_relay_jump_machine(i)
+                                        })
+                                        .child(symbol(&GLOBE, 14., ui.accent))
+                                        .child(
+                                            text(selector_label)
+                                                .font(label_font(12., 600.))
+                                                .color(ui.foreground)
+                                                .grow(1.)
+                                                .min_w(0.)
+                                                .truncate_fade(),
+                                        )
+                                        .child(symbol(&DOWN, 12., ui.muted)),
+                                )
+                                .child(controls),
+                        )
+                        .child(
+                            text(summary)
+                                .font(label_font(11., 500.).mono())
+                                .color(ui.muted)
+                                .w_full()
+                                .truncate_fade(),
+                        )
+                        .child(
+                            hint(ui, tr!(ui, "machine.relayAutoNote")).font(label_font(11., 500.)),
+                        );
+                } else {
+                    // Standalone / custom relay mode (advanced fallback).
+                    let mut top = row().w_full().gap(8.).center_y();
+                    if !jump_candidates.is_empty() {
+                        top = top.child(
+                            button(ui, row())
+                                .key(format!("route-jump-{i}"))
+                                .role("button")
+                                .label(selector_label.clone())
+                                .help(tr!(ui, "machine.relayJumpCycle"))
+                                .h(34.)
+                                .px(8.)
+                                .gap(4.)
+                                .center_y()
+                                .radius(7.)
+                                .fill(ui.raised)
+                                .border(1., ui.border)
+                                .on_press(move |s: &mut AppState| s.cycle_relay_jump_machine(i))
+                                .child(
+                                    text(selector_label)
+                                        .font(label_font(11.5, 550.))
+                                        .color(ui.body),
+                                )
+                                .child(symbol(&DOWN, 11., ui.muted)),
+                        );
+                    }
+                    top = top
                         .child(el().grow(1.).min_w(0.).child(route_input(
                             ui,
                             base,
@@ -435,28 +554,90 @@ fn route_section(ui: &Ui, form: &MachineForm) -> El {
                             tr!(ui, "machine.routeLabelHint"),
                             false,
                         )))
-                        .child(controls),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.)
-                        .center_y()
-                        .child(el().grow(1.).min_w(0.).child(route_input(
-                            ui,
-                            base + 1,
-                            &draft.host,
-                            tr!(ui, "machine.routeHostHint"),
-                            true,
-                        )))
-                        .child(el().w(78.).child(route_input(
-                            ui,
-                            base + 2,
-                            &draft.port,
-                            tr!(ui, "machine.routePort"),
-                            true,
-                        ))),
-                );
+                        .child(controls);
+                    card = card
+                        .child(top)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.)
+                                .center_y()
+                                .child(el().grow(1.).min_w(0.).child(route_input(
+                                    ui,
+                                    base + 1,
+                                    &draft.relay_server,
+                                    tr!(ui, "machine.relayServerHint"),
+                                    true,
+                                )))
+                                .child(el().w(136.).child(route_input(
+                                    ui,
+                                    base + 2,
+                                    &draft.relay_node,
+                                    tr!(ui, "machine.relayNodeHint"),
+                                    true,
+                                ))),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.)
+                                .center_y()
+                                .child(el().grow(1.).min_w(0.).child(route_input(
+                                    ui,
+                                    base + 3,
+                                    &draft.relay_token,
+                                    tr!(ui, "machine.relayTokenHint"),
+                                    true,
+                                )))
+                                .child(
+                                    glyph_button(
+                                        ui,
+                                        format!("gen-relay-token-{i}"),
+                                        tr!(ui, "machine.relayGenToken"),
+                                        &RESTORE_TAB,
+                                        move |s, _| s.regenerate_relay_token(i),
+                                    )
+                                    .size(28., 28.),
+                                ),
+                        );
+                }
+            } else {
+                card = card
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.)
+                            .center_y()
+                            .child(el().grow(1.).min_w(0.).child(route_input(
+                                ui,
+                                base,
+                                &draft.label,
+                                tr!(ui, "machine.routeLabelHint"),
+                                false,
+                            )))
+                            .child(controls),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.)
+                            .center_y()
+                            .child(el().grow(1.).min_w(0.).child(route_input(
+                                ui,
+                                base + 1,
+                                &draft.host,
+                                tr!(ui, "machine.routeHostHint"),
+                                true,
+                            )))
+                            .child(el().w(78.).child(route_input(
+                                ui,
+                                base + 2,
+                                &draft.port,
+                                tr!(ui, "machine.routePort"),
+                                true,
+                            ))),
+                    );
+            }
             section = section.child(card);
         }
     }

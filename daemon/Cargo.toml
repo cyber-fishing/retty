@@ -24,3 +24,4 @@ vt100 = "0.18.1"
 
 sha2 = "0.10"
 tempfile = "3"
+retty-net = { path = "../net" }

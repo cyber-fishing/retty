@@ -188,83 +188,61 @@ fn page_row(ui: &Ui, state: &AppState, page: &WorkPage) -> El {
     ))
 }
 
-fn machine_latency_chip(
+fn machine_health_summary(
     ui: &Ui,
     state: &AppState,
     machine: &Machine,
-    endpoint: Option<crate::latency::Endpoint>,
-    route_label: Option<String>,
-) -> Option<El> {
-    use crate::latency::{Endpoint, Reading, Service};
+    endpoint: Option<&crate::latency::Endpoint>,
+    route_label: Option<&str>,
+    alive: bool,
+    pending: bool,
+) -> (rune::Color, Option<String>) {
+    use crate::latency::{Reading, Service};
 
-    let (rtt_label, color, mut help) = if let Some(target) = endpoint.as_ref()
+    let mut color = if alive {
+        ui.online
+    } else if pending {
+        ui.warning
+    } else {
+        ui.faint
+    };
+    let mut rtt = None;
+    if let Some(target) = endpoint
         && let Some(reading) = state.probes.get(target)
     {
         let service = state.probes.service(target);
-        let mut help = match target {
-            Endpoint::Ssh(..) => tr!(ui, "latency.tcp").to_owned(),
-            #[cfg(unix)]
-            Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel").to_owned(),
-        };
-        if matches!(target, Endpoint::Ssh(..)) {
-            help.push_str(&format!("\n{}", tr!(ui, "latency.auth")));
-        }
-        let (label, color) = match reading {
-            Reading::Timed(d) => (
-                latency_duration(d),
-                if service == Service::Other || d.as_millis() >= 250 {
-                    ui.warning
-                } else {
-                    ui.muted
-                },
-            ),
-            Reading::Pending => ("…".into(), ui.faint),
-            Reading::Unknown => (tr!(ui, "latency.unknown").to_owned(), ui.faint),
-            Reading::TimedOut => (tr!(ui, "latency.timeout").to_owned(), ui.danger),
-            Reading::Unreachable => (tr!(ui, "latency.unreachable").to_owned(), ui.danger),
-        };
-        (Some(label), color, help)
-    } else {
-        (None, ui.muted, String::new())
-    };
-
-    let display = match (&route_label, &rtt_label) {
-        (Some(route), Some(rtt)) => format!("{route} · {rtt}"),
-        (Some(route), None) => route.clone(),
-        (None, Some(rtt)) => rtt.clone(),
-        (None, None) => return None,
-    };
-    if let Some(route) = &route_label {
-        if !help.is_empty() {
-            help = format!("{route}\n{help}");
-        } else {
-            help = route.clone();
+        match reading {
+            Reading::Timed(d) => {
+                rtt = Some(latency_duration(d));
+                if service == Service::Other || d.as_millis() >= 200 {
+                    color = ui.warning;
+                } else if alive {
+                    color = ui.online;
+                }
+            }
+            Reading::TimedOut => {
+                color = ui.danger;
+                rtt = Some(tr!(ui, "latency.timeout").to_owned());
+            }
+            Reading::Unreachable => {
+                color = ui.danger;
+                rtt = Some(tr!(ui, "latency.unreachable").to_owned());
+            }
+            Reading::Pending | Reading::Unknown => {}
         }
     }
-    let host_id = machine.id.clone();
-    Some(
-        button(ui, row())
-            .key(format!("machine-latency-{}", machine.id))
-            .role("button")
-            .label(display.clone())
-            .help(help)
-            .h(20.)
-            .px(4.)
-            .center_y()
-            .radius(5.)
-            .min_w(0.)
-            .shrink()
-            .max_w(108.)
-            .on_press(move |s: &mut AppState| s.machine_tools(&host_id))
-            .child(
-                text(display)
-                    .min_w(0.)
-                    .shrink()
-                    .truncate_fade()
-                    .font(label_font(10.5, 550.).mono())
-                    .color(color),
-            ),
-    )
+    let mut parts = Vec::new();
+    if let Some(route) = route_label {
+        parts.push(route.to_owned());
+    }
+    if let Some(rtt) = rtt {
+        parts.push(rtt);
+    }
+    if parts.is_empty() && !machine.is_local() && pending {
+        parts.push(tr!(ui, "session.connecting").to_owned());
+    }
+    let detail = (!parts.is_empty()).then(|| parts.join(" · "));
+    (color, detail)
 }
 
 fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
@@ -318,6 +296,16 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
     #[cfg(not(unix))]
     let route_label: Option<String> = None;
 
+    let (status_color, health_detail) = machine_health_summary(
+        ui,
+        state,
+        machine,
+        endpoint.as_ref(),
+        route_label.as_deref(),
+        alive,
+        pending,
+    );
+
     let mut header = button(ui, row())
         .key(format!("machine-open-{id}"))
         .role("button")
@@ -326,7 +314,7 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         .w_full()
         .pl(10.)
         .pr(5.)
-        .gap(6.)
+        .gap(7.)
         .center_y()
         .radius(8.)
         .hover_group()
@@ -336,13 +324,22 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
             rune::Color::TRANSPARENT
         })
         .on_press(move |s: &mut AppState| s.connect_machine(&id));
+    let mut tooltip_lines = Vec::new();
     if display_count > 0 {
-        header = header.help(tr!(
+        tooltip_lines.push(tr!(
             ui,
             "workspace.summary",
             name = &name,
             count = display_count
         ));
+    } else if health_detail.is_some() {
+        tooltip_lines.push(name.clone());
+    }
+    if let Some(detail) = &health_detail {
+        tooltip_lines.push(detail.clone());
+    }
+    if !tooltip_lines.is_empty() {
+        header = header.help(tooltip_lines.join("\n"));
     }
     if selected && !ui.reduce_motion {
         header = header.child(
@@ -365,36 +362,16 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         );
     }
     if !machine.is_local() {
-        let mut status_color = if alive {
-            ui.online
-        } else if pending {
-            ui.warning
-        } else {
-            ui.faint
-        };
-        match endpoint.as_ref().and_then(|key| state.probes.get(key)) {
-            Some(crate::latency::Reading::Unreachable | crate::latency::Reading::TimedOut) => {
-                status_color = ui.danger
-            }
-            Some(crate::latency::Reading::Timed(_))
-                if endpoint.as_ref().is_some_and(|key| {
-                    state.probes.service(key) == crate::latency::Service::Other
-                }) =>
-            {
-                status_color = ui.warning;
-            }
-            _ => {}
-        }
         let mut indicator = dot(status_color).key(if pending {
             format!("machine-connecting-{}", machine.id)
         } else {
             format!("machine-dot-{}", machine.id)
         });
-        if pending {
-            indicator = indicator.help(tr!(ui, "session.connecting"));
-            if !ui.reduce_motion {
-                indicator = indicator.cycle(BREATHE_CYCLE);
-            }
+        if let Some(detail) = &health_detail {
+            indicator = indicator.help(detail.clone());
+        }
+        if pending && !ui.reduce_motion {
+            indicator = indicator.cycle(BREATHE_CYCLE);
         }
         header = header.child(indicator);
     }
@@ -407,11 +384,6 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
             .font(label_font(13., 650.))
             .color(ui.foreground),
     );
-    if !machine.is_local()
-        && let Some(chip) = machine_latency_chip(ui, state, machine, endpoint, route_label)
-    {
-        header = header.child(chip);
-    }
     let background = state
         .config
         .pages_of(&machine.id)

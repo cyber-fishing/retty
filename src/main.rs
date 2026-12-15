@@ -169,6 +169,14 @@ fn run_daemon(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Re
 }
 
 fn main() {
+    match retty_net::relay::run_cli(std::env::args_os().skip(1)) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("retty relay: {e}");
+            std::process::exit(1);
+        }
+    }
     #[cfg(unix)]
     match retty_daemon::file_cli(std::env::args_os().skip(1)) {
         Ok(true) => return,
@@ -230,6 +238,7 @@ fn main() {
             println!("Environment: RETTY_CONFIG_DIR");
             #[cfg(unix)]
             println!("{}", retty_daemon::FILE_HELP);
+            println!("{}", retty_net::relay::RELAY_HELP);
             return;
         }
     }

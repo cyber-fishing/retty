@@ -557,26 +557,30 @@ pub(super) fn tab_bar(
         ));
     }
     let group = state.active_group().is_some();
-    bar.child(
-        glyph_button(
-            ui,
-            "toggle-right",
-            if group {
-                tr!(ui, "split.edit")
+    bar = bar
+        .child(
+            glyph_button(
+                ui,
+                "toggle-right",
+                if group {
+                    tr!(ui, "split.edit")
+                } else {
+                    tr!(ui, "split.create")
+                },
+                &SPLIT,
+                |s, _| s.open_split(),
+            )
+            .fill(if group {
+                ui.accent.alpha(0.12)
             } else {
-                tr!(ui, "split.create")
-            },
-            &SPLIT,
-            |s, _| s.open_split(),
+                rune::Color::TRANSPARENT
+            }),
         )
-        .fill(if group {
-            ui.accent.alpha(0.12)
-        } else {
-            rune::Color::TRANSPARENT
-        }),
-    )
-    .child(el().h(16.).w(1.).mx(4.).fill(ui.border))
-    .child(
+        .child(el().h(16.).w(1.).mx(4.).fill(ui.border));
+    if let Some(chip) = top_latency_chip(ui, state) {
+        bar = bar.child(chip);
+    }
+    bar.child(
         glyph_button(
             ui,
             "toggle-tools",
@@ -589,6 +593,105 @@ pub(super) fn tab_bar(
         } else {
             rune::Color::TRANSPARENT
         }),
+    )
+}
+
+fn top_latency_chip(ui: &Ui, state: &AppState) -> Option<El> {
+    use crate::latency::{Endpoint, Reading, Service};
+
+    let page = state.config.active_page();
+    let machine = state.config.machine(&page.machine_id)?;
+    if machine.is_local() {
+        return None;
+    }
+    let endpoint = state.status_endpoint();
+    #[cfg(unix)]
+    let route_label = if machine.has_multiple_routes() {
+        state.hosts.route_label(&machine.id)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let route_label: Option<String> = None;
+
+    let mut dot_color = if state.focused_session().is_some_and(|s| s.alive()) {
+        ui.online
+    } else {
+        ui.faint
+    };
+    let (rtt_text, text_color, mut help) = if let Some(target) = endpoint.as_ref()
+        && let Some(reading) = state.probes.get(target)
+    {
+        let service = state.probes.service(target);
+        let mut help = match target {
+            Endpoint::Ssh(..) => tr!(ui, "latency.tcp").to_owned(),
+            #[cfg(unix)]
+            Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel").to_owned(),
+            Endpoint::Relay { .. } => tr!(ui, "latency.relay").to_owned(),
+        };
+        if matches!(target, Endpoint::Ssh(..)) {
+            help.push_str(&format!("\n{}", tr!(ui, "latency.auth")));
+        }
+        let (label, color) = match reading {
+            Reading::Timed(d) => {
+                if service == Service::Other || d.as_millis() >= 200 {
+                    dot_color = ui.warning;
+                    (latency_duration(d), ui.warning)
+                } else {
+                    (latency_duration(d), ui.muted)
+                }
+            }
+            Reading::Pending => ("…".into(), ui.faint),
+            Reading::Unknown => (tr!(ui, "latency.unknown").to_owned(), ui.faint),
+            Reading::TimedOut => {
+                dot_color = ui.danger;
+                (tr!(ui, "latency.timeout").to_owned(), ui.danger)
+            }
+            Reading::Unreachable => {
+                dot_color = ui.danger;
+                (tr!(ui, "latency.unreachable").to_owned(), ui.danger)
+            }
+        };
+        (Some(label), color, help)
+    } else {
+        (None, ui.muted, String::new())
+    };
+
+    let display = match (&route_label, &rtt_text) {
+        (Some(route), Some(rtt)) => format!("{route} · {rtt}"),
+        (Some(route), None) => route.clone(),
+        (None, Some(rtt)) => rtt.clone(),
+        (None, None) => return None,
+    };
+    let machine_name = machine.display_name(ui.messages);
+    if !help.is_empty() {
+        help = format!("{machine_name} · {display}\n{help}");
+    } else {
+        help = format!("{machine_name} · {display}");
+    }
+    Some(
+        button(ui, row())
+            .key("tools-latency")
+            .role("button")
+            .label(display.clone())
+            .help(help)
+            .h(26.)
+            .px(7.)
+            .gap(6.)
+            .center_y()
+            .radius(7.)
+            .fill(if state.tools_open {
+                ui.selected_bg
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(|s: &mut AppState| s.toggle_tools())
+            .child(dot(dot_color))
+            .child(
+                text(display)
+                    .font(label_font(11., 550.).mono())
+                    .color(text_color),
+            ),
     )
 }
 

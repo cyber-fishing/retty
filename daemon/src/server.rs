@@ -26,6 +26,7 @@ struct Shared {
     exe: Option<std::path::PathBuf>,
     stopping: std::sync::atomic::AtomicBool,
     outbox: crate::transfer::Outbox,
+    relay: crate::relay_host::RelayHost,
     socket: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
     /// Signalled after a `shutdown` request was acknowledged.
@@ -84,6 +85,11 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
         exe: std::env::current_exe().ok(),
         stopping: Default::default(),
         outbox: crate::transfer::Outbox::open(path),
+        relay: if private {
+            crate::relay_host::RelayHost::disabled()
+        } else {
+            crate::relay_host::RelayHost::open(path)
+        },
         socket: std::path::absolute(public)?,
         sessions: Mutex::default(),
         shutdown: Notify::new(),
@@ -135,6 +141,7 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
         let _ = blocking(move || holder.shutdown(true)).await;
     }
     let _ = state.outbox.shutdown(true);
+    state.relay.shutdown();
     drop(listener);
     let _ = std::fs::remove_file(path);
     close_all(&state).await;
@@ -459,6 +466,33 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             blocking(move || state.outbox.received(id, &sha256)).await?;
             Response::Ack
         }
+        Request::RelayServer {
+            enable,
+            listen,
+            token,
+        } => {
+            let state = state.clone();
+            let status =
+                blocking(move || state.relay.configure_server(enable, listen, token)).await?;
+            Response::RelayStatus(status)
+        }
+        Request::RelayAgent {
+            server,
+            node,
+            token,
+            target,
+            remove,
+        } => {
+            let state = state.clone();
+            let status = blocking(move || {
+                state
+                    .relay
+                    .configure_agent(server, node, token, target, remove)
+            })
+            .await?;
+            Response::RelayStatus(status)
+        }
+        Request::RelayStatus => Response::RelayStatus(state.relay.status()),
         Request::Inspect { id } => Response::Busy(find(state, id)?.busy()),
         Request::List => {
             let all: Vec<_> = state.sessions.lock().unwrap().values().cloned().collect();

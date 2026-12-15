@@ -36,6 +36,7 @@
 
 pub mod forward;
 pub mod links;
+pub mod relay;
 pub mod share;
 
 pub use forward::{

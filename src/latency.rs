@@ -29,6 +29,11 @@ pub(crate) enum Endpoint {
     Ssh(String, Option<u16>),
     #[cfg(unix)]
     Tunnel(std::path::PathBuf),
+    Relay {
+        server: String,
+        node: String,
+        token: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +103,17 @@ pub(crate) enum RouteProbe {
 
 /// Lightweight reachability + RTT pre-probe for a single route (no login).
 pub(crate) fn probe_route(route: &crate::config::ResolvedRoute) -> RouteProbe {
+    if let Some(relay) = &route.relay {
+        return match retty_net::relay::probe_node(
+            &relay.server,
+            &relay.node,
+            &relay.token,
+            Duration::from_secs(2),
+        ) {
+            Ok(rtt) => RouteProbe::Reachable(rtt),
+            Err(_) => RouteProbe::Unavailable,
+        };
+    }
     if route.proxy_jump.is_some() {
         return RouteProbe::Proxied;
     }
@@ -114,6 +130,13 @@ pub(crate) fn probe_route(route: &crate::config::ResolvedRoute) -> RouteProbe {
 
 impl Endpoint {
     pub fn machine(machine: &Machine) -> Option<Self> {
+        if let Some(relay) = machine.relay.as_ref().filter(|r| r.is_valid()) {
+            return Some(Self::Relay {
+                server: relay.server.clone(),
+                node: relay.node.clone(),
+                token: relay.token.clone(),
+            });
+        }
         if !valid_host(machine.host.as_deref()?)
             || machine.user.as_deref().is_some_and(|u| !valid_user(u))
         {
@@ -123,6 +146,13 @@ impl Endpoint {
     }
 
     pub fn route(route: &crate::config::ResolvedRoute) -> Option<Self> {
+        if let Some(relay) = route.relay.as_ref().filter(|r| r.is_valid()) {
+            return Some(Self::Relay {
+                server: relay.server.clone(),
+                node: relay.node.clone(),
+                token: relay.token.clone(),
+            });
+        }
         if route.proxy_jump.is_some()
             || !valid_host(&route.host)
             || route.user.as_deref().is_some_and(|u| !valid_user(u))
@@ -190,8 +220,33 @@ impl Endpoint {
                     },
                 }
             }
+            Self::Relay {
+                server,
+                node,
+                token,
+            } => match retty_net::relay::probe_node(server, node, token, PROBE_TIMEOUT) {
+                Ok(duration) => Measurement {
+                    reading: Reading::Timed(duration),
+                    service: Service::Ssh,
+                },
+                Err(e) if timeout(&e) => Measurement {
+                    reading: Reading::TimedOut,
+                    service: Service::Unknown,
+                },
+                Err(_) => Measurement {
+                    reading: Reading::Unreachable,
+                    service: Service::Unknown,
+                },
+            },
         }
     }
+}
+
+/// Resolves the effective hostname/IP for an SSH host or `~/.ssh/config` alias
+/// using `ssh -G` so jump-server aliases (e.g. `forgets`) map to a real public
+/// address reachable by intranet agents.
+pub(crate) fn resolve_ssh_hostname(host: &str) -> Option<String> {
+    ssh_address(host, None).map(|(resolved, _)| resolved)
 }
 
 // Ask OpenSSH for effective HostName and Port (including aliases and
@@ -451,6 +506,7 @@ impl Sample {
                 Endpoint::Ssh(..) => 30.,
                 #[cfg(unix)]
                 Endpoint::Tunnel(_) => 10.,
+                Endpoint::Relay { .. } => 20.,
             };
     }
 

@@ -34,13 +34,38 @@ impl RoutePolicy {
     }
 }
 
+/// Zero-trust blind public relay ("mirror reflection") endpoint.
+/// Desktop OpenSSH connects via `ProxyCommand` through `server` to `node`,
+/// while the target intranet server registers outbound with the same `token`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayRoute {
+    /// Optional ID of an existing Retty SSH machine acting as the Jump/Relay Server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_machine_id: Option<String>,
+    /// Public relay server address `host[:port]` (defaults to `:7443`).
+    pub server: String,
+    /// Registered node ID of the target server on the relay.
+    pub node: String,
+    /// Shared HMAC-SHA256 authentication token (never sent in plaintext).
+    pub token: String,
+}
+
+impl RelayRoute {
+    pub fn is_valid(&self) -> bool {
+        retty_net::relay::valid_server_addr(&self.server)
+            && retty_net::relay::valid_node_id(&self.node)
+            && !self.token.trim().is_empty()
+    }
+}
+
 /// An alternate tunnel/route reaching the same logical server (e.g., Tailscale IP,
-/// LAN IP, or an `~/.ssh/config` jump/tunnel alias).
+/// LAN IP, an `~/.ssh/config` jump/tunnel alias, or a blind public relay).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Route {
     pub id: String,
     #[serde(default)]
     pub label: String,
+    #[serde(default)]
     pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
@@ -50,6 +75,8 @@ pub struct Route {
     pub identity_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_jump: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayRoute>,
 }
 
 #[cfg(test)]
@@ -63,6 +90,31 @@ impl Route {
             port: None,
             identity_file: None,
             proxy_jump: None,
+            relay: None,
+        }
+    }
+
+    pub fn relay(
+        label: impl Into<String>,
+        host: impl Into<String>,
+        server: impl Into<String>,
+        node: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: unique_id("route"),
+            label: label.into(),
+            host: host.into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+            relay: Some(RelayRoute {
+                jump_machine_id: None,
+                server: server.into(),
+                node: node.into(),
+                token: token.into(),
+            }),
         }
     }
 }
@@ -77,6 +129,7 @@ pub struct ResolvedRoute {
     pub port: Option<u16>,
     pub identity_file: Option<PathBuf>,
     pub proxy_jump: Option<String>,
+    pub relay: Option<RelayRoute>,
 }
 
 impl ResolvedRoute {
@@ -91,10 +144,26 @@ impl ResolvedRoute {
         if self.id == PRIMARY_ROUTE_ID && self.label.is_empty() {
             tr!(@get messages, "route.primary").to_owned()
         } else if self.label.is_empty() {
-            self.host.clone()
+            if let Some(relay) = &self.relay {
+                format!("{} ({})", tr!(@get messages, "route.relay"), relay.node)
+            } else {
+                self.host.clone()
+            }
         } else {
             self.label.clone()
         }
+    }
+
+    /// Short address line shown under each route in the tools drawer.
+    pub fn target_summary(&self) -> String {
+        if let Some(relay) = &self.relay {
+            return format!("relay://{} · {}", relay.server, relay.node);
+        }
+        let mut target = self.destination();
+        if let Some(port) = self.port {
+            target.push_str(&format!(":{port}"));
+        }
+        target
     }
 }
 
@@ -117,6 +186,12 @@ pub struct Machine {
     /// Optional SSH ProxyJump (`-J`) for this host/route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_jump: Option<String>,
+    /// Optional blind public relay transport for this machine/route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayRoute>,
+    /// Auto-managed shared token when this machine acts as a Jump/Relay Server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<String>,
     /// Additional access routes (e.g., Tailscale IP, LAN IP, jump alias) reaching
     /// the same logical server.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -149,6 +224,8 @@ impl Machine {
             port: None,
             identity_file: None,
             proxy_jump: None,
+            relay: None,
+            relay_token: None,
             routes: Vec::new(),
             route_policy: RoutePolicy::Priority,
             shell: None,
@@ -199,22 +276,34 @@ impl Machine {
             port: self.port,
             identity_file: self.identity_file.clone(),
             proxy_jump: self.proxy_jump.clone(),
+            relay: self.relay.clone(),
         });
         for route in &self.routes {
-            if route.host.trim().is_empty() {
+            let route_host = if !route.host.trim().is_empty() {
+                route.host.clone()
+            } else if route.relay.as_ref().is_some_and(RelayRoute::is_valid) {
+                // Relay route with empty host inherits the primary SSH host so
+                // OpenSSH checks the exact same known_hosts entry.
+                host.clone()
+            } else {
                 continue;
-            }
+            };
             list.push(ResolvedRoute {
                 id: route.id.clone(),
                 label: route.label.clone(),
-                host: route.host.clone(),
+                host: route_host,
                 user: route.user.clone().or_else(|| self.user.clone()),
                 port: route.port.or(self.port),
                 identity_file: route
                     .identity_file
                     .clone()
                     .or_else(|| self.identity_file.clone()),
-                proxy_jump: route.proxy_jump.clone().or_else(|| self.proxy_jump.clone()),
+                proxy_jump: if route.relay.is_some() {
+                    None
+                } else {
+                    route.proxy_jump.clone().or_else(|| self.proxy_jump.clone())
+                },
+                relay: route.relay.clone(),
             });
         }
         list
@@ -232,7 +321,12 @@ impl Machine {
         copy.user = route.user.clone();
         copy.port = route.port;
         copy.identity_file = route.identity_file.clone();
-        copy.proxy_jump = route.proxy_jump.clone();
+        copy.proxy_jump = if route.relay.is_some() {
+            None
+        } else {
+            route.proxy_jump.clone()
+        };
+        copy.relay = route.relay.clone();
         copy
     }
 
@@ -247,13 +341,14 @@ impl Machine {
     }
 
     pub fn control_path(&self) -> PathBuf {
-        // A changed account must never reuse the previous destination's master.
+        // A changed account or relay must never reuse the previous destination's master.
         ssh_control_path(&format!(
-            "{}:{:?}:{:?}:{:?}:{}",
+            "{}:{:?}:{:?}:{:?}:{:?}:{}",
             self.id,
             self.destination(),
             self.port,
             self.identity_file,
+            self.relay.as_ref().map(|r| (&r.server, &r.node)),
             retty_net::compression_option()
         ))
     }
@@ -428,11 +523,16 @@ impl AppConfig {
             if machine.is_local() {
                 machine.routes.clear();
                 machine.proxy_jump = None;
+                machine.relay = None;
+                machine.relay_token = None;
                 continue;
             }
             let mut route_ids = std::collections::HashSet::new();
             route_ids.insert(PRIMARY_ROUTE_ID.to_owned());
-            machine.routes.retain(|route| !route.host.trim().is_empty());
+            machine.routes.retain(|route| {
+                !route.host.trim().is_empty()
+                    || route.relay.as_ref().is_some_and(RelayRoute::is_valid)
+            });
             for route in &mut machine.routes {
                 if route.id.trim().is_empty() || !route_ids.insert(route.id.clone()) {
                     route.id = unique_id("route");
@@ -932,6 +1032,7 @@ mod tests {
             port: None,
             identity_file: None,
             proxy_jump: None,
+            relay: None,
         });
         machine.routes.push(Route {
             id: "jump".into(),
@@ -941,6 +1042,7 @@ mod tests {
             port: Some(2200),
             identity_file: Some(PathBuf::from("/home/alice/.ssh/ops_key")),
             proxy_jump: Some("bastion.example.com".into()),
+            relay: None,
         });
         assert!(machine.has_multiple_routes());
         let resolved = machine.all_routes();
@@ -981,6 +1083,7 @@ mod tests {
             port: None,
             identity_file: None,
             proxy_jump: None,
+            relay: None,
         });
         machine.routes.push(Route {
             id: PRIMARY_ROUTE_ID.into(),
@@ -990,6 +1093,7 @@ mod tests {
             port: None,
             identity_file: None,
             proxy_jump: None,
+            relay: None,
         });
         machine.routes.push(Route {
             id: "ts".into(),
@@ -999,6 +1103,7 @@ mod tests {
             port: None,
             identity_file: None,
             proxy_jump: None,
+            relay: None,
         });
         cfg.upsert_machine(machine);
         cfg.repair();
@@ -1011,5 +1116,34 @@ mod tests {
         assert_eq!(ids.len(), 4);
         assert!(!ids.contains(PRIMARY_ROUTE_ID));
         assert!(!ids.contains(""));
+
+        // Relay route with empty host survives repair() and inherits primary SSH host for known_hosts.
+        let mut relay_machine = Machine::ssh("Office", "10.0.0.5");
+        relay_machine.user = Some("dev".into());
+        relay_machine.routes.push(Route::relay(
+            "镜面中继",
+            "",
+            "vps.example.com:7443",
+            "office-gpu",
+            "secret-token",
+        ));
+        let mut relay_cfg = AppConfig::default();
+        let relay_id = relay_machine.id.clone();
+        relay_cfg.upsert_machine(relay_machine);
+        relay_cfg.repair();
+        let m = relay_cfg.machine(&relay_id).unwrap();
+        assert_eq!(m.routes.len(), 1);
+        let resolved = m.all_routes();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[1].host, "10.0.0.5");
+        assert_eq!(resolved[1].user.as_deref(), Some("dev"));
+        assert!(resolved[1].relay.is_some());
+        assert_eq!(
+            resolved[1].target_summary(),
+            "relay://vps.example.com:7443 · office-gpu"
+        );
+        let routed = m.with_route(&resolved[1]);
+        assert!(routed.relay.is_some());
+        assert!(routed.proxy_jump.is_none());
     }
 }

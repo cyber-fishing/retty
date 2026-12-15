@@ -16,6 +16,7 @@ pub mod locale;
 pub mod program;
 mod protocol;
 pub mod queries;
+mod relay_host;
 mod server;
 mod session;
 pub mod shell;
@@ -28,6 +29,7 @@ pub use protocol::{
     DaemonInfo, Frame, PROTOCOL_VERSION, SessionCapabilities, SessionId, SessionInfo, Size, Status,
     TextRange, build_id,
 };
+pub use relay_host::{RelayAgentStatus, RelayStatus};
 pub use server::serve;
 pub use session::{CreateSpec, process_cwd};
 use std::io;

@@ -206,6 +206,52 @@ impl Client {
         self.ack(&Request::Shutdown { force })
     }
 
+    /// Configures this daemon's built-in jump/relay server listener (persisted in `relay.json`).
+    pub fn set_relay_server(
+        &mut self,
+        enable: bool,
+        listen: Option<String>,
+        token: Option<String>,
+    ) -> io::Result<crate::RelayStatus> {
+        match self.call(&Request::RelayServer {
+            enable,
+            listen,
+            token,
+        })? {
+            Response::RelayStatus(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Registers or removes an outbound mirror agent hosted inside this daemon.
+    pub fn set_relay_agent(
+        &mut self,
+        server: String,
+        node: String,
+        token: String,
+        target: Option<String>,
+        remove: bool,
+    ) -> io::Result<crate::RelayStatus> {
+        match self.call(&Request::RelayAgent {
+            server,
+            node,
+            token,
+            target,
+            remove,
+        })? {
+            Response::RelayStatus(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Queries the daemon's built-in jump/relay server and outbound agent status.
+    pub fn relay_status(&mut self) -> io::Result<crate::RelayStatus> {
+        match self.call(&Request::RelayStatus)? {
+            Response::RelayStatus(status) => Ok(status),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Opens a dedicated connection that streams frames. Unknown ids fail with `NotFound`.
     pub fn attach(path: &Path, id: SessionId) -> io::Result<Attachment> {
         Self::attach_with(path, id, AttachOptions::default())

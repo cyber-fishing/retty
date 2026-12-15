@@ -2865,6 +2865,7 @@ dependencies = [
  "image",
  "nix",
  "portable-pty",
+ "retty-net",
  "serde",
  "serde_json",
  "sha2",
@@ -2878,7 +2879,9 @@ dependencies = [
 name = "retty-net"
 version = "1.0.0"
 dependencies = [
+ "sha2",
  "socket2",
+ "uuid",
 ]
 
 [[package]]

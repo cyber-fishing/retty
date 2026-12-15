@@ -280,7 +280,8 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
         matches!(s.probes.get(&key), Some(crate::latency::Reading::Timed(_)))
     }));
     assert!(rt.find("status-bar").is_none());
-    assert!(rt.find(&format!("machine-latency-{host}")).is_some());
+    assert!(rt.find(&format!("machine-dot-{host}")).is_some());
+    assert!(rt.find("tools-latency").is_some());
     let control = rt.state.hosts.control(&host).unwrap();
     let child_directory = base.join("nested project");
     std::fs::create_dir_all(&child_directory).unwrap();
@@ -1420,4 +1421,145 @@ fn loopback_ssh_multi_route_failover_and_seamless_live_switch() {
     let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
     assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
     client.shutdown(false).unwrap();
+}
+
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_blind_relay_failover_and_seamless_switch() {
+    use retty_net::relay::{AgentConfig, RelayAgent, RelayServer, generate_token};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    let ssh_cfg =
+        std::fs::read_to_string(std::env::var_os("RETTY_TEST_SSH_CONFIG").unwrap()).unwrap();
+    let sshd_port: u16 = ssh_cfg
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Port ")?.trim().parse().ok())
+        .unwrap();
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    // Start blind public relay + outbound agent bridging to the isolated OpenSSH server.
+    let token = generate_token();
+    let relay_server = RelayServer::start("127.0.0.1:0", token.clone()).unwrap();
+    let relay_addr = relay_server.local_addr().to_string();
+    let mut relay_agent = RelayAgent::start(AgentConfig {
+        server: relay_addr.clone(),
+        node: "office-gpu".into(),
+        token: token.clone(),
+        target: format!("127.0.0.1:{sshd_port}"),
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !relay_agent.is_connected() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(relay_agent.is_connected());
+
+    // Machine: unreachable primary -> backup 1 (blind public relay) -> backup 2 (direct SSH).
+    let mut machine = config::Machine::ssh("镜面节点", "127.0.0.1");
+    machine.port = Some(closed_port);
+    let mut relay_route =
+        config::Route::relay("镜面中继", "retty-test", &relay_addr, "office-gpu", &token);
+    relay_route.port = Some(sshd_port);
+    let mut direct_route = config::Route::new("直连", "retty-test");
+    direct_route.port = Some(sshd_port);
+    let relay_id = relay_route.id.clone();
+    let direct_id = direct_route.id.clone();
+    machine.routes = vec![relay_route, direct_route];
+    machine.route_policy = config::RoutePolicy::Priority;
+
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+    let _guard = TestServer(base.clone());
+    let host = machine.id.clone();
+    let mut page = config::WorkPage::new("工作区", &machine);
+    page.cwd = base.clone();
+    cfg.active_page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+    cfg.save(&dir.path().join("config.json")).unwrap();
+
+    let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
+    rt.frame(0.0);
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().alive()),
+        "blind relay failover failed: {:?}",
+        rt.state.focused_session().unwrap().status()
+    );
+    assert_eq!(
+        rt.state.hosts.route_id(&host).as_deref(),
+        Some(relay_id.as_str())
+    );
+    assert_eq!(
+        rt.state.hosts.route_label(&host).as_deref(),
+        Some("镜面中继")
+    );
+
+    let daemon_id = rt.state.focused_session().unwrap().daemon_id().unwrap();
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("export MIRROR_VAL=777 && echo RELAY_OK_$MIRROR_VAL\r");
+    assert!(
+        wait(&mut rt, |s| has_result_line(&screen(s), "RELAY_OK_777")),
+        "screen after relay send: {:?} status={:?}",
+        screen(&rt.state),
+        rt.state.focused_session().unwrap().status()
+    );
+
+    // Make-Before-Break live switch: Blind Public Relay -> Direct SSH.
+    rt.state.switch_route(&host, &direct_id);
+    assert!(
+        wait(&mut rt, |s| {
+            s.hosts.route_id(&host).as_deref() == Some(direct_id.as_str())
+                && s.hosts.switching_route(&host).is_none()
+        }),
+        "relay->direct switch failed: {:?}",
+        rt.state.notice
+    );
+    assert_eq!(
+        rt.state.focused_session().unwrap().daemon_id(),
+        Some(daemon_id)
+    );
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("echo DIRECT_STILL_$MIRROR_VAL\r");
+    assert!(wait(&mut rt, |s| has_result_line(
+        &screen(s),
+        "DIRECT_STILL_777"
+    )));
+
+    // Make-Before-Break live switch back: Direct SSH -> Blind Public Relay.
+    rt.state.switch_route(&host, &relay_id);
+    assert!(
+        wait(&mut rt, |s| {
+            s.hosts.route_id(&host).as_deref() == Some(relay_id.as_str())
+                && s.hosts.switching_route(&host).is_none()
+        }),
+        "direct->relay switch failed: {:?}",
+        rt.state.notice
+    );
+    assert_eq!(
+        rt.state.focused_session().unwrap().daemon_id(),
+        Some(daemon_id)
+    );
+    rt.state
+        .focused_session()
+        .unwrap()
+        .send("echo RELAY_AGAIN_$MIRROR_VAL\r");
+    assert!(wait(&mut rt, |s| has_result_line(
+        &screen(s),
+        "RELAY_AGAIN_777"
+    )));
+
+    let id = rt.state.focused_id().unwrap();
+    rt.state.close_terminal(id);
+    let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
+    assert!(wait(&mut rt, |_| client.list().unwrap().is_empty()));
+    client.shutdown(false).unwrap();
+    relay_agent.stop();
 }
