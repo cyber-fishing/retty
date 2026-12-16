@@ -39,6 +39,7 @@ use retty_daemon::queries;
 #[path = "../daemon/src/queries.rs"]
 mod queries;
 mod render;
+mod scratchpad;
 #[cfg(unix)]
 use retty_daemon::shell;
 #[cfg(not(unix))]

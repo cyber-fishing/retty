@@ -226,6 +226,9 @@ impl AppState {
         self.panel = Panel::None;
         self.tools_open = false;
         self.tools_machine = None;
+        self.scratchpad.zoom_target = None;
+        self.scratchpad.setup_open = false;
+        self.scratchpad.drop_hover = false;
         self.settings_parent = None;
         self.server_other_tab = None;
         self.focus_form = false;
@@ -249,6 +252,10 @@ impl AppState {
 
     pub fn connections_open(&self) -> bool {
         self.tools_open && matches!(self.drawer_tab, DrawerTab::Connections)
+    }
+
+    pub fn scratchpad_open(&self) -> bool {
+        self.tools_open && matches!(self.drawer_tab, DrawerTab::Scratchpad)
     }
 
     pub(crate) fn confirming_removal(&self) -> bool {
@@ -333,6 +340,18 @@ impl AppState {
             self.close_drawer();
             return;
         }
+        if self.scratchpad_open() {
+            if self.scratchpad.zoom_target.is_some() {
+                self.scratchpad.close_zoom();
+                return;
+            }
+            if self.scratchpad.setup_open {
+                self.scratchpad.setup_open = false;
+                return;
+            }
+            self.close_drawer();
+            return;
+        }
         if self.tools_open {
             self.close_drawer();
             return;
@@ -398,6 +417,10 @@ impl AppState {
             }
         }
         self.drawer_tab = tab;
+        if tab == DrawerTab::Scratchpad {
+            self.scratchpad.mark_active_read();
+            self.scratchpad.prefetch_active_note_images();
+        }
         self.save();
     }
 
@@ -407,6 +430,9 @@ impl AppState {
         }
         self.tools_open = false;
         self.tools_machine = None;
+        self.scratchpad.zoom_target = None;
+        self.scratchpad.setup_open = false;
+        self.scratchpad.drop_hover = false;
         #[cfg(unix)]
         {
             self.inbox.actions = None;
@@ -426,6 +452,18 @@ impl AppState {
     }
 
     pub fn toggle_tools(&mut self) {
+        if self.scratchpad_open() {
+            if self.scratchpad.zoom_target.is_some() {
+                self.scratchpad.close_zoom();
+                return;
+            }
+            if self.scratchpad.setup_open {
+                self.scratchpad.setup_open = false;
+                return;
+            }
+            self.close_drawer();
+            return;
+        }
         if self.tools_open {
             self.close_drawer();
         } else {
@@ -515,6 +553,198 @@ impl AppState {
             self.inbox.select(crate::inbox::Filter::All);
             self.inbox.search_open = false;
             self.inbox.clear_search();
+        }
+    }
+
+    pub fn open_scratchpad(&mut self) {
+        self.select_drawer_tab(DrawerTab::Scratchpad);
+    }
+
+    pub fn toggle_scratchpad(&mut self) {
+        if self.scratchpad_open() {
+            self.close_drawer();
+        } else {
+            self.open_scratchpad();
+        }
+    }
+
+    pub fn accepts_scratchpad_drop(&self, paths: &[std::path::PathBuf]) -> bool {
+        if !self.scratchpad_open() || paths.is_empty() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            crate::file_drop::acceptable_paths(paths)
+        }
+        #[cfg(not(unix))]
+        {
+            paths.len() <= 256
+                && paths
+                    .iter()
+                    .all(|p| p.to_str().is_some_and(|s| !s.chars().any(char::is_control)))
+        }
+    }
+
+    pub fn drop_scratchpad_files(&mut self, files: Vec<std::path::PathBuf>) {
+        self.scratchpad.drop_hover = false;
+        if !self.accepts_scratchpad_drop(&files) {
+            return;
+        }
+        let target_host = self.config.active_page().machine_id.clone();
+        #[cfg(unix)]
+        {
+            let remote_machine = self
+                .config
+                .machine(&target_host)
+                .filter(|m| !m.is_local())
+                .cloned();
+            let remote_target = if let Some(machine) = remote_machine {
+                if !machine.remote_daemon {
+                    self.warn(tr!("paste.cacheNeedsDaemon"));
+                    return;
+                }
+                match crate::upload::Target::new(&machine, self.hosts.control(&machine.id)) {
+                    Ok(target) => Some(target),
+                    Err(err) => {
+                        self.warn(err);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            self.scratchpad
+                .stage_dropped_files(files, target_host, remote_target);
+        }
+        #[cfg(not(unix))]
+        {
+            self.scratchpad.stage_dropped_files(files, target_host);
+        }
+    }
+
+    /// Cleanly injects the Scratchpad draft (plus validated attachments) into the focused
+    /// terminal without any boilerplate suffix and without auto-submitting Enter.
+    pub fn inject_scratchpad(&mut self) {
+        if self.scratchpad.injecting {
+            self.acknowledge(tr!("scratchpad.staging"));
+            return;
+        }
+        let Some(id) = self.focused_id() else {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        };
+        let Some(session) = self.session(id) else {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        };
+        if !session.alive() {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        }
+        let combined = match self.scratchpad.build_injection_text() {
+            Ok(text) => text,
+            Err(err) => {
+                self.warn(err);
+                return;
+            }
+        };
+        let as_file = self.scratchpad.effective_as_file();
+        if !as_file {
+            session.paste(&combined);
+            self.close_drawer();
+            self.acknowledge(tr!("scratchpad.injected"));
+            return;
+        }
+        #[cfg(unix)]
+        if session.is_remote() {
+            let instance = session.instance();
+            let page_id = session.page_id.clone();
+            let Some(machine) = self
+                .config
+                .page(&page_id)
+                .and_then(|p| self.config.machine(&p.machine_id))
+            else {
+                self.warn(tr!("scratchpad.noTerminal"));
+                return;
+            };
+            if !session.hosted_remote {
+                self.warn(tr!("paste.cacheNeedsDaemon"));
+                return;
+            }
+            match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
+                Ok(target) => {
+                    self.scratchpad
+                        .stage_remote_draft(id, instance, combined, target);
+                    self.acknowledge(tr!("scratchpad.staging"));
+                }
+                Err(err) => self.warn(err),
+            }
+            return;
+        }
+        match crate::scratchpad::Scratchpad::stage_local_draft(&combined) {
+            Ok(quoted_path) => {
+                if let Some(session) = self.session(id)
+                    && session.alive()
+                {
+                    session.paste(&quoted_path);
+                    self.close_drawer();
+                    self.acknowledge(tr!("scratchpad.injectedFile"));
+                }
+            }
+            Err(err) => self.warn(err),
+        }
+    }
+
+    /// Injects the one-time self-setup prompt into the focused terminal (waiting for Enter)
+    /// so the running Agent can configure Retty's Skill following its own conventions.
+    pub fn inject_agent_setup_prompt(&mut self) {
+        let Some(id) = self.focused_id() else {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        };
+        let Some(session) = self.session(id) else {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        };
+        if !session.alive() {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        }
+        let prompt =
+            crate::scratchpad::agent_onboarding_prompt(self.appearance().language.messages());
+        session.paste(&prompt);
+        self.scratchpad.setup_open = false;
+        self.close_drawer();
+        self.acknowledge(tr!("scratchpad.setupInjected"));
+    }
+
+    #[cfg(unix)]
+    pub fn open_inbox_file_in_scratchpad(&mut self, id: retty_daemon::TransferId) {
+        let Some((path, name, host, machine)) = self
+            .inbox
+            .entries
+            .iter()
+            .find(|e| e.record.file.id == id && e.phase == crate::inbox::Phase::Received)
+            .map(|e| {
+                (
+                    e.record.path(&self.inbox.root),
+                    e.record.file.name.clone(),
+                    e.record.host.clone(),
+                    e.record.machine.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        match self
+            .scratchpad
+            .open_markdown_file(&path, &name, &host, &machine)
+        {
+            Ok(()) => {
+                self.inbox.mark_read(id);
+                self.select_drawer_tab(DrawerTab::Scratchpad);
+            }
+            Err(err) => self.warn(err),
         }
     }
 

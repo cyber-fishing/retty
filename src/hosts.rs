@@ -1088,6 +1088,7 @@ impl AppState {
 
     pub fn disconnect_host(&mut self, host: &str) {
         self.inbox.disconnect(host);
+        self.scratchpad.disconnect(host);
         self.cancel_host_recovery(host);
         self.hosts.discovery.remove(host);
         self.hosts.route_switches.remove(host);
@@ -1312,7 +1313,10 @@ impl AppState {
         else {
             return;
         };
-        self.inbox.watch(host, &machine.name, discovered.socket);
+        self.inbox
+            .watch(host, &machine.name, discovered.socket.clone());
+        self.scratchpad
+            .watch(host, &machine.name, discovered.socket);
         let mut attached: HashSet<SessionId> = self
             .sessions
             .iter()
@@ -1429,7 +1433,10 @@ impl AppState {
                 source.syncing.store(false, Ordering::Release);
                 if let Some(machine) = self.config.machine(&host) {
                     match result {
-                        Ok(socket) => self.inbox.watch(&host, &machine.name, socket),
+                        Ok(socket) => {
+                            self.inbox.watch(&host, &machine.name, socket.clone());
+                            self.scratchpad.watch(&host, &machine.name, socket);
+                        }
                         Err(error) => {
                             self.warn(tr!("host.inbox", name = machine.name, error = error))
                         }
@@ -1508,7 +1515,9 @@ impl AppState {
                         self.connect_remote(tab_id);
                     }
                     if let Some(machine) = self.config.machine(&host) {
-                        self.inbox.watch(&host, &machine.name, switched.socket);
+                        self.inbox
+                            .watch(&host, &machine.name, switched.socket.clone());
+                        self.scratchpad.watch(&host, &machine.name, switched.socket);
                         self.acknowledge(tr!(
                             "route.switched",
                             name = machine.name,
@@ -1607,7 +1616,8 @@ impl AppState {
                     if let Some(socket) = socket
                         && let Some(machine) = self.config.machine(&host)
                     {
-                        self.inbox.watch(&host, &machine.name, socket);
+                        self.inbox.watch(&host, &machine.name, socket.clone());
+                        self.scratchpad.watch(&host, &machine.name, socket);
                     }
                     if opened.run_init
                         && let Some(session) = self.session(id)

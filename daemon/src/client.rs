@@ -477,6 +477,34 @@ impl ShutdownHandle {
 /// A connection used only for receiving outbox changes, including the initial snapshot.
 pub struct FileSubscription(UnixStream);
 
+/// A connection used only for receiving Scratchpad note updates, including the initial snapshot.
+pub struct NoteSubscription(UnixStream);
+
+fn note_list(response: Response) -> io::Result<Vec<crate::Note>> {
+    let Response::Notes(items) = response else {
+        return Err(unexpected(response));
+    };
+    if items.len() > crate::notes::MAX_STORED_NOTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many stored notes",
+        ));
+    }
+    for item in &items {
+        item.validate()?;
+    }
+    Ok(items)
+}
+
+impl NoteSubscription {
+    pub fn recv(&mut self) -> io::Result<Vec<crate::Note>> {
+        note_list(check(read_message(&mut self.0, RESPONSE_LIMIT)?)?)
+    }
+    pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
+        Ok(ShutdownHandle(self.0.try_clone()?, Default::default()))
+    }
+}
+
 fn files(response: Response) -> io::Result<Vec<crate::Transfer>> {
     let Response::Files(items) = response else {
         return Err(unexpected(response));
@@ -605,6 +633,140 @@ impl Client {
             id: item.id,
             sha256: item.sha256.clone(),
         })
+    }
+
+    pub fn subscribe_notes(path: &Path) -> io::Result<NoteSubscription> {
+        let mut client = Self::connect(path)?;
+        write_message(
+            &mut client.stream,
+            &Request::Notes { watch: true },
+            REQUEST_LIMIT,
+        )?;
+        client.stream.set_read_timeout(None)?;
+        Ok(NoteSubscription(client.stream))
+    }
+
+    pub fn notes(&mut self) -> io::Result<Vec<crate::Note>> {
+        note_list(self.call(&Request::Notes { watch: false })?)
+    }
+
+    pub fn delete_note(&mut self, id: crate::NoteId) -> io::Result<()> {
+        self.ack(&Request::DeleteNote { id })
+    }
+
+    pub fn clear_notes(&mut self) -> io::Result<()> {
+        self.ack(&Request::ClearNotes)
+    }
+
+    /// Submits a Markdown note and streams any already-open bundled images.
+    pub fn post_note(
+        path: &Path,
+        title: String,
+        session_id: Option<SessionId>,
+        body: &str,
+        images: &mut [(crate::NoteImageOffer, std::fs::File)],
+    ) -> io::Result<crate::Note> {
+        use std::io::{Read, Seek, Write};
+        if body.len() > crate::MAX_NOTE_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "note body exceeds 256 KiB limit",
+            ));
+        }
+        if images.len() > crate::MAX_NOTE_IMAGES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many note images (max 16)",
+            ));
+        }
+        let mut total = 0u64;
+        let mut offers = Vec::with_capacity(images.len());
+        for (offer, file) in images.iter_mut() {
+            offer.validate()?;
+            file.rewind()?;
+            total = total.saturating_add(offer.bytes);
+            offers.push(offer.clone());
+        }
+        if total > crate::MAX_NOTE_TOTAL_IMAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "total note images exceed 32 MiB limit",
+            ));
+        }
+        let mut client = Self::connect(path)?;
+        client
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(60)))?;
+        client
+            .stream
+            .set_write_timeout(Some(Duration::from_secs(60)))?;
+        client.ack(&Request::PostNote {
+            title,
+            session_id,
+            body_bytes: body.len() as u64,
+            images: offers,
+        })?;
+        client.stream.write_all(body.as_bytes())?;
+        for (offer, file) in images.iter_mut() {
+            if io::copy(&mut file.take(offer.bytes), &mut client.stream)? != offer.bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "note image changed while sending",
+                ));
+            }
+        }
+        client.stream.flush()?;
+        match check(read_message(&mut client.stream, RESPONSE_LIMIT)?)? {
+            Response::Note(note) => {
+                note.validate()?;
+                Ok(note)
+            }
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// Fetches one bundled note image and verifies exact length and SHA-256.
+    pub fn fetch_note_image(
+        path: &Path,
+        note_id: crate::NoteId,
+        sha256: &str,
+        expected_bytes: u64,
+    ) -> io::Result<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        crate::notes::check_sha256(sha256)?;
+        if expected_bytes == 0 || expected_bytes > crate::MAX_NOTE_IMAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid expected note image size",
+            ));
+        }
+        let mut client = Self::connect(path)?;
+        client
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(60)))?;
+        client
+            .stream
+            .set_write_timeout(Some(Duration::from_secs(30)))?;
+        client.ack(&Request::FetchNoteImage {
+            note_id,
+            sha256: sha256.to_owned(),
+        })?;
+        let mut bytes = vec![0u8; expected_bytes as usize];
+        client.stream.read_exact(&mut bytes)?;
+        let digest = Sha256::digest(&bytes);
+        let mut actual = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual, "{b:02x}");
+        }
+        if actual != sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "note image digest mismatch",
+            ));
+        }
+        Ok(bytes)
     }
 }
 

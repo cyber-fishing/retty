@@ -172,11 +172,16 @@ impl Session {
             })
             .map_err(io::Error::other)?;
         crate::locale::enable_pty_utf8(&*pair.master);
+        let id = SessionId::new_v4();
         let mut command = CommandBuilder::new(&shell);
         command.args(&spec.args);
         command.cwd(&cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        command.env("TERM_PROGRAM", "Retty");
+        command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        command.env("RETTY_SESSION_ID", id.to_string());
+        command.env("RETTY_CAPABILITIES", crate::skill::CAPABILITIES);
         crate::locale::apply_to_pty_command(&mut command, &spec.env, &[]);
         for (key, value) in &spec.env {
             command.env(key, value);
@@ -194,7 +199,7 @@ impl Session {
         };
         let (rows, cols) = nonzero(size);
         let info = SessionInfo {
-            id: SessionId::new_v4(),
+            id,
             pid,
             shell,
             args: spec.args,

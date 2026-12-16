@@ -22,7 +22,7 @@ ttf-parser = "0.25.1"
 
 [dependencies]
 rune-i18n.workspace = true
-rune-kit-core = { default-features = false, git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+rune-kit-core = { default-features = false, features = ["markdown", "syntax", "mermaid", "math"], git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
 rune = { features = ["tooling", "native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
 portable-pty = "0.9.0"
 retty-vt = { path = "vt" }

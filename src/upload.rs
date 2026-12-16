@@ -178,14 +178,25 @@ impl Target {
         png: &[u8],
         cancel: &Cancellation,
     ) -> Result<String> {
+        self.stage_bytes_cancellable(png, "clipboard.png", cancel)
+    }
+
+    /// Streams bounded in-memory bytes (for example a long Scratchpad Markdown draft
+    /// or clipboard PNG) into the remote daemon's private cache directory.
+    pub(crate) fn stage_bytes_cancellable(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        cancel: &Cancellation,
+    ) -> Result<String> {
         cancel.check()?;
         let mut file = tempfile::tempfile().map_err(io_error)?;
-        file.write_all(png).map_err(io_error)?;
+        file.write_all(bytes).map_err(io_error)?;
         file.rewind().map_err(io_error)?;
         self.publish_cancellable(
-            &format!("--sha256 {:x}", Sha256::digest(png)),
+            &format!("--sha256 {:x}", Sha256::digest(bytes)),
             Some(file),
-            "clipboard.png",
+            name,
             false,
             cancel,
         )

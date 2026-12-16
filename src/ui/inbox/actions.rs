@@ -98,6 +98,15 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             s.inbox.actions = None;
             s.inbox.clear_confirmations();
         });
+    if crate::scratchpad::is_markdown_path(&name) {
+        body = body.child(item(
+            ui,
+            format!("open-in-scratchpad-{id}"),
+            tr!(ui, "scratchpad.openFromInbox"),
+            &DOCUMENT,
+            move |s, _| s.open_inbox_file_in_scratchpad(id),
+        ));
+    }
     body = body
         .child(item(
             ui,

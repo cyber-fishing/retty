@@ -144,6 +144,7 @@ pub struct AppState {
     pub history_job: Option<crate::history::Task>,
     #[cfg(unix)]
     pub inbox: crate::inbox::Inbox,
+    pub scratchpad: crate::scratchpad::Scratchpad,
     #[cfg(unix)]
     pub(crate) file_send_tx: std::sync::mpsc::Sender<FileSendOutcome>,
     #[cfg(unix)]
@@ -381,6 +382,7 @@ pub enum DrawerTab {
     Connections,
     #[cfg(unix)]
     Inbox,
+    Scratchpad,
 }
 
 /// Mutually exclusive forms and popovers.
@@ -444,6 +446,7 @@ impl AppState {
         {
             state.inbox = crate::inbox::Inbox::new(dir.join("inbox"), wake.clone());
         }
+        state.scratchpad.set_waker(wake.clone());
         state.wake = wake;
         state.persistence = Some(persistence);
         if state.config.persist_sessions && std::env::var_os("RETTY_NO_DAEMON").is_none() {
@@ -481,6 +484,9 @@ impl AppState {
         {
             state
                 .inbox
+                .watch(&local.id, &local.name, link.socket.clone());
+            state
+                .scratchpad
                 .watch(&local.id, &local.name, link.socket.clone());
         }
         let startup_notice = state.notice.take();
@@ -528,6 +534,7 @@ impl AppState {
             history_job: None,
             #[cfg(unix)]
             inbox: crate::inbox::Inbox::new(PathBuf::new(), Default::default()),
+            scratchpad: crate::scratchpad::Scratchpad::new(Default::default()),
             #[cfg(unix)]
             file_send_tx,
             #[cfg(unix)]
@@ -793,7 +800,14 @@ impl AppState {
                             .unwrap_or_else(|| {
                                 retty_daemon::short_build_id(retty_daemon::build_id())
                             });
+                        let sock = link.socket.clone();
                         self.daemon = Some(link);
+                        if let Some(local) = self.config.machines.iter().find(|m| m.is_local()) {
+                            let id = local.id.clone();
+                            let name = local.name.clone();
+                            self.inbox.watch(&id, &name, sock.clone());
+                            self.scratchpad.watch(&id, &name, sock);
+                        }
                         self.acknowledge(tr!("daemon.upgraded", version = version));
                     }
                     Err(error) => self.warn(error),
@@ -1133,6 +1147,33 @@ impl AppState {
                 self.warn(issue);
             } else if let Some(message) = confirmation {
                 self.acknowledge(message);
+            }
+        }
+        {
+            changed |= self.scratchpad.zoom.poll(clock, tx);
+            let (sp_changed, arrived, staged) = self.scratchpad.poll(self.scratchpad_open());
+            changed |= sp_changed;
+            if let Some(title) = arrived
+                && !self.scratchpad_open()
+            {
+                self.acknowledge(tr!("scratchpad.arrived", title = title));
+            }
+            for done in staged {
+                match done.result {
+                    Ok(quoted_path) => {
+                        if let Some(session) = self.session(done.terminal)
+                            && session.instance() == done.session_instance
+                            && session.alive()
+                        {
+                            session.paste(&quoted_path);
+                            self.close_drawer();
+                            self.acknowledge(tr!("scratchpad.injectedFile"));
+                        } else {
+                            self.warn(tr!("scratchpad.noTerminal"));
+                        }
+                    }
+                    Err(error) => self.warn(error),
+                }
             }
         }
         let focused = self.focused_id();

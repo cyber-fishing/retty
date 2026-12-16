@@ -536,6 +536,14 @@ impl AppState {
                 self.back();
                 return true;
             }
+            if self.scratchpad_open() && event.mods.cmd && event.key == Key::Enter {
+                self.inject_scratchpad();
+                return true;
+            }
+            if event.is_command('e') && event.mods.shift {
+                self.toggle_scratchpad();
+                return true;
+            }
             if event.is_command('b') {
                 self.close_drawer();
                 return true;
@@ -680,6 +688,8 @@ impl AppState {
             self.open_settings();
         } else if cfg!(unix) && event.is_command('i') && event.mods.shift {
             self.open_inbox();
+        } else if event.is_command('e') && event.mods.shift {
+            self.open_scratchpad();
         } else if event.is_command(']') || (shift && event.is_command('}')) {
             self.cycle_terminal(1);
         } else if event.is_command('[') || (shift && event.is_command('{')) {

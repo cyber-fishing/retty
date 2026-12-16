@@ -617,9 +617,9 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
         tr!(ui, "tools.toggle")
     };
     #[cfg(unix)]
-    let inbox_count = state.inbox.unread() + state.inbox.pending();
+    let inbox_count = state.inbox.unread() + state.inbox.pending() + state.scratchpad.unread();
     #[cfg(not(unix))]
-    let inbox_count = 0usize;
+    let inbox_count = state.scratchpad.unread();
     let badge = (inbox_count > 0).then(|| {
         row()
             .key("unread-count")

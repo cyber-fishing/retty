@@ -8,6 +8,7 @@ mod icons;
 #[cfg(unix)]
 mod inbox;
 mod panes;
+mod scratchpad;
 mod sidebar;
 mod split;
 mod switcher;
@@ -141,6 +142,7 @@ fn button(ui: &Ui, node: El) -> El {
 
 pub const SIDEBAR_WIDTH: f32 = 226.0;
 const DRAWER_WIDTH: f32 = 408.;
+const DRAWER_WIDE_WIDTH: f32 = 640.;
 const TITLEBAR_HEIGHT: f32 = 52.0;
 pub fn sidebar_width(width: f32) -> f32 {
     if width < 940. {
@@ -384,8 +386,30 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
 fn dialog(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
     layer(ui, state, body, width, height, false)
 }
+fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
+    let mut kit = rune_kit_core::Kit::neutral(ui.dark);
+    kit.c.bg_accent = ui.accent;
+    kit.c.border_focus = ui.accent;
+    kit.c.bg_base = ui.panel_bg;
+    kit.c.bg_deep = ui.field_bg;
+    kit.c.bg_button_neutral = ui.raised;
+    kit.c.layer_01 = ui.panel_bg;
+    kit.c.layer_02 = ui.field_bg;
+    kit.c.layer_03 = ui.raised;
+    kit.c.text_base = ui.foreground;
+    kit.c.text_muted = ui.muted;
+    kit.c.border_base = ui.foreground.alpha(0.11);
+    kit.c.border_strong = ui.foreground.alpha(0.18);
+    kit
+}
+
 fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
-    layer(ui, state, body, DRAWER_WIDTH, ui.panel.height, true)
+    let width = if state.scratchpad_open() && state.scratchpad.wide {
+        DRAWER_WIDE_WIDTH
+    } else {
+        DRAWER_WIDTH
+    };
+    layer(ui, state, body, width, ui.panel.height, true)
 }
 
 // Transient messages never participate in layout, hit testing or focus.

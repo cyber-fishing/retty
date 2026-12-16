@@ -8,6 +8,7 @@ mod files;
 mod groups;
 mod input;
 mod monkey;
+mod scratchpad;
 mod sessions;
 #[cfg(unix)]
 mod ssh;

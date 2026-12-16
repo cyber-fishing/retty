@@ -24,8 +24,10 @@ struct Shared {
     holder: Option<Arc<crate::holder::Pool>>,
     private: bool,
     exe: Option<std::path::PathBuf>,
+    skill_path: Option<std::path::PathBuf>,
     stopping: std::sync::atomic::AtomicBool,
     outbox: crate::transfer::Outbox,
+    notes: crate::notes::Notes,
     relay: crate::relay_host::RelayHost,
     socket: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
@@ -79,18 +81,22 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
             });
         }
     }
+    let abs_public = std::path::absolute(public)?;
+    let skill_path = crate::skill::sync_skill_file(&abs_public).ok();
     let state = Arc::new(Shared {
         holder,
         private,
         exe: std::env::current_exe().ok(),
+        skill_path,
         stopping: Default::default(),
         outbox: crate::transfer::Outbox::open(path),
+        notes: crate::notes::Notes::open(path),
         relay: if private {
             crate::relay_host::RelayHost::disabled()
         } else {
             crate::relay_host::RelayHost::open(path)
         },
-        socket: std::path::absolute(public)?,
+        socket: abs_public,
         sessions: Mutex::default(),
         shutdown: Notify::new(),
     });
@@ -352,6 +358,42 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                 return blocking(move || state.relay.serve_mesh_send(socket, node, name, bytes))
                     .await;
             }
+            Ok(Request::PostNote {
+                title,
+                session_id,
+                body_bytes,
+                images,
+            }) => {
+                let socket = reader
+                    .reunite(writer)
+                    .map_err(io::Error::other)?
+                    .into_std()?;
+                return blocking(move || {
+                    state
+                        .notes
+                        .serve_post(socket, title, session_id, body_bytes, images)
+                })
+                .await;
+            }
+            Ok(Request::FetchNoteImage { note_id, sha256 }) => {
+                let socket = reader
+                    .reunite(writer)
+                    .map_err(io::Error::other)?
+                    .into_std()?;
+                return blocking(move || state.notes.serve_fetch_image(socket, note_id, &sha256))
+                    .await;
+            }
+            Ok(Request::Notes { watch: true }) => {
+                let mut updates = state.notes.changed.subscribe();
+                loop {
+                    let list = Response::Notes(state.notes.list());
+                    write_response(&mut writer, &list).await?;
+                    tokio::select! {
+                        _ = reader.read_u8() => return Ok(()),
+                        _ = updates.changed() => {}
+                    }
+                }
+            }
             Ok(Request::Outbox { watch: true }) => {
                 // The initial list and each change are pushed over one SSH
                 // channel. An idle inbox sends no polling traffic.
@@ -469,6 +511,17 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             },
         }),
         Request::Outbox { watch: false } => Response::Files(state.outbox.list()),
+        Request::Notes { watch: false } => Response::Notes(state.notes.list()),
+        Request::DeleteNote { id } => {
+            let state = state.clone();
+            blocking(move || state.notes.delete(id)).await?;
+            Response::Ack
+        }
+        Request::ClearNotes => {
+            let state = state.clone();
+            blocking(move || state.notes.clear()).await?;
+            Response::Ack
+        }
         Request::Received { id, sha256 } => {
             let state = state.clone();
             blocking(move || state.outbox.received(id, &sha256)).await?;
@@ -565,6 +618,9 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                 "RETTY_SOCKET".into(),
                 state.socket.to_string_lossy().into_owned(),
             ));
+            if let Some(skill) = state.skill_path.as_ref() {
+                env.push(("RETTY_SKILL".into(), skill.to_string_lossy().into_owned()));
+            }
             if let Some(exe) = state.exe.as_ref() {
                 env.push(("RETTY_CLI".into(), exe.to_string_lossy().into_owned()));
                 if exe.file_name().is_some_and(|name| name == "daemon")
@@ -656,6 +712,9 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::Offer { .. }
         | Request::Fetch { .. }
         | Request::MeshSend { .. }
+        | Request::PostNote { .. }
+        | Request::FetchNoteImage { .. }
+        | Request::Notes { watch: true }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }

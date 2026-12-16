@@ -1581,3 +1581,149 @@ sleep 15"#,
     );
     client.close(id).unwrap();
 }
+
+#[test]
+fn pty_exposes_retty_env_contract_skill_file_and_context_cli() {
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let spec = CreateSpec {
+        shell: Some(PathBuf::from("/bin/sh")),
+        ..CreateSpec::default()
+    };
+    let info = client.create(spec).unwrap();
+    let id = info.id;
+
+    let cmd = "printf 'ENV=%s|%s|%s\\n' \"$TERM_PROGRAM\" \"$RETTY_SESSION_ID\" \"$RETTY_CAPABILITIES\"\r";
+    client.input(id, cmd.as_bytes()).unwrap();
+    let expected_env = format!("ENV=Retty|{id}|{}", retty_daemon::skill::CAPABILITIES);
+    wait_snapshot(&mut client, id, &expected_env);
+
+    // RETTY_SKILL points to an authoritative SKILL.md inside the daemon directory.
+    let skill_path = daemon.socket.parent().unwrap().join("SKILL.md");
+    assert!(
+        skill_path.is_file(),
+        "expected synced {}",
+        skill_path.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&skill_path).unwrap(),
+        retty_daemon::skill::SKILL_MD
+    );
+
+    // `retty skill` outputs exact SKILL_MD and `retty context --json` reports live capabilities.
+    let skill_out = daemon_cmd(&daemon).arg("skill").output().unwrap();
+    assert!(skill_out.status.success());
+    assert_eq!(
+        String::from_utf8(skill_out.stdout).unwrap(),
+        retty_daemon::skill::SKILL_MD
+    );
+
+    let ctx_out = daemon_cmd(&daemon)
+        .env("TERM_PROGRAM", "Retty")
+        .env("RETTY_SOCKET", &daemon.socket)
+        .env("RETTY_SESSION_ID", id.to_string())
+        .env("RETTY_SKILL", &skill_path)
+        .args(["context", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ctx_out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&ctx_out.stderr)
+    );
+    let ctx: serde_json::Value = serde_json::from_slice(&ctx_out.stdout).unwrap();
+    assert_eq!(ctx["in_retty"], true);
+    assert_eq!(ctx["daemon_connected"], true);
+    assert_eq!(ctx["daemon_protocol"], retty_daemon::PROTOCOL_VERSION);
+    assert_eq!(ctx["session_id"], id.to_string());
+    let formats = ctx["scratchpad_formats"].as_array().unwrap();
+    assert!(formats.iter().any(|v| v == "latex-math"));
+    assert!(formats.iter().any(|v| v == "embedded-images"));
+    assert!(formats.iter().any(|v| v == "mermaid"));
+
+    client.close(id).unwrap();
+}
+
+#[test]
+fn notes_push_stream_bundle_local_images_and_reject_symlinks() {
+    let daemon = Daemon::start();
+    let mut sub = Client::subscribe_notes(&daemon.socket).unwrap();
+    assert!(sub.recv().unwrap().is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    // Valid 1x1 PNG bytes.
+    let png_bytes = include_bytes!("../../assets/tray-18.png");
+    let png_path = dir.path().join("loss.png");
+    std::fs::write(&png_path, png_bytes).unwrap();
+    let link_path = dir.path().join("sneaky.png");
+    std::os::unix::fs::symlink(&png_path, &link_path).unwrap();
+
+    let md = "# Experiment Summary\n\n$\\mathcal{L} = 0.42$\n\n![Loss Curve](./loss.png)\n![Symlink](./sneaky.png)\n";
+    let md_path = dir.path().join("summary.md");
+    std::fs::write(&md_path, md).unwrap();
+
+    let session_id = retty_daemon::SessionId::new_v4();
+    let out = daemon_cmd(&daemon)
+        .env("RETTY_SOCKET", &daemon.socket)
+        .env("RETTY_SESSION_ID", session_id.to_string())
+        .args(["note", "--file", md_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "retty note failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let warnings = reply["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "expected symlink warning: {warnings:?}");
+
+    let pushed = sub.recv().unwrap();
+    assert_eq!(pushed.len(), 1);
+    let note = &pushed[0];
+    assert_eq!(note.title, "Experiment Summary");
+    assert_eq!(note.session_id, Some(session_id));
+    assert_eq!(note.images.len(), 1);
+    assert_eq!(note.images[0].src, "./loss.png");
+    assert_eq!(note.images[0].name, "loss.png");
+
+    let fetched = Client::fetch_note_image(
+        &daemon.socket,
+        note.id,
+        &note.images[0].sha256,
+        note.images[0].bytes,
+    )
+    .unwrap();
+    assert_eq!(fetched.as_slice(), png_bytes);
+
+    let mut client = daemon.client();
+    client.delete_note(note.id).unwrap();
+    assert!(sub.recv().unwrap().is_empty());
+
+    // Post another via stdin and clear_notes.
+    let mut child = daemon_cmd(&daemon)
+        .env("RETTY_SOCKET", &daemon.socket)
+        .args(["note", "--title", "Quick Note"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Hello **Scratchpad**!")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(sub.recv().unwrap().len(), 1);
+
+    client.clear_notes().unwrap();
+    assert!(sub.recv().unwrap().is_empty());
+}
+
+fn daemon_cmd(daemon: &Daemon) -> Command {
+    let mut cmd = daemon_command();
+    cmd.env("RETTY_SOCKET", &daemon.socket);
+    cmd
+}

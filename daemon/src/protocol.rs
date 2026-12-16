@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        12
+        13
     };
 }
 
@@ -71,6 +71,11 @@ impl DaemonInfo {
     /// Protocol 4 can still serve an active shell and unpaced file requests.
     pub fn compatible(&self) -> bool {
         (4..=PROTOCOL_VERSION).contains(&self.protocol)
+    }
+
+    /// Protocol 13 adds Scratchpad notes and bundled image delivery.
+    pub fn supports_notes(&self) -> bool {
+        (13..=PROTOCOL_VERSION).contains(&self.protocol)
     }
 }
 
@@ -354,6 +359,32 @@ pub(crate) enum Request {
         name: String,
         bytes: u64,
     },
+    /// Submits a Markdown Scratchpad note with optional bundled local images.
+    /// After `Response::Ack`, the caller streams `body_bytes` UTF-8 Markdown
+    /// followed by each image's exact raw bytes in `images` order.
+    PostNote {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        body_bytes: u64,
+        #[serde(default)]
+        images: Vec<crate::NoteImageOffer>,
+    },
+    /// Lists or live-watches stored Scratchpad notes on this daemon.
+    Notes {
+        watch: bool,
+    },
+    /// Streams one bundled image blob belonging to a stored note after `Response::Ack`.
+    FetchNoteImage {
+        note_id: crate::NoteId,
+        sha256: String,
+    },
+    /// Removes one stored Scratchpad note from this daemon.
+    DeleteNote {
+        id: crate::NoteId,
+    },
+    /// Removes all stored Scratchpad notes from this daemon.
+    ClearNotes,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +451,8 @@ pub(crate) enum Response {
     MeshPeers(Vec<crate::MeshPeer>),
     MeshExec(crate::MeshExecResult),
     MeshSent(crate::MeshSendResult),
+    Note(crate::Note),
+    Notes(Vec<crate::Note>),
     Ack,
     Error { code: ErrorCode, message: String },
 }

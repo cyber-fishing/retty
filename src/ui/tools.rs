@@ -1052,10 +1052,11 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         )
 }
 
-#[cfg(unix)]
 fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
     use crate::app::DrawerTab;
+    #[cfg(unix)]
     let inbox_count = state.inbox.unread() + state.inbox.pending();
+    let scratch_count = state.scratchpad.unread();
     let mut group = row()
         .key("drawer-tabs")
         .grow(1.)
@@ -1066,22 +1067,39 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
         .px(3.)
         .fill(ui.field_bg)
         .radius(9.);
-    for (key, icon, label, choice, badge) in [
-        (
-            "drawer-tab-connections",
-            &TOOLS,
-            tr!(ui, "tools.tabConnections"),
-            DrawerTab::Connections,
-            0usize,
-        ),
-        (
-            "drawer-tab-inbox",
-            &INBOX,
-            tr!(ui, "inbox.title"),
-            DrawerTab::Inbox,
-            inbox_count,
-        ),
-    ] {
+    let mut tabs: Vec<(
+        &'static str,
+        &'static rune::Icon,
+        &'static str,
+        DrawerTab,
+        usize,
+        &'static str,
+    )> = vec![(
+        "drawer-tab-connections",
+        &TOOLS,
+        tr!(ui, "tools.tabConnections"),
+        DrawerTab::Connections,
+        0usize,
+        "",
+    )];
+    #[cfg(unix)]
+    tabs.push((
+        "drawer-tab-inbox",
+        &INBOX,
+        tr!(ui, "inbox.title"),
+        DrawerTab::Inbox,
+        inbox_count,
+        "drawer-inbox-count",
+    ));
+    tabs.push((
+        "drawer-tab-scratchpad",
+        &DOCUMENT,
+        tr!(ui, "scratchpad.title"),
+        DrawerTab::Scratchpad,
+        scratch_count,
+        "drawer-scratchpad-count",
+    ));
+    for (key, icon, label, choice, badge, badge_key) in tabs {
         let selected = state.drawer_tab == choice;
         let mut tab = button(ui, row())
             .key(key)
@@ -1092,8 +1110,8 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
             .flex_basis(0.)
             .grow(1.)
             .min_w(0.)
-            .px(8.)
-            .gap(6.)
+            .px(6.)
+            .gap(5.)
             .center()
             .radius(7.)
             .fill(if selected && ui.reduce_motion {
@@ -1125,14 +1143,14 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
             .child(
                 text(label)
                     .key(format!("{key}-label"))
-                    .font(label_font(12.5, if selected { 650. } else { 550. }))
+                    .font(label_font(12., if selected { 650. } else { 550. }))
                     .color(if selected { ui.foreground } else { ui.muted })
                     .truncate_fade(),
             );
         if badge > 0 {
             tab = tab.child(
                 row()
-                    .key("drawer-inbox-count")
+                    .key(badge_key)
                     .inert()
                     .min_w(17.)
                     .px(4.5)
@@ -1161,38 +1179,38 @@ pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> 
         .center_y()
         .gap(8.)
         .window_drag()
-        .preserve_focus_on_press(true);
+        .preserve_focus_on_press(true)
+        .child(drawer_tabs(ui, state));
     #[cfg(unix)]
-    {
-        header = header.child(drawer_tabs(ui, state));
-        if state.inbox_open() && state.inbox.filter != crate::inbox::Filter::Servers {
-            header = header.child(glyph_button(
-                ui,
-                "inbox-search-toggle",
-                tr!(ui, "inbox.search"),
-                &FIND,
-                |s, tx| {
-                    s.inbox.search_open = !s.inbox.search_open;
-                    if s.inbox.search_open {
-                        tx.focus("inbox-find", false)
-                    } else {
-                        s.inbox.clear_search()
-                    }
-                },
-            ));
-        }
+    if state.inbox_open() && state.inbox.filter != crate::inbox::Filter::Servers {
+        header = header.child(glyph_button(
+            ui,
+            "inbox-search-toggle",
+            tr!(ui, "inbox.search"),
+            &FIND,
+            |s, tx| {
+                s.inbox.search_open = !s.inbox.search_open;
+                if s.inbox.search_open {
+                    tx.focus("inbox-find", false)
+                } else {
+                    s.inbox.clear_search()
+                }
+            },
+        ));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = overlays;
-        header = header
-            .child(symbol(&TOOLS, 19., ui.accent))
-            .child(
-                text(tr!(ui, "tools.title"))
-                    .font(label_font(17., 700.))
-                    .color(ui.foreground),
-            )
-            .child(el().grow(1.));
+    if state.scratchpad_open() {
+        let wide = state.scratchpad.wide;
+        header = header.child(glyph_button(
+            ui,
+            "scratchpad-wide-toggle",
+            if wide {
+                tr!(ui, "scratchpad.narrow")
+            } else {
+                tr!(ui, "scratchpad.widen")
+            },
+            if wide { &SHRINK } else { &EXPAND },
+            |s, _| s.scratchpad.wide = !s.scratchpad.wide,
+        ));
     }
     header = header.child(glyph_button(
         ui,
@@ -1202,18 +1220,11 @@ pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> 
         |s, _| s.close_drawer(),
     ));
 
-    let content = {
+    let content = match state.drawer_tab {
+        crate::app::DrawerTab::Connections => connections_body(ui, state),
         #[cfg(unix)]
-        {
-            match state.drawer_tab {
-                crate::app::DrawerTab::Connections => connections_body(ui, state),
-                crate::app::DrawerTab::Inbox => super::inbox::body(ui, state, overlays),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            connections_body(ui, state)
-        }
+        crate::app::DrawerTab::Inbox => super::inbox::body(ui, state, overlays),
+        crate::app::DrawerTab::Scratchpad => super::scratchpad::body(ui, state, overlays),
     };
 
     col()

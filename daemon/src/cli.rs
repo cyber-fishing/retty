@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 
 pub const FILE_HELP: &str = "  retty sessions                   list hosted terminals
   retty observe SESSION_ID         follow a read-only screen, Ctrl+C to leave
+  retty note [--title TITLE] [--file PATH] [--cwd DIR] [--json]
+                                   push Markdown (+ LaTeX math & auto-bundled images) to Scratchpad
+  retty notes [--json]             list stored Scratchpad notes on this daemon
+  retty skill                      print the authoritative Retty Agent Skill (SKILL.md)
+  retty context [--json]           inspect Retty session environment and capabilities
   retty peers [--json]             list online daemon peers on connected hubs
   retty exec NODE [--cwd DIR] [--timeout SECS] [--json] [--] CMD [ARGS...]
                                    run a command on a peer daemon without SSH
@@ -617,6 +622,28 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             writeln!(stdout)?;
             return Ok(true);
         }
+        Some("note") => {
+            let path = resolve_socket()?;
+            note_cli(args, &path, implicit)?;
+            return Ok(true);
+        }
+        Some("notes") => {
+            let path = resolve_socket()?;
+            notes_cli(args, &path, implicit)?;
+            return Ok(true);
+        }
+        Some("skill") => {
+            if args.next().is_some_and(|a| a != "--help" && a != "-h") {
+                return Err(invalid("usage: retty skill"));
+            }
+            print!("{}", crate::skill::SKILL_MD);
+            return Ok(true);
+        }
+        Some("context") => {
+            let path = resolve_socket().ok();
+            context_cli(args, path.as_deref())?;
+            return Ok(true);
+        }
         Some("peers") => {
             let path = resolve_socket()?;
             peers_cli(args, &path, implicit)?;
@@ -757,6 +784,313 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
         println!("{}", serde_json::to_string(&items)?);
     }
     Ok(true)
+}
+
+fn note_cli(
+    mut args: impl Iterator<Item = OsString>,
+    socket: &Path,
+    implicit: bool,
+) -> io::Result<()> {
+    use std::io::Read;
+    let usage = "usage: retty note [--title TITLE] [--file PATH] [--cwd DIR] [--json]";
+    let mut title: Option<String> = None;
+    let mut file_path: Option<PathBuf> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--title" {
+            let val = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| invalid("--title requires a UTF-8 title"))?;
+            title = Some(val);
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--title=")) {
+            title = Some(val.to_owned());
+        } else if arg == "--file" || arg == "-f" {
+            let val = args
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid("--file requires a path"))?;
+            file_path = Some(val);
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--file=")) {
+            file_path = Some(PathBuf::from(val));
+        } else if arg == "--cwd" {
+            let val = args
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid("--cwd requires a directory"))?;
+            cwd = Some(val);
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--cwd=")) {
+            cwd = Some(PathBuf::from(val));
+        } else if arg == "-h" || arg == "--help" {
+            println!("{usage}");
+            return Ok(());
+        } else {
+            return Err(invalid(usage));
+        }
+    }
+
+    let (body, fallback_title, base_dir) = if let Some(path) = file_path {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|e| Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(invalid("expected a regular Markdown file"));
+        }
+        if meta.len() as usize > crate::MAX_NOTE_BODY_BYTES {
+            return Err(invalid("note file exceeds 256 KiB limit"));
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        f.read_to_end(&mut buf)?;
+        let body = String::from_utf8(buf).map_err(|_| invalid("note file must be valid UTF-8"))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned);
+        let dir = cwd.or_else(|| path.parent().map(Path::to_path_buf));
+        (body, name, dir)
+    } else {
+        let mut buf = Vec::new();
+        io::stdin()
+            .take((crate::MAX_NOTE_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > crate::MAX_NOTE_BODY_BYTES {
+            return Err(invalid("note stdin exceeds 256 KiB limit"));
+        }
+        let body = String::from_utf8(buf).map_err(|_| invalid("note input must be valid UTF-8"))?;
+        (body, None, cwd)
+    };
+
+    if body.trim().is_empty() {
+        return Err(invalid("note body is empty"));
+    }
+    let resolved_title = match title {
+        Some(t) if !t.trim().is_empty() => crate::notes::sanitize_title(&t),
+        _ => crate::notes::infer_title(&body, fallback_title.as_deref()),
+    };
+    let session_id = std::env::var("RETTY_SESSION_ID")
+        .ok()
+        .and_then(|raw| raw.parse().ok());
+    let base_dir = base_dir
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let mut bundled: Vec<(crate::NoteImageOffer, std::fs::File)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut total_image_bytes = 0u64;
+    for src in crate::notes::extract_local_images(&body) {
+        if bundled.len() >= crate::MAX_NOTE_IMAGES {
+            warnings.push(format!("skipped {src}: exceeded max 16 images"));
+            continue;
+        }
+        let raw_path = src.strip_prefix("file://").unwrap_or(&src);
+        let candidate = Path::new(raw_path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            base_dir.join(candidate)
+        };
+        let Some(name) = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+        else {
+            warnings.push(format!("skipped {src}: non-UTF-8 file name"));
+            continue;
+        };
+        if crate::Transfer::check_name(&name).is_err() {
+            warnings.push(format!("skipped {src}: unsafe file name"));
+            continue;
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&resolved)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                warnings.push(format!("skipped {src}: {err}"));
+                continue;
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                warnings.push(format!("skipped {src}: not a regular file"));
+                continue;
+            }
+            Err(err) => {
+                warnings.push(format!("skipped {src}: {err}"));
+                continue;
+            }
+        };
+        let bytes = meta.len();
+        if bytes == 0 || bytes > crate::MAX_NOTE_IMAGE_BYTES {
+            warnings.push(format!("skipped {src}: size outside 1 B..=16 MiB"));
+            continue;
+        }
+        if total_image_bytes.saturating_add(bytes) > crate::MAX_NOTE_TOTAL_IMAGE_BYTES {
+            warnings.push(format!(
+                "skipped {src}: total image budget (32 MiB) exceeded"
+            ));
+            continue;
+        }
+        total_image_bytes = total_image_bytes.saturating_add(bytes);
+        bundled.push((crate::NoteImageOffer { src, name, bytes }, file));
+    }
+
+    if implicit {
+        ensure_installed(socket)?;
+    }
+    let note = Client::post_note(socket, resolved_title, session_id, &body, &mut bundled)
+        .map_err(|e| Error::new(e.kind(), format!("post note via {}: {e}", socket.display())))?;
+
+    if json {
+        let out = serde_json::json!({
+            "note": note,
+            "warnings": warnings,
+        });
+        println!("{}", serde_json::to_string(&out)?);
+    } else {
+        for warn in &warnings {
+            eprintln!("retty note warning: {warn}");
+        }
+        if note.images.is_empty() {
+            println!("posted {}  {}", note.id, note.title);
+        } else {
+            println!(
+                "posted {}  {}  ({} image(s))",
+                note.id,
+                note.title,
+                note.images.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn notes_cli(
+    mut args: impl Iterator<Item = OsString>,
+    socket: &Path,
+    implicit: bool,
+) -> io::Result<()> {
+    let json = match args.next() {
+        None => false,
+        Some(flag) if flag == "--json" && args.next().is_none() => true,
+        Some(flag) if flag == "-h" || flag == "--help" => {
+            println!("usage: retty notes [--json]");
+            return Ok(());
+        }
+        _ => return Err(invalid("usage: retty notes [--json]")),
+    };
+    if implicit {
+        ensure_installed(socket)?;
+    }
+    let items = Client::connect(socket)?.notes()?;
+    if json {
+        println!("{}", serde_json::to_string(&items)?);
+    } else if items.is_empty() {
+        println!("No notes");
+    } else {
+        for item in &items {
+            println!(
+                "{}  {}  ({} B, {} image(s))",
+                item.id,
+                item.title,
+                item.body.len(),
+                item.images.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) -> io::Result<()> {
+    let json = match args.next() {
+        None => false,
+        Some(flag) if flag == "--json" && args.next().is_none() => true,
+        Some(flag) if flag == "-h" || flag == "--help" => {
+            println!("usage: retty context [--json]");
+            return Ok(());
+        }
+        _ => return Err(invalid("usage: retty context [--json]")),
+    };
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    let retty_socket = std::env::var("RETTY_SOCKET").ok().filter(|s| !s.is_empty());
+    let retty_cli = std::env::var("RETTY_CLI").ok().filter(|s| !s.is_empty());
+    let retty_skill = std::env::var("RETTY_SKILL").ok().filter(|s| !s.is_empty());
+    let session_id = std::env::var("RETTY_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let in_retty =
+        term_program.as_deref() == Some("Retty") || retty_socket.is_some() || retty_cli.is_some();
+    let capabilities: Vec<String> = std::env::var("RETTY_CAPABILITIES")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::skill::CAPABILITIES.to_owned())
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut daemon_connected = false;
+    let mut daemon_protocol: Option<u32> = None;
+    let mut notes_count: Option<usize> = None;
+    if let Some(sock) = socket
+        && let Ok(mut client) = Client::connect(sock)
+        && let Ok(info) = client.hello()
+    {
+        daemon_connected = true;
+        daemon_protocol = Some(info.protocol);
+        if info.supports_notes() {
+            notes_count = client.notes().ok().map(|n| n.len());
+        }
+    }
+    let inbox_files = crate::cache::inbox().unwrap_or_default();
+    if json {
+        let payload = serde_json::json!({
+            "in_retty": in_retty,
+            "term_program": term_program,
+            "version": env!("CARGO_PKG_VERSION"),
+            "session_id": session_id,
+            "socket": retty_socket.or_else(|| socket.map(|p| p.display().to_string())),
+            "cli": retty_cli,
+            "skill": retty_skill,
+            "capabilities": capabilities,
+            "scratchpad_formats": ["gfm", "latex-math", "embedded-images", "mermaid", "rune-note"],
+            "daemon_connected": daemon_connected,
+            "daemon_protocol": daemon_protocol,
+            "notes_count": notes_count,
+            "inbox_count": inbox_files.len(),
+        });
+        println!("{}", serde_json::to_string(&payload)?);
+    } else {
+        println!("in_retty: {in_retty}");
+        if let Some(id) = &session_id {
+            println!("session_id: {id}");
+        }
+        if let Some(skill) = &retty_skill {
+            println!("skill: {skill}");
+        }
+        println!("capabilities: {}", capabilities.join(", "));
+        println!(
+            "daemon: {}",
+            if daemon_connected {
+                format!("connected (protocol {})", daemon_protocol.unwrap_or(0))
+            } else {
+                "disconnected".into()
+            }
+        );
+        println!("inbox_files: {}", inbox_files.len());
+        if let Some(n) = notes_count {
+            println!("notes: {n}");
+        }
+    }
+    Ok(())
 }
 
 fn cache_cli(mut args: impl Iterator<Item = OsString>) -> io::Result<bool> {

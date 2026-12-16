@@ -14,6 +14,7 @@ mod holder;
 pub mod hyperlinks;
 pub mod locale;
 mod mesh;
+pub mod notes;
 pub mod program;
 mod protocol;
 pub mod queries;
@@ -21,11 +22,18 @@ mod relay_host;
 mod server;
 mod session;
 pub mod shell;
+pub mod skill;
 mod transfer;
 
+pub use notes::{
+    MAX_NOTE_BODY_BYTES, MAX_NOTE_IMAGE_BYTES, MAX_NOTE_IMAGES, MAX_NOTE_TOTAL_IMAGE_BYTES, Note,
+    NoteId, NoteImage, NoteImageOffer,
+};
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
-pub use client::{AttachOptions, Attachment, Client, FileSubscription, ShutdownHandle};
+pub use client::{
+    AttachOptions, Attachment, Client, FileSubscription, NoteSubscription, ShutdownHandle,
+};
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{
     DaemonInfo, Frame, PROTOCOL_VERSION, SessionCapabilities, SessionId, SessionInfo, Size, Status,

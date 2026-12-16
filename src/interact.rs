@@ -941,6 +941,10 @@ impl AppState {
                 if !self.inbox.watching(&machine.id) {
                     self.inbox.watch(&machine.id, &machine_name, socket.clone());
                 }
+                if !self.scratchpad.watching(&machine.id) {
+                    self.scratchpad
+                        .watch(&machine.id, &machine_name, socket.clone());
+                }
                 self.acknowledge(tr!("links.fileSending", name = file_name));
                 let spawn = std::thread::Builder::new()
                     .name("retty-file-send".into())

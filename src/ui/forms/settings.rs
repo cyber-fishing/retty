@@ -824,16 +824,7 @@ fn shortcuts(ui: &Ui) -> El {
 }
 
 fn kit(ui: &Ui) -> Kit {
-    let mut kit = Kit::neutral(ui.dark);
-    kit.c.bg_accent = ui.accent;
-    kit.c.border_focus = ui.accent;
-    kit.c.bg_base = ui.panel_bg;
-    kit.c.bg_deep = ui.field_bg;
-    kit.c.bg_button_neutral = ui.raised;
-    kit.c.text_base = ui.foreground;
-    kit.c.text_muted = ui.muted;
-    kit.c.border_base = ui.foreground.alpha(0.11);
-    kit
+    super::super::ui_kit(ui)
 }
 
 fn appearance(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec<El>) -> El {

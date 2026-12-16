@@ -581,8 +581,10 @@ impl TerminalSession {
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "Retty");
+        command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         #[cfg(unix)]
         {
+            command.env("RETTY_CAPABILITIES", retty_daemon::skill::CAPABILITIES);
             let preferred = rune_i18n::system_languages();
             retty_daemon::locale::apply_to_pty_command(&mut command, &launch.env, &preferred);
         }
