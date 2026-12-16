@@ -94,6 +94,7 @@ pub(crate) struct Snapshot {
     pub statistics: Statistics,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteProbe {
     Reachable(Duration),
@@ -102,6 +103,7 @@ pub(crate) enum RouteProbe {
 }
 
 /// Lightweight reachability + RTT pre-probe for a single route (no login).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn probe_route(route: &crate::config::ResolvedRoute) -> RouteProbe {
     if let Some(relay) = &route.relay {
         return match retty_net::relay::probe_node(

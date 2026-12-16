@@ -249,6 +249,7 @@ pub fn default_shell() -> String {
 }
 
 /// Lifecycle of the program in a terminal.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionStatus {
     Running,
@@ -463,6 +464,7 @@ pub struct TerminalSession {
     input_version: std::cell::Cell<u64>,
     /// Changes when recovery replaces the backend, unlike input_version which
     /// changes for every user edit.
+    #[cfg_attr(not(unix), allow(dead_code))]
     instance: u64,
     status: SessionStatus,
     #[cfg(unix)]
@@ -476,10 +478,12 @@ pub struct TerminalSession {
     scroll: usize,
     /// Scrollback offset of the frame currently painted in `self.parser`.
     displayed_scroll: usize,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pid: Option<u32>,
     remote: bool,
     pub hosted_remote: bool,
     /// Rows of history above the screen (daemon sessions learn it from frames).
+    #[cfg_attr(not(unix), allow(dead_code))]
     history: usize,
     /// Live frames and history snapshots travel on separate sockets. An
     /// older response must never repaint over more recent live output.
@@ -1025,13 +1029,13 @@ impl TerminalSession {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn queued_output_bytes(&self) -> usize {
         self.queued_output.load(Ordering::Relaxed)
     }
 
     /// Applies queued output within this terminal's share of a frame budget.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn drain_output(&mut self) -> (bool, bool) {
         self.drain_output_within(&mut DrainBudget::default())
     }
@@ -1353,7 +1357,7 @@ impl TerminalSession {
     }
 
     /// Recent OSC 133 command boundaries, without any captured command text.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn shell_state(&self) -> Option<crate::shell::State> {
         self.parser.callbacks().shell.state()
     }

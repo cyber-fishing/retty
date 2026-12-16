@@ -24,6 +24,9 @@ pub(crate) const LONG_DRAFT_BYTES: usize = 2048;
 
 const MAX_LOCAL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DECODED_IMAGES: usize = 64;
+const DEFAULT_SPLIT_RATIO: f32 = 0.46;
+const MIN_SPLIT_RATIO: f32 = 0.24;
+const MAX_SPLIT_RATIO: f32 = 0.76;
 
 #[cfg(unix)]
 fn now_secs() -> u64 {
@@ -49,8 +52,18 @@ pub enum Pane {
     Drafts,
 }
 
+/// Active layout when the Scratchpad is expanded to full-window workspace mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WideLayout {
+    MessagesOnly,
+    #[default]
+    Split,
+    DraftsOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachmentStatus {
+    #[cfg_attr(not(unix), allow(dead_code))]
     Uploading,
     Ready(String),
     Failed(String),
@@ -217,6 +230,7 @@ enum Event {
         key: String,
         bytes: Result<Vec<u8>, String>,
     },
+    #[cfg_attr(not(unix), allow(dead_code))]
     AttachmentDone {
         id: u64,
         result: Result<String, String>,
@@ -266,6 +280,10 @@ struct NoteSource {
 pub struct Scratchpad {
     pub pane: Pane,
     pub wide: bool,
+    pub wide_layout: WideLayout,
+    pub split_ratio: f32,
+    pub split_width: f32,
+    split_drag_start: Option<f32>,
     pub notes: Vec<StoredNote>,
     pub active_note: Option<String>,
     pub drafts: Vec<Draft>,
@@ -282,6 +300,7 @@ pub struct Scratchpad {
     known_ids: HashSet<String>,
     #[cfg(unix)]
     sources: HashMap<String, NoteSource>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     tx: Sender<Event>,
     rx: Receiver<Event>,
     wake: SharedWaker,
@@ -297,6 +316,10 @@ impl Scratchpad {
         Self {
             pane: Pane::Drafts,
             wide: false,
+            wide_layout: WideLayout::Split,
+            split_ratio: DEFAULT_SPLIT_RATIO,
+            split_width: 0.0,
+            split_drag_start: None,
             notes: Vec::new(),
             active_note: None,
             drafts: vec![Draft::blank(1)],
@@ -356,11 +379,23 @@ impl Scratchpad {
     }
 
     pub fn can_shortcut_inject(&self) -> bool {
-        self.wide || self.pane == Pane::Drafts
+        if self.wide {
+            self.wide_layout != WideLayout::MessagesOnly
+        } else {
+            self.pane == Pane::Drafts
+        }
+    }
+
+    pub fn messages_visible(&self) -> bool {
+        if self.wide {
+            self.wide_layout != WideLayout::DraftsOnly
+        } else {
+            self.pane == Pane::Messages
+        }
     }
 
     /// Called when the Scratchpad drawer opens. If unread AI notes exist, focuses the
-    /// AI Messages pane (while leaving all user drafts untouched) and marks the active note read.
+    /// AI Messages view (while leaving all user drafts untouched) and marks the active note read.
     pub fn on_open(&mut self) {
         if self.unread() > 0 {
             if self.active_note.is_none()
@@ -369,10 +404,13 @@ impl Scratchpad {
                 self.active_note = Some(first.id.clone());
             }
             self.pane = Pane::Messages;
+            if self.wide && self.wide_layout == WideLayout::DraftsOnly {
+                self.wide_layout = WideLayout::Split;
+            }
         } else if self.notes.is_empty() {
             self.pane = Pane::Drafts;
         }
-        if self.wide || self.pane == Pane::Messages {
+        if self.messages_visible() {
             self.mark_active_read();
             self.prefetch_active_note_images();
         }
@@ -392,9 +430,10 @@ impl Scratchpad {
         }
     }
 
-    pub fn toggle_wide(&mut self) {
-        self.wide = !self.wide;
-        if self.wide {
+    pub fn set_wide_layout(&mut self, layout: WideLayout) {
+        self.wide_layout = layout;
+        self.zoom_target = None;
+        if layout != WideLayout::DraftsOnly {
             if self.active_note.is_none()
                 && let Some(first) = self.notes.first()
             {
@@ -402,6 +441,49 @@ impl Scratchpad {
             }
             self.mark_active_read();
             self.prefetch_active_note_images();
+        }
+    }
+
+    pub fn toggle_wide(&mut self) {
+        self.wide = !self.wide;
+        self.split_drag_start = None;
+        if self.wide && self.wide_layout != WideLayout::DraftsOnly {
+            if self.active_note.is_none()
+                && let Some(first) = self.notes.first()
+            {
+                self.active_note = Some(first.id.clone());
+            }
+            self.mark_active_read();
+            self.prefetch_active_note_images();
+        }
+    }
+
+    pub fn resize_split(&mut self, drag: &rune::Drag) {
+        let width = self.split_width.max(320.0);
+        match drag.phase {
+            rune::Phase::Down => self.split_drag_start = Some(self.split_ratio),
+            rune::Phase::Move => {
+                if let Some(start) = self.split_drag_start {
+                    self.split_ratio =
+                        (start + drag.dx / width).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+                }
+            }
+            rune::Phase::Up => {
+                if let Some(start) = self.split_drag_start.take() {
+                    if drag.cancelled() {
+                        self.split_ratio = start;
+                    } else if drag.clicks >= 2 && drag.dx.abs() < 4.0 {
+                        self.split_ratio = DEFAULT_SPLIT_RATIO;
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_drafts_visible(&mut self) {
+        self.pane = Pane::Drafts;
+        if self.wide && self.wide_layout == WideLayout::MessagesOnly {
+            self.wide_layout = WideLayout::Split;
         }
     }
 
@@ -548,7 +630,7 @@ impl Scratchpad {
         self.next_draft_id += 1;
         self.drafts.push(Draft::blank(id));
         self.active_draft = id;
-        self.pane = Pane::Drafts;
+        self.ensure_drafts_visible();
         self.zoom_target = None;
         id
     }
@@ -560,7 +642,7 @@ impl Scratchpad {
         if current.is_empty() && current.injected_count == 0 && current.title.trim().is_empty() {
             let id = current.id;
             self.active_draft_mut().mode = Mode::Edit;
-            self.pane = Pane::Drafts;
+            self.ensure_drafts_visible();
             self.zoom_target = None;
             id
         } else {
@@ -584,7 +666,7 @@ impl Scratchpad {
             injected_count: 0,
         });
         self.active_draft = id;
-        self.pane = Pane::Drafts;
+        self.ensure_drafts_visible();
         self.zoom_target = None;
         Some(id)
     }
@@ -592,7 +674,7 @@ impl Scratchpad {
     pub fn select_draft(&mut self, id: u64) {
         if self.drafts.iter().any(|d| d.id == id) {
             self.active_draft = id;
-            self.pane = Pane::Drafts;
+            self.ensure_drafts_visible();
             self.zoom_target = None;
         }
     }
@@ -733,7 +815,7 @@ impl Scratchpad {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn clear_active_attachments(&mut self) {
         let draft = self.active_draft_mut();
         #[cfg(unix)]
@@ -774,7 +856,7 @@ impl Scratchpad {
         target_host: String,
         remote_target: Option<crate::upload::Target>,
     ) {
-        self.pane = Pane::Drafts;
+        self.ensure_drafts_visible();
         for file in files {
             let name = file
                 .file_name()
@@ -842,7 +924,7 @@ impl Scratchpad {
 
     #[cfg(not(unix))]
     pub fn stage_dropped_files(&mut self, files: Vec<PathBuf>, target_host: String) {
-        self.pane = Pane::Drafts;
+        self.ensure_drafts_visible();
         for file in files {
             let name = file
                 .file_name()
@@ -963,15 +1045,13 @@ impl Scratchpad {
     }
 
     /// Resolves an image referenced by a specific Agent incoming note.
+    #[cfg(unix)]
     pub fn resolve_note_image(&self, note: &StoredNote, src: &str) -> Option<Image> {
-        #[cfg(unix)]
         if let Some(meta) = note.images.iter().find(|i| i.src == src)
             && let Some(img) = self.decoded_images.get(&meta.sha256)
         {
             return Some(img.clone());
         }
-        #[cfg(not(unix))]
-        let _ = note;
         self.decoded_images.get(src).cloned()
     }
 
@@ -997,7 +1077,7 @@ impl Scratchpad {
     }
 
     /// Convenience resolver checking the active note, decoded cache, and active draft attachments.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn resolve_image(&self, src: &str) -> Option<Image> {
         if let Some(note) = self.active_note_ref()
             && let Some(img) = self.resolve_note_image(note, src)
@@ -1196,8 +1276,7 @@ impl Scratchpad {
                         // Select newest AI note in the Messages stream only — NEVER interrupt
                         // or overwrite any user Notepad draft!
                         self.active_note = Some(new_id.clone());
-                        let viewing_messages =
-                            scratchpad_visible && (self.wide || self.pane == Pane::Messages);
+                        let viewing_messages = scratchpad_visible && self.messages_visible();
                         if let Some(n) = self.notes.iter_mut().find(|n| n.id == new_id) {
                             n.read = viewing_messages;
                         }

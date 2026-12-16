@@ -102,6 +102,7 @@ fn has_result_line(screen: &str, expected: &str) -> bool {
 }
 
 /// Window point at the centre of a cell of the primary pane.
+#[cfg(unix)]
 fn cell_point(runtime: &Runtime<AppState>, row: u16, col: u16) -> (f32, f32) {
     let (rect, _) = runtime.presented(app::PRIMARY_PANE).expect("pane is drawn");
     let state = &runtime.state;
@@ -111,6 +112,7 @@ fn cell_point(runtime: &Runtime<AppState>, row: u16, col: u16) -> (f32, f32) {
     )
 }
 
+#[cfg(unix)]
 fn row_of(state: &AppState, needle: &str) -> Option<u16> {
     let session = state.focused_session()?;
     let rows = session.size().0;

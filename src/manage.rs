@@ -142,17 +142,19 @@ pub struct PageForm {
 }
 
 fn executable(path: &std::path::Path) -> bool {
-    if !path.is_absolute() || !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        path.is_absolute()
+            && path.is_file()
+            && path
+                .metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
-    true
+    {
+        path.is_absolute() && path.is_file()
+    }
 }
 
 fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
@@ -543,6 +545,30 @@ impl AppState {
             self.inbox.search_open = false;
             self.inbox.clear_search();
         }
+    }
+
+    /// Switches the target workspace/terminal behind the open Scratchpad without closing
+    /// the Scratchpad drawer, so the user can align the injection target and keep editing.
+    pub fn focus_scratchpad_target(&mut self, page_id: &str, session_id: usize) {
+        if self.config.active_page_id != page_id {
+            let Some(machine_id) = self.config.page(page_id).map(|p| p.machine_id.clone()) else {
+                return;
+            };
+            self.close_search();
+            self.renaming = None;
+            self.config.active_page_id = page_id.to_owned();
+            #[cfg(unix)]
+            {
+                self.file_drop_hover = None;
+            }
+            self.mouse_report = None;
+            self.selection_scroll = None;
+            self.wheel_accum = 0.0;
+            self.collapsed.remove(&machine_id);
+            self.cancel_ime();
+        }
+        self.activate_terminal(session_id);
+        self.focus_requested = false;
     }
 
     pub fn open_scratchpad(&mut self) {

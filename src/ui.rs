@@ -405,13 +405,7 @@ fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
 fn scratchpad_drawer_width(ui: &Ui, state: &AppState) -> f32 {
     let max_w = (ui.panel.width - 18.).max(260.);
     if state.scratchpad_open() && state.scratchpad.wide {
-        if state.sidebar_open && ui.panel.width >= 980. {
-            (ui.panel.width - sidebar_width(ui.panel.width) - 18.)
-                .max(780.)
-                .min(max_w)
-        } else {
-            max_w.min(1440.)
-        }
+        max_w
     } else {
         DRAWER_WIDTH.min(max_w)
     }

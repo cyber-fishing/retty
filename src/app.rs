@@ -266,6 +266,7 @@ pub struct DaemonSummary {
 
 pub struct PendingFileSend {
     pub id: usize,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub machine_id: String,
     pub machine_name: String,
     pub remote: bool,
@@ -833,10 +834,12 @@ impl AppState {
         self.config.active_page().id.clone()
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn page_view(&self, page_id: &str) -> PageView {
         self.pages.get(page_id).cloned().unwrap_or_default()
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn active_view(&self) -> PageView {
         self.page_view(&self.config.active_page().id)
     }

@@ -141,6 +141,7 @@ impl Commands {
     }
 
     /// Restores a daemon snapshot, enforcing the same bound even for an untrusted peer.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn restore(state: Option<State>) -> Self {
         let State {
             first_line,

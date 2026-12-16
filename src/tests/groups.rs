@@ -21,6 +21,7 @@ fn tap(rt: &mut Runtime<AppState>, key: &str) {
     rt.frame(1.);
 }
 
+#[cfg(unix)]
 fn arrow(rt: &mut Runtime<AppState>, key: Key) {
     rt.key(KeyEvent {
         key,

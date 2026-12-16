@@ -225,6 +225,7 @@ impl<Id: Eq> Group<Id> {
             minimum: (minimum * per_point).ceil() as u32,
         }
     }
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn restore_pair(&mut self, percent: u8) {
         let n = u32::from(percent.clamp(30, 70)) * 20;
         self.sizes.set(

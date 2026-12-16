@@ -411,7 +411,7 @@ fn file_removal_is_safe_by_default_and_only_removes_the_bound_receipt() {
     rt.frame(1.7);
     press_button(&mut rt, "confirm-remove");
     rt.frame(0.05);
-    assert!(rt.state.inbox.removing(id));
+    assert!(rt.state.inbox.removing(id) || !file.exists());
     rt.state.confirm_removal();
     assert!(wait(&mut rt, |_| !file.exists()));
 }

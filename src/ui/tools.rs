@@ -626,10 +626,16 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             state.daemon_label()
         } else if online {
             #[cfg(unix)]
-            let info = state.hosts.label(machine_id);
+            {
+                state
+                    .hosts
+                    .label(machine_id)
+                    .unwrap_or_else(|| tr!(ui, "session.connected").to_owned())
+            }
             #[cfg(not(unix))]
-            let info: Option<String> = None;
-            info.unwrap_or_else(|| tr!(ui, "session.connected").to_owned())
+            {
+                tr!(ui, "session.connected").to_owned()
+            }
         } else {
             tr!(ui, "session.disconnected").to_owned()
         };

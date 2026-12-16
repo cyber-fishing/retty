@@ -846,7 +846,6 @@ impl AppState {
         {
             let _ = (remote, path, file_name, machine);
             self.warn(tr!("links.fileUnsupported"));
-            return;
         }
         #[cfg(unix)]
         {

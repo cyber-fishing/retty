@@ -309,12 +309,14 @@ impl Machine {
         list
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn route_by_id(&self, id: &str) -> Option<ResolvedRoute> {
         self.all_routes().into_iter().find(|r| r.id == id)
     }
 
     /// Returns a copy of this machine targeting `route`, preserving its logical
     /// identity (`id`, `name`, `share_network`, `remote_daemon`).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn with_route(&self, route: &ResolvedRoute) -> Self {
         let mut copy = self.clone();
         copy.host = Some(route.host.clone());

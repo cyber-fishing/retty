@@ -9,6 +9,7 @@ const MAX_SPANS: usize = 128;
 const MAX_BYTES: usize = 128 * 1024;
 
 /// A single visible row, in terminal columns (end exclusive).
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Hyperlink {
     row: u16,
@@ -129,6 +130,7 @@ impl Links {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn publish_new(&mut self, url: String) -> Option<u32> {
         let id = self.next_id()?;
         self.publish(id, url);
@@ -238,6 +240,7 @@ impl Links {
         self.bytes = 0;
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn at(&self, screen: &Screen, row: u16, col: u16) -> Option<&str> {
         self.hit(screen, row, col).map(|(url, _)| url)
     }
