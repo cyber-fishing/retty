@@ -1,7 +1,8 @@
-//! Right-drawer Markdown Scratchpad: receives structured notes (GFM, LaTeX math,
-//! Mermaid, bundled images) from agents on local or remote daemons, lets the user
-//! edit natively and drop validated file/image attachments, and injects cleanly
-//! into the focused terminal without auto-submitting Enter.
+//! Right-drawer Markdown Scratchpad: keeps Agent incoming notes (`notes`) and
+//! user-composed Markdown Notepads (`drafts`) as two completely independent
+//! histories. Supports GFM, LaTeX math, Mermaid, cross-machine bundled images,
+//! drag-and-drop attachments, and clean injection into the focused terminal
+//! without auto-submitting Enter.
 
 use crate::terminal::{SharedWaker, wake};
 use rune::{Image, ImageCache, TextEdit};
@@ -15,6 +16,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Above this UTF-8 byte length, injection automatically stages a managed `.md` file
 /// and inserts only its validated path so TUI composers do not choke on giant pastes.
@@ -23,11 +25,28 @@ pub(crate) const LONG_DRAFT_BYTES: usize = 2048;
 const MAX_LOCAL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DECODED_IMAGES: usize = 64;
 
+#[cfg(unix)]
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Active view mode inside a user Notepad draft.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     Preview,
     #[default]
     Edit,
+}
+
+/// Active pane when the Scratchpad is in narrow single-column mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pane {
+    Messages,
+    #[default]
+    Drafts,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,14 +68,17 @@ pub struct Attachment {
     cancel: crate::upload::Cancellation,
 }
 
+/// Read-only incoming message pushed by an Agent (`retty note`) or opened from Inbox.
 #[derive(Clone, Debug)]
 pub struct StoredNote {
     pub id: String,
+    #[cfg(unix)]
     pub host: String,
     pub machine: String,
     pub title: String,
     pub body: String,
     pub session_id: Option<String>,
+    #[cfg(unix)]
     pub created_at: u64,
     pub read: bool,
     /// Optional base directory for resolving relative images when opened from a local `.md` file.
@@ -68,6 +90,98 @@ pub struct StoredNote {
     pub images: Vec<retty_daemon::NoteImage>,
 }
 
+/// User-authored Notepad tab with its own text, preview mode, attachments, and send history.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    pub id: u64,
+    pub title: String,
+    pub edit: TextEdit,
+    pub mode: Mode,
+    pub attachments: Vec<Attachment>,
+    pub deliver_as_file: bool,
+    pub injected_count: u32,
+}
+
+impl Draft {
+    fn blank(id: u64) -> Self {
+        Self {
+            id,
+            title: String::new(),
+            edit: TextEdit::new(""),
+            mode: Mode::Edit,
+            attachments: Vec::new(),
+            deliver_as_file: false,
+            injected_count: 0,
+        }
+    }
+
+    pub fn effective_as_file(&self) -> bool {
+        self.deliver_as_file || self.edit.text.len() > LONG_DRAFT_BYTES
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.edit.text.trim().is_empty() && self.attachments.is_empty()
+    }
+
+    pub fn has_uploading_attachments(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|a| matches!(a.status, AttachmentStatus::Uploading))
+    }
+
+    /// Derives a concise tab label from the first non-empty line, explicit title, or fallback.
+    pub fn display_title(&self, fallback_prefix: &str) -> String {
+        if let Some(first) = self
+            .edit
+            .text
+            .lines()
+            .map(clean_heading_line)
+            .find(|line| !line.is_empty())
+        {
+            return truncate_chars(&first, 24);
+        }
+        let explicit = self.title.trim();
+        if !explicit.is_empty() {
+            return truncate_chars(explicit, 24);
+        }
+        format!("{fallback_prefix} {}", self.id)
+    }
+}
+
+fn clean_heading_line(line: &str) -> String {
+    let mut s = line.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('#') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("- [ ] ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("- [x] ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("- [X] ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("- ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("* ") {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    s.trim().to_owned()
+}
+
+fn truncate_chars(s: &str, limit: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ZoomTarget {
     pub src: String,
@@ -75,11 +189,20 @@ pub struct ZoomTarget {
     pub image: Image,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct StagedInjection {
     pub terminal: usize,
     pub session_instance: u64,
+    pub draft_id: u64,
     pub result: Result<String, String>,
+}
+
+pub(crate) struct PollResult {
+    pub changed: bool,
+    pub arrived: Option<String>,
+    #[cfg(unix)]
+    pub staged: Vec<StagedInjection>,
 }
 
 enum Event {
@@ -98,6 +221,7 @@ enum Event {
         id: u64,
         result: Result<String, String>,
     },
+    #[cfg(unix)]
     StagedDraftDone(StagedInjection),
 }
 
@@ -140,17 +264,14 @@ struct NoteSource {
 }
 
 pub struct Scratchpad {
-    pub mode: Mode,
+    pub pane: Pane,
     pub wide: bool,
-    pub edit: TextEdit,
-    pub draft_title: String,
-    pub active_note: Option<String>,
     pub notes: Vec<StoredNote>,
-    pub attachments: Vec<Attachment>,
+    pub active_note: Option<String>,
+    pub drafts: Vec<Draft>,
+    pub active_draft: u64,
     pub drop_hover: bool,
-    pub deliver_as_file: bool,
     pub injecting: bool,
-    pub setup_open: bool,
     pub zoom: ImageZoom,
     pub zoom_target: Option<ZoomTarget>,
     image_cache: ImageCache,
@@ -165,6 +286,7 @@ pub struct Scratchpad {
     rx: Receiver<Event>,
     wake: SharedWaker,
     next_attachment_id: u64,
+    next_draft_id: u64,
 }
 
 impl Scratchpad {
@@ -173,17 +295,14 @@ impl Scratchpad {
         let wake_clone = waker.clone();
         let image_cache = ImageCache::new(std::sync::Arc::new(move || wake(&wake_clone)));
         Self {
-            mode: Mode::Edit,
+            pane: Pane::Drafts,
             wide: false,
-            edit: TextEdit::new(""),
-            draft_title: String::new(),
-            active_note: None,
             notes: Vec::new(),
-            attachments: Vec::new(),
+            active_note: None,
+            drafts: vec![Draft::blank(1)],
+            active_draft: 1,
             drop_hover: false,
-            deliver_as_file: false,
             injecting: false,
-            setup_open: false,
             zoom: ImageZoom::new(),
             zoom_target: None,
             image_cache,
@@ -198,6 +317,7 @@ impl Scratchpad {
             rx,
             wake: waker,
             next_attachment_id: 1,
+            next_draft_id: 2,
         }
     }
 
@@ -213,13 +333,76 @@ impl Scratchpad {
         self.notes.iter().filter(|n| !n.read).count()
     }
 
-    pub fn effective_as_file(&self) -> bool {
-        self.deliver_as_file || self.edit.text.len() > LONG_DRAFT_BYTES
-    }
-
     pub fn active_note_ref(&self) -> Option<&StoredNote> {
         let id = self.active_note.as_deref()?;
         self.notes.iter().find(|n| n.id == id)
+    }
+
+    pub fn active_draft(&self) -> &Draft {
+        self.drafts
+            .iter()
+            .find(|d| d.id == self.active_draft)
+            .unwrap_or(&self.drafts[0])
+    }
+
+    pub fn active_draft_mut(&mut self) -> &mut Draft {
+        let id = self.active_draft;
+        let idx = self.drafts.iter().position(|d| d.id == id).unwrap_or(0);
+        &mut self.drafts[idx]
+    }
+
+    pub fn effective_as_file(&self) -> bool {
+        self.active_draft().effective_as_file()
+    }
+
+    pub fn can_shortcut_inject(&self) -> bool {
+        self.wide || self.pane == Pane::Drafts
+    }
+
+    /// Called when the Scratchpad drawer opens. If unread AI notes exist, focuses the
+    /// AI Messages pane (while leaving all user drafts untouched) and marks the active note read.
+    pub fn on_open(&mut self) {
+        if self.unread() > 0 {
+            if self.active_note.is_none()
+                && let Some(first) = self.notes.first()
+            {
+                self.active_note = Some(first.id.clone());
+            }
+            self.pane = Pane::Messages;
+        } else if self.notes.is_empty() {
+            self.pane = Pane::Drafts;
+        }
+        if self.wide || self.pane == Pane::Messages {
+            self.mark_active_read();
+            self.prefetch_active_note_images();
+        }
+    }
+
+    pub fn select_pane(&mut self, pane: Pane) {
+        self.pane = pane;
+        self.zoom_target = None;
+        if pane == Pane::Messages {
+            if self.active_note.is_none()
+                && let Some(first) = self.notes.first()
+            {
+                self.active_note = Some(first.id.clone());
+            }
+            self.mark_active_read();
+            self.prefetch_active_note_images();
+        }
+    }
+
+    pub fn toggle_wide(&mut self) {
+        self.wide = !self.wide;
+        if self.wide {
+            if self.active_note.is_none()
+                && let Some(first) = self.notes.first()
+            {
+                self.active_note = Some(first.id.clone());
+            }
+            self.mark_active_read();
+            self.prefetch_active_note_images();
+        }
     }
 
     /// Starts watching notes pushed by a local or remote Retty daemon.
@@ -251,7 +434,6 @@ impl Scratchpad {
                         let mut client = retty_daemon::Client::connect(&socket)?;
                         let info = client.hello()?;
                         if !info.supports_notes() {
-                            // Older daemon (< protocol 13): stay quiet without retrying.
                             return Ok(false);
                         }
                         drop(client);
@@ -270,8 +452,7 @@ impl Scratchpad {
                     })();
                     stop.stream.lock().unwrap().take();
                     match result {
-                        Ok(false) => break,
-                        Ok(true) => break,
+                        Ok(false) | Ok(true) => break,
                         Err(_) => {
                             if !stop.active() {
                                 break;
@@ -306,24 +487,21 @@ impl Scratchpad {
         self.sources.contains_key(host)
     }
 
-    /// Loads a received note into the Scratchpad in Preview mode and triggers lazy image fetches.
+    /// Selects an Agent incoming note for read-only viewing. NEVER overwrites user drafts.
     pub fn select_note(&mut self, id: &str) {
         let Some(idx) = self.notes.iter().position(|n| n.id == id) else {
             return;
         };
         self.notes[idx].read = true;
-        let body = self.notes[idx].body.clone();
-        let title = self.notes[idx].title.clone();
-        self.edit = TextEdit::new(&body);
-        self.draft_title = title;
         self.active_note = Some(id.to_owned());
-        self.mode = Mode::Preview;
+        self.pane = Pane::Messages;
         self.zoom_target = None;
         self.prefetch_active_note_images();
     }
 
-    /// Opens an existing local Markdown file (for example from the desktop Inbox) directly in Preview.
-    #[cfg(any(unix, test))]
+    /// Opens an existing local Markdown file (for example from the desktop Inbox) in the
+    /// read-only Messages stream without overwriting any user draft.
+    #[cfg(unix)]
     pub fn open_markdown_file(
         &mut self,
         path: &Path,
@@ -337,10 +515,6 @@ impl Scratchpad {
         }
         let body = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let id = format!("file:{}", path.display());
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         #[cfg(unix)]
         let base_dir = path.parent().map(Path::to_path_buf);
         self.notes.retain(|n| n.id != id);
@@ -351,9 +525,9 @@ impl Scratchpad {
                 host: host.to_owned(),
                 machine: machine.to_owned(),
                 title: title.to_owned(),
-                body: body.clone(),
+                body,
                 session_id: None,
-                created_at,
+                created_at: now_secs(),
                 read: true,
                 #[cfg(unix)]
                 base_dir,
@@ -368,15 +542,132 @@ impl Scratchpad {
         Ok(())
     }
 
-    /// Starts a fresh empty draft in Edit mode without discarding received note history.
-    pub fn new_draft(&mut self) {
-        self.active_note = None;
-        self.draft_title.clear();
-        self.edit = TextEdit::new("");
-        self.clear_attachments();
-        self.deliver_as_file = false;
-        self.mode = Mode::Edit;
+    /// Creates a brand-new blank Notepad tab in Drafts history and selects it.
+    pub fn new_draft(&mut self) -> u64 {
+        let id = self.next_draft_id;
+        self.next_draft_id += 1;
+        self.drafts.push(Draft::blank(id));
+        self.active_draft = id;
+        self.pane = Pane::Drafts;
         self.zoom_target = None;
+        id
+    }
+
+    /// Opens a fresh blank Notepad for replying after reading an Agent message. Reuses
+    /// the current draft only if it is already untouched (empty, untitled, unsent).
+    pub fn reply_in_new_draft(&mut self) -> u64 {
+        let current = self.active_draft();
+        if current.is_empty() && current.injected_count == 0 && current.title.trim().is_empty() {
+            let id = current.id;
+            self.active_draft_mut().mode = Mode::Edit;
+            self.pane = Pane::Drafts;
+            self.zoom_target = None;
+            id
+        } else {
+            self.new_draft()
+        }
+    }
+
+    /// Clones an Agent message into a new editable Notepad tab without modifying the
+    /// original read-only AI message.
+    pub fn fork_note_to_draft(&mut self, note_id: &str) -> Option<u64> {
+        let note = self.notes.iter().find(|n| n.id == note_id)?.clone();
+        let id = self.next_draft_id;
+        self.next_draft_id += 1;
+        self.drafts.push(Draft {
+            id,
+            title: note.title,
+            edit: TextEdit::new(&note.body),
+            mode: Mode::Edit,
+            attachments: Vec::new(),
+            deliver_as_file: false,
+            injected_count: 0,
+        });
+        self.active_draft = id;
+        self.pane = Pane::Drafts;
+        self.zoom_target = None;
+        Some(id)
+    }
+
+    pub fn select_draft(&mut self, id: u64) {
+        if self.drafts.iter().any(|d| d.id == id) {
+            self.active_draft = id;
+            self.pane = Pane::Drafts;
+            self.zoom_target = None;
+        }
+    }
+
+    pub fn close_draft(&mut self, id: u64) {
+        let Some(pos) = self.drafts.iter().position(|d| d.id == id) else {
+            return;
+        };
+        let removed = self.drafts.remove(pos);
+        #[cfg(unix)]
+        for att in &removed.attachments {
+            att.cancel.cancel();
+        }
+        let _ = removed;
+        if self.drafts.is_empty() {
+            let fresh = self.next_draft_id;
+            self.next_draft_id += 1;
+            self.drafts.push(Draft::blank(fresh));
+            self.active_draft = fresh;
+        } else if self.active_draft == id {
+            let next_idx = pos.min(self.drafts.len() - 1);
+            self.active_draft = self.drafts[next_idx].id;
+        }
+        self.zoom_target = None;
+    }
+
+    pub fn clear_drafts(&mut self) {
+        #[cfg(unix)]
+        for draft in &self.drafts {
+            for att in &draft.attachments {
+                att.cancel.cancel();
+            }
+        }
+        self.drafts.clear();
+        let fresh = self.next_draft_id;
+        self.next_draft_id += 1;
+        self.drafts.push(Draft::blank(fresh));
+        self.active_draft = fresh;
+        self.zoom_target = None;
+    }
+
+    pub fn mark_draft_injected(&mut self, id: u64) {
+        if let Some(draft) = self.drafts.iter_mut().find(|d| d.id == id) {
+            draft.injected_count = draft.injected_count.saturating_add(1);
+        }
+    }
+
+    /// Appends a lightweight Markdown template snippet into the active draft in Edit mode.
+    pub fn append_markdown_snippet(&mut self, snippet: &str) {
+        let draft = self.active_draft_mut();
+        let mut text = draft.edit.text.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(snippet);
+        draft.edit = TextEdit::new(&text);
+        draft.mode = Mode::Edit;
+    }
+
+    pub fn toggle_active_note_task(&mut self, offset: usize, checked: bool) {
+        let Some(id) = self.active_note.as_deref() else {
+            return;
+        };
+        if let Some(note) = self.notes.iter_mut().find(|n| n.id == id)
+            && let Some(updated) = toggle_task_checkbox(&note.body, offset, checked)
+        {
+            note.body = updated;
+        }
+    }
+
+    pub fn toggle_active_draft_task(&mut self, offset: usize, checked: bool) {
+        let draft = self.active_draft_mut();
+        if let Some(updated) = toggle_task_checkbox(&draft.edit.text, offset, checked) {
+            draft.edit = TextEdit::new(&updated);
+        }
     }
 
     pub fn delete_note(&mut self, id: &str) {
@@ -389,7 +680,9 @@ impl Scratchpad {
         self.notes.retain(|n| n.id != id);
         if self.active_note.as_deref() == Some(id) {
             if let Some(next) = self.notes.first().map(|n| n.id.clone()) {
-                self.select_note(&next);
+                self.active_note = Some(next);
+                self.mark_active_read();
+                self.prefetch_active_note_images();
             } else {
                 self.active_note = None;
             }
@@ -429,31 +722,31 @@ impl Scratchpad {
     }
 
     pub fn remove_attachment(&mut self, id: u64) {
-        if let Some(pos) = self.attachments.iter().position(|a| a.id == id) {
-            let removed = self.attachments.remove(pos);
-            #[cfg(unix)]
-            removed.cancel.cancel();
-            let _ = removed;
+        for draft in &mut self.drafts {
+            if let Some(pos) = draft.attachments.iter().position(|a| a.id == id) {
+                let removed = draft.attachments.remove(pos);
+                #[cfg(unix)]
+                removed.cancel.cancel();
+                let _ = removed;
+                return;
+            }
         }
     }
 
-    pub fn clear_attachments(&mut self) {
+    #[cfg(test)]
+    pub fn clear_active_attachments(&mut self) {
+        let draft = self.active_draft_mut();
         #[cfg(unix)]
-        for att in &self.attachments {
+        for att in &draft.attachments {
             att.cancel.cancel();
         }
-        self.attachments.clear();
+        draft.attachments.clear();
     }
 
-    pub fn has_uploading_attachments(&self) -> bool {
-        self.attachments
-            .iter()
-            .any(|a| matches!(a.status, AttachmentStatus::Uploading))
-    }
-
-    /// Inserts a ready attachment path (or `![name](path)` for images) at the end of the draft.
+    /// Inserts a ready attachment path (or `![name](path)` for images) at the end of the active draft.
     pub fn insert_attachment_into_draft(&mut self, id: u64) {
-        let Some(att) = self.attachments.iter().find(|a| a.id == id) else {
+        let draft = self.active_draft_mut();
+        let Some(att) = draft.attachments.iter().find(|a| a.id == id) else {
             return;
         };
         let AttachmentStatus::Ready(path) = &att.status else {
@@ -464,16 +757,16 @@ impl Scratchpad {
         } else {
             path.clone()
         };
-        let mut text = self.edit.text.clone();
+        let mut text = draft.edit.text.clone();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
         text.push_str(&snippet);
-        self.edit = TextEdit::new(&text);
+        draft.edit = TextEdit::new(&text);
     }
 
-    /// Stages dropped local files for the target machine (local validation or remote upload)
-    /// and pre-decodes local images for immediate Scratchpad preview.
+    /// Stages dropped local files onto the currently active draft (local validation or
+    /// remote upload) and pre-decodes local images for immediate preview.
     #[cfg(unix)]
     pub fn stage_dropped_files(
         &mut self,
@@ -481,6 +774,7 @@ impl Scratchpad {
         target_host: String,
         remote_target: Option<crate::upload::Target>,
     ) {
+        self.pane = Pane::Drafts;
         for file in files {
             let name = file
                 .file_name()
@@ -497,7 +791,7 @@ impl Scratchpad {
 
             let cancel = crate::upload::Cancellation::default();
             if let Some(target) = remote_target.clone() {
-                self.attachments.push(Attachment {
+                self.active_draft_mut().attachments.push(Attachment {
                     id,
                     name,
                     source_path: file.clone(),
@@ -533,7 +827,7 @@ impl Scratchpad {
                     Ok(path) => AttachmentStatus::Ready(path),
                     Err(err) => AttachmentStatus::Failed(err),
                 };
-                self.attachments.push(Attachment {
+                self.active_draft_mut().attachments.push(Attachment {
                     id,
                     name,
                     source_path: file,
@@ -548,6 +842,7 @@ impl Scratchpad {
 
     #[cfg(not(unix))]
     pub fn stage_dropped_files(&mut self, files: Vec<PathBuf>, target_host: String) {
+        self.pane = Pane::Drafts;
         for file in files {
             let name = file
                 .file_name()
@@ -569,7 +864,7 @@ impl Scratchpad {
                 },
                 _ => AttachmentStatus::Failed(tr!("upload.invalidFile").into()),
             };
-            self.attachments.push(Attachment {
+            self.active_draft_mut().attachments.push(Attachment {
                 id,
                 name,
                 source_path: file,
@@ -612,7 +907,6 @@ impl Scratchpad {
                 return;
             };
             let Some(daemon_note_id) = note.daemon_note_id else {
-                // Local opened Markdown file: decode any local images referenced relative to base_dir.
                 if let Some(base) = note.base_dir.as_deref() {
                     for src in retty_daemon::notes::extract_local_images(&note.body) {
                         let raw = src.strip_prefix("file://").unwrap_or(&src);
@@ -668,19 +962,25 @@ impl Scratchpad {
         }
     }
 
-    /// Resolves a Markdown `![alt](src)` target into a decoded `rune::Image` for preview.
-    pub fn resolve_image(&self, src: &str) -> Option<Image> {
+    /// Resolves an image referenced by a specific Agent incoming note.
+    pub fn resolve_note_image(&self, note: &StoredNote, src: &str) -> Option<Image> {
         #[cfg(unix)]
-        if let Some(note) = self.active_note_ref()
-            && let Some(meta) = note.images.iter().find(|i| i.src == src)
+        if let Some(meta) = note.images.iter().find(|i| i.src == src)
             && let Some(img) = self.decoded_images.get(&meta.sha256)
         {
             return Some(img.clone());
         }
+        #[cfg(not(unix))]
+        let _ = note;
+        self.decoded_images.get(src).cloned()
+    }
+
+    /// Resolves an image referenced by a specific user Draft (including its dropped attachments).
+    pub fn resolve_draft_image(&self, draft: &Draft, src: &str) -> Option<Image> {
         if let Some(img) = self.decoded_images.get(src) {
             return Some(img.clone());
         }
-        for att in &self.attachments {
+        for att in &draft.attachments {
             if !att.is_image {
                 continue;
             }
@@ -696,16 +996,28 @@ impl Scratchpad {
         None
     }
 
-    /// Composes the clean text injected into the focused terminal: exact user draft plus
-    /// any ready attachment paths not already referenced in the draft. Never adds boilerplate
-    /// and never appends a trailing Enter.
-    pub fn build_injection_text(&self) -> Result<String, String> {
-        if self.has_uploading_attachments() {
+    /// Convenience resolver checking the active note, decoded cache, and active draft attachments.
+    #[cfg(test)]
+    pub fn resolve_image(&self, src: &str) -> Option<Image> {
+        if let Some(note) = self.active_note_ref()
+            && let Some(img) = self.resolve_note_image(note, src)
+        {
+            return Some(img);
+        }
+        self.resolve_draft_image(self.active_draft(), src)
+    }
+
+    /// Composes the clean text injected into the focused terminal from the active Draft:
+    /// exact user draft plus any ready attachment paths not already referenced in the draft.
+    /// Never adds boilerplate and never appends a trailing Enter.
+    pub fn build_injection_text(&self) -> Result<(u64, String), String> {
+        let draft = self.active_draft();
+        if draft.has_uploading_attachments() {
             return Err(tr!("scratchpad.uploadingBusy").into());
         }
-        let body = self.edit.text.trim_end_matches('\0');
+        let body = draft.edit.text.trim_end_matches('\0');
         let mut extra_paths = Vec::new();
-        for att in &self.attachments {
+        for att in &draft.attachments {
             if let AttachmentStatus::Ready(path) = &att.status
                 && !body.contains(path.as_str())
             {
@@ -717,10 +1029,10 @@ impl Scratchpad {
             return Err(tr!("scratchpad.empty").into());
         }
         if trimmed.is_empty() {
-            return Ok(extra_paths.join(" "));
+            return Ok((draft.id, extra_paths.join(" ")));
         }
         if extra_paths.is_empty() {
-            return Ok(body.to_owned());
+            return Ok((draft.id, body.to_owned()));
         }
         let mut combined = body.to_owned();
         if !combined.ends_with('\n') {
@@ -728,7 +1040,7 @@ impl Scratchpad {
         }
         combined.push('\n');
         combined.push_str(&extra_paths.join(" "));
-        Ok(combined)
+        Ok((draft.id, combined))
     }
 
     /// Spawns background staging of a long Scratchpad draft to a remote daemon cache `.md` file.
@@ -737,6 +1049,7 @@ impl Scratchpad {
         &mut self,
         terminal: usize,
         session_instance: u64,
+        draft_id: u64,
         content: String,
         target: crate::upload::Target,
     ) {
@@ -753,6 +1066,7 @@ impl Scratchpad {
                 let _ = tx.send(Event::StagedDraftDone(StagedInjection {
                     terminal,
                     session_instance,
+                    draft_id,
                     result,
                 }));
                 wake(&waker);
@@ -781,8 +1095,8 @@ impl Scratchpad {
                     .create(&dir)
                     .map_err(|e| e.to_string())?;
             }
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
             let entry_dir = dir.join(stamp.to_string());
@@ -809,8 +1123,8 @@ impl Scratchpad {
         {
             let dir = std::env::temp_dir().join("retty-scratchpad");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
             let path = dir.join(format!("scratchpad-{stamp}.md"));
@@ -823,13 +1137,13 @@ impl Scratchpad {
     }
 
     /// Polls background note streams, image downloads, attachment uploads, and staged injections.
-    /// Returns `(changed, new_note_arrived, completed_staged_injections)`.
-    pub(crate) fn poll(
-        &mut self,
-        scratchpad_visible: bool,
-    ) -> (bool, Option<String>, Vec<StagedInjection>) {
+    pub(crate) fn poll(&mut self, scratchpad_visible: bool) -> PollResult {
+        #[cfg(not(unix))]
+        let _ = scratchpad_visible;
         let mut changed = false;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut arrived: Option<String> = None;
+        #[cfg(unix)]
         let mut staged = Vec::new();
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
@@ -879,17 +1193,15 @@ impl Scratchpad {
 
                     if let Some((new_id, new_title)) = newest_unseen {
                         arrived = Some(new_title);
-                        // Auto-display newly arrived note if Scratchpad is currently empty or viewing an older note.
-                        let user_has_custom_draft =
-                            self.active_note.is_none() && !self.edit.text.trim().is_empty();
-                        if !user_has_custom_draft {
-                            self.select_note(&new_id);
-                            if !scratchpad_visible
-                                && let Some(n) = self.notes.iter_mut().find(|n| n.id == new_id)
-                            {
-                                n.read = false;
-                            }
+                        // Select newest AI note in the Messages stream only — NEVER interrupt
+                        // or overwrite any user Notepad draft!
+                        self.active_note = Some(new_id.clone());
+                        let viewing_messages =
+                            scratchpad_visible && (self.wide || self.pane == Pane::Messages);
+                        if let Some(n) = self.notes.iter_mut().find(|n| n.id == new_id) {
+                            n.read = viewing_messages;
                         }
+                        self.prefetch_active_note_images();
                     } else if self.active_note.is_some() {
                         self.prefetch_active_note_images();
                     }
@@ -903,20 +1215,29 @@ impl Scratchpad {
                     }
                 }
                 Event::AttachmentDone { id, result } => {
-                    if let Some(att) = self.attachments.iter_mut().find(|a| a.id == id) {
-                        att.status = match result {
-                            Ok(path) => AttachmentStatus::Ready(path),
-                            Err(err) => AttachmentStatus::Failed(err),
-                        };
+                    for draft in &mut self.drafts {
+                        if let Some(att) = draft.attachments.iter_mut().find(|a| a.id == id) {
+                            att.status = match result {
+                                Ok(path) => AttachmentStatus::Ready(path),
+                                Err(err) => AttachmentStatus::Failed(err),
+                            };
+                            break;
+                        }
                     }
                 }
+                #[cfg(unix)]
                 Event::StagedDraftDone(done) => {
                     self.injecting = false;
                     staged.push(done);
                 }
             }
         }
-        (changed, arrived, staged)
+        PollResult {
+            changed,
+            arrived,
+            #[cfg(unix)]
+            staged,
+        }
     }
 
     pub fn open_zoom(&mut self, src: &str, alt: &str, image: Image) {
@@ -932,7 +1253,7 @@ impl Scratchpad {
         self.zoom_target = None;
     }
 
-    /// Injects a synthetic note directly in tests without needing a running daemon.
+    /// Injects a synthetic Agent note directly in tests without touching user drafts.
     #[cfg(test)]
     pub fn push_test_note(&mut self, title: &str, body: &str) -> String {
         let id = format!("test:{}", self.notes.len() + 1);
@@ -940,11 +1261,13 @@ impl Scratchpad {
             0,
             StoredNote {
                 id: id.clone(),
+                #[cfg(unix)]
                 host: "local".into(),
                 machine: "Local".into(),
                 title: title.into(),
                 body: body.into(),
                 session_id: None,
+                #[cfg(unix)]
                 created_at: self.notes.len() as u64 + 1,
                 read: false,
                 #[cfg(unix)]
@@ -956,9 +1279,22 @@ impl Scratchpad {
             },
         );
         self.known_ids.insert(id.clone());
-        self.select_note(&id);
+        self.active_note = Some(id.clone());
         id
     }
+}
+
+fn toggle_task_checkbox(source: &str, offset: usize, checked: bool) -> Option<String> {
+    let bytes = source.as_bytes();
+    if bytes.get(offset) != Some(&b'[') || bytes.get(offset + 2) != Some(&b']') {
+        return None;
+    }
+    let mark = if checked { "x" } else { " " };
+    let mut updated = String::with_capacity(source.len());
+    updated.push_str(&source[..offset + 1]);
+    updated.push_str(mark);
+    updated.push_str(&source[offset + 2..]);
+    Some(updated)
 }
 
 pub(crate) fn is_image_path(path: &Path) -> bool {
@@ -971,7 +1307,7 @@ pub(crate) fn is_image_path(path: &Path) -> bool {
     )
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn is_markdown_path(name: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
@@ -1004,13 +1340,13 @@ mod tests {
     #[test]
     fn clean_injection_never_adds_boilerplate_and_dedups_embedded_paths() {
         let mut sp = Scratchpad::new(SharedWaker::default());
-        sp.edit = TextEdit::new("Review this patch carefully.");
+        sp.active_draft_mut().edit = TextEdit::new("Review this patch carefully.");
         assert_eq!(
-            sp.build_injection_text().unwrap(),
+            sp.build_injection_text().unwrap().1,
             "Review this patch carefully."
         );
 
-        sp.attachments.push(Attachment {
+        sp.active_draft_mut().attachments.push(Attachment {
             id: 1,
             name: "loss.png".into(),
             source_path: PathBuf::from("/tmp/loss.png"),
@@ -1021,13 +1357,13 @@ mod tests {
             cancel: crate::upload::Cancellation::default(),
         });
         assert_eq!(
-            sp.build_injection_text().unwrap(),
+            sp.build_injection_text().unwrap().1,
             "Review this patch carefully.\n\n/tmp/loss.png"
         );
         // Once embedded inside the draft body, do not duplicate it.
         sp.insert_attachment_into_draft(1);
         assert_eq!(
-            sp.build_injection_text().unwrap(),
+            sp.build_injection_text().unwrap().1,
             "Review this patch carefully.\n![loss.png](</tmp/loss.png>)"
         );
     }
@@ -1035,8 +1371,8 @@ mod tests {
     #[test]
     fn injection_blocks_while_attachments_are_uploading() {
         let mut sp = Scratchpad::new(SharedWaker::default());
-        sp.edit = TextEdit::new("Hello");
-        sp.attachments.push(Attachment {
+        sp.active_draft_mut().edit = TextEdit::new("Hello");
+        sp.active_draft_mut().attachments.push(Attachment {
             id: 1,
             name: "big.bin".into(),
             source_path: PathBuf::from("/tmp/big.bin"),
@@ -1047,5 +1383,42 @@ mod tests {
             cancel: crate::upload::Cancellation::default(),
         });
         assert!(sp.build_injection_text().is_err());
+    }
+
+    #[test]
+    fn agent_messages_and_user_drafts_remain_strictly_independent() {
+        let mut sp = Scratchpad::new(SharedWaker::default());
+        let first_draft = sp.active_draft;
+        sp.active_draft_mut().edit = TextEdit::new("# My Plan\n\nKeep this intact.");
+
+        let note_id = sp.push_test_note("Agent Summary", "# Agent Summary\n\nMetrics look good.");
+        sp.select_note(&note_id);
+        assert_eq!(sp.pane, Pane::Messages);
+        assert_eq!(sp.active_draft, first_draft);
+        assert_eq!(
+            sp.active_draft().edit.text,
+            "# My Plan\n\nKeep this intact."
+        );
+
+        // Replying opens a fresh blank Notepad without losing Draft #1.
+        let reply_id = sp.reply_in_new_draft();
+        assert_ne!(reply_id, first_draft);
+        assert_eq!(sp.pane, Pane::Drafts);
+        assert_eq!(sp.drafts.len(), 2);
+        assert!(sp.active_draft().is_empty());
+
+        // Forking copies the AI note into a third Notepad while leaving the AI note intact.
+        let forked_id = sp.fork_note_to_draft(&note_id).unwrap();
+        assert_eq!(sp.drafts.len(), 3);
+        assert_eq!(sp.active_draft, forked_id);
+        assert_eq!(
+            sp.active_draft().edit.text,
+            "# Agent Summary\n\nMetrics look good."
+        );
+        sp.active_draft_mut().edit = TextEdit::new("Edited copy");
+        assert_eq!(
+            sp.active_note_ref().unwrap().body,
+            "# Agent Summary\n\nMetrics look good."
+        );
     }
 }

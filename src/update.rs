@@ -1669,7 +1669,9 @@ pub fn run_update_cli() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Write as _;
+    #[cfg(unix)]
     use std::net::TcpListener;
 
     #[test]

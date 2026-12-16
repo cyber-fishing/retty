@@ -178,6 +178,8 @@ fn duplicate_is_a_clean_independent_shell_and_falls_back_from_a_deleted_cwd() {
     let fallback = dir.path().join("fallback");
     std::fs::create_dir(&gone).unwrap();
     std::fs::create_dir(&fallback).unwrap();
+    let gone = std::fs::canonicalize(&gone).unwrap();
+    let fallback = std::fs::canonicalize(&fallback).unwrap();
     let mut config = local_config();
     config.pages[0].cwd = gone.clone();
     config.pages[0].init = vec!["DUP_INIT=from-page-init".into()];

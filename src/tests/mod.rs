@@ -4,6 +4,7 @@ mod appearance;
 mod chrome;
 #[cfg(unix)]
 mod drop;
+#[cfg(unix)]
 mod files;
 mod groups;
 mod input;

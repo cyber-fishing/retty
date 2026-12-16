@@ -536,7 +536,11 @@ impl AppState {
                 self.back();
                 return true;
             }
-            if self.scratchpad_open() && event.mods.cmd && event.key == Key::Enter {
+            if self.scratchpad_open()
+                && self.scratchpad.can_shortcut_inject()
+                && event.mods.cmd
+                && event.key == Key::Enter
+            {
                 self.inject_scratchpad();
                 return true;
             }

@@ -16,6 +16,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mu
 fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
     col()
         .w_full()
+        .pb(12.)
         .gap(9.)
         .child(field(
             ui,
@@ -99,6 +100,91 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             },
         ))
         .child(update_card(ui, state))
+        .child(agent_skill_card(ui))
+}
+
+fn agent_skill_card(ui: &Ui) -> El {
+    let prompt_copy = crate::scratchpad::agent_onboarding_prompt(ui.messages);
+    #[cfg(unix)]
+    let copy_skill_button = {
+        let skill_copy = retty_daemon::skill::SKILL_MD.to_owned();
+        Some(
+            text_button(
+                ui,
+                "settings-copy-skill",
+                tr!(ui, "scratchpad.copySkill"),
+                false,
+                move |s, tx| {
+                    tx.copy(skill_copy.clone());
+                    s.acknowledge(tr!("scratchpad.skillCopied"));
+                },
+            )
+            .h(30.)
+            .px(10.),
+        )
+    };
+    #[cfg(not(unix))]
+    let copy_skill_button: Option<El> = None;
+
+    col()
+        .key("settings-agent-skill-card")
+        .w_full()
+        .px(12.)
+        .py(11.)
+        .gap(8.)
+        .radius(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(symbol(&PROMPT, 14., ui.accent))
+                .child(
+                    text(tr!(ui, "scratchpad.setupTitle"))
+                        .font(label_font(12.5, 600.))
+                        .color(ui.foreground),
+                ),
+        )
+        .child(
+            text(tr!(ui, "scratchpad.setupBody"))
+                .font(label_font(11.5, 450.))
+                .color(ui.muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text_button(
+                        ui,
+                        "settings-setup-inject",
+                        tr!(ui, "scratchpad.setupInject"),
+                        true,
+                        |s, _| s.inject_agent_setup_prompt(),
+                    )
+                    .h(30.)
+                    .px(12.),
+                )
+                .child(
+                    text_button(
+                        ui,
+                        "settings-setup-copy",
+                        tr!(ui, "scratchpad.setupCopy"),
+                        false,
+                        move |s, tx| {
+                            tx.copy(prompt_copy.clone());
+                            s.acknowledge(tr!("scratchpad.setupCopied"));
+                        },
+                    )
+                    .h(30.)
+                    .px(10.),
+                )
+                .children(copy_skill_button),
+        )
 }
 
 fn update_card(ui: &Ui, state: &AppState) -> El {

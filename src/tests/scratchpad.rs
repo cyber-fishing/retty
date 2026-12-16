@@ -3,10 +3,10 @@ use super::*;
 use crate::app::DrawerTab;
 #[cfg(unix)]
 use crate::scratchpad::AttachmentStatus;
-use crate::scratchpad::Mode;
+use crate::scratchpad::{Mode, Pane};
 
 #[test]
-fn scratchpad_drawer_tab_widens_and_renders_markdown_math_mermaid_and_edit() {
+fn scratchpad_dual_histories_split_workspace_and_multi_draft_tabs() {
     let mut state = state_with_terminal();
     let sample = "# Experiment Report\n\n\
         Inline math $E = mc^2$ and display:\n\n\
@@ -15,44 +15,100 @@ fn scratchpad_drawer_tab_widens_and_renders_markdown_math_mermaid_and_edit() {
         - [x] Second task\n\n\
         | Run | Score |\n| --- | ---: |\n| A | 91.2 |\n\n\
         ```mermaid\nflowchart LR\n  A[Agent] --> B[Scratchpad]\n```\n";
+    let first_draft_id = state.scratchpad.active_draft;
+    state.scratchpad.active_draft_mut().edit =
+        rune::TextEdit::new("# My Own Draft\n\nDo not overwrite me.");
     state.scratchpad.push_test_note("Experiment Report", sample);
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.frame(0.3);
 
-    // Open drawer and switch to Scratchpad tab.
+    // Open drawer and switch to Scratchpad tab: unread AI note lands in Messages pane
+    // WITHOUT touching the user's draft!
     press_button(&mut rt, "toggle-tools");
     rt.frame(0.3);
     press_button(&mut rt, "drawer-tab-scratchpad");
     rt.frame(0.4);
     assert!(rt.state.scratchpad_open());
-    assert_eq!(rt.state.scratchpad.mode, Mode::Preview);
+    assert_eq!(rt.state.scratchpad.pane, Pane::Messages);
     assert!(rt.find("scratchpad-markdown").is_some());
+    assert!(
+        rt.find("scratchpad-setup-toggle").is_none(),
+        "Agent Skill setup should live in Settings, not Scratchpad toolbar"
+    );
+    assert!(
+        rt.find("scratchpad-inject").is_none(),
+        "Read-only AI Messages pane must not offer direct inject"
+    );
+    assert_eq!(
+        rt.state.scratchpad.active_draft().edit.text,
+        "# My Own Draft\n\nDo not overwrite me."
+    );
 
-    // Measure default width vs widened width.
+    // Clicking "New draft reply" opens a fresh blank Notepad tab without losing Draft #1!
+    press_button(&mut rt, "scratchpad-reply-new");
+    rt.frame(0.4);
+    assert_eq!(rt.state.scratchpad.pane, Pane::Drafts);
+    assert_eq!(rt.state.scratchpad.drafts.len(), 2);
+    let reply_id = rt.state.scratchpad.active_draft;
+    assert_ne!(reply_id, first_draft_id);
+    assert!(rt.state.scratchpad.active_draft().is_empty());
+    assert!(rt.find("scratchpad-editor").is_some());
+
+    // Measure narrow width vs expanded workspace width (must grow far beyond old 640px).
     let (narrow_rect, _) = rt.presented("drawer").unwrap();
     press_button(&mut rt, "scratchpad-wide-toggle");
     rt.frame(0.5);
     assert!(rt.state.scratchpad.wide);
     let (wide_rect, _) = rt.presented("drawer").unwrap();
     assert!(
-        wide_rect[2] > narrow_rect[2] + 150.0,
-        "expected widened drawer ({wide_rect:?}) to grow well beyond narrow ({narrow_rect:?})"
+        wide_rect[2] > 950.0 && wide_rect[2] > narrow_rect[2] + 500.0,
+        "expected expanded workspace ({wide_rect:?}) to fill main workspace far beyond narrow ({narrow_rect:?})"
     );
 
-    // Switch to Edit mode and confirm official TextArea mounts cleanly.
-    rt.state.scratchpad.mode = Mode::Edit;
-    rt.frame(0.4);
+    // Expanded split-view renders AI Messages AND Multi-Draft Notepad side-by-side!
+    assert!(rt.find("scratchpad-messages-pane").is_some());
+    assert!(rt.find("scratchpad-drafts-pane").is_some());
+    assert!(rt.find("scratchpad-markdown").is_some());
     assert!(rt.find("scratchpad-editor").is_some());
+
+    // Clicking "Copy to draft" forks the AI note into a 3rd Notepad tab without mutating the AI note.
+    press_button(&mut rt, "scratchpad-fork-note");
+    rt.frame(0.4);
+    assert_eq!(rt.state.scratchpad.drafts.len(), 3);
+    let forked_id = rt.state.scratchpad.active_draft;
+    assert!(
+        rt.state
+            .scratchpad
+            .active_draft()
+            .edit
+            .text
+            .contains("Experiment Report")
+    );
+    rt.state.scratchpad.active_draft_mut().mode = Mode::Preview;
+    rt.frame(0.4);
+    assert!(rt.find("scratchpad-markdown").is_some());
+    assert!(rt.find("scratchpad-draft-markdown").is_some());
+
+    // Switch back to Draft #1 via its tab and verify our original draft is still preserved.
+    press_button(&mut rt, &format!("scratchpad-draft-{first_draft_id}"));
+    rt.frame(0.3);
+    assert_eq!(rt.state.scratchpad.active_draft, first_draft_id);
+    assert_eq!(
+        rt.state.scratchpad.active_draft().edit.text,
+        "# My Own Draft\n\nDo not overwrite me."
+    );
+    // Close the forked draft tab and verify count drops cleanly.
+    rt.state.scratchpad.close_draft(forked_id);
+    assert_eq!(rt.state.scratchpad.drafts.len(), 2);
 }
 
 #[cfg(unix)]
 #[test]
-fn scratchpad_clean_injection_waits_for_enter_retains_draft_and_handles_long_files() {
+fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_long_files() {
     let state = state_with_terminal();
     let mut rt = runtime(state);
     rt.frame(0.0);
-    // Start `cat` or wait for shell prompt so pasted bytes stay visible on screen without executing.
     type_text(&mut rt, "printf '\\033[?2004h'");
     rt.key(KeyEvent::from(Key::Enter));
     assert!(wait(&mut rt, |s| {
@@ -68,9 +124,9 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_and_handles_long_fil
     rt.frame(0.2);
     rt.state.drop_scratchpad_files(vec![png.clone()]);
     rt.frame(0.2);
-    assert_eq!(rt.state.scratchpad.attachments.len(), 1);
+    assert_eq!(rt.state.scratchpad.active_draft().attachments.len(), 1);
     assert!(matches!(
-        rt.state.scratchpad.attachments[0].status,
+        rt.state.scratchpad.active_draft().attachments[0].status,
         AttachmentStatus::Ready(_)
     ));
     assert!(
@@ -81,14 +137,20 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_and_handles_long_fil
         "dropped local PNG should be decoded for Scratchpad preview"
     );
 
-    rt.state.scratchpad.edit = rune::TextEdit::new("CHECK_PURE_INJECT");
+    rt.state.scratchpad.active_draft_mut().edit = rune::TextEdit::new("CHECK_PURE_INJECT");
     rt.frame(0.2);
+    rt.frame(0.4);
     press_button(&mut rt, "scratchpad-inject");
     rt.frame(0.3);
 
-    // Drawer closes, focus returns to terminal, draft is retained, and no boilerplate or Enter was injected.
+    // Drawer closes, focus returns to terminal, draft is retained in history with injected_count == 1,
+    // and no boilerplate or Enter was injected.
     assert!(!rt.state.tools_open);
-    assert_eq!(rt.state.scratchpad.edit.text, "CHECK_PURE_INJECT");
+    assert_eq!(
+        rt.state.scratchpad.active_draft().edit.text,
+        "CHECK_PURE_INJECT"
+    );
+    assert_eq!(rt.state.scratchpad.active_draft().injected_count, 1);
     assert!(
         wait(&mut rt, |s| screen(s).contains("CHECK_PURE_INJECT")),
         "expected injected text in terminal:\n{}",
@@ -100,18 +162,25 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_and_handles_long_fil
         "normal injection must never append boilerplate: {shown}"
     );
 
-    // Long draft (> 2048 bytes) stages to a managed `.md` file and injects only its path.
-    rt.state.open_scratchpad();
-    rt.state.scratchpad.clear_attachments();
+    // Start a second Notepad for a long draft (> 2048 bytes); stages `.md` file and keeps Draft #1.
     let long_draft = format!("# Long Plan\n\n{}", "detail line\n".repeat(260));
-    rt.state.scratchpad.edit = rune::TextEdit::new(&long_draft);
+    let mut long_id = 0;
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        long_id = s.scratchpad.new_draft();
+        s.scratchpad.clear_active_attachments();
+        s.scratchpad.active_draft_mut().edit = rune::TextEdit::new(&long_draft);
+    });
     assert!(rt.state.scratchpad.effective_as_file());
     rt.frame(0.2);
     rt.frame(0.4);
     press_button(&mut rt, "scratchpad-inject");
     rt.frame(0.3);
     assert!(!rt.state.tools_open);
-    assert_eq!(rt.state.scratchpad.edit.text, long_draft);
+    assert_eq!(rt.state.scratchpad.active_draft, long_id);
+    assert_eq!(rt.state.scratchpad.drafts.len(), 2);
+    assert_eq!(rt.state.scratchpad.active_draft().injected_count, 1);
+    assert_eq!(rt.state.scratchpad.active_draft().edit.text, long_draft);
     assert!(
         wait(&mut rt, |s| screen(s).contains("scratchpad.md")),
         "expected staged .md path in terminal:\n{}",
@@ -121,7 +190,7 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_and_handles_long_fil
 
 #[cfg(unix)]
 #[test]
-fn scratchpad_setup_agent_and_live_daemon_note_delivery_with_image() {
+fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("daemon.sock");
     let srv_sock = sock.clone();
@@ -135,6 +204,7 @@ fn scratchpad_setup_agent_and_live_daemon_note_delivery_with_image() {
     }
 
     let mut state = state_with_terminal();
+    state.scratchpad.active_draft_mut().edit = rune::TextEdit::new("WIP user reply");
     state.scratchpad.watch("local", "Local", sock.clone());
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -164,10 +234,16 @@ fn scratchpad_setup_agent_and_live_daemon_note_delivery_with_image() {
     );
     assert_eq!(rt.state.scratchpad.notes[0].title, "Live Note");
     assert_eq!(rt.state.scratchpad.unread(), 1);
+    assert_eq!(
+        rt.state.scratchpad.active_draft().edit.text,
+        "WIP user reply",
+        "incoming daemon note must never overwrite user draft"
+    );
 
-    // Selecting Scratchpad marks active note read and fetches the bundled image.
+    // Opening Scratchpad with an unread AI note shows Messages, marks read, and decodes the image.
     rt.state.select_drawer_tab(DrawerTab::Scratchpad);
     rt.frame(0.2);
+    assert_eq!(rt.state.scratchpad.pane, Pane::Messages);
     assert_eq!(rt.state.scratchpad.unread(), 0);
     assert!(
         wait(&mut rt, |s| s
@@ -178,13 +254,18 @@ fn scratchpad_setup_agent_and_live_daemon_note_delivery_with_image() {
         posted.id
     );
 
-    // Setup Agent card injects onboarding prompt cleanly without auto-submitting Enter.
-    press_button(&mut rt, "scratchpad-setup-toggle");
+    // Agent Skill setup now lives in Settings -> Behavior (General) and injects cleanly.
+    rt.update(|s, _| s.open_update_settings());
     rt.frame(0.2);
-    assert!(rt.find("scratchpad-setup-inject").is_some());
-    press_button(&mut rt, "scratchpad-setup-inject");
+    rt.frame(0.4);
+    let (px, py) = rt.find("panel").expect("Settings panel");
+    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+    rt.frame(0.4);
+    assert!(rt.find("settings-agent-skill-card").is_some());
+    assert!(rt.find("settings-setup-inject").is_some());
+    press_button(&mut rt, "settings-setup-inject");
     rt.frame(0.3);
-    assert!(!rt.state.tools_open);
+    assert!(matches!(rt.state.panel, crate::app::Panel::None));
     assert!(
         wait(&mut rt, |s| screen(s).contains("RETTY_SKILL")),
         "expected setup prompt pasted into terminal:\n{}",

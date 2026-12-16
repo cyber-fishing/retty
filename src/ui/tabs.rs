@@ -487,8 +487,8 @@ pub(super) fn tab_bar(
             |s, _| s.add_terminal(),
         ))
         .child(el().grow(1.));
+    #[cfg(unix)]
     if let Some(session) = state.focused_session() {
-        #[cfg(unix)]
         if state.uploading.contains(&session.id) {
             let id = session.id;
             let cancelling = state
@@ -520,7 +520,6 @@ pub(super) fn tab_bar(
             }
             bar = bar.child(progress);
         }
-        #[cfg(unix)]
         if state.deferred.contains_key(&session.id) {
             let id = session.id;
             bar = bar.child(

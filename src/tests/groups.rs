@@ -1,6 +1,8 @@
 //! Exercise the same picker, gestures and shell input routes as a native window.
 use super::*;
-use crate::split::{Axis, Choice, Layout};
+#[cfg(unix)]
+use crate::split::Axis;
+use crate::split::{Choice, Layout};
 
 fn tabs(n: usize) -> Runtime<AppState> {
     let mut state = state_with_terminal();

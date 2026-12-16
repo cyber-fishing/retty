@@ -227,7 +227,6 @@ impl AppState {
         self.tools_open = false;
         self.tools_machine = None;
         self.scratchpad.zoom_target = None;
-        self.scratchpad.setup_open = false;
         self.scratchpad.drop_hover = false;
         self.settings_parent = None;
         self.server_other_tab = None;
@@ -345,10 +344,6 @@ impl AppState {
                 self.scratchpad.close_zoom();
                 return;
             }
-            if self.scratchpad.setup_open {
-                self.scratchpad.setup_open = false;
-                return;
-            }
             self.close_drawer();
             return;
         }
@@ -418,8 +413,7 @@ impl AppState {
         }
         self.drawer_tab = tab;
         if tab == DrawerTab::Scratchpad {
-            self.scratchpad.mark_active_read();
-            self.scratchpad.prefetch_active_note_images();
+            self.scratchpad.on_open();
         }
         self.save();
     }
@@ -431,7 +425,6 @@ impl AppState {
         self.tools_open = false;
         self.tools_machine = None;
         self.scratchpad.zoom_target = None;
-        self.scratchpad.setup_open = false;
         self.scratchpad.drop_hover = false;
         #[cfg(unix)]
         {
@@ -455,10 +448,6 @@ impl AppState {
         if self.scratchpad_open() {
             if self.scratchpad.zoom_target.is_some() {
                 self.scratchpad.close_zoom();
-                return;
-            }
-            if self.scratchpad.setup_open {
-                self.scratchpad.setup_open = false;
                 return;
             }
             self.close_drawer();
@@ -641,8 +630,8 @@ impl AppState {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
         }
-        let combined = match self.scratchpad.build_injection_text() {
-            Ok(text) => text,
+        let (draft_id, combined) = match self.scratchpad.build_injection_text() {
+            Ok(pair) => pair,
             Err(err) => {
                 self.warn(err);
                 return;
@@ -651,6 +640,7 @@ impl AppState {
         let as_file = self.scratchpad.effective_as_file();
         if !as_file {
             session.paste(&combined);
+            self.scratchpad.mark_draft_injected(draft_id);
             self.close_drawer();
             self.acknowledge(tr!("scratchpad.injected"));
             return;
@@ -674,7 +664,7 @@ impl AppState {
             match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
                 Ok(target) => {
                     self.scratchpad
-                        .stage_remote_draft(id, instance, combined, target);
+                        .stage_remote_draft(id, instance, draft_id, combined, target);
                     self.acknowledge(tr!("scratchpad.staging"));
                 }
                 Err(err) => self.warn(err),
@@ -687,6 +677,7 @@ impl AppState {
                     && session.alive()
                 {
                     session.paste(&quoted_path);
+                    self.scratchpad.mark_draft_injected(draft_id);
                     self.close_drawer();
                     self.acknowledge(tr!("scratchpad.injectedFile"));
                 }
@@ -713,8 +704,7 @@ impl AppState {
         let prompt =
             crate::scratchpad::agent_onboarding_prompt(self.appearance().language.messages());
         session.paste(&prompt);
-        self.scratchpad.setup_open = false;
-        self.close_drawer();
+        self.close_panel();
         self.acknowledge(tr!("scratchpad.setupInjected"));
     }
 

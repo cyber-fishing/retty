@@ -848,6 +848,7 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     machine.user = Some("dev".into());
     let host_id = machine.id.clone();
     let page = WorkPage::new("训练", &machine);
+    #[cfg(unix)]
     let page_id = page.id.clone();
     cfg.upsert_machine(machine);
     cfg.pages.push(page);

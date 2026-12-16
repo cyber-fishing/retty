@@ -479,7 +479,7 @@ impl Replies {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::events::Events;

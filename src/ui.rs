@@ -141,8 +141,7 @@ fn button(ui: &Ui, node: El) -> El {
 }
 
 pub const SIDEBAR_WIDTH: f32 = 226.0;
-const DRAWER_WIDTH: f32 = 408.;
-const DRAWER_WIDE_WIDTH: f32 = 640.;
+const DRAWER_WIDTH: f32 = 420.;
 const TITLEBAR_HEIGHT: f32 = 52.0;
 pub fn sidebar_width(width: f32) -> f32 {
     if width < 940. {
@@ -403,12 +402,23 @@ fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
     kit
 }
 
-fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
-    let width = if state.scratchpad_open() && state.scratchpad.wide {
-        DRAWER_WIDE_WIDTH
+fn scratchpad_drawer_width(ui: &Ui, state: &AppState) -> f32 {
+    let max_w = (ui.panel.width - 18.).max(260.);
+    if state.scratchpad_open() && state.scratchpad.wide {
+        if state.sidebar_open && ui.panel.width >= 980. {
+            (ui.panel.width - sidebar_width(ui.panel.width) - 18.)
+                .max(780.)
+                .min(max_w)
+        } else {
+            max_w.min(1440.)
+        }
     } else {
-        DRAWER_WIDTH
-    };
+        DRAWER_WIDTH.min(max_w)
+    }
+}
+
+fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
+    let width = scratchpad_drawer_width(ui, state);
     layer(ui, state, body, width, ui.panel.height, true)
 }
 

@@ -1151,14 +1151,15 @@ impl AppState {
         }
         {
             changed |= self.scratchpad.zoom.poll(clock, tx);
-            let (sp_changed, arrived, staged) = self.scratchpad.poll(self.scratchpad_open());
-            changed |= sp_changed;
-            if let Some(title) = arrived
+            let poll = self.scratchpad.poll(self.scratchpad_open());
+            changed |= poll.changed;
+            if let Some(title) = poll.arrived
                 && !self.scratchpad_open()
             {
                 self.acknowledge(tr!("scratchpad.arrived", title = title));
             }
-            for done in staged {
+            #[cfg(unix)]
+            for done in poll.staged {
                 match done.result {
                     Ok(quoted_path) => {
                         if let Some(session) = self.session(done.terminal)
@@ -1166,6 +1167,7 @@ impl AppState {
                             && session.alive()
                         {
                             session.paste(&quoted_path);
+                            self.scratchpad.mark_draft_injected(done.draft_id);
                             self.close_drawer();
                             self.acknowledge(tr!("scratchpad.injectedFile"));
                         } else {

@@ -124,6 +124,7 @@ fn inactive_tabs_show_subtle_dividers_and_relax_title_width() {
     assert!(rt.presented(&format!("tab-divider-{third}")).is_some());
 }
 
+#[cfg(unix)]
 #[test]
 fn sidebar_connecting_dot_does_not_stretch_across_machine_row() {
     let mut state = state_with_terminal();

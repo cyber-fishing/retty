@@ -45,7 +45,9 @@ mkdir "$stage/volume"
 ditto "$app" "$stage/volume/Retty.app"
 ln -s /Applications "$stage/volume/Applications"
 codesign --verify --deep --strict "$stage/volume/Retty.app"
-hdiutil create -volname Retty -srcfolder "$stage/volume" -format UDZO "$stage/$image"
+volume_mb=$(du -sm "$stage/volume" | awk '{print $1}')
+dmg_mb=$((volume_mb * 2 + 64))
+hdiutil create -volname Retty -srcfolder "$stage/volume" -size "${dmg_mb}m" -format UDZO "$stage/$image"
 # macOS DiskArbitration/Spotlight can briefly hold a newly created DMG on CI runners.
 attempt=1
 until hdiutil verify "$stage/$image"; do

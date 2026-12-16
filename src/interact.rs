@@ -787,10 +787,10 @@ impl AppState {
     pub(crate) fn resolve_session_file(&self, id: usize, raw: &str) -> Option<(String, String)> {
         let session = self.session(id)?;
         let page = self.config.page(&session.page_id);
-        let machine = page.and_then(|p| self.config.machine(&p.machine_id));
         let home = if session.is_remote() {
             #[cfg(unix)]
             {
+                let machine = page.and_then(|p| self.config.machine(&p.machine_id));
                 machine.and_then(|m| self.hosts.home(&m.id))
             }
             #[cfg(not(unix))]

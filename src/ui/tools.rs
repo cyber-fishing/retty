@@ -764,11 +764,12 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 .color(ui.warning),
         );
     }
-    if current && let Some(session) = state.focused_session() {
-        #[cfg(unix)]
-        if let Some(details) = session_details(ui, session) {
-            connection = connection.child(details);
-        }
+    #[cfg(unix)]
+    if current
+        && let Some(session) = state.focused_session()
+        && let Some(details) = session_details(ui, session)
+    {
+        connection = connection.child(details);
     }
 
     let mut actions = row().w_full().center_y().gap(6.);
@@ -1209,7 +1210,7 @@ pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> 
                 tr!(ui, "scratchpad.widen")
             },
             if wide { &SHRINK } else { &EXPAND },
-            |s, _| s.scratchpad.wide = !s.scratchpad.wide,
+            |s, _| s.scratchpad.toggle_wide(),
         ));
     }
     header = header.child(glyph_button(
