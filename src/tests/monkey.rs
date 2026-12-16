@@ -16,10 +16,10 @@ use rune::{Ime, Key, KeyEvent, Mods, PhysicalInput, Runtime, WheelEvent};
 
 use super::*;
 
-struct Rng(u64);
+pub(super) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed.max(1))
     }
 
@@ -30,7 +30,7 @@ impl Rng {
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    fn range(&mut self, upper: usize) -> usize {
+    pub(super) fn range(&mut self, upper: usize) -> usize {
         if upper == 0 {
             0
         } else {

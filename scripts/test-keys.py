@@ -237,6 +237,29 @@ def read_flags_reply(timeout, initial=b""):
             data.extend(chunk)
 
 
+def probe_scratchpad(home):
+    """Bind from the actual PTY. No keystroke can reach it before explicit insertion."""
+    cli = os.environ["RETTY_CLI"]
+    binding = json.loads(subprocess.check_output(
+        [cli, "register", "--ensure", "--name", "Key probe", "--json"], timeout=5))
+    assert binding["session_id"] == os.environ["RETTY_SESSION_ID"]
+    (home / "registered").touch()
+    deadline = time.monotonic() + 10
+    while not (home / "draft-written").exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError("waiting for draft text")
+        time.sleep(0.02)
+    assert not select.select([0], [], [], 0.25)[0], "draft keystrokes leaked into the PTY"
+    (home / "draft-isolated").touch()
+    received = read_some(READ_TIMEOUT)
+    while select.select([0], [], [], 0.25)[0]:
+        received += read_some(READ_TIMEOUT)
+    assert received == b"draft42", f"unexpected insertion or automatic submit: {received!r}"
+    subprocess.run([cli, "agents", "--delete", binding["id"]], stdout=subprocess.DEVNULL,
+                   check=True, timeout=5)
+    (home / "draft-inserted").touch()
+
+
 def child():
     results = {"term": os.getenv("TERM"), "cases": []}
     home = Path.home()
@@ -266,6 +289,8 @@ def child():
             })
             results["cases"].append(entry)
         atomic_json(home / "results.json", results)
+        if os.environ.get("RETTY_KEYS_SCRATCHPAD") == "1":
+            probe_scratchpad(home)
         # Keep the probe alive until the parent has collected and checked it.
         time.sleep(30)
     except Exception:
@@ -342,6 +367,7 @@ def run(mode, harness, build, timeout):
             XDG_SESSION_TYPE="x11",
             SHELL=str(probe),
             RETTY_KEYS_PROBE_CHILD="1",
+            RETTY_KEYS_SCRATCHPAD="1" if mode == "managed" else "0",
         )
         for name in (
             "RETTY_CLI", "RETTY_NO_DAEMON", "WAYLAND_DISPLAY", "RETTY_SOCKET",
@@ -381,6 +407,17 @@ def run(mode, harness, build, timeout):
             )
             check_results(mode, results)
             print(f"PASS {mode}: Kitty keyboard stack and exact raw key bytes", flush=True)
+            if mode == "managed":
+                wait_path(tmp / "registered", "register in managed terminal")
+                time.sleep(0.5)  # Let the desktop process the registry event.
+                ui.keys("Control_L", "Shift_L", "e")
+                time.sleep(0.3)
+                ui.type_text("draft42")
+                (tmp / "draft-written").touch()
+                wait_path(tmp / "draft-isolated", "scratchpad owns keyboard input")
+                ui.keys("Control_L", "Return")
+                wait_path(tmp / "draft-inserted", "draft inserted once without Enter")
+                print("PASS managed scratchpad focus, insertion and scoped revocation", flush=True)
         finally:
             failed = sys.exc_info()[0] is not None
             if ui is not None:

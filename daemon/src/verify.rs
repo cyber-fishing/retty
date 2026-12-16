@@ -30,6 +30,8 @@ const TINY_PNG: &[u8] = &[
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifyReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
     pub ok: bool,
     pub passed: usize,
     pub warned: usize,
@@ -63,6 +65,7 @@ impl VerifyReport {
             if ok { "PASS" } else { "FAIL" }
         );
         Self {
+            session_id: None,
             ok,
             passed,
             warned,
@@ -216,7 +219,10 @@ pub fn execute(opts: VerifyOptions) -> VerifyReport {
     checks.push(check_file_transfer(opts.socket.as_deref(), daemon_ok));
     checks.push(check_mesh_peers(opts.socket.as_deref(), daemon_ok));
 
-    VerifyReport::from_checks(checks)
+    VerifyReport {
+        session_id,
+        ..VerifyReport::from_checks(checks)
+    }
 }
 
 fn check_env_contract(socket: Option<&Path>, session_id: Option<SessionId>) -> VerifyCheck {
@@ -336,12 +342,13 @@ fn check_daemon_rpc(
             );
         }
     };
+    let mut live = false;
     let session_note = if let Some(sid) = session_id {
-        let active = client
-            .list()
-            .ok()
-            .is_some_and(|list| list.iter().any(|s| s.id == sid));
-        if active {
+        live = client.list().ok().is_some_and(|list| {
+            list.iter()
+                .any(|s| s.id == sid && s.status == crate::Status::Running)
+        });
+        if live {
             format!(", session {sid} live")
         } else {
             format!(", session {sid} not in list")
@@ -351,15 +358,23 @@ fn check_daemon_rpc(
     };
     let supports_notes = info.supports_notes();
     let supports_agents = info.supports_agents();
-    let status = if supports_notes && supports_agents {
+    let status = if !live || !info.supports_session_agents() {
+        CheckStatus::Fail
+    } else if supports_notes && supports_agents {
         CheckStatus::Pass
     } else {
         CheckStatus::Warn
     };
-    let fix_hint = (!supports_agents).then(|| {
-        "Daemon protocol is older than v14; upgrade Retty/retty-daemon for live prefs & agent registry."
-            .into()
-    });
+    let fix_hint = if !live {
+        Some(
+            "Verify from inside a running managed Retty terminal with its own RETTY_SESSION_ID."
+                .into(),
+        )
+    } else if !info.supports_session_agents() {
+        Some("Reconnect to a daemon with session registration (protocol 15 or later).".into())
+    } else {
+        None
+    };
     (
         VerifyCheck {
             name: "daemon_rpc".into(),

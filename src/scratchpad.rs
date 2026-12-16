@@ -116,7 +116,8 @@ impl StoredNote {
         if let Some(sid) = self.session_id.as_deref() {
             return self.host == scope.host && scope.daemon_id.as_deref() == Some(sid);
         }
-        self.host == scope.host
+        // Unaddressed notes must never fan out to all terminals on one machine.
+        false
     }
 }
 
@@ -202,7 +203,7 @@ impl Composer {
 }
 
 /// Payload prepared for terminal injection + Timeline step commit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InjectionPayload {
     pub wire_text: String,
     pub display_text: String,
@@ -212,6 +213,7 @@ pub struct InjectionPayload {
 /// Independent Scratchpad Timeline state owned by one terminal session / tab.
 #[derive(Clone, Debug)]
 pub struct SessionPad {
+    pub selection_quote: Option<String>,
     pub open: bool,
     pub layout: TimelineLayout,
     pub spine_open: bool,
@@ -237,6 +239,7 @@ impl Default for SessionPad {
 impl SessionPad {
     pub fn new() -> Self {
         Self {
+            selection_quote: None,
             open: false,
             layout: TimelineLayout::Advance,
             spine_open: true,
@@ -306,6 +309,7 @@ fn truncate_chars(s: &str, limit: usize) -> String {
     }
 }
 
+#[cfg(any(unix, test))]
 fn prompts_match(sent: &str, captured: &str) -> bool {
     let a = sent.trim();
     let b = captured.trim();
@@ -327,14 +331,17 @@ pub struct ZoomTarget {
 pub(crate) struct StagedInjection {
     pub terminal: usize,
     pub session_instance: u64,
-    pub display_text: String,
-    pub attachment_names: Vec<String>,
+    pub input_version: u64,
+    pub agent_id: String,
+    pub payload: InjectionPayload,
     pub result: Result<String, String>,
 }
 
 pub(crate) struct PollResult {
     pub changed: bool,
     pub arrived: Option<String>,
+    #[cfg(unix)]
+    pub deletion_error: Option<String>,
     #[cfg(unix)]
     pub staged: Vec<StagedInjection>,
 }
@@ -462,6 +469,7 @@ enum Event {
     },
     #[cfg(unix)]
     Agents {
+        source: Arc<Stop>,
         host: String,
         machine: String,
         agents: Vec<retty_daemon::AgentProfile>,
@@ -478,13 +486,22 @@ enum Event {
     },
     #[cfg(unix)]
     StagedDraftDone(StagedInjection),
+    #[cfg(unix)]
+    AgentDeleteFailed(String),
+}
+
+#[cfg(unix)]
+#[derive(Hash, PartialEq, Eq)]
+enum Subscription {
+    Agents,
+    Notes,
 }
 
 #[cfg(unix)]
 #[derive(Default)]
 struct Stop {
     stopped: AtomicBool,
-    streams: Mutex<Vec<retty_daemon::ShutdownHandle>>,
+    streams: Mutex<HashMap<Subscription, retty_daemon::ShutdownHandle>>,
 }
 
 #[cfg(unix)]
@@ -492,18 +509,24 @@ impl Stop {
     fn active(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
     }
-    fn register(&self, handle: retty_daemon::ShutdownHandle) -> std::io::Result<()> {
+    fn register(
+        &self,
+        kind: Subscription,
+        handle: retty_daemon::ShutdownHandle,
+    ) -> std::io::Result<()> {
+        let mut streams = self.streams.lock().unwrap();
         if !self.active() {
             let _ = handle.shutdown();
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        self.streams.lock().unwrap().push(handle);
+        // A reconnect replaces the prior socket clone instead of retaining it.
+        streams.insert(kind, handle);
         Ok(())
     }
     fn shutdown_all(&self) {
         self.stopped.store(true, Ordering::Release);
-        let handles: Vec<_> = self.streams.lock().unwrap().drain(..).collect();
-        for handle in handles {
+        let handles: Vec<_> = self.streams.lock().unwrap().drain().collect();
+        for (_, handle) in handles {
             let _ = handle.shutdown();
         }
     }
@@ -615,6 +638,7 @@ impl Scratchpad {
         }
     }
 
+    #[cfg(unix)]
     pub fn notes_for<'a>(&'a self, scope: &'a SessionScope) -> Vec<&'a StoredNote> {
         self.notes.iter().filter(|n| n.belongs_to(scope)).collect()
     }
@@ -787,6 +811,7 @@ impl Scratchpad {
     pub fn close_for(&mut self, session_id: usize) {
         if let Some(pad) = self.pads.get_mut(&session_id) {
             pad.open = false;
+            pad.selection_quote = None;
         }
         self.zoom_target = None;
         self.drop_hover = false;
@@ -945,49 +970,44 @@ impl Scratchpad {
         }
     }
 
-    /// Removes one self-registered Agent profile locally and from its daemon.
-    pub fn delete_agent(&mut self, host: &str, id: &str) {
-        self.agents.retain(|a| !(a.host == host && a.id == id));
+    /// Let the daemon's live snapshot confirm removal before changing the UI.
+    pub fn delete_agent(&mut self, host: &str, id: &str, session_id: Option<String>) {
         #[cfg(unix)]
-        if let Some(source) = self.sources.get(host) {
+        if let Some(source) = self.sources.get(host)
+            && let Some(sid) = session_id.and_then(|s| s.parse().ok())
+        {
             let socket = source.socket.clone();
             let agent_id = id.to_owned();
-            std::thread::Builder::new()
+            let tx = self.tx.clone();
+            let waker = self.wake.clone();
+            let _ = std::thread::Builder::new()
                 .name("retty-agent-del".into())
                 .spawn(move || {
-                    if let Ok(mut client) = retty_daemon::Client::connect(&socket)
-                        && client.hello().is_ok_and(|info| info.supports_agents())
+                    if let Err(error) = retty_daemon::Client::connect(&socket)
+                        .and_then(|mut c| c.unregister_agent(&agent_id, sid))
                     {
-                        let _ = client.delete_agent(&agent_id);
+                        let _ = tx.send(Event::AgentDeleteFailed(error.to_string()));
+                        wake(&waker);
                     }
-                })
-                .ok();
+                });
         }
+        #[cfg(not(unix))]
+        let _ = (host, id, session_id);
     }
 
-    /// Returns the registered Agent best matching `scope`.
+    /// A host-level installation, or a registration for a sibling PTY, never grants access.
     pub fn agent_for_scope(&self, scope: &SessionScope) -> Option<&RegisteredAgent> {
-        if let Some(sid) = scope.daemon_id.as_deref()
-            && let Some(exact) = self
-                .agents
-                .iter()
-                .find(|a| a.host == scope.host && a.session_id.as_deref() == Some(sid))
-        {
-            return Some(exact);
-        }
-        let mut on_host = self.agents.iter().filter(|a| a.host == scope.host);
-        let first = on_host.next()?;
-        if on_host.next().is_none() {
-            Some(first)
-        } else {
-            None
-        }
+        let sid = scope.daemon_id.as_deref()?;
+        self.agents.iter().find(|a| {
+            a.host == scope.host && a.session_id.as_deref() == Some(sid) && a.fail_count() == 0
+        })
     }
 
     #[cfg(test)]
     pub fn push_test_agent(&mut self, agent: RegisteredAgent) {
-        self.agents
-            .retain(|a| !(a.host == agent.host && a.id == agent.id));
+        self.agents.retain(|a| {
+            !(a.host == agent.host && a.id == agent.id && a.session_id == agent.session_id)
+        });
         self.agents.insert(0, agent);
     }
 
@@ -1037,12 +1057,16 @@ impl Scratchpad {
                                 let _ = client.set_prefs(&prefs_snapshot);
                                 synced_prefs = true;
                             }
+                            if !info.supports_session_agents() {
+                                return Ok(false);
+                            }
                             drop(client);
                             let mut sub = retty_daemon::Client::subscribe_agents(&socket)?;
-                            stop.register(sub.shutdown_handle()?)?;
+                            stop.register(Subscription::Agents, sub.shutdown_handle()?)?;
                             while stop.active() {
                                 let agents = sub.recv()?;
                                 let _ = tx.send(Event::Agents {
+                                    source: stop.clone(),
                                     host: host_id.clone(),
                                     machine: machine_name.clone(),
                                     agents,
@@ -1061,9 +1085,14 @@ impl Scratchpad {
                                     failures = 0;
                                 }
                                 failures += 1;
-                                if failures >= 3 || !socket.exists() {
-                                    break;
-                                }
+                                let _ = tx.send(Event::Agents {
+                                    source: stop.clone(),
+                                    host: host_id.clone(),
+                                    machine: machine_name.clone(),
+                                    agents: Vec::new(),
+                                });
+                                wake(&waker);
+                                failures = failures.min(12);
                                 std::thread::sleep(Duration::from_millis(250 * failures));
                             }
                         }
@@ -1086,7 +1115,7 @@ impl Scratchpad {
                         }
                         drop(client);
                         let mut sub = retty_daemon::Client::subscribe_notes(&socket)?;
-                        stop.register(sub.shutdown_handle()?)?;
+                        stop.register(Subscription::Notes, sub.shutdown_handle()?)?;
                         while stop.active() {
                             let notes = sub.recv()?;
                             let _ = tx.send(Event::Notes {
@@ -1121,6 +1150,7 @@ impl Scratchpad {
 
     #[cfg(unix)]
     pub fn disconnect(&mut self, host: &str) {
+        self.agents.retain(|a| a.host != host);
         if let Some(source) = self.sources.remove(host) {
             source.stop.shutdown_all();
         }
@@ -1653,10 +1683,11 @@ impl Scratchpad {
         &mut self,
         terminal: usize,
         session_instance: u64,
+        input_version: u64,
+        agent_id: String,
         payload: InjectionPayload,
         target: crate::upload::Target,
-    ) {
-        self.injecting = true;
+    ) -> std::io::Result<()> {
         let tx = self.tx.clone();
         let waker = self.wake.clone();
         std::thread::Builder::new()
@@ -1669,13 +1700,15 @@ impl Scratchpad {
                 let _ = tx.send(Event::StagedDraftDone(StagedInjection {
                     terminal,
                     session_instance,
-                    display_text: payload.display_text,
-                    attachment_names: payload.attachment_names,
+                    input_version,
+                    agent_id,
+                    payload,
                     result,
                 }));
                 wake(&waker);
-            })
-            .ok();
+            })?;
+        self.injecting = true;
+        Ok(())
     }
 
     pub(crate) fn stage_local_draft(content: &str) -> Result<String, String> {
@@ -1740,6 +1773,7 @@ impl Scratchpad {
 
     /// Pairs a newly arrived daemon note onto the best matching unpaired `SentStep` in `session_id`.
     /// Returns the resulting Timeline step key (`sent:<id>` if paired, else `note:<id>`).
+    #[cfg(any(unix, test))]
     fn pair_new_note(&mut self, session_id: usize, note: &StoredNote) -> String {
         let pad = self.pad_mut(session_id);
         let already_paired = pad
@@ -1790,6 +1824,8 @@ impl Scratchpad {
         let mut arrived: Option<String> = None;
         #[cfg(unix)]
         let mut staged = Vec::new();
+        #[cfg(unix)]
+        let mut deletion_error = None;
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
             match event {
@@ -1849,23 +1885,19 @@ impl Scratchpad {
                         }
                     }
 
-                    if let Some(newest) = newly_arrived.first() {
-                        let viewing_this_note = active_scope.is_some_and(|scope| {
-                            active_scratchpad_visible && newest.belongs_to(scope)
-                        });
-                        if !viewing_this_note {
+                    if let Some(scope) = active_scope
+                        && let Some(newest) =
+                            newly_arrived.iter().find(|note| note.belongs_to(scope))
+                    {
+                        if !active_scratchpad_visible {
                             arrived = Some(newest.title.clone());
                         }
-                        if let Some(scope) = active_scope
-                            && newest.belongs_to(scope)
+                        if active_scratchpad_visible
+                            && let Some(n) = self.notes.iter_mut().find(|n| n.id == newest.id)
                         {
-                            if viewing_this_note
-                                && let Some(n) = self.notes.iter_mut().find(|n| n.id == newest.id)
-                            {
-                                n.read = true;
-                            }
-                            self.prefetch_note_images_for(scope);
+                            n.read = true;
                         }
+                        self.prefetch_note_images_for(scope);
                     } else if let Some(scope) = active_scope
                         && active_scratchpad_visible
                     {
@@ -1873,11 +1905,17 @@ impl Scratchpad {
                     }
                 }
                 #[cfg(unix)]
+                Event::AgentDeleteFailed(error) => deletion_error = Some(error),
+                #[cfg(unix)]
                 Event::Agents {
+                    source,
                     host,
                     machine,
                     agents,
                 } => {
+                    if !source.active() {
+                        continue;
+                    }
                     self.agents.retain(|a| a.host != host);
                     for profile in agents {
                         self.agents.push(convert_agent(&host, &machine, profile));
@@ -1921,6 +1959,8 @@ impl Scratchpad {
             arrived,
             #[cfg(unix)]
             staged,
+            #[cfg(unix)]
+            deletion_error,
         }
     }
 

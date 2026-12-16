@@ -223,6 +223,7 @@ fn workspace_bar(
                     _ => TimelineLayout::Advance,
                 };
                 s.scratchpad.set_layout(&scope_for_switch, layout);
+                s.focus_requested = layout != TimelineLayout::Stream;
             })
             .build(k)
             .key("scratchpad-layout-switch")
@@ -243,6 +244,7 @@ fn workspace_bar(
                     TimelineLayout::Advance
                 };
                 s.scratchpad.set_layout(&scope_for_switch, layout);
+                s.focus_requested = layout != TimelineLayout::Stream;
             })
             .build(k)
             .key("scratchpad-layout-switch")
@@ -251,7 +253,9 @@ fn workspace_bar(
     bar = bar.child(switcher).child(el().grow(1.));
 
     if let Some(agent) = state.scratchpad.agent_for_scope(scope) {
-        let dot_color = if agent.fail_count() > 0 {
+        let dot_color = if agent.checks.is_empty() {
+            ui.faint
+        } else if agent.fail_count() > 0 {
             ui.danger
         } else if agent.warn_count() > 0 {
             ui.warning
@@ -263,14 +267,20 @@ fn workspace_bar(
             "manual-note" => tr!(ui, "scratchpad.agentsHookManual"),
             _ => tr!(ui, "scratchpad.agentsHookNone"),
         };
-        let badge_text = format!("{} · {mode_label}", agent.name);
+        let badge_text = if split_capable {
+            format!("{} · {mode_label}", agent.name)
+        } else {
+            agent.name.clone()
+        };
         bar = bar.child(
             button(ui, row())
                 .key("scratchpad-agent-badge")
                 .role("button")
                 .label(badge_text.clone())
                 .h(24.)
-                .max_w(220.)
+                .max_w(if split_capable { 220. } else { 96. })
+                .min_w(0.)
+                .shrink()
                 .px(8.)
                 .gap(5.)
                 .center_y()
@@ -318,26 +328,7 @@ fn workspace_bar(
         );
     }
 
-    bar.child(
-        button(ui, row())
-            .key("scratchpad-close")
-            .role("button")
-            .label(tr!(ui, "scratchpad.backToTerminal"))
-            .help(tr!(ui, "scratchpad.backToTerminalHelp"))
-            .h(26.)
-            .px(9.)
-            .gap(5.)
-            .center_y()
-            .radius(7.)
-            .fill(ui.raised)
-            .on_press(|s: &mut AppState| s.close_scratchpad())
-            .child(symbol(&PROMPT, 12.5, ui.muted))
-            .child(
-                text(tr!(ui, "scratchpad.backToTerminal"))
-                    .font(label_font(11.5, 600.))
-                    .color(ui.foreground),
-            ),
-    )
+    bar
 }
 
 /// Left vertical Timeline Spine threading `#1 → #2 → #3 → ○ #4` with pinning and instant jump.
@@ -1021,13 +1012,12 @@ fn composer_toolbar(
     ui: &Ui,
     session_id: usize,
     composer: &Composer,
-    next_num: usize,
     prev_step_index: Option<usize>,
     k: &rune_kit_core::Kit,
     compact: bool,
 ) -> El {
     let bridge_label = match prev_step_index {
-        Some(prev) => tr!(ui, "scratchpad.advanceAfter", prev = prev, next = next_num),
+        Some(prev) => tr!(ui, "scratchpad.advanceAfter", prev = prev),
         None => tr!(ui, "scratchpad.advanceFirst").to_owned(),
     };
     let mode_switch = SegmentedControl::new(
@@ -1041,6 +1031,7 @@ fn composer_toolbar(
     .on_pick(move |s: &mut AppState, idx, _| {
         s.scratchpad.pad_mut(session_id).composer.mode =
             if idx == 0 { Mode::Edit } else { Mode::Preview };
+        s.focus_requested = idx == 0;
     })
     .build(k)
     .key("scratchpad-mode-switch");
@@ -1228,7 +1219,6 @@ fn composer_panel(
     state: &AppState,
     session_id: usize,
     composer: &Composer,
-    next_num: usize,
     prev_step_index: Option<usize>,
     k: &rune_kit_core::Kit,
     tall_split: bool,
@@ -1239,7 +1229,7 @@ fn composer_panel(
     } else {
         "Ctrl+↵"
     };
-    let inject_label = tr!(ui, "scratchpad.injectAdvance", next = next_num);
+    let inject_label = tr!(ui, "scratchpad.inject");
 
     let editor_max_h = if tall_split {
         (ui.panel.height - 220.).max(140.)
@@ -1362,7 +1352,11 @@ fn composer_panel(
         }
     };
 
-    let target_name = session_label(ui, state, session_id);
+    let mut inject_help = tr!(ui, "scratchpad.injectHelp").to_owned();
+    if let Some(target) = session_label(ui, state, session_id) {
+        inject_help.push('\n');
+        inject_help.push_str(&tr!(ui, "scratchpad.targetHelp", target = target));
+    }
     let mut footer = row()
         .key("scratchpad-composer-footer")
         .w_full()
@@ -1372,26 +1366,22 @@ fn composer_panel(
         .gap(8.)
         .center_y();
 
-    if let Some(target) = target_name {
+    if state.scratchpad.pad(session_id).selection_quote.is_some() {
         footer = footer.child(
-            row()
-                .key("scratchpad-inject-target")
-                .h(24.)
-                .max_w(200.)
+            button(ui, row())
+                .key("scratchpad-quote-selection")
+                .role("button")
+                .label(tr!(ui, "scratchpad.quoteSelection"))
+                .h(26.)
                 .px(8.)
-                .gap(5.)
-                .center_y()
                 .radius(6.)
-                .fill(ui.raised)
-                .help(tr!(ui, "scratchpad.targetHelp", target = target.clone()))
-                .child(symbol(&PROMPT, 11., ui.accent))
+                .center_y()
+                .fill(ui.accent.alpha(0.12))
+                .on_press(|s: &mut AppState| s.quote_terminal_selection())
                 .child(
-                    text(target)
-                        .font(label_font(11., 580.))
-                        .color(ui.muted)
-                        .min_w(0.)
-                        .shrink()
-                        .truncate_fade(),
+                    text(tr!(ui, "scratchpad.quoteSelection"))
+                        .font(label_font(11.5, 600.))
+                        .color(ui.accent),
                 ),
         );
     }
@@ -1405,7 +1395,7 @@ fn composer_panel(
         );
     } else if split_capable {
         footer = footer.child(
-            text(tr!(ui, "scratchpad.injectHint", shortcut = shortcut))
+            text(tr!(ui, "scratchpad.injectHint"))
                 .font(label_font(11., 500.))
                 .color(ui.faint),
         );
@@ -1415,8 +1405,8 @@ fn composer_panel(
         button(ui, row())
             .key("scratchpad-inject")
             .role("button")
-            .label(inject_label.clone())
-            .help(tr!(ui, "scratchpad.injectHelp"))
+            .label(inject_label)
+            .help(inject_help)
             .h(30.)
             .px(12.)
             .gap(6.)
@@ -1454,7 +1444,6 @@ fn composer_panel(
             ui,
             session_id,
             composer,
-            next_num,
             prev_step_index,
             k,
             !split_capable,
@@ -1519,7 +1508,7 @@ pub(super) fn view(
     overlays: &mut Vec<El>,
 ) -> Option<El> {
     let scope = state.focused_scratchpad_scope()?;
-    if !state.scratchpad.is_open(scope.session_id) {
+    if !state.scratchpad_open() {
         return None;
     }
     let k = ui_kit(ui);
@@ -1583,7 +1572,6 @@ pub(super) fn view(
                 state,
                 scope.session_id,
                 &pad.composer,
-                next_num,
                 prev_index,
                 &k,
                 false,
@@ -1648,7 +1636,6 @@ pub(super) fn view(
                     state,
                     scope.session_id,
                     &pad.composer,
-                    next_num,
                     prev_index,
                     &k,
                     true,

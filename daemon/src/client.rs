@@ -712,7 +712,15 @@ impl Client {
         &mut self,
         profile: crate::AgentProfile,
     ) -> io::Result<crate::AgentProfile> {
-        match self.call(&Request::RegisterAgent { profile })? {
+        self.register_session_agent(profile, false)
+    }
+
+    pub(crate) fn register_session_agent(
+        &mut self,
+        profile: crate::AgentProfile,
+        ensure: bool,
+    ) -> io::Result<crate::AgentProfile> {
+        match self.call(&Request::RegisterAgent { profile, ensure })? {
             Response::Agent(saved) => saved.sanitize_and_validate(),
             other => Err(unexpected(other)),
         }
@@ -731,6 +739,13 @@ impl Client {
         )?;
         client.stream.set_read_timeout(None)?;
         Ok(AgentSubscription(client.stream))
+    }
+
+    pub fn unregister_agent(&mut self, id: &str, session_id: SessionId) -> io::Result<()> {
+        self.ack(&Request::UnregisterAgent {
+            id: id.to_owned(),
+            session_id,
+        })
     }
 
     pub fn delete_agent(&mut self, id: &str) -> io::Result<()> {

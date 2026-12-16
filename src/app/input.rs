@@ -5,6 +5,7 @@ use rune::ClipboardContent;
 impl AppState {
     pub(crate) fn can_paste(&self, id: usize) -> bool {
         self.closing.is_none()
+            && !self.scratchpad_open()
             && matches!(self.panel, Panel::None)
             && !self.tools_open
             && self.search.is_none()
@@ -193,6 +194,10 @@ impl AppState {
 
     /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
     pub fn pane_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        // Ignore any late key events routed to the pane while its editor takes focus.
+        if self.scratchpad_open() {
+            return false;
+        }
         if self.closing.is_some() {
             return true;
         }
@@ -536,7 +541,7 @@ impl AppState {
                 self.back();
                 return true;
             }
-            if event.is_command('e') && event.mods.shift {
+            if event.is_command('e') && event.mods.shift && self.scratchpad_available() {
                 self.close_drawer();
                 self.toggle_scratchpad();
                 return true;
@@ -624,7 +629,7 @@ impl AppState {
                 self.inject_scratchpad();
                 return true;
             }
-            if event.is_command('e') && event.mods.shift {
+            if event.is_command('e') && event.mods.shift && self.scratchpad_available() {
                 self.toggle_scratchpad();
                 return true;
             }
@@ -737,7 +742,7 @@ impl AppState {
             self.open_settings();
         } else if cfg!(unix) && event.is_command('i') && event.mods.shift {
             self.open_inbox();
-        } else if event.is_command('e') && event.mods.shift {
+        } else if event.is_command('e') && event.mods.shift && self.scratchpad_available() {
             self.open_scratchpad();
         } else if event.is_command(']') || (shift && event.is_command('}')) {
             self.cycle_terminal(1);

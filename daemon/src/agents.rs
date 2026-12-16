@@ -70,7 +70,7 @@ pub struct AgentProfile {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// Daemon session ID where this agent last registered (links cleanly to a Tab).
+    /// Active PTY binding. Older persisted installation metadata may have no session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
     /// Reply capture mode: `turn-end-hook` | `manual-note` | `none`.
@@ -142,7 +142,7 @@ impl AgentProfile {
         self.capabilities = caps;
 
         if self.checks.len() > MAX_AGENT_CHECKS {
-            self.checks.truncate(MAX_AGENT_CHECKS);
+            return Err(invalid_input("too many verification checks"));
         }
         for check in &mut self.checks {
             check.name = sanitize_single_line(&check.name, 64);
@@ -253,35 +253,77 @@ impl AgentRegistry {
         self.items.lock().unwrap().clone()
     }
 
-    pub fn upsert(&self, profile: AgentProfile) -> io::Result<AgentProfile> {
+    // Serialize the on-disk commit with the read/modify/write operation. Watchers must
+    // never see an update that failed to persist or a stale concurrent snapshot.
+    fn commit(&self, items: &mut Vec<AgentProfile>, next: Vec<AgentProfile>) -> io::Result<()> {
+        atomic_write_private(&self.path, &serde_json::to_vec_pretty(&next)?)?;
+        *items = next;
+        self.changed.send_replace(());
+        Ok(())
+    }
+
+    pub fn upsert(
+        &self,
+        profile: AgentProfile,
+        ensure: bool,
+        live: &[SessionId],
+    ) -> io::Result<AgentProfile> {
         let mut clean = profile.sanitize_and_validate()?;
+        let sid = clean
+            .session_id
+            .filter(|id| live.contains(id))
+            .ok_or_else(|| {
+                invalid_input("registration requires a running RETTY_SESSION_ID on this daemon")
+            })?;
+        if clean.fail_count() > 0 {
+            return Err(invalid_input(
+                "verification failed; fix the failed checks before registering",
+            ));
+        }
+        let mut items = self.items.lock().unwrap();
+        if ensure
+            && let Some(existing) = items
+                .iter()
+                .find(|a| a.session_id == Some(sid) && a.id == clean.id && a.fail_count() == 0)
+        {
+            return Ok(existing.clone());
+        }
         clean.updated_at = now_secs();
-        let snapshot = {
-            let mut items = self.items.lock().unwrap();
-            items.retain(|existing| existing.id != clean.id);
-            items.insert(0, clean.clone());
-            items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-            items.truncate(MAX_REGISTERED_AGENTS);
-            items.clone()
-        };
-        let encoded = serde_json::to_vec_pretty(&snapshot)?;
-        atomic_write_private(&self.path, &encoded)?;
-        let _ = self.changed.send(());
+        let mut next = items.clone();
+        // A terminal has a single current Agent. The same Agent may occupy many terminals.
+        next.retain(|a| a.session_id != Some(sid) && !(a.session_id.is_none() && a.id == clean.id));
+        if next.len() >= MAX_REGISTERED_AGENTS {
+            if let Some(index) = next
+                .iter()
+                .rposition(|p| p.session_id.is_none_or(|id| !live.contains(&id)))
+            {
+                next.remove(index);
+            } else {
+                return Err(invalid_input("too many active Agent sessions"));
+            }
+        }
+        next.insert(0, clean.clone());
+        self.commit(&mut items, next)?;
         Ok(clean)
     }
 
-    pub fn delete(&self, id: &str) -> io::Result<()> {
+    pub fn forget_session(&self, session: SessionId) -> io::Result<()> {
+        let mut items = self.items.lock().unwrap();
+        if items.iter().any(|item| item.session_id == Some(session)) {
+            let mut next = items.clone();
+            next.retain(|item| item.session_id != Some(session));
+            self.commit(&mut items, next)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str, session: Option<SessionId>) -> io::Result<()> {
         let target = slugify_id(id);
-        let (changed, snapshot) = {
-            let mut items = self.items.lock().unwrap();
-            let before = items.len();
-            items.retain(|existing| existing.id != target && existing.id != id);
-            (items.len() != before, items.clone())
-        };
-        if changed {
-            let encoded = serde_json::to_vec_pretty(&snapshot)?;
-            atomic_write_private(&self.path, &encoded)?;
-            let _ = self.changed.send(());
+        let mut items = self.items.lock().unwrap();
+        let mut next = items.clone();
+        next.retain(|a| a.id != target || (session.is_some() && a.session_id != session));
+        if next.len() != items.len() {
+            self.commit(&mut items, next)?
         }
         Ok(())
     }
@@ -528,11 +570,16 @@ fn parse_prefs_format(raw: &str) -> io::Result<PrefsHookFormat> {
 }
 
 /// CLI handler for `retty register`.
+fn current_session() -> io::Result<SessionId> {
+    std::env::var("RETTY_SESSION_ID").ok().and_then(|id|id.parse().ok())
+        .ok_or_else(||invalid_input("missing or malformed RETTY_SESSION_ID; start the Agent in a managed Retty terminal"))
+}
+
 pub fn register_cli(
     mut args: impl Iterator<Item = OsString>,
     explicit_socket: Option<&Path>,
 ) -> io::Result<()> {
-    let usage = "usage: retty register --name NAME [--id ID] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
+    let usage = "usage: retty register --name NAME [--id ID] [--ensure] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
     let mut id = String::new();
     let mut name = String::new();
     let mut version: Option<String> = None;
@@ -541,12 +588,15 @@ pub fn register_cli(
     let mut skill_path: Option<String> = None;
     let mut hook_path: Option<String> = None;
     let mut capabilities: Vec<String> = Vec::new();
+    let mut ensure = false;
     let mut verify_source: Option<String> = None;
     let mut json_mode = false;
 
     while let Some(arg) = args.next() {
         if arg == "--json" {
             json_mode = true;
+        } else if arg == "--ensure" {
+            ensure = true;
         } else if arg == "--name" {
             name = next_utf8(&mut args, "--name")?;
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--name=")) {
@@ -608,24 +658,28 @@ pub fn register_cli(
         return Err(invalid_input(&format!("--name is required\n{usage}")));
     }
 
+    let session = current_session()?;
     let checks = match verify_source.as_deref() {
         Some("-") => {
             let mut raw = String::new();
             io::stdin()
                 .take(MAX_HOOK_STDIN_BYTES)
                 .read_to_string(&mut raw)?;
-            parse_verify_checks(&raw)?
+            parse_verify_checks(&raw, session)?
         }
         Some(path) => {
             let raw = fs::read_to_string(path)?;
-            parse_verify_checks(&raw)?
+            parse_verify_checks(&raw, session)?
         }
         None => Vec::new(),
     };
 
-    let session_id: Option<SessionId> = std::env::var("RETTY_SESSION_ID")
-        .ok()
-        .and_then(|raw| raw.parse().ok());
+    let session_id = Some(session);
+    if ensure && verify_source.is_some() {
+        return Err(invalid_input(
+            "use register without --ensure to publish a verification report",
+        ));
+    }
 
     let sock = resolve_optional_socket(explicit_socket)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "RETTY_SOCKET is not set"))?;
@@ -645,7 +699,16 @@ pub fn register_cli(
     }
     .sanitize_and_validate()?;
 
-    let registered = Client::connect(&sock)?.register_agent(profile)?;
+    let mut client = Client::connect(&sock)?;
+    if !client.hello()?.supports_session_agents() {
+        return Err(invalid_input(
+            "session registration requires Retty daemon protocol 15 or later; reconnect to upgrade",
+        ));
+    }
+    let registered = client.register_session_agent(profile, ensure)?;
+    if registered.session_id != session_id {
+        return Err(invalid_input("daemon returned a different session"));
+    }
     if json_mode {
         println!("{}", serde_json::to_string(&registered)?);
     } else {
@@ -693,7 +756,11 @@ pub fn agents_cli(
     let mut client = Client::connect(&sock)?;
 
     if let Some(id) = delete_id {
-        client.delete_agent(&id)?;
+        if std::env::var_os("RETTY_SESSION_ID").is_some() {
+            client.unregister_agent(&id, current_session()?)?;
+        } else {
+            client.delete_agent(&id)?;
+        }
         if json_mode {
             println!("{}", serde_json::json!({"deleted": id}));
         } else {
@@ -723,9 +790,23 @@ pub fn agents_cli(
     Ok(())
 }
 
-fn parse_verify_checks(raw: &str) -> io::Result<Vec<VerifyCheck>> {
+fn parse_verify_checks(raw: &str, session: SessionId) -> io::Result<Vec<VerifyCheck>> {
     let val: Value = serde_json::from_str(raw.trim())
         .map_err(|e| invalid_input(&format!("invalid verify JSON: {e}")))?;
+    if val.get("ok").and_then(Value::as_bool) == Some(false)
+        || val.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0
+    {
+        return Err(invalid_input(
+            "verification failed; fix the failed checks before registering",
+        ));
+    }
+    if let Some(sid) = val.get("session_id")
+        && sid.as_str().and_then(|raw| raw.parse::<SessionId>().ok()) != Some(session)
+    {
+        return Err(invalid_input(
+            "verification report belongs to a different terminal; run verify in this session",
+        ));
+    }
     if let Some(arr) = val.get("checks") {
         return serde_json::from_value(arr.clone())
             .map_err(|e| invalid_input(&format!("invalid checks array: {e}")));
@@ -925,25 +1006,30 @@ mod tests {
         let reg = AgentRegistry::open(&sock);
         assert!(reg.list().is_empty());
 
+        let sid = SessionId::new_v4();
         let saved = reg
-            .upsert(AgentProfile {
-                id: String::new(),
-                name: "Claude Code".into(),
-                version: Some("1.0".into()),
-                session_id: None,
-                hook_mode: "turn-end-hook".into(),
-                prefs_mode: "hook-inject".into(),
-                skill_path: Some("~/.claude/skills/retty/SKILL.md".into()),
-                hook_path: Some("~/.claude/settings.json".into()),
-                capabilities: vec!["capture".into(), "prefs".into(), "capture".into()],
-                checks: vec![VerifyCheck {
-                    name: "hook_capture".into(),
-                    status: CheckStatus::Pass,
-                    detail: "verified".into(),
-                    fix_hint: None,
-                }],
-                updated_at: 0,
-            })
+            .upsert(
+                AgentProfile {
+                    id: String::new(),
+                    name: "Claude Code".into(),
+                    version: Some("1.0".into()),
+                    session_id: Some(sid),
+                    hook_mode: "turn-end-hook".into(),
+                    prefs_mode: "hook-inject".into(),
+                    skill_path: Some("~/.claude/skills/retty/SKILL.md".into()),
+                    hook_path: Some("~/.claude/settings.json".into()),
+                    capabilities: vec!["capture".into(), "prefs".into(), "capture".into()],
+                    checks: vec![VerifyCheck {
+                        name: "hook_capture".into(),
+                        status: CheckStatus::Pass,
+                        detail: "verified".into(),
+                        fix_hint: None,
+                    }],
+                    updated_at: 0,
+                },
+                false,
+                &[sid],
+            )
             .unwrap();
         assert_eq!(saved.id, "claude-code");
         assert_eq!(saved.capabilities, vec!["capture", "prefs"]);
@@ -953,7 +1039,7 @@ mod tests {
         assert_eq!(reloaded.list().len(), 1);
         assert_eq!(reloaded.list()[0].name, "Claude Code");
 
-        reloaded.delete("claude-code").unwrap();
+        reloaded.delete("claude-code", None).unwrap();
         assert!(reloaded.list().is_empty());
     }
 }

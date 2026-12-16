@@ -98,7 +98,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             s.inbox.actions = None;
             s.inbox.clear_confirmations();
         });
-    if crate::scratchpad::is_markdown_path(&name) {
+    if state.scratchpad_available() && crate::scratchpad::is_markdown_path(&name) {
         body = body.child(item(
             ui,
             format!("open-in-scratchpad-{id}"),

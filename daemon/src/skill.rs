@@ -22,6 +22,7 @@ pub const SKILL_MD: &str = r#"---
 name: retty
 description: >
   Retty terminal workspace protocol (`TERM_PROGRAM=Retty` or `RETTY_SOCKET` set).
+  Register this Agent for each managed terminal before the first reply.
   Follow live user Reply Preferences (`$RETTY_PREFS`), deliver rich Markdown
   (+ LaTeX math, Mermaid, local images) into this tab's Scratchpad, plus file
   delivery (`retty send`/`inbox`) and cross-machine mesh (`retty peers`/`exec`).
@@ -31,6 +32,13 @@ description: >
 # Retty Workspace Protocol
 
 **Gate**: Active ONLY when `TERM_PROGRAM=Retty` or `RETTY_SOCKET` is non-empty. Outside Retty, ignore completely.
+
+## On every new terminal session
+
+- Require the inherited RETTY_SOCKET, executable RETTY_CLI and RETTY_SESSION_ID together. Never invent or borrow a session ID, socket, or executable. Without a complete context, continue normally in chat without posting to a Scratchpad.
+- Once per session, run `"$RETTY_CLI" register --ensure --name "YOUR_AGENT_NAME" --json` with your actual stable name and the same ID and hook modes used at setup. Check that the returned session_id matches RETTY_SESSION_ID. Repeating --ensure preserves existing checks. A different terminal needs its own registration, even on the same host.
+- If registration fails, keep the answer in chat. Inspect `"$RETTY_CLI" context --json` in this terminal. Never claim delivery or silently edit harness configuration. Use `"$RETTY_CLI" skill --setup` only for installation or repair.
+- When an agent-end hook is supported, release this binding with `"$RETTY_CLI" agents --delete YOUR_AGENT_ID` in the same session, never on each turn.
 
 ## Live Reply Preferences & Pre-Reply Self-Review
 
@@ -66,6 +74,18 @@ Install the runtime skill from `"$RETTY_SKILL"` (or `"$RETTY_CLI" skill`) into y
 - Keep the environment gate: active ONLY when `TERM_PROGRAM=Retty` or `RETTY_SOCKET` is set.
 
 ---
+
+## Session lifecycle
+
+Installing a skill and binding a terminal are separate operations. Prefer a native session-start hook that runs this command with the actual Agent name, ID and supported modes. Without such a hook follow the runtime skill at the beginning of each session. For a JSON hook, suppress CLI output and emit the response your harness requires.
+
+```sh
+if [ -n "$RETTY_SESSION_ID" ] && [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ]; then
+  "$RETTY_CLI" register --ensure --name "YOUR_AGENT_NAME" --json >/dev/null
+fi
+```
+
+The command checks membership in a running PTY. Never copy identifiers from another shell. Verify that the response from a manual run matches RETTY_SESSION_ID. Run the full verification below on installation and after changing hooks. Do not run diagnostic probes on each turn.
 
 ## Step 2: Wire the Turn-End Auto-Capture Hook (`retty capture`)
 
@@ -112,18 +132,20 @@ Retty syncs the user's live Reply Preferences from Settings directly to `"$RETTY
 
 ## Step 4: Run Full Diagnostic Verification (`retty verify`) & Self-Heal Loop
 
-Run Retty's built-in end-to-end diagnostic suite, passing the **exact** hook commands (and transcript path if applicable) you configured, and save the JSON output to a temporary file:
+Run Retty's built-in end-to-end diagnostic suite, passing the **exact** hook commands (and transcript path if applicable) you configured, and save the JSON output to a temporary file. Use the same shell for steps 4 and 5:
 
 ```sh
+report=$(mktemp) || exit 1
+trap 'rm -f "$report"' EXIT
 "$RETTY_CLI" verify --json \
   --hook-cmd '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" capture || printf "{}\n"' \
   --prefs-hook-cmd '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook || printf "{}\n"' \
-  > /tmp/retty-verify.json
+  > "$report"
 ```
 
 (Adjust flags to match what you actually configured: use `--hook-argv-cmd` for argv-based hooks, omit `--hook-cmd` / `--prefs-hook-cmd` if unsupported, and add `--transcript /path/to/transcript.jsonl` if your harness passes a transcript path.)
 
-**Inspect `/tmp/retty-verify.json` carefully**:
+**Inspect `"$report"` carefully**:
 - Every check returns `{ "name", "status": "pass|warn|fail|skip", "detail", "fix_hint" }`.
 - If **any** check reports `"fail"` (or an unexpected `"warn"`), read its `detail` and `fix_hint`, fix your configuration or hook command, and **re-run `retty verify --json`** until all supported features pass cleanly.
 
@@ -141,9 +163,9 @@ Once verification finishes, register your own identity, paths, modes, and the ex
   --skill-path "<installed SKILL.md path>" \
   --hook-path "<installed hook config path, if any>" \
   --capabilities "skill,note,capture,prefs,send,mesh" \
-  --verify-json /tmp/retty-verify.json \
+  --verify-json "$report" \
   --json
-rm -f /tmp/retty-verify.json
+rm -f "$report"
 ```
 
 Finally, report concisely to the user (following `"$RETTY_PREFS"` if set):
@@ -198,6 +220,9 @@ mod tests {
         assert_eq!(again, path);
         assert!(SKILL_MD.contains("TERM_PROGRAM=Retty"));
         assert!(SKILL_MD.contains("RETTY_PREFS"));
+        assert!(SKILL_MD.contains("register --ensure"));
+        assert!(SKILL_MD.contains("RETTY_SESSION_ID"));
+        assert!(SETUP_MD.contains("session-start hook"));
         assert!(SKILL_MD.contains("retty note"));
         assert!(SKILL_MD.contains("capture"));
         assert!(SKILL_MD.contains("LaTeX"));

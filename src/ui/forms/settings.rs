@@ -280,7 +280,9 @@ fn agent_prefs_label(ui: &Ui, mode: &str) -> Option<&'static str> {
 }
 
 fn agent_health_color(ui: &Ui, agent: &RegisteredAgent) -> rune::Color {
-    if agent.fail_count() > 0 {
+    if agent.checks.is_empty() {
+        ui.faint
+    } else if agent.fail_count() > 0 {
         ui.danger
     } else if agent.warn_count() > 0 {
         ui.warning
@@ -346,13 +348,22 @@ fn registered_agents_card(ui: &Ui, state: &AppState) -> El {
         if let Some(prefs_tag) = agent_prefs_label(ui, &agent.prefs_mode) {
             subtitle_parts.push(prefs_tag.to_owned());
         }
-        if !agent.checks.is_empty() {
-            subtitle_parts.push(check_summary);
-        }
+        subtitle_parts.push(if agent.checks.is_empty() {
+            tr!(ui, "scratchpad.agentsUnchecked").to_owned()
+        } else {
+            check_summary
+        });
         let host_for_del = agent.host.clone();
         let id_for_del = agent.id.clone();
-        let del_key = format!("settings-agent-delete-{}-{}", agent.host, agent.id);
-        let row_key = format!("settings-agent-row-{}-{}", agent.host, agent.id);
+        let session = agent.session_id.clone();
+        let suffix = session
+            .as_ref()
+            .map_or_else(String::new, |sid| format!("-{sid}"));
+        if let Some(sid) = &session {
+            subtitle_parts.push(sid.chars().take(8).collect());
+        }
+        let del_key = format!("settings-agent-delete-{}-{}{suffix}", agent.host, agent.id);
+        let row_key = format!("settings-agent-row-{}-{}{suffix}", agent.host, agent.id);
 
         let mut entry = col()
             .key(row_key)
@@ -396,7 +407,11 @@ fn registered_agents_card(ui: &Ui, state: &AppState) -> El {
                             .radius(5.)
                             .hover_fill(ui.raised)
                             .on_press(move |s: &mut AppState| {
-                                s.scratchpad.delete_agent(&host_for_del, &id_for_del);
+                                s.scratchpad.delete_agent(
+                                    &host_for_del,
+                                    &id_for_del,
+                                    session.clone(),
+                                );
                             })
                             .child(symbol(&CLOSE, 10., ui.muted)),
                     ),

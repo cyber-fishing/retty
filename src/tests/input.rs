@@ -1336,6 +1336,10 @@ fn switch_tabs_closes_search_and_restores_input() {
     rt.frame(0.0);
     rt.state.add_terminal();
     rt.frame(0.4);
+    assert!(rt.find("find").is_none());
+    let active = rt.state.focused_id().unwrap();
+    press_button(&mut rt, &format!("tab-options-{active}"));
+    rt.frame(0.4);
     press_button(&mut rt, "find");
     rt.frame(0.4);
     assert!(rt.state.search.is_some());

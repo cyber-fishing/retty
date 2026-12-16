@@ -484,10 +484,10 @@ impl AppState {
         self.cancel_ime();
         self.ensure_terminal();
         if let Some(scope) = self.focused_scratchpad_scope()
-            && self.scratchpad.is_open(scope.session_id)
+            && self.scratchpad_open()
         {
             self.scratchpad.sync_visible_for(&scope);
-            self.focus_requested = false;
+            self.focus_requested = true;
         }
         self.save();
     }

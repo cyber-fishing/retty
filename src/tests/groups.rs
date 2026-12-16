@@ -21,6 +21,13 @@ fn tap(rt: &mut Runtime<AppState>, key: &str) {
     rt.frame(1.);
 }
 
+fn split_menu(rt: &mut Runtime<AppState>) {
+    let id = rt.state.focused_id().unwrap();
+    assert!(rt.find("toggle-right").is_none());
+    tap(rt, &format!("tab-options-{id}"));
+    tap(rt, "toggle-right");
+}
+
 #[cfg(unix)]
 fn arrow(rt: &mut Runtime<AppState>, key: Key) {
     rt.key(KeyEvent {
@@ -38,7 +45,7 @@ fn arrow(rt: &mut Runtime<AppState>, key: Key) {
 fn staging_and_cancelling_are_side_effect_free_and_only_confirmed_new_tabs_launch() {
     let mut rt = tabs(1);
     let first = rt.state.focused_id().unwrap();
-    tap(&mut rt, "toggle-right");
+    split_menu(&mut rt);
     assert!(rt.find("split-picker").is_some());
     // Enter with only one selection must neither close the dialog nor create a session.
     rt.key(Key::Enter.into());
@@ -52,7 +59,7 @@ fn staging_and_cancelling_are_side_effect_free_and_only_confirmed_new_tabs_launc
     assert_eq!(rt.state.visible_ids(), &[first]);
     assert_eq!(rt.state.sessions.len(), 1);
 
-    tap(&mut rt, "toggle-right");
+    split_menu(&mut rt);
     tap(&mut rt, "add-pick");
     tap(&mut rt, "add-pick");
     tap(&mut rt, "pick-new-1");
@@ -180,7 +187,7 @@ fn multiple_groups_can_be_edited_and_closed_without_stealing_members() {
     rt.state.activate_index(0);
     assert_eq!(rt.state.visible_ids(), [a, c]);
     rt.frame(2.);
-    tap(&mut rt, "toggle-right");
+    split_menu(&mut rt);
     tap(&mut rt, "ungroup");
     assert_eq!(rt.state.active_view().units(), [a, c, d, e]);
     assert_eq!(rt.state.sessions.len(), 4);
@@ -192,7 +199,7 @@ fn picker_digits_select_by_position_without_typing_into_a_shell() {
     let [a, b, c] = rt.state.active_view().tabs[..] else {
         panic!()
     };
-    tap(&mut rt, "toggle-right");
+    split_menu(&mut rt);
     type_text(&mut rt, "3219");
     rt.frame(1.1);
     let draft = rt.state.split_draft().unwrap();

@@ -151,14 +151,27 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
             "Ctrl Shift Alt B",
             AppState::toggle_tools,
         ),
-        (
-            &DOCUMENT,
-            tr!(ui, "scratchpad.title"),
-            "⇧ ⌘ E",
-            "Ctrl Shift E",
-            AppState::toggle_scratchpad,
-        ),
     ];
+    if state.scratchpad_available() {
+        let title = if state.scratchpad_open() {
+            tr!(ui, "scratchpad.terminalView")
+        } else {
+            tr!(ui, "scratchpad.title")
+        };
+        let detail = if cfg!(target_os = "macos") {
+            "⇧ ⌘ E"
+        } else {
+            "Ctrl Shift E"
+        };
+        if matches(title, detail) {
+            list.push(Choice {
+                icon: &DOCUMENT,
+                title: title.into(),
+                detail: detail.into(),
+                target: Target::Action(AppState::toggle_scratchpad),
+            });
+        }
+    }
     for &(icon, title, mac, other, run) in actions {
         let hint = if cfg!(target_os = "macos") {
             mac

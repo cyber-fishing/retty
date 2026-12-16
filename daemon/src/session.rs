@@ -180,12 +180,13 @@ impl Session {
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "Retty");
         command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        command.env("RETTY_SESSION_ID", id.to_string());
         command.env("RETTY_CAPABILITIES", crate::skill::CAPABILITIES);
         crate::locale::apply_to_pty_command(&mut command, &spec.env, &[]);
         for (key, value) in &spec.env {
             command.env(key, value);
         }
+        // Ignore any inherited or forwarded identity from the launching shell.
+        command.env("RETTY_SESSION_ID", id.to_string());
         let mut child = pair
             .slave
             .spawn_command(command)

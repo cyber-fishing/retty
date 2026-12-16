@@ -16,7 +16,7 @@ pub const FILE_HELP: &str = "  retty sessions                   list hosted term
                                    read live user Reply Preferences synced from Retty Settings
   retty verify [--json] [--hook-cmd CMD] [--prefs-hook-cmd CMD] [--transcript PATH]
                                    run end-to-end bootstrap diagnostics with structured fix hints
-  retty register --name NAME [--hook-mode MODE] [--prefs-mode MODE] [--verify-json PATH|-]
+  retty register --name NAME [--ensure] [--hook-mode MODE] [--prefs-mode MODE] [--verify-json PATH|-]
                                    self-register this Agent's profile and verified health status
   retty agents [--json] [--delete ID]
                                    list or remove self-registered Agent profiles on this daemon
@@ -1122,6 +1122,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "daemon_connected": daemon_connected,
             "daemon_protocol": daemon_protocol,
             "notes_count": notes_count,
+            "session_agents": registered_agents.iter().filter(|agent| agent.session_id.is_some() && agent.session_id == session_id.as_deref().and_then(|id|id.parse().ok())).map(|a|a.id.as_str()).collect::<Vec<_>>(),
             "registered_agents": registered_agents,
             "inbox_count": inbox_files.len(),
         });

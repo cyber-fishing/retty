@@ -1,11 +1,87 @@
 use super::*;
 #[cfg(unix)]
-use crate::scratchpad::AttachmentStatus;
-use crate::scratchpad::{Mode, TimelineLayout};
+use crate::scratchpad::{AttachmentStatus, Mode, TimelineLayout};
 
+#[cfg(unix)]
+struct PadDaemon {
+    _dir: tempfile::TempDir,
+    sock: std::path::PathBuf,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for PadDaemon {
+    fn drop(&mut self) {
+        if retty_daemon::Client::connect(&self.sock)
+            .and_then(|mut c| c.shutdown(true))
+            .is_ok()
+        {
+            let _ = self.server.take().unwrap().join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl PadDaemon {
+    fn bind(&self, rt: &mut Runtime<AppState>, id: usize) {
+        retty_daemon::Client::connect(&self.sock)
+            .unwrap()
+            .register_agent(retty_daemon::AgentProfile {
+                id: "demo".into(),
+                name: "Demo".into(),
+                version: None,
+                session_id: rt.state.session(id).unwrap().daemon_id(),
+                hook_mode: "manual-note".into(),
+                prefs_mode: "skill-read".into(),
+                skill_path: None,
+                hook_path: None,
+                capabilities: vec![],
+                checks: vec![],
+                updated_at: 0,
+            })
+            .unwrap();
+        assert!(wait(rt, |s| s.registered_scope(id).is_some()));
+        rt.frame(0.2);
+    }
+}
+
+#[cfg(unix)]
+fn managed_state() -> (PadDaemon, AppState) {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let srv_sock = sock.clone();
+    let server = std::thread::spawn(move || {
+        let _ = retty_daemon::run_blocking(&srv_sock);
+    });
+    let mut cfg = local_config();
+    cfg.persist_sessions = true;
+    cfg.save(&dir.path().join("config.json")).unwrap();
+    let connect_sock = sock.clone();
+    let connect = || {
+        for _ in 0..200 {
+            if let Ok(link) = remote::DaemonLink::connect(connect_sock.clone()) {
+                return Ok(Some(link));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err("daemon did not start".to_owned())
+    };
+    let state = AppState::open(dir.path().to_path_buf(), connect);
+    assert!(state.uses_daemon());
+    (
+        PadDaemon {
+            _dir: dir,
+            sock,
+            server: Some(server),
+        },
+        state,
+    )
+}
+
+#[cfg(unix)]
 #[test]
 fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_layouts() {
-    let mut state = state_with_terminal();
+    let (daemon, mut state) = managed_state();
     let tab_id = state.focused_id().unwrap();
     let sample = "# Experiment Report\n\n\
         Inline math $E = mc^2$ and display:\n\n\
@@ -25,6 +101,7 @@ fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_la
 
     let mut rt = runtime(state);
     rt.frame(0.0);
+    daemon.bind(&mut rt, tab_id);
     rt.frame(0.3);
 
     // Right drawer is strictly Connections / Inbox — Scratchpad no longer lives in the drawer.
@@ -35,10 +112,10 @@ fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_la
     press_button(&mut rt, "close-panel");
     rt.frame(0.3);
 
-    // Unread AI step lights up directly on THIS tab and on the tab bar's Scratchpad toggle.
+    // Show the count only once for the selected session.
     assert!(
         rt.find(&format!("tab-scratchpad-unread-{tab_id}"))
-            .is_some()
+            .is_none()
     );
     assert!(rt.find("tab-view-terminal").is_some());
     assert!(rt.find("tab-view-scratchpad").is_some());
@@ -79,7 +156,7 @@ fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_la
     assert!(rt.find("scratchpad-markdown").is_some());
     assert!(rt.find("scratchpad-composer").is_some());
     assert!(rt.find("scratchpad-editor").is_some());
-    assert!(rt.find("scratchpad-inject-target").is_some());
+    assert!(rt.find("scratchpad-close").is_none());
     assert_eq!(
         rt.state.scratchpad.pad(tab_id).composer.edit.text,
         "# Next Follow-up\n\nDo not overwrite me."
@@ -171,7 +248,7 @@ fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_la
     assert!(rt.find("scratchpad-composer").is_some());
 
     // Return to Terminal view cleanly.
-    press_button(&mut rt, "scratchpad-close");
+    press_button(&mut rt, "tab-view-terminal");
     rt.frame(0.3);
     assert!(!rt.state.scratchpad_open());
     assert!(rt.find("tab-scratchpad-layer").is_none());
@@ -180,27 +257,8 @@ fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_la
 #[cfg(unix)]
 #[test]
 fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("daemon.sock");
-    let srv_sock = sock.clone();
-    let server = std::thread::spawn(move || {
-        let _ = retty_daemon::run_blocking(&srv_sock);
-    });
-    let mut cfg = local_config();
-    cfg.persist_sessions = true;
-    cfg.save(&dir.path().join("config.json")).unwrap();
-    let connect_sock = sock.clone();
-    let connect = || {
-        for _ in 0..200 {
-            if let Ok(link) = remote::DaemonLink::connect(connect_sock.clone()) {
-                return Ok(Some(link));
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        Err("daemon did not start".to_owned())
-    };
-    let state = AppState::open(dir.path().to_path_buf(), connect);
-    assert!(state.uses_daemon());
+    let (daemon, state) = managed_state();
+    let sock = daemon.sock.clone();
     let mut rt = runtime(state);
     rt.frame(0.0);
 
@@ -227,6 +285,12 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
             .is_some_and(|sess| sess.screen().bracketed_paste())
     }));
 
+    daemon.bind(&mut rt, tab_a);
+    assert!(rt.find("tab-view-scratchpad").is_none());
+    rt.update(|s, _| s.open_scratchpad());
+    assert!(!rt.state.scratchpad_open());
+    daemon.bind(&mut rt, tab_b);
+    assert!(rt.state.registered_scope(tab_a).is_some());
     // Both Agents push notes tagged with their respective RETTY_SESSION IDs.
     retty_daemon::Client::post_note(
         &sock,
@@ -247,11 +311,12 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
     assert!(wait(&mut rt, |s| s.scratchpad.notes.len() == 2));
     rt.frame(0.2);
 
-    // Each tab independently displays its own unread badge in the tab bar!
+    // Inactive tabs keep individual counts. The selected tab uses the mode switch.
     assert_eq!(rt.state.scratchpad_unread_for_tab(tab_a), 1);
     assert_eq!(rt.state.scratchpad_unread_for_tab(tab_b), 1);
     assert!(rt.find(&format!("tab-scratchpad-unread-{tab_a}")).is_some());
-    assert!(rt.find(&format!("tab-scratchpad-unread-{tab_b}")).is_some());
+    assert!(rt.find(&format!("tab-scratchpad-unread-{tab_b}")).is_none());
+    assert!(rt.find("tab-view-scratchpad-count").is_some());
 
     // Open Tab B's Scratchpad and compose a reply for Agent B.
     press_button(&mut rt, "tab-view-scratchpad");
@@ -360,18 +425,16 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
             .contains("REPLY_ONLY_FOR_B"),
         "Tab B injection must never leak into Tab A"
     );
-
-    let _ = retty_daemon::Client::connect(&sock).and_then(|mut c| c.shutdown(true));
-    let _ = server.join();
 }
 
 #[cfg(unix)]
 #[test]
 fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_long_files() {
-    let state = state_with_terminal();
+    let (daemon, state) = managed_state();
     let tab_id = state.focused_id().unwrap();
     let mut rt = runtime(state);
     rt.frame(0.0);
+    daemon.bind(&mut rt, tab_id);
     type_text(&mut rt, "printf '\\033[?2004h'");
     rt.key(KeyEvent::from(Key::Enter));
     assert!(wait(&mut rt, |s| {
@@ -440,6 +503,22 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
     rt.frame(0.3);
     press_button(&mut rt, "scratchpad-inject");
     rt.frame(0.3);
+    assert!(
+        rt.state.scratchpad_open(),
+        "do not append to pending terminal input"
+    );
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        long_draft
+    );
+    rt.update(|s, _| {
+        s.close_scratchpad();
+        s.focused_session().unwrap().send(b"\x15".to_vec());
+        s.open_scratchpad();
+    });
+    rt.frame(0.3);
+    press_button(&mut rt, "scratchpad-inject");
+    rt.frame(0.3);
     assert!(!rt.state.scratchpad_open());
     assert!(rt.state.scratchpad.pad(tab_id).composer.is_empty());
     assert_eq!(rt.state.scratchpad.timeline_for(&scope).len(), 2);
@@ -453,26 +532,15 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
 #[cfg(unix)]
 #[test]
 fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() {
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("daemon.sock");
-    let srv_sock = sock.clone();
-    let server = std::thread::spawn(move || {
-        let _ = retty_daemon::run_blocking(&srv_sock);
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while retty_daemon::Client::connect(&sock).is_err() {
-        assert!(std::time::Instant::now() < deadline, "daemon did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let mut state = state_with_terminal();
+    let (daemon, mut state) = managed_state();
+    let sock = daemon.sock.clone();
     let tab_id = state.focused_id().unwrap();
     state.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new("WIP user reply");
-    state.scratchpad.watch("local", "Local", sock.clone());
     let mut rt = runtime(state);
     rt.frame(0.0);
 
-    // Post a real note with a bundled PNG (no RETTY_SESSION -> host fallback visible on local tab).
+    daemon.bind(&mut rt, tab_id);
+    let dir = tempfile::tempdir().unwrap();
     let png_bytes = include_bytes!("../../assets/tray-18.png");
     let png_path = dir.path().join("fig.png");
     std::fs::write(&png_path, png_bytes).unwrap();
@@ -485,7 +553,7 @@ fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() 
     let posted = retty_daemon::Client::post_note(
         &sock,
         "Live Note".into(),
-        None,
+        rt.state.session(tab_id).unwrap().daemon_id(),
         "# Live Note\n\n![Figure](./fig.png)\n",
         &mut [(offer, file)],
     )
@@ -534,28 +602,13 @@ fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() 
         "expected setup prompt pasted into terminal:\n{}",
         screen(&rt.state)
     );
-
-    let _ = retty_daemon::Client::connect(&sock).and_then(|mut c| c.shutdown(true));
-    let _ = server.join();
 }
 
 #[cfg(unix)]
 #[test]
 fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_tab_bar() {
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("daemon.sock");
-    let srv_sock = sock.clone();
-    let server = std::thread::spawn(move || {
-        let _ = retty_daemon::run_blocking(&srv_sock);
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while retty_daemon::Client::connect(&sock).is_err() {
-        assert!(std::time::Instant::now() < deadline, "daemon did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let mut state = state_with_terminal();
-    state.scratchpad.watch("local", "Local", sock.clone());
+    let (daemon, state) = managed_state();
+    let sock = daemon.sock.clone();
     let mut rt = runtime(state);
     rt.frame(0.0);
 
@@ -601,6 +654,7 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let sid = rt.state.focused_session().unwrap().daemon_id().unwrap();
     // Self-registering an Agent on the daemon streams live to Desktop UI (Tab badge + Settings).
     retty_daemon::Client::connect(&sock)
         .unwrap()
@@ -608,7 +662,7 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
             id: String::new(),
             name: "Antigravity".into(),
             version: Some("2.0".into()),
-            session_id: None,
+            session_id: Some(sid),
             hook_mode: "turn-end-hook".into(),
             prefs_mode: "hook-inject".into(),
             skill_path: Some("~/.gemini/config/skills/retty/SKILL.md".into()),
@@ -645,12 +699,17 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
     }
     assert!(rt.find("settings-reply-prefs-card").is_some());
     assert!(rt.find("settings-registered-agents").is_some());
-    assert!(rt.find("settings-agent-row-local-antigravity").is_some());
+    assert!(
+        rt.find(&format!("settings-agent-row-local-antigravity-{sid}"))
+            .is_some()
+    );
 
     // Removing the agent updates both local UI and daemon store.
-    rt.update(|s, _| s.scratchpad.delete_agent("local", "antigravity"));
-    rt.frame(0.2);
-    assert!(rt.state.scratchpad.agents.is_empty());
+    rt.update(|s, _| {
+        s.scratchpad
+            .delete_agent("local", "antigravity", Some(sid.to_string()))
+    });
+    assert!(wait(&mut rt, |s| s.scratchpad.agents.is_empty()));
     let del_deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !retty_daemon::Client::connect(&sock)
         .and_then(|mut c| c.agents())
@@ -663,9 +722,6 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-
-    let _ = retty_daemon::Client::connect(&sock).and_then(|mut c| c.shutdown(true));
-    let _ = server.join();
 }
 
 #[test]
@@ -706,7 +762,8 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
 
     rt.update(|s, _| s.open_scratchpad());
     rt.frame(0.3);
-    assert!(rt.find("scratchpad-agent-badge").is_some());
+    assert!(rt.find("scratchpad-agent-badge").is_none());
+    assert!(!rt.state.scratchpad_open());
 
     rt.update(|s, _| {
         s.open_update_settings();
@@ -731,4 +788,277 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
         _ => String::new(),
     };
     assert_eq!(current_text.trim(), expected.trim());
+}
+
+#[test]
+fn unregistered_terminal_has_no_scratchpad_or_bypass() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    rt.update(|s, _| {
+        s.scratchpad
+            .push_test_note(id, "pending", "not a registration");
+    });
+    rt.frame(0.2);
+    assert!(rt.find("tab-view-scratchpad").is_none());
+    assert!(rt.find("tab-view-terminal").is_none());
+    assert_eq!(rt.state.scratchpad_unread_for_tab(id), 0);
+    rt.update(|s, _| s.open_scratchpad());
+    rt.frame(0.1);
+    assert!(!rt.state.scratchpad_open());
+    assert!(rt.find("tab-scratchpad-layer").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn revoke_closes_only_bound_view_preserves_quote_and_never_submits_multiline() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    let sid = rt.state.session(id).unwrap().daemon_id().unwrap();
+    daemon.bind(&mut rt, id);
+    type_text(&mut rt, "echo LOCAL_$((5+6))");
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| screen(s).contains("LOCAL_11")));
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("WIP");
+        s.select_all();
+    });
+    rt.frame(0.1);
+    press_button(&mut rt, "tab-view-scratchpad");
+    rt.frame(0.3);
+    press_button(&mut rt, "scratchpad-quote-selection");
+    rt.frame(0.3);
+    let saved = rt.state.scratchpad.pad(id).composer.edit.text.clone();
+    assert!(
+        saved.contains("WIP") && saved.contains("> LOCAL_11"),
+        "{saved}"
+    );
+    retty_daemon::Client::connect(&daemon.sock)
+        .unwrap()
+        .unregister_agent("demo", sid)
+        .unwrap();
+    assert!(wait(&mut rt, |s| !s.scratchpad.is_open(id)));
+    assert!(rt.find("tab-view-scratchpad").is_none());
+    assert!(rt.find("tab-scratchpad-layer").is_none());
+    assert!(rt.state.terminal_active());
+    daemon.bind(&mut rt, id);
+    assert!(!rt.state.scratchpad_open());
+    assert_eq!(rt.state.scratchpad.pad(id).composer.edit.text, saved);
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        s.scratchpad.pad_mut(id).composer.edit =
+            rune::TextEdit::new("echo MUST_NOT_$((3+4))\nsecond");
+        assert!(!s.focused_session().unwrap().screen().bracketed_paste());
+        s.inject_scratchpad();
+    });
+    assert!(wait(&mut rt, |s| screen(s).contains("scratchpad.md")));
+    assert!(!screen(&rt.state).contains("MUST_NOT_"));
+}
+
+/// Independent state model. Real daemon events may precede or follow focus changes.
+#[cfg(unix)]
+#[test]
+fn randomized_session_transitions_match_the_two_tab_model() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum View {
+        Unbound,
+        Terminal,
+        Draft,
+    }
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let first = rt.state.focused_id().unwrap();
+    rt.update(|s, _| s.add_terminal());
+    rt.frame(0.2);
+    let tabs = [first, rt.state.focused_id().unwrap()];
+    let mut focused = 1;
+    let mut model = [View::Unbound; 2];
+    let mut drafts = [String::new(), String::new()];
+    let seed = std::env::var("RETTY_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0xaf37_1701);
+    let steps = std::env::var("RETTY_FUZZ_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(96);
+    let mut rng = super::monkey::Rng::new(seed);
+    for step in 0..steps {
+        let index = rng.range(2);
+        let id = tabs[index];
+        let action = rng.range(6);
+        match action {
+            0 => {
+                daemon.bind(&mut rt, id);
+                if model[index] == View::Unbound {
+                    model[index] = View::Terminal;
+                }
+            }
+            1 => {
+                let sid = rt.state.session(id).unwrap().daemon_id().unwrap();
+                retty_daemon::Client::connect(&daemon.sock)
+                    .unwrap()
+                    .unregister_agent("demo", sid)
+                    .unwrap();
+                assert!(
+                    wait(&mut rt, |s| s.registered_scope(id).is_none()),
+                    "seed {seed}, step {step}"
+                );
+                model[index] = View::Unbound;
+            }
+            2 => {
+                rt.update(|s, _| s.activate_terminal(id));
+                focused = index;
+            }
+            3 => {
+                rt.update(|s, _| s.toggle_scratchpad());
+                model[focused] = match model[focused] {
+                    View::Unbound => View::Unbound,
+                    View::Terminal => View::Draft,
+                    View::Draft => View::Terminal,
+                };
+            }
+            4 if model[focused] == View::Draft => {
+                drafts[focused] = format!("tab {focused} step {step}");
+                rt.update(|s, _| {
+                    s.scratchpad.pad_mut(tabs[focused]).composer.edit =
+                        rune::TextEdit::new(&drafts[focused])
+                });
+            }
+            _ => {
+                rt.update(|s, _| s.open_scratchpad());
+                if model[focused] != View::Unbound {
+                    model[focused] = View::Draft;
+                }
+            }
+        }
+        rt.frame(0.12);
+        let trace =
+            format!("seed {seed}, step {step}, action {action}, tab {index}, model {model:?}");
+        assert_eq!(rt.state.focused_id(), Some(tabs[focused]), "{trace}");
+        assert_eq!(
+            rt.find("tab-view-scratchpad").is_some(),
+            model[focused] != View::Unbound,
+            "{trace}"
+        );
+        assert_eq!(
+            rt.state.scratchpad_open(),
+            model[focused] == View::Draft,
+            "{trace}"
+        );
+        for (i, &tab) in tabs.iter().enumerate() {
+            assert_eq!(
+                rt.state.scratchpad.is_open(tab),
+                model[i] == View::Draft,
+                "{trace}"
+            );
+            assert_eq!(
+                rt.state.scratchpad.pad(tab).composer.edit.text,
+                drafts[i],
+                "{trace}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    daemon.bind(&mut rt, id);
+    let mode_key = KeyEvent {
+        key: Key::Command('e'),
+        mods: rune::Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            shift: true,
+            ..Default::default()
+        },
+    };
+    let previous = rt.state.focused_session().unwrap().input_version();
+    rt.key(mode_key.clone());
+    rt.frame(0.2);
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad_open());
+    assert!(!rt.state.can_paste(id));
+    type_text(&mut rt, "draft42");
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.focused_session().unwrap().input_version(),
+        previous
+    );
+    assert_eq!(rt.state.scratchpad.pad(id).composer.edit.text, "draft42");
+    rt.key(mode_key.clone());
+    rt.frame(0.2);
+    assert!(rt.state.terminal_active());
+    rt.key(mode_key);
+    rt.frame(0.2);
+    rt.frame(0.1);
+    type_text(&mut rt, "!");
+    rt.frame(0.2);
+    assert_eq!(rt.state.scratchpad.pad(id).composer.edit.text, "draft42!");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: rune::Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    });
+    rt.frame(0.2);
+    assert!(rt.state.terminal_active());
+    assert!(rt.state.focused_session().unwrap().has_pending_input());
+    assert!(wait(&mut rt, |s| screen(s).contains("draft42!")));
+}
+
+#[cfg(unix)]
+#[test]
+fn delayed_remote_completion_cannot_overwrite_an_edit_or_paste_into_another_tab() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let a = rt.state.focused_id().unwrap();
+    daemon.bind(&mut rt, a);
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("Original");
+    });
+    let instance = rt.state.session(a).unwrap().instance();
+    let input_version = rt.state.session(a).unwrap().input_version();
+    let payload = rt.state.scratchpad.build_injection_payload(a).unwrap();
+    let completion = || crate::scratchpad::StagedInjection {
+        terminal: a,
+        session_instance: instance,
+        input_version,
+        agent_id: "demo".into(),
+        payload: payload.clone(),
+        result: Ok("'/remote/draft.md'".to_owned()),
+    };
+    rt.update(|s, _| s.add_terminal());
+    let b = rt.state.focused_id().unwrap();
+    daemon.bind(&mut rt, b);
+    let version_b = rt.state.session(b).unwrap().input_version();
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        s.finish_staged_injection(completion());
+        assert_eq!(s.session(b).unwrap().input_version(), version_b);
+        assert_eq!(s.session(a).unwrap().input_version(), input_version);
+        s.activate_terminal(a);
+        s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("Updated");
+        s.finish_staged_injection(completion());
+        assert_eq!(s.session(a).unwrap().input_version(), input_version);
+        assert_eq!(s.scratchpad.pad(a).composer.edit.text, "Updated");
+        s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("Original");
+        s.session(a).unwrap().send(b"new input".to_vec());
+        let latest = s.session(a).unwrap().input_version();
+        s.finish_staged_injection(completion());
+        assert_eq!(s.session(a).unwrap().input_version(), latest);
+        assert!(s.scratchpad_open());
+    });
 }

@@ -78,7 +78,11 @@ pub fn run(
             .map(PathBuf::from),
     };
 
-    if !dry_run && socket.is_none() {
+    let session_id: Option<SessionId> = std::env::var("RETTY_SESSION_ID")
+        .ok()
+        .and_then(|raw| raw.parse().ok());
+    // An external process may have the socket but no managed terminal identity.
+    if !dry_run && (socket.is_none() || session_id.is_none()) {
         println!("{{}}");
         return Ok(());
     }
@@ -121,9 +125,6 @@ pub fn run(
         .or(extracted.cwd)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let session_id: Option<SessionId> = std::env::var("RETTY_SESSION_ID")
-        .ok()
-        .and_then(|raw| raw.parse().ok());
 
     if dry_run {
         let (bundled, warnings) = crate::cli::bundle_note_images(&body, &base_dir);

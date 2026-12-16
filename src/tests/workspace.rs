@@ -958,7 +958,7 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
 
 #[cfg(unix)]
 #[test]
-fn sidebar_machine_row_shows_latency_and_bottom_status_bar_is_removed() {
+fn remote_latency_only_appears_inside_the_tools_drawer() {
     use crate::config::{Machine, WorkPage};
     use crate::latency::{Endpoint, Reading};
 
@@ -1001,20 +1001,12 @@ fn sidebar_machine_row_shows_latency_and_bottom_status_bar_is_removed() {
         s.probes.get(&key),
         Some(Reading::Timed(_))
     )));
-    // Sidebar stays clean (health dot only); live RTT sits inside the single top-right tools button.
     assert!(rt.find(&format!("machine-latency-{host_id}")).is_none());
-    assert!(rt.find("tools-latency").is_some());
-    assert!(
-        rt.elements()
-            .iter()
-            .find(|el| el.key.as_deref() == Some("tools-latency"))
-            .is_some_and(|el| el.role != "button"),
-        "latency indicator must be part of the unified toggle-tools button, not a duplicate button"
-    );
-
-    // Clicking the latency pill button opens the tools drawer for the active machine.
-    press_button(&mut rt, "tools-latency");
+    assert!(rt.find("tools-latency").is_none());
+    assert!(rt.find("tools-card-latency").is_none());
+    press_button(&mut rt, "toggle-tools");
     rt.frame(1.0);
+    assert!(rt.find("tools-card-latency").is_some());
     assert!(rt.state.tools_open);
     assert!(rt.find("tools").is_some());
     assert_eq!(rt.state.config.active_page().machine_id, host_id);
@@ -1232,4 +1224,23 @@ fn unified_right_drawer_switches_between_connections_and_inbox_without_left_entr
     });
     rt.frame(1.1);
     assert!(!rt.state.tools_open);
+}
+
+#[test]
+fn dimensions_only_appear_on_resize_then_expire() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.);
+    rt.frame(0.2);
+    assert!(rt.find("terminal-resize-hint").is_none());
+    rt.set_viewport((936., 624.), 1.);
+    rt.frame(0.1);
+    rt.frame(0.1);
+    assert!(rt.find("terminal-resize-hint").is_some());
+    assert!(rt.state.terminal_active());
+    rt.frame(1.);
+    assert!(rt.find("terminal-resize-hint").is_none());
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.2);
+    assert!(rt.find("tools-session-detail").is_some());
+    assert!(rt.find("terminal-resize-hint").is_none());
 }

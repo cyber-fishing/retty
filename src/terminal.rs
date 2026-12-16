@@ -462,6 +462,7 @@ pub struct TerminalSession {
     pending_output: Option<(Vec<u8>, usize)>,
     queued_output: Arc<AtomicUsize>,
     input_version: std::cell::Cell<u64>,
+    pending_input: std::cell::Cell<usize>,
     /// Changes when recovery replaces the backend, unlike input_version which
     /// changes for every user edit.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -675,6 +676,7 @@ impl TerminalSession {
             pending_output: None,
             queued_output: Arc::clone(&queued_output),
             input_version: std::cell::Cell::new(next_input_version()),
+            pending_input: std::cell::Cell::new(0),
             instance: next_input_version(),
             status: SessionStatus::Running,
             #[cfg(unix)]
@@ -756,6 +758,7 @@ impl TerminalSession {
             pending_output: None,
             queued_output: Arc::new(AtomicUsize::new(0)),
             input_version: std::cell::Cell::new(next_input_version()),
+            pending_input: std::cell::Cell::new(0),
             instance: next_input_version(),
             status: SessionStatus::Running,
             capabilities,
@@ -800,6 +803,7 @@ impl TerminalSession {
             pending_output: None,
             queued_output: Arc::new(AtomicUsize::new(0)),
             input_version: std::cell::Cell::new(next_input_version()),
+            pending_input: std::cell::Cell::new(0),
             instance: next_input_version(),
             status: SessionStatus::Dormant,
             capabilities: retty_daemon::SessionCapabilities::default(),
@@ -917,11 +921,18 @@ impl TerminalSession {
         true
     }
 
+    /// A conservative local hint only. The PTY cannot expose an application's line buffer.
+    pub(crate) fn has_pending_input(&self) -> bool {
+        self.pending_input.get() != 0
+    }
+
     pub fn send(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         if bytes.is_empty() || !matches!(self.status, SessionStatus::Running) {
             return;
         }
+        self.pending_input
+            .set(pending_after(self.pending_input.get(), &bytes));
         self.input_version.set(next_input_version());
         self.write_input(bytes);
     }
@@ -1651,6 +1662,32 @@ impl Drop for TerminalSession {
             let _ = pty.child.kill();
         }
     }
+}
+
+// Track only locally sent edits. Bracketed paste line breaks do not submit a command.
+fn pending_after(mut count: usize, input: &[u8]) -> usize {
+    if let Some(body) = input
+        .strip_prefix(b"\x1b[200~")
+        .and_then(|s| s.strip_suffix(b"\x1b[201~"))
+    {
+        return count.saturating_add(String::from_utf8_lossy(body).chars().count());
+    }
+    if input.starts_with(b"\x1b") {
+        return match input {
+            b"\x1b[A" | b"\x1b[B" | b"\x1bOA" | b"\x1bOB" => usize::MAX, // shell history
+            _ => count, // mouse, focus and cursor motion
+        };
+    }
+    for ch in String::from_utf8_lossy(input).chars() {
+        match ch {
+            '\r' | '\n' | '\x03' | '\x15' => count = 0,
+            '\x08' | '\x7f' => count = count.saturating_sub(1),
+            '\t' => count = usize::MAX,
+            c if !c.is_control() => count = count.saturating_add(1),
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Preserve line breaks for editors that explicitly requested a bracketed

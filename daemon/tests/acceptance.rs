@@ -1762,6 +1762,14 @@ fn capture_cli_handles_setup_noop_direct_argv_transcript_images_dedup_and_dry_ru
     assert_eq!(String::from_utf8_lossy(&noop_out.stdout).trim(), "{}");
     assert!(client.notes().unwrap().is_empty());
 
+    let no_session = daemon_cmd(&daemon)
+        .env_remove("RETTY_SESSION_ID")
+        .args(["capture", r#"{"last_assistant_message":"No PTY"}"#])
+        .output()
+        .unwrap();
+    assert!(no_session.status.success());
+    assert!(client.notes().unwrap().is_empty());
+
     // Inside Retty: direct stdin JSON (Claude Code Stop / generic) posts and deduplicates.
     let session_id = retty_daemon::SessionId::new_v4();
     let direct_payload =
@@ -2056,6 +2064,43 @@ fn bootstrap_prefs_verify_and_agent_register_flow_works_end_to_end() {
     assert_eq!(pushed[0].fail_count(), 0);
     assert!(pushed[0].pass_count() >= 8);
 
+    // Repeated session-start events must not replace the verified modes or diagnostics.
+    let ensured = daemon_cmd(&daemon)
+        .env("RETTY_SESSION_ID", sid.to_string())
+        .args(["register", "--ensure", "--name", "Antigravity", "--json"])
+        .output()
+        .unwrap();
+    assert!(ensured.status.success());
+    assert_eq!(
+        serde_json::from_slice::<retty_daemon::AgentProfile>(&ensured.stdout).unwrap(),
+        pushed[0]
+    );
+    let ctx = daemon_cmd(&daemon)
+        .env("RETTY_SESSION_ID", sid.to_string())
+        .args(["context", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ctx.stdout).unwrap()["session_agents"],
+        serde_json::json!(["antigravity"])
+    );
+    assert_eq!(report["session_id"], sid.to_string());
+    let bad_report = daemon.socket.parent().unwrap().join("bad-report.json");
+    for invalid in [
+        serde_json::json!({"ok":false,"checks":[]}),
+        serde_json::json!({"session_id":"11111111-1111-4111-8111-111111111111","checks":report["checks"]}),
+    ] {
+        std::fs::write(&bad_report, invalid.to_string()).unwrap();
+        let output = daemon_cmd(&daemon)
+            .env("RETTY_SESSION_ID", sid.to_string())
+            .args(["register", "--name", "Other", "--verify-json"])
+            .arg(&bad_report)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(client.agents().unwrap(), pushed);
+    }
+
     // `retty agents --delete` removes the profile and pushes update.
     let del_out = daemon_cmd(&daemon)
         .args(["agents", "--delete", "antigravity"])
@@ -2071,4 +2116,52 @@ fn daemon_cmd(daemon: &Daemon) -> Command {
     let mut cmd = daemon_command();
     cmd.env("RETTY_SOCKET", &daemon.socket);
     cmd
+}
+
+#[test]
+fn registration_is_bound_to_live_sessions_and_siblings_survive_revocation() {
+    let d = Daemon::start();
+    let mut client = d.client();
+    let a = client.create(CreateSpec::default()).unwrap().id;
+    let b = client.create(CreateSpec::default()).unwrap().id;
+    let register = |sid: &str| {
+        daemon_cmd(&d)
+            .env("RETTY_SESSION_ID", sid)
+            .args(["register", "--name", "Same Agent", "--json"])
+            .output()
+            .unwrap()
+    };
+    for sid in ["", "invalid", "11111111-1111-4111-8111-111111111111"] {
+        assert!(
+            !register(sid).status.success(),
+            "unexpected registration for {sid}"
+        );
+    }
+    assert!(client.agents().unwrap().is_empty());
+    for sid in [a, b, a] {
+        let output = register(&sid.to_string());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let both = client.agents().unwrap();
+    assert_eq!(both.len(), 2);
+    assert!(both.iter().all(|p| p.id == "same-agent"));
+    assert!(
+        daemon_cmd(&d)
+            .env("RETTY_SESSION_ID", a.to_string())
+            .args(["agents", "--delete", "same-agent"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let remaining = client.agents().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].session_id, Some(b));
+    client.close(a).unwrap();
+    assert!(!register(&a.to_string()).status.success());
+    client.close(b).unwrap();
+    assert!(client.agents().unwrap().is_empty());
 }

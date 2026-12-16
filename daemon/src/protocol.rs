@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        14
+        15
     };
 }
 
@@ -81,6 +81,11 @@ impl DaemonInfo {
     /// Protocol 14 adds live Reply Preferences (`PREFS.md`) and Agent Self-Registration.
     pub fn supports_agents(&self) -> bool {
         (14..=PROTOCOL_VERSION).contains(&self.protocol)
+    }
+
+    /// Protocol 15 binds each registration and revocation to one live PTY.
+    pub fn supports_session_agents(&self) -> bool {
+        (15..=PROTOCOL_VERSION).contains(&self.protocol)
     }
 }
 
@@ -401,12 +406,19 @@ pub(crate) enum Request {
     /// Registers or updates an Agent's self-reported profile & verification status.
     RegisterAgent {
         profile: crate::AgentProfile,
+        #[serde(default)]
+        ensure: bool,
     },
     /// Lists or live-watches self-registered Agent profiles on this daemon.
     Agents {
         watch: bool,
     },
-    /// Removes one registered Agent profile by ID.
+    /// Protocol 15. A distinct request prevents old daemons from deleting every sibling.
+    UnregisterAgent {
+        id: String,
+        session_id: SessionId,
+    },
+    /// Removes all registrations for an Agent ID (administrative operation).
     DeleteAgent {
         id: String,
     },

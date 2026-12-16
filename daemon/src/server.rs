@@ -343,6 +343,7 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                 if let Request::Close { id } = &req
                     && matches!(response, Response::Ack)
                 {
+                    forget_agent(&state, *id).await;
                     reclaim = Some((Arc::clone(pool), *id));
                 }
                 Ok(response)
@@ -402,7 +403,7 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
             Ok(Request::Agents { watch: true }) => {
                 let mut updates = state.agents.changed.subscribe();
                 loop {
-                    let list = Response::Agents(state.agents.list());
+                    let list = active_agents(&state).await?;
                     write_response(&mut writer, &list).await?;
                     tokio::select! {
                         _ = reader.read_u8() => return Ok(()),
@@ -504,6 +505,53 @@ fn prepare_shutdown(state: &Shared, force: bool) -> io::Result<()> {
     state.outbox.shutdown(force)
 }
 
+// The public core routes PTYs to one or more holders across rolling upgrades.
+// Never bind a profile to a UUID supplied by a caller without checking that owner.
+// Closing a PTY already succeeded. A failed profile cleanup must not undo the close.
+async fn forget_agent(state: &State, id: SessionId) {
+    let state = state.clone();
+    let _ = blocking(move || state.agents.forget_session(id)).await;
+}
+
+async fn running_sessions(state: &State) -> io::Result<Vec<SessionId>> {
+    if let Some(pool) = &state.holder {
+        let mut ids = vec![];
+        for holder in pool.all() {
+            let mut stream = UnixStream::connect(&holder.path).await?;
+            let Response::Sessions(sessions) =
+                crate::holder::request(&mut stream, &Request::List).await?
+            else {
+                return Err(protocol::invalid("holder list failed"));
+            };
+            ids.extend(
+                sessions
+                    .into_iter()
+                    .filter(|s| s.status == Status::Running)
+                    .map(|s| s.id),
+            );
+        }
+        Ok(ids)
+    } else {
+        Ok(state
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, s)| (s.info().status == Status::Running).then_some(*id))
+            .collect())
+    }
+}
+
+// Persist across daemon upgrades that preserve PTYs, never across a lost session.
+async fn active_agents(state: &State) -> io::Result<Response> {
+    let mut agents = state.agents.list();
+    if !agents.is_empty() {
+        let live = running_sessions(state).await?;
+        agents.retain(|p| p.session_id.is_some_and(|sid| live.contains(&sid)));
+    }
+    Ok(Response::Agents(agents))
+}
+
 async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
     Ok(match request {
         Request::Hello => Response::Hello(DaemonInfo {
@@ -544,15 +592,21 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             Response::Prefs(saved)
         }
         Request::GetPrefs => Response::Prefs(state.prefs.get()),
-        Request::RegisterAgent { profile } => {
+        Request::RegisterAgent { profile, ensure } => {
+            let live = running_sessions(state).await?;
             let state = state.clone();
-            let registered = blocking(move || state.agents.upsert(profile)).await?;
+            let registered = blocking(move || state.agents.upsert(profile, ensure, &live)).await?;
             Response::Agent(registered)
         }
-        Request::Agents { watch: false } => Response::Agents(state.agents.list()),
+        Request::Agents { watch: false } => active_agents(state).await?,
+        Request::UnregisterAgent { id, session_id } => {
+            let state = state.clone();
+            blocking(move || state.agents.delete(&id, Some(session_id))).await?;
+            Response::Ack
+        }
         Request::DeleteAgent { id } => {
             let state = state.clone();
-            blocking(move || state.agents.delete(&id)).await?;
+            blocking(move || state.agents.delete(&id, None)).await?;
             Response::Ack
         }
         Request::Received { id, sha256 } => {
@@ -734,6 +788,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             let session =
                 (state.sessions.lock().unwrap().remove(&id)).ok_or_else(|| not_found(id))?;
             session.close();
+            forget_agent(state, id).await;
             Response::Ack
         }
         Request::Interval { .. } | Request::Credit => {

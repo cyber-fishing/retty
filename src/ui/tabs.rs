@@ -292,7 +292,8 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         );
     }
     let scratch_unread = state.scratchpad_unread_for_tab(id);
-    if scratch_unread > 0 {
+    // The active session already shows its unread count in the mode switch.
+    if scratch_unread > 0 && (!active || grouped) {
         tab = tab.child(
             row()
                 .key(format!("tab-scratchpad-unread-{id}"))
@@ -308,6 +309,21 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
                         .font(label_font(10., 700.))
                         .color(ui.accent),
                 ),
+        );
+    }
+    if active {
+        let label = tr!(ui, "terminal.options");
+        tab = tab.child(
+            button(ui, row())
+                .key(format!("tab-options-{id}"))
+                .role("button")
+                .label(label)
+                .help(label)
+                .size(20., 20.)
+                .center()
+                .radius(5.)
+                .on_press(move |s: &mut AppState| s.open_terminal_menu(id))
+                .child(symbol(&DOWN, 12., ui.muted)),
         );
     }
     tab = tab.child(close_button);
@@ -372,6 +388,38 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             4.,
         )
         .modal(true, |state: &mut AppState| state.close_panel())
+        .child(menu_item(
+            ui,
+            id,
+            "find".into(),
+            tr!(ui, "search.title"),
+            &FIND,
+            |s, id, tx| {
+                s.activate_terminal(id);
+                if s.scratchpad_open() {
+                    s.close_scratchpad();
+                }
+                s.open_search(tx);
+            },
+        ))
+        .child(menu_item(
+            ui,
+            id,
+            "toggle-right".into(),
+            if grouped {
+                tr!(ui, "split.edit")
+            } else {
+                tr!(ui, "split.create")
+            },
+            &SPLIT,
+            |s, id, _| {
+                s.activate_terminal(id);
+                if s.scratchpad_open() {
+                    s.close_scratchpad();
+                }
+                s.open_split();
+            },
+        ))
         .child(menu_item(
             ui,
             id,
@@ -589,43 +637,14 @@ pub(super) fn tab_bar(
             move |s, _| s.restore_tab(id),
         ));
     }
-    if width - chrome.leading - chrome.trailing > 404. {
-        bar = bar.child(glyph_button(
-            ui,
-            "find",
-            tr!(ui, "search.title"),
-            &FIND,
-            |s, tx| s.open_search(tx),
-        ));
-    }
-    if state.focused_id().is_some() {
+    if state.scratchpad_available() {
         bar = bar.child(tab_view_switch(
             ui,
             state,
             width - chrome.leading - chrome.trailing > 640.,
         ));
     }
-    let group = state.active_group().is_some();
-    bar.child(
-        glyph_button(
-            ui,
-            "toggle-right",
-            if group {
-                tr!(ui, "split.edit")
-            } else {
-                tr!(ui, "split.create")
-            },
-            &SPLIT,
-            |s, _| s.open_split(),
-        )
-        .fill(if group {
-            ui.accent.alpha(0.12)
-        } else {
-            rune::Color::TRANSPARENT
-        }),
-    )
-    .child(el().h(16.).w(1.).mx(4.).fill(ui.border))
-    .child(tools_toggle_button(ui, state))
+    bar.child(tools_toggle_button(ui, state))
 }
 
 fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool) -> El {
@@ -725,13 +744,6 @@ fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool) -> El {
         .child(sp_btn)
 }
 
-struct TopLatency {
-    display: String,
-    dot_color: rune::Color,
-    text_color: rune::Color,
-    help: String,
-}
-
 fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
     let toggle_label = if cfg!(unix) {
         tr!(ui, "tools.toggleDrawer")
@@ -758,55 +770,17 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
                     .color(ui.accent),
             )
     });
-    let (label, help, indicator) = if let Some(latency) = top_latency_info(ui, state) {
-        let label = format!("{toggle_label} · {}", latency.display);
-        let help = format!("{toggle_label}\n{}", latency.help);
-        let indicator = row()
-            .key("tools-latency")
-            .inert()
-            .gap(5.)
-            .center_y()
-            .child(dot(latency.dot_color))
-            .child(
-                text(latency.display)
-                    .font(label_font(11.5, 550.).mono())
-                    .color(latency.text_color),
-            );
-        (label, help, indicator)
+    let label = if inbox_count > 0 {
+        format!("{toggle_label} · {inbox_count}")
     } else {
-        let local_label = tr!(ui, "tools.localShort");
-        let label = if inbox_count > 0 {
-            format!("{toggle_label} · {local_label} · {inbox_count}")
-        } else {
-            format!("{toggle_label} · {local_label}")
-        };
-        let dot_color = if state.focused_session().is_some_and(|s| s.alive()) {
-            ui.online
-        } else {
-            ui.faint
-        };
-        let indicator = row()
-            .key("tools-local")
-            .inert()
-            .gap(5.)
-            .center_y()
-            .child(dot(dot_color))
-            .child(
-                text(local_label)
-                    .font(label_font(11.5, 550.))
-                    .color(if state.tools_open {
-                        ui.foreground
-                    } else {
-                        ui.muted
-                    }),
-            );
-        (label, toggle_label.to_owned(), indicator)
+        toggle_label.to_owned()
     };
+    let ink = if state.tools_open { ui.accent } else { ui.body };
     button(ui, row())
         .key("toggle-tools")
         .role("button")
         .label(label)
-        .help(help)
+        .help(toggle_label)
         .h(28.)
         .px(8.)
         .gap(6.)
@@ -818,89 +792,13 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
             rune::Color::TRANSPARENT
         })
         .on_press(|s: &mut AppState| s.toggle_tools())
-        .child(indicator)
+        .child(symbol(&TOOLS, 15., ink))
+        .child(
+            text(tr!(ui, "tools.button"))
+                .font(label_font(12., 550.))
+                .color(ink),
+        )
         .children(badge)
-}
-
-fn top_latency_info(ui: &Ui, state: &AppState) -> Option<TopLatency> {
-    use crate::latency::{Endpoint, Reading, Service};
-
-    let page = state.config.active_page();
-    let machine = state.config.machine(&page.machine_id)?;
-    if machine.is_local() {
-        return None;
-    }
-    let endpoint = state.status_endpoint();
-    #[cfg(unix)]
-    let route_label = if machine.has_multiple_routes() {
-        state.hosts.route_label(&machine.id)
-    } else {
-        None
-    };
-    #[cfg(not(unix))]
-    let route_label: Option<String> = None;
-
-    let mut dot_color = if state.focused_session().is_some_and(|s| s.alive()) {
-        ui.online
-    } else {
-        ui.faint
-    };
-    let (rtt_text, text_color, mut help) = if let Some(target) = endpoint.as_ref()
-        && let Some(reading) = state.probes.get(target)
-    {
-        let service = state.probes.service(target);
-        let mut help = match target {
-            Endpoint::Ssh(..) => tr!(ui, "latency.tcp").to_owned(),
-            #[cfg(unix)]
-            Endpoint::Tunnel(_) => tr!(ui, "latency.tunnel").to_owned(),
-            Endpoint::Relay { .. } => tr!(ui, "latency.relay").to_owned(),
-        };
-        if matches!(target, Endpoint::Ssh(..)) {
-            help.push_str(&format!("\n{}", tr!(ui, "latency.auth")));
-        }
-        let (label, color) = match reading {
-            Reading::Timed(d) => {
-                if service == Service::Other || d.as_millis() >= 200 {
-                    dot_color = ui.warning;
-                    (latency_duration(d), ui.warning)
-                } else {
-                    (latency_duration(d), ui.muted)
-                }
-            }
-            Reading::Pending => ("…".into(), ui.faint),
-            Reading::Unknown => (tr!(ui, "latency.unknown").to_owned(), ui.faint),
-            Reading::TimedOut => {
-                dot_color = ui.danger;
-                (tr!(ui, "latency.timeout").to_owned(), ui.danger)
-            }
-            Reading::Unreachable => {
-                dot_color = ui.danger;
-                (tr!(ui, "latency.unreachable").to_owned(), ui.danger)
-            }
-        };
-        (Some(label), color, help)
-    } else {
-        (None, ui.muted, String::new())
-    };
-
-    let display = match (&route_label, &rtt_text) {
-        (Some(route), Some(rtt)) => format!("{route} · {rtt}"),
-        (Some(route), None) => route.clone(),
-        (None, Some(rtt)) => rtt.clone(),
-        (None, None) => return None,
-    };
-    let machine_name = machine.display_name(ui.messages);
-    if !help.is_empty() {
-        help = format!("{machine_name} · {display}\n{help}");
-    } else {
-        help = format!("{machine_name} · {display}");
-    }
-    Some(TopLatency {
-        display,
-        dot_color,
-        text_color,
-        help,
-    })
 }
 
 pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {

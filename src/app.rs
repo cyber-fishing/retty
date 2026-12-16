@@ -196,6 +196,8 @@ pub struct AppState {
     pub sidebar_open: bool,
     pub collapsed: HashSet<String>,
     pub window_width: f32,
+    window_height: Option<f32>,
+    pub resize_hint: Option<(usize, Option<f64>)>,
     pub confirm_delete: Option<crate::manage::DeleteTarget>,
     pub main_width: f32,
     pub main_height: f32,
@@ -578,6 +580,8 @@ impl AppState {
             sidebar_open: true,
             collapsed: HashSet::new(),
             window_width: 1280.0,
+            window_height: None,
+            resize_hint: None,
             confirm_delete: None,
             main_width: 1000.0,
             main_height: 716.0,
@@ -868,6 +872,21 @@ impl AppState {
 
     pub fn terminal_count(&self, page_id: &str) -> usize {
         self.pages.get(page_id).map_or(0, |view| view.tabs.len())
+    }
+
+    /// Only window resizes show dimensions, never initial layout or a drawer/tab change.
+    pub fn window_layout(&mut self, width: f32, height: f32) {
+        if self
+            .window_height
+            .is_some_and(|h| h != height || self.window_width != width)
+        {
+            self.resize_hint = self
+                .focused_id()
+                .filter(|_| self.terminal_active())
+                .map(|id| (id, None));
+        }
+        self.window_width = width;
+        self.window_height = Some(height);
     }
 
     /// A pane was laid out at `rect`; size its terminal to fit.
@@ -1169,32 +1188,35 @@ impl AppState {
                 .scratchpad
                 .poll(&scopes, active_scope.as_ref(), active_visible);
             changed |= poll.changed;
-            if let Some(title) = poll.arrived {
+            // A revoked registration must not restore a stale open view when it returns.
+            for scope in &scopes {
+                let id = scope.session_id;
+                if self.scratchpad.is_open(id) && self.registered_scope(id).is_none() {
+                    if Some(id) == self.focused_id() {
+                        self.scratchpad.close_for(id);
+                        if !self.tools_open && matches!(self.panel, Panel::None) {
+                            self.focus_requested = true;
+                        }
+                    } else {
+                        let pad = self.scratchpad.pad_mut(id);
+                        pad.open = false;
+                        pad.selection_quote = None;
+                    }
+                    changed = true;
+                }
+            }
+            if let Some(title) = poll.arrived
+                && self.scratchpad_available()
+            {
                 self.acknowledge(tr!("scratchpad.arrived", title = title));
             }
             #[cfg(unix)]
+            if let Some(error) = poll.deletion_error {
+                self.warn(tr!("scratchpad.revokeFailed", error = error));
+            }
+            #[cfg(unix)]
             for done in poll.staged {
-                match done.result {
-                    Ok(quoted_path) => {
-                        if let Some(session) = self.session(done.terminal)
-                            && session.instance() == done.session_instance
-                            && session.alive()
-                        {
-                            session.paste(&quoted_path);
-                            self.scratchpad.commit_injected_step(
-                                done.terminal,
-                                done.display_text,
-                                done.attachment_names,
-                            );
-                            self.scratchpad.close_for(done.terminal);
-                            self.focus_requested = true;
-                            self.acknowledge(tr!("scratchpad.injectedFile"));
-                        } else {
-                            self.warn(tr!("scratchpad.noTerminal"));
-                        }
-                    }
-                    Err(error) => self.warn(error),
-                }
+                self.finish_staged_injection(done);
             }
         }
         let focused = self.focused_id();
@@ -1379,6 +1401,17 @@ impl AppState {
             }
         }
         changed |= self.update_tray(clock, tx);
+        if let Some((id, deadline)) = self.resize_hint {
+            let until = deadline.unwrap_or(clock + 0.7);
+            if clock >= until || self.focused_id() != Some(id) || !self.terminal_active() {
+                self.resize_hint = None;
+                changed = true;
+            } else {
+                changed |= deadline.is_none();
+                self.resize_hint = Some((id, Some(until)));
+                tx.wake_after(Duration::from_secs_f64((until - clock).min(0.7)));
+            }
+        }
         if let Some(toast) = &mut self.notice {
             let duration = if toast.warning { 4.5 } else { 2.4 };
             let until = *toast.until.get_or_insert(clock + duration);
@@ -1414,7 +1447,11 @@ impl AppState {
                 && self.search.is_none()
                 && !self.tools_open
             {
-                tx.focus(pane_name(self.focused_slot()), false);
+                if self.scratchpad_open() {
+                    tx.focus_in("scratchpad-editor", "input", false);
+                } else {
+                    tx.focus(pane_name(self.focused_slot()), false);
+                }
                 if let Some(id) = self.focused_id() {
                     tx.scroll_into_view(format!("terminal-tab-{id}"));
                 }

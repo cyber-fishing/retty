@@ -676,6 +676,21 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             .size(24., 24.),
         );
         connection = connection.child(head);
+        if current && let Some(session) = state.focused_session() {
+            let shell = &session.shell_name;
+            let detail = machine
+                .destination()
+                .map_or_else(|| shell.to_owned(), |dest| format!("{dest} · {shell}"));
+            connection = connection.child(
+                text(detail)
+                    .key("tools-session-detail")
+                    .font(label_font(11.5, 500.).mono())
+                    .color(ui.muted)
+                    .min_w(0.)
+                    .w_full()
+                    .truncate_fade(),
+            );
+        }
 
         if let Some(summary) = state.daemon_summary(&machine.id) {
             let mut tip = format!(

@@ -407,6 +407,33 @@ fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
 }
 
 // Transient messages never participate in layout, hit testing or focus.
+fn resize_hint(ui: &Ui, state: &AppState) -> Option<El> {
+    let (id, _) = state.resize_hint?;
+    if state.notice.is_some() || state.focused_id() != Some(id) || !state.terminal_active() {
+        return None;
+    }
+    let (rows, cols) = state.session(id)?.size();
+    Some(
+        row()
+            .key("terminal-resize-hint")
+            .inert()
+            .absolute(
+                (ui.panel.width - 116.).max(0.),
+                (ui.panel.height + ui.panel.chrome.top - 54.).max(0.),
+            )
+            .size(98., 26.)
+            .center()
+            .radius(7.)
+            .fill(ui.raised)
+            .border(1., ui.border)
+            .child(
+                text(format!("{cols} × {rows}"))
+                    .font(label_font(11.5, 550.).mono())
+                    .color(ui.muted),
+            ),
+    )
+}
+
 fn notice(ui: &Ui, state: &AppState, modal: bool) -> Option<El> {
     let dragging = state
         .tab_drag
@@ -501,6 +528,12 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     let toast_over_panel = overlay.is_some();
     let tab_scratchpad = scratchpad::view(ui, state, bar_width, &mut overlays);
+    let panes = panes::workspace(ui, state);
+    let panes = if tab_scratchpad.is_some() {
+        panes.inert()
+    } else {
+        panes
+    };
     let main = col()
         .key("main")
         .grow(1.)
@@ -509,7 +542,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .motion(Spring::NONE)
         .fill(c(ui.terminal.background))
-        .child(panes::workspace(ui, state))
+        .child(panes)
         .children(link_preview(ui, state))
         .children(search_bar(ui, state))
         .children(tab_scratchpad);
@@ -543,7 +576,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .pt(chrome.top)
         .fill(ui.bg)
-        .on_layout(|s: &mut AppState, r| s.window_width = r[2])
+        .on_layout(|s: &mut AppState, r| s.window_layout(r[2], r[3]))
         .motion(if ui.reduce_motion {
             Spring::NONE
         } else {
@@ -552,6 +585,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(layout.child(workspace))
         .children(overlay)
         .children(overlays)
+        .children(resize_hint(ui, state))
         .children(notice(ui, state, toast_over_panel));
     if ui.reduce_motion {
         app_root

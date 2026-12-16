@@ -285,7 +285,8 @@ fn loopback_ssh_gui_restores_split_and_does_not_repeat_init() {
     }));
     assert!(rt.find("status-bar").is_none());
     assert!(rt.find(&format!("machine-dot-{host}")).is_some());
-    assert!(rt.find("tools-latency").is_some());
+    assert!(rt.find("tools-latency").is_none());
+    assert!(rt.find("toggle-tools").is_some());
     let control = rt.state.hosts.control(&host).unwrap();
     let child_directory = base.join("nested project");
     std::fs::create_dir_all(&child_directory).unwrap();

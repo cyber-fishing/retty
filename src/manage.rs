@@ -246,7 +246,7 @@ impl AppState {
         self.closing = None;
         self.pending_paste = None;
         self.pending_file_send = None;
-        self.focus_requested = !self.scratchpad_open();
+        self.focus_requested = true;
     }
 
     pub fn inbox_open(&self) -> bool {
@@ -283,22 +283,35 @@ impl AppState {
         self.focused_id().and_then(|id| self.session_scope(id))
     }
 
+    pub fn registered_scope(&self, id: usize) -> Option<crate::scratchpad::SessionScope> {
+        if !self.session(id)?.alive() {
+            return None;
+        }
+        let scope = self.session_scope(id)?;
+        self.scratchpad.agent_for_scope(&scope)?;
+        Some(scope)
+    }
+
+    pub fn scratchpad_available(&self) -> bool {
+        self.focused_id()
+            .and_then(|id| self.registered_scope(id))
+            .is_some()
+    }
+
     pub fn scratchpad_open(&self) -> bool {
         self.focused_id()
-            .is_some_and(|id| self.scratchpad.is_open(id))
+            .is_some_and(|id| self.scratchpad.is_open(id) && self.registered_scope(id).is_some())
     }
 
     pub fn scratchpad_unread_for_tab(&self, tab_id: usize) -> usize {
-        if let Some(group) = self.current_view().and_then(|v| v.group_of(tab_id)) {
-            group
-                .members
-                .iter()
-                .filter_map(|&id| self.session_scope(id))
-                .map(|scope| self.scratchpad.unread_for(&scope))
-                .sum()
-        } else {
-            self.session_scope(tab_id)
+        let unread = |id| {
+            self.registered_scope(id)
                 .map_or(0, |scope| self.scratchpad.unread_for(&scope))
+        };
+        if let Some(group) = self.current_view().and_then(|v| v.group_of(tab_id)) {
+            group.members.iter().copied().map(unread).sum()
+        } else {
+            unread(tab_id)
         }
     }
 
@@ -475,7 +488,7 @@ impl AppState {
             self.inbox.actions = None;
             self.inbox.clear_confirmations();
         }
-        self.focus_requested = !self.scratchpad_open();
+        self.focus_requested = true;
         self.save();
     }
 
@@ -582,14 +595,33 @@ impl AppState {
     }
 
     pub fn open_scratchpad(&mut self) {
-        let Some(scope) = self.focused_scratchpad_scope() else {
-            self.warn(tr!("scratchpad.noTerminal"));
+        let Some(scope) = self.focused_id().and_then(|id| self.registered_scope(id)) else {
             return;
         };
         self.begin_panel();
         self.focus_form = false;
         self.panel = Panel::None;
+        let selection = self.selected_text().filter(|v| !v.trim().is_empty());
         self.scratchpad.open_for(&scope);
+        self.focus_requested = true;
+        self.scratchpad.pad_mut(scope.session_id).selection_quote = selection;
+    }
+
+    pub fn quote_terminal_selection(&mut self) {
+        if !self.scratchpad_open() {
+            return;
+        }
+        let Some(id) = self.focused_id() else { return };
+        if let Some(text) = self.scratchpad.pad_mut(id).selection_quote.take() {
+            let mut quoted = String::new();
+            for line in text.lines() {
+                quoted.push_str("> ");
+                quoted.push_str(line);
+                quoted.push('\n');
+            }
+            self.scratchpad.append_markdown_snippet(id, &quoted);
+            self.focus_requested = true;
+        }
     }
 
     pub fn close_scratchpad(&mut self) {
@@ -667,6 +699,9 @@ impl AppState {
     /// Cleanly injects this tab's Scratchpad draft (plus validated attachments) into THIS
     /// tab's terminal without any boilerplate suffix and without auto-submitting Enter.
     pub fn inject_scratchpad(&mut self) {
+        if !self.scratchpad_open() || self.tools_open || !matches!(self.panel, Panel::None) {
+            return;
+        }
         if self.scratchpad.injecting {
             self.acknowledge(tr!("scratchpad.staging"));
             return;
@@ -683,6 +718,10 @@ impl AppState {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
         }
+        if session.has_pending_input() {
+            self.warn(tr!("scratchpad.promptBusy"));
+            return;
+        }
         let payload = match self.scratchpad.build_injection_payload(id) {
             Ok(payload) => payload,
             Err(err) => {
@@ -690,7 +729,9 @@ impl AppState {
                 return;
             }
         };
-        let as_file = self.scratchpad.effective_as_file(id);
+        // Without bracketed paste a newline would be sent as Enter.
+        let as_file = self.scratchpad.effective_as_file(id)
+            || (!session.screen().bracketed_paste() && payload.wire_text.contains(['\n', '\r']));
         if !as_file {
             session.paste(&payload.wire_text);
             self.scratchpad.commit_injected_step(
@@ -705,6 +746,14 @@ impl AppState {
         #[cfg(unix)]
         if session.is_remote() {
             let instance = session.instance();
+            let version = session.input_version();
+            let Some(agent) = self
+                .session_scope(id)
+                .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
+            else {
+                return;
+            };
+            let agent_id = agent.id.clone();
             let page_id = session.page_id.clone();
             let Some(machine) = self
                 .config
@@ -720,9 +769,13 @@ impl AppState {
             }
             match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
                 Ok(target) => {
-                    self.scratchpad
-                        .stage_remote_draft(id, instance, payload, target);
-                    self.acknowledge(tr!("scratchpad.staging"));
+                    match self
+                        .scratchpad
+                        .stage_remote_draft(id, instance, version, agent_id, payload, target)
+                    {
+                        Ok(()) => self.acknowledge(tr!("scratchpad.staging")),
+                        Err(err) => self.warn(err.to_string()),
+                    }
                 }
                 Err(err) => self.warn(err),
             }
@@ -747,6 +800,43 @@ impl AppState {
         }
     }
 
+    /// Recheck the entire destination after a potentially slow remote file upload.
+    #[cfg(unix)]
+    pub(crate) fn finish_staged_injection(&mut self, done: crate::scratchpad::StagedInjection) {
+        let path = match done.result {
+            Ok(path) => path,
+            Err(error) => {
+                self.warn(error);
+                return;
+            }
+        };
+        let id = done.terminal;
+        let current = self
+            .registered_scope(id)
+            .and_then(|scope| self.scratchpad.agent_for_scope(&scope));
+        if let Some(session) = self.session(id)
+            && session.instance() == done.session_instance
+            && session.input_version() == done.input_version
+            && self.focused_id() == Some(id)
+            && !self.tools_open
+            && matches!(self.panel, Panel::None)
+            && self.scratchpad.is_open(id)
+            && current.is_some_and(|agent| agent.id == done.agent_id)
+            && self.scratchpad.build_injection_payload(id).as_ref().ok() == Some(&done.payload)
+        {
+            session.paste(&path);
+            self.scratchpad.commit_injected_step(
+                id,
+                done.payload.display_text,
+                done.payload.attachment_names,
+            );
+            self.close_scratchpad();
+            self.acknowledge(tr!("scratchpad.injectedFile"));
+        } else {
+            self.warn(tr!("scratchpad.targetChanged"));
+        }
+    }
+
     /// Injects the one-time self-setup prompt into the focused terminal (waiting for Enter)
     /// so the running Agent can configure Retty's Skill following its own conventions.
     pub fn inject_agent_setup_prompt(&mut self) {
@@ -762,6 +852,10 @@ impl AppState {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
         }
+        if session.has_pending_input() {
+            self.warn(tr!("scratchpad.promptBusy"));
+            return;
+        }
         let prompt =
             crate::scratchpad::agent_onboarding_prompt(self.appearance().language.messages());
         session.paste(&prompt);
@@ -772,8 +866,7 @@ impl AppState {
 
     #[cfg(unix)]
     pub fn open_inbox_file_in_scratchpad(&mut self, id: retty_daemon::TransferId) {
-        let Some(scope) = self.focused_scratchpad_scope() else {
-            self.warn(tr!("scratchpad.noTerminal"));
+        let Some(scope) = self.focused_id().and_then(|id| self.registered_scope(id)) else {
             return;
         };
         let Some((path, name, machine)) = self
