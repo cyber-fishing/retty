@@ -503,6 +503,9 @@ impl AppState {
         let mut config = config;
         config.repair();
         let forward_idle = config.forward_idle_minutes;
+        let reply_prefs = config.effective_reply_prefs(config.appearance.language.messages());
+        let mut scratchpad = crate::scratchpad::Scratchpad::new(Default::default());
+        scratchpad.set_reply_prefs(reply_prefs);
         #[cfg(unix)]
         let (file_send_tx, file_send_rx) = std::sync::mpsc::channel();
         #[cfg(unix)]
@@ -534,7 +537,7 @@ impl AppState {
             history_job: None,
             #[cfg(unix)]
             inbox: crate::inbox::Inbox::new(PathBuf::new(), Default::default()),
-            scratchpad: crate::scratchpad::Scratchpad::new(Default::default()),
+            scratchpad,
             #[cfg(unix)]
             file_send_tx,
             #[cfg(unix)]

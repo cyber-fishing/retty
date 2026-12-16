@@ -390,12 +390,132 @@ pub(crate) struct PollResult {
     pub staged: Vec<StagedInjection>,
 }
 
+/// Verification status of one diagnostic check self-reported by an Agent.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgentCheckStatus {
+    Pass,
+    Warn,
+    Fail,
+    Skip,
+}
+
+/// One diagnostic check item from `retty verify` stored on a registered Agent profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentCheck {
+    pub name: String,
+    pub status: AgentCheckStatus,
+    pub detail: String,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fix_hint: Option<String>,
+}
+
+/// Self-registered Agent profile pushed from a local or remote Retty daemon.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredAgent {
+    pub host: String,
+    pub machine: String,
+    pub id: String,
+    pub name: String,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub version: Option<String>,
+    pub session_id: Option<String>,
+    pub hook_mode: String,
+    pub prefs_mode: String,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub skill_path: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub hook_path: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub capabilities: Vec<String>,
+    pub checks: Vec<AgentCheck>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub updated_at: u64,
+}
+
+impl RegisteredAgent {
+    pub fn pass_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == AgentCheckStatus::Pass)
+            .count()
+    }
+
+    pub fn warn_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == AgentCheckStatus::Warn)
+            .count()
+    }
+
+    pub fn fail_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == AgentCheckStatus::Fail)
+            .count()
+    }
+
+    pub fn first_issue(&self) -> Option<&AgentCheck> {
+        self.checks
+            .iter()
+            .find(|c| c.status == AgentCheckStatus::Fail)
+            .or_else(|| {
+                self.checks
+                    .iter()
+                    .find(|c| c.status == AgentCheckStatus::Warn)
+            })
+    }
+}
+
+#[cfg(unix)]
+fn convert_agent(
+    host: &str,
+    machine: &str,
+    profile: retty_daemon::AgentProfile,
+) -> RegisteredAgent {
+    RegisteredAgent {
+        host: host.to_owned(),
+        machine: machine.to_owned(),
+        id: profile.id,
+        name: profile.name,
+        version: profile.version,
+        session_id: profile.session_id.map(|s| s.to_string()),
+        hook_mode: profile.hook_mode,
+        prefs_mode: profile.prefs_mode,
+        skill_path: profile.skill_path,
+        hook_path: profile.hook_path,
+        capabilities: profile.capabilities,
+        checks: profile
+            .checks
+            .into_iter()
+            .map(|c| AgentCheck {
+                name: c.name,
+                status: match c.status {
+                    retty_daemon::CheckStatus::Pass => AgentCheckStatus::Pass,
+                    retty_daemon::CheckStatus::Warn => AgentCheckStatus::Warn,
+                    retty_daemon::CheckStatus::Fail => AgentCheckStatus::Fail,
+                    retty_daemon::CheckStatus::Skip => AgentCheckStatus::Skip,
+                },
+                detail: c.detail,
+                fix_hint: c.fix_hint,
+            })
+            .collect(),
+        updated_at: profile.updated_at,
+    }
+}
+
 enum Event {
     #[cfg(unix)]
     Notes {
         host: String,
         machine: String,
         notes: Vec<retty_daemon::Note>,
+    },
+    #[cfg(unix)]
+    Agents {
+        host: String,
+        machine: String,
+        agents: Vec<retty_daemon::AgentProfile>,
     },
     #[cfg(unix)]
     ImageLoaded {
@@ -415,7 +535,7 @@ enum Event {
 #[derive(Default)]
 struct Stop {
     stopped: AtomicBool,
-    stream: Mutex<Option<retty_daemon::ShutdownHandle>>,
+    streams: Mutex<Vec<retty_daemon::ShutdownHandle>>,
 }
 
 #[cfg(unix)]
@@ -428,18 +548,22 @@ impl Stop {
             let _ = handle.shutdown();
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        *self.stream.lock().unwrap() = Some(handle);
+        self.streams.lock().unwrap().push(handle);
         Ok(())
+    }
+    fn shutdown_all(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let handles: Vec<_> = self.streams.lock().unwrap().drain(..).collect();
+        for handle in handles {
+            let _ = handle.shutdown();
+        }
     }
 }
 
 #[cfg(unix)]
 impl Drop for Stop {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        if let Some(handle) = self.stream.lock().unwrap().take() {
-            let _ = handle.shutdown();
-        }
+        self.shutdown_all();
     }
 }
 
@@ -453,6 +577,9 @@ pub struct Scratchpad {
     pads: HashMap<usize, SessionPad>,
     default_pad: SessionPad,
     pub notes: Vec<StoredNote>,
+    pub agents: Vec<RegisteredAgent>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    reply_prefs: String,
     pub split_width: f32,
     split_drag_start: Option<(usize, f32)>,
     pub drop_hover: bool,
@@ -483,6 +610,8 @@ impl Scratchpad {
             pads: HashMap::new(),
             default_pad: SessionPad::new(),
             notes: Vec::new(),
+            agents: Vec::new(),
+            reply_prefs: String::new(),
             split_width: 0.0,
             split_drag_start: None,
             drop_hover: false,
@@ -698,7 +827,77 @@ impl Scratchpad {
         }
     }
 
-    /// Starts watching notes pushed by a local or remote Retty daemon.
+    /// Updates live Reply Preferences and pushes them immediately to every watched daemon.
+    pub fn set_reply_prefs(&mut self, prefs: String) {
+        self.reply_prefs = prefs.clone();
+        #[cfg(unix)]
+        {
+            let sockets: Vec<PathBuf> = self.sources.values().map(|s| s.socket.clone()).collect();
+            if !sockets.is_empty() {
+                std::thread::Builder::new()
+                    .name("retty-prefs-sync".into())
+                    .spawn(move || {
+                        for socket in sockets {
+                            if let Ok(mut client) = retty_daemon::Client::connect(&socket)
+                                && client.hello().is_ok_and(|info| info.supports_agents())
+                            {
+                                let _ = client.set_prefs(&prefs);
+                            }
+                        }
+                    })
+                    .ok();
+            }
+        }
+    }
+
+    /// Removes one self-registered Agent profile locally and from its daemon.
+    pub fn delete_agent(&mut self, host: &str, id: &str) {
+        self.agents.retain(|a| !(a.host == host && a.id == id));
+        #[cfg(unix)]
+        if let Some(source) = self.sources.get(host) {
+            let socket = source.socket.clone();
+            let agent_id = id.to_owned();
+            std::thread::Builder::new()
+                .name("retty-agent-del".into())
+                .spawn(move || {
+                    if let Ok(mut client) = retty_daemon::Client::connect(&socket)
+                        && client.hello().is_ok_and(|info| info.supports_agents())
+                    {
+                        let _ = client.delete_agent(&agent_id);
+                    }
+                })
+                .ok();
+        }
+    }
+
+    /// Returns the registered Agent best matching `scope`: exact `session_id` match first,
+    /// otherwise the sole registered Agent on that host (never mislabeling multi-agent hosts).
+    pub fn agent_for_scope(&self, scope: &SessionScope) -> Option<&RegisteredAgent> {
+        if let Some(sid) = scope.daemon_id.as_deref()
+            && let Some(exact) = self
+                .agents
+                .iter()
+                .find(|a| a.host == scope.host && a.session_id.as_deref() == Some(sid))
+        {
+            return Some(exact);
+        }
+        let mut on_host = self.agents.iter().filter(|a| a.host == scope.host);
+        let first = on_host.next()?;
+        if on_host.next().is_none() {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn push_test_agent(&mut self, agent: RegisteredAgent) {
+        self.agents
+            .retain(|a| !(a.host == agent.host && a.id == agent.id));
+        self.agents.insert(0, agent);
+    }
+
+    /// Starts watching notes, reply prefs sync, and registered agents on a local or remote daemon.
     #[cfg(unix)]
     pub fn watch(&mut self, host: &str, machine: &str, socket: PathBuf) {
         if self.sources.get(host).is_some_and(|s| s.socket == socket) {
@@ -717,6 +916,68 @@ impl Scratchpad {
         let machine_name = machine.to_owned();
         let tx = self.tx.clone();
         let waker = self.wake.clone();
+        let prefs_snapshot = self.reply_prefs.clone();
+
+        // Spawn live Agent Registry watcher + initial live Reply Preferences push.
+        {
+            let host_id = host_id.clone();
+            let machine_name = machine_name.clone();
+            let socket = socket.clone();
+            let stop = stop.clone();
+            let tx = tx.clone();
+            let waker = waker.clone();
+            std::thread::Builder::new()
+                .name(format!("retty-agents-{host_id}"))
+                .spawn(move || {
+                    let mut failures = 0u64;
+                    let mut synced_prefs = false;
+                    while stop.active() {
+                        let start = Instant::now();
+                        let result = (|| -> std::io::Result<bool> {
+                            let mut client = retty_daemon::Client::connect(&socket)?;
+                            let info = client.hello()?;
+                            if !info.supports_agents() {
+                                return Ok(false);
+                            }
+                            if !synced_prefs {
+                                let _ = client.set_prefs(&prefs_snapshot);
+                                synced_prefs = true;
+                            }
+                            drop(client);
+                            let mut sub = retty_daemon::Client::subscribe_agents(&socket)?;
+                            stop.register(sub.shutdown_handle()?)?;
+                            while stop.active() {
+                                let agents = sub.recv()?;
+                                let _ = tx.send(Event::Agents {
+                                    host: host_id.clone(),
+                                    machine: machine_name.clone(),
+                                    agents,
+                                });
+                                wake(&waker);
+                            }
+                            Ok(true)
+                        })();
+                        match result {
+                            Ok(false) | Ok(true) => break,
+                            Err(_) => {
+                                if !stop.active() {
+                                    break;
+                                }
+                                if start.elapsed() > Duration::from_secs(30) {
+                                    failures = 0;
+                                }
+                                failures += 1;
+                                if failures >= 3 || !socket.exists() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(250 * failures));
+                            }
+                        }
+                    }
+                })
+                .ok();
+        }
+
         std::thread::Builder::new()
             .name(format!("retty-notes-{host_id}"))
             .spawn(move || {
@@ -743,7 +1004,6 @@ impl Scratchpad {
                         }
                         Ok(true)
                     })();
-                    stop.stream.lock().unwrap().take();
                     match result {
                         Ok(false) | Ok(true) => break,
                         Err(_) => {
@@ -768,10 +1028,7 @@ impl Scratchpad {
     #[cfg(unix)]
     pub fn disconnect(&mut self, host: &str) {
         if let Some(source) = self.sources.remove(host) {
-            source.stop.stopped.store(true, Ordering::Release);
-            if let Some(handle) = source.stop.stream.lock().unwrap().take() {
-                let _ = handle.shutdown();
-            }
+            source.stop.shutdown_all();
         }
     }
 
@@ -1488,6 +1745,23 @@ impl Scratchpad {
                     {
                         self.prefetch_note_images_for(scope);
                     }
+                }
+                #[cfg(unix)]
+                Event::Agents {
+                    host,
+                    machine,
+                    agents,
+                } => {
+                    self.agents.retain(|a| a.host != host);
+                    for profile in agents {
+                        self.agents.push(convert_agent(&host, &machine, profile));
+                    }
+                    self.agents.sort_by(|a, b| {
+                        b.updated_at
+                            .cmp(&a.updated_at)
+                            .then(a.host.cmp(&b.host))
+                            .then(a.id.cmp(&b.id))
+                    });
                 }
                 #[cfg(unix)]
                 Event::ImageLoaded { key, bytes } => {

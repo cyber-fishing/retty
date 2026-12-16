@@ -1,9 +1,12 @@
-//! Built-in Retty Agent Skill and environment contract.
+//! Built-in Retty Agent Skill, live bootstrap playbook, and environment contract.
 //!
-//! Retty never writes into third-party agent config directories. Instead, the
-//! daemon keeps one authoritative `SKILL.md` inside its own runtime directory
-//! (exposed via `RETTY_SKILL` and `retty skill`), and the user can ask any
-//! running agent to configure itself according to its own current conventions.
+//! Retty never hardcodes per-agent adapters or edits third-party agent config
+//! directories. Instead, the daemon exposes:
+//! - an ultra-slim runtime `SKILL.md` (`$RETTY_SKILL`, `retty skill`)
+//! - live user Reply Preferences (`$RETTY_PREFS`, `retty prefs [--hook]`)
+//! - a full one-time Self-Bootstrap guide (`retty skill --setup`)
+//! - an end-to-end diagnostic verifier (`retty verify --json`)
+//! - a self-registration table (`retty register` / `retty agents`)
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -11,104 +14,143 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Comma-separated capability tokens advertised in `RETTY_CAPABILITIES`.
-pub const CAPABILITIES: &str = "note,note-images,math,mermaid,send,inbox,mesh";
+pub const CAPABILITIES: &str =
+    "note,note-images,capture,prefs,verify,register,math,mermaid,send,inbox,mesh";
 
-/// Authoritative Retty Skill document kept in sync with the daemon binary.
+/// Slim, low-token runtime Skill document synced to `$RETTY_SKILL` and `retty skill`.
 pub const SKILL_MD: &str = r#"---
 name: retty
 description: >
-  Terminal workspace protocol when running inside Retty (`TERM_PROGRAM=Retty` or
-  `RETTY_SOCKET` is set). Use `retty note` to deliver structured Markdown, LaTeX
-  math, Mermaid diagrams, and local/remote images to the desktop Scratchpad
-  instead of dumping long prose into the terminal or hand-writing heavy HTML.
-  Also covers `retty send`/`inbox` file delivery and `retty peers`/`exec` mesh.
+  Retty terminal workspace protocol (`TERM_PROGRAM=Retty` or `RETTY_SOCKET` set).
+  Follow live user Reply Preferences (`$RETTY_PREFS`), deliver rich Markdown
+  (+ LaTeX math, Mermaid, local images) into this tab's Scratchpad, plus file
+  delivery (`retty send`/`inbox`) and cross-machine mesh (`retty peers`/`exec`).
+  Skip completely outside Retty.
 ---
 
-# Retty Terminal Workspace Protocol
+# Retty Workspace Protocol
 
-## 1. Environment Gate (Required First Check)
+**Gate**: Active ONLY when `TERM_PROGRAM=Retty` or `RETTY_SOCKET` is non-empty. Outside Retty, ignore completely.
 
-Activate this skill **only** when running inside a Retty terminal session:
-- Check `TERM_PROGRAM=Retty` or a non-empty `RETTY_SOCKET` / `RETTY_CLI`.
-- If neither is set (for example, inside VS Code, iTerm2, Ghostty, or plain SSH), **skip this skill completely** and behave normally.
+## Live Reply Preferences & Pre-Reply Self-Review
 
-Use `"$RETTY_CLI"` (or `retty` when on `PATH`) for all commands below. You can inspect your live session context anytime with:
+- If `$RETTY_PREFS` exists and is non-empty (or via `"$RETTY_CLI" prefs`), treat it as the user's live reply style and structure contract. If no context-injection hook already injected it for this session, read it once at session start.
+- Before finalizing any substantive reply, organize your answer to match the user's preferences and run a quick self-review (cut fluff/flattery, keep conclusions crystal clear and easy to scan).
 
-```sh
-"$RETTY_CLI" context --json
-```
+## Output & Scratchpad Delivery
 
-## 2. Capability Map
+- Write concise, conclusion-first Markdown directly: GFM tables, LaTeX math (`$...$` / `$$...$$`), Mermaid (` ```mermaid `), and real local image paths (`![caption](./plot.png)`). Avoid throwaway HTML pages unless true custom interactivity is required.
+- **With turn-end capture hook active (`"$RETTY_CLI" capture`)**: write your final Markdown reply **once** in your normal response. The hook automatically syncs it (with bundled images, scoped to `RETTY_SESSION_ID`) into this tab's Scratchpad at **0 extra tokens**—do **not** duplicate your final reply with manual `retty note`.
+- **Fallback (no turn-end hook configured)**: for structured reports, math, diagrams, or images (>15 lines), push via `"$RETTY_CLI" note --title "Title" <<'EOF' ... EOF`, then print a 2–3 line summary in the terminal.
 
-When inside Retty, you have three native workspace channels beyond raw terminal text:
+## Workspace Commands (On-Demand)
 
-1. **Markdown Scratchpad (`"$RETTY_CLI" note`)** — Native desktop reader/editor supporting:
-   - Full GFM (headings, tables, task lists, blockquotes, links, 80-language syntax-highlighted code blocks, `diff` fences).
-   - Native LaTeX math: inline `$...$` / `\(...\)`, display `$$...$$`, and ```` ```math ```` / ```` ```latex ```` blocks.
-   - Embedded images (`![caption](./plot.png)` or absolute paths): `retty note` automatically validates and bundles referenced local/remote images (PNG, JPEG, WebP, GIF, SVG, etc.) across SSH to the desktop with click-to-zoom.
-   - Native Mermaid diagrams (```` ```mermaid ````) and structured Note blocks (```` ```facts ````, ```` ```compare ````, ```` ```steps ````, ```` ```size ````, `> [!note]` callouts).
-2. **File Inbox / Outbox (`"$RETTY_CLI" send`, `inbox`, `outbox`)** — Deliver downloadable artifacts (PDFs, CSVs, logs, archives, patches) straight to the user's desktop drawer instead of asking them to run `scp`. Files the user drops into the Scratchpad or terminal are already staged as readable local paths.
-3. **Cross-Machine Mesh (`"$RETTY_CLI" peers`, `exec`, `send --to`)** — Run commands or transfer files across other connected Retty daemon nodes without composing raw `ssh` invocations.
-
-## 3. Presentation Tiers (Prefer Scratchpad Over Heavy HTML)
-
-Choose the lightest channel that communicates clearly:
-
-- **Tier 1 — Terminal only**: Short 1–3 line acknowledgments, clarifying questions, or terse command results. Do **not** spam the Scratchpad for trivial replies.
-- **Tier 2 — Retty Scratchpad (`retty note`, default choice for substantive output)**:
-  - Architecture or implementation plans, code reviews, debugging/root-cause reports, multi-option comparison tables, mathematical derivations, experiment plots/screenshots, diagrams, or any structured answer longer than ~15 lines.
-  - Combine concise prose + LaTeX math + images + GFM tables/Mermaid in one Markdown note. **Do not write throwaway HTML pages just for layout or displaying charts/formulas.**
-- **Tier 3 — Standalone HTML / Web UI (fallback only)**: Only when true custom interactivity is required (for example interactive sliders, live WebGL/Canvas prototypes, or multi-view web apps) that static Markdown + images + math cannot express.
-
-## 4. Conciseness & Terminal Summary Discipline
-
-- **Lead with the conclusion**, then concise evidence, tables, formulas, figures, and concrete next actions. Cut filler, repetition, and pleasantries.
-- **Self-check before posting**: verify headings, table columns, LaTeX syntax, and that every referenced image path exists on disk.
-- **Never duplicate the full note in the terminal**: after `"$RETTY_CLI" note` succeeds, print only **2–4 crisp lines** in the terminal stating that the full write-up is in the Retty Scratchpad, the headline conclusion, and any decision needed from the user.
-
-## 5. Command Recipes
-
-### Push a Markdown note (with math & auto-bundled images)
-
-```sh
-"$RETTY_CLI" note --title "Experiment Summary" <<'EOF'
-## Conclusion
-Loss converged 18% faster with cosine warm restarts ($\eta_{\min} = 10^{-5}$).
-
-$$
-\mathcal{L}(\theta) = \mathcal{L}_{\text{CE}}(\theta) + \lambda \|\theta\|_2^2
-$$
-
-![Training Curve](./plots/loss_curve.png)
-
-| Run | Top-1 | Latency |
-| --- | ----: | ------: |
-| Baseline | 78.2% | 14.1 ms |
-| Cosine | **81.6%** | **12.8 ms** |
-EOF
-```
-
-### Push an existing Markdown file
-
-```sh
-"$RETTY_CLI" note --title "Design Review" --file ./docs/review.md
-```
-
-### Deliver downloadable artifacts to the desktop Inbox
-
-```sh
-"$RETTY_CLI" send -- ./report.pdf ./metrics.csv
-"$RETTY_CLI" inbox --json
-```
-
-### Run commands or transfer files on peer servers
-
-```sh
-"$RETTY_CLI" peers --json
-"$RETTY_CLI" exec gpu-2 --cwd /workspace -- nvidia-smi
-"$RETTY_CLI" send --to gpu-2 -- ./checkpoint.pt
-```
+- Read live reply preferences: `"$RETTY_CLI" prefs`
+- Manual / mid-turn note: `"$RETTY_CLI" note --title "Title" [--file ./doc.md]`
+- Deliver downloadable files to desktop Inbox: `"$RETTY_CLI" send -- ./file1 ./file2` (list received: `"$RETTY_CLI" inbox --json`)
+- Cross-machine peer mesh: `"$RETTY_CLI" peers --json` · `"$RETTY_CLI" exec <node> -- <cmd>` · `"$RETTY_CLI" send --to <node> -- <file>`
+- Inspect / re-verify / re-bootstrap: `"$RETTY_CLI" context --json` · `"$RETTY_CLI" verify --json` · `"$RETTY_CLI" skill --setup`
 "#;
+
+/// One-time Self-Bootstrap, Verification, and Registration playbook (`retty skill --setup`).
+pub const SETUP_MD: &str = r####"# Retty Self-Bootstrap, Verification & Registration Protocol
+
+Retty does **not** hardcode per-agent adapters or edit your config files. Instead, complete this one-time bootstrap using **your own harness's native configuration conventions** (prefer global user config so it works across workspaces, and **merge cleanly**—never overwrite existing user hooks or rules).
+
+---
+
+## Step 1: Install the Slim Persistent Skill
+
+Install the runtime skill from `"$RETTY_SKILL"` (or `"$RETTY_CLI" skill`) into your harness's native skill directory under the name `retty`.
+- Keep it slim so ongoing turns pay minimal tokens.
+- Keep the environment gate: active ONLY when `TERM_PROGRAM=Retty` or `RETTY_SOCKET` is set.
+
+---
+
+## Step 2: Wire the Turn-End Auto-Capture Hook (`retty capture`)
+
+If your harness supports a **turn-end / stop lifecycle hook** (runs when you finish replying and wait for user input — e.g. `Stop`, `AfterAgent`, `notify`), wire one of these exact one-line commands (recommended timeout `10` s):
+
+1. **Stdin JSON hooks** (Antigravity `Stop`, Claude Code `Stop`, Gemini CLI `AfterAgent`, etc.):
+   ```sh
+   [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" capture || printf '{}\n'
+   ```
+2. **Trailing CLI argument JSON hooks** (e.g. Codex `notify`):
+   ```sh
+   sh -c '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" capture "$@" || printf "{}\n"' _
+   ```
+
+Why this works with zero parsing glue: `retty capture` natively reads direct reply fields (`last_assistant_message`, `last-assistant-message`, `prompt_response`, `response`, `message`, `content`) OR JSONL transcripts (`transcriptPath`/`transcript_path`, automatically preferring sibling `transcript_full.jsonl`), skips aborted turns, bundles local images, deduplicates repeat fires, routes to this tab via `RETTY_SESSION_ID`, always outputs `{}` with exit `0`, and no-ops in `<1 ms` outside Retty.
+- If your harness has no turn-end hook system, skip Step 2 (`hook_mode=manual-note`).
+
+---
+
+## Step 3: Wire Live Reply Preferences (`retty prefs --hook`)
+
+Retty syncs the user's live Reply Preferences from Settings directly to `"$RETTY_PREFS"` on local and remote hosts.
+
+- **Preferred (strongest)**: If your harness supports a `SessionStart`, `PreInvocation`, `UserPromptSubmit`, or `BeforeAgent` context-injection hook, wire it to `"$RETTY_CLI" prefs --hook` using the output format matching your harness's strict schema:
+  - Auto-detect stdin schema:
+    ```sh
+    [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook || printf '{}\n'
+    ```
+  - Explicit Antigravity (`SessionStart` / `PreInvocation` protojson `injectSteps`, auto-debounced to `invocationNum == 0`):
+    ```sh
+    [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook --format inject-steps || printf '{}\n'
+    ```
+  - Explicit Claude Code / Gemini CLI (`hookSpecificOutput.additionalContext`):
+    ```sh
+    [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook --format additional-context || printf '{}\n'
+    ```
+  - Plain stdout context injection:
+    ```sh
+    [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook --format plain || true
+    ```
+- **Universal fallback**: If your harness has no context-injection hook, skip Step 3 (`prefs_mode=skill-read`); the slim Skill already instructs you to read `"$RETTY_PREFS"` at session start and self-review before replying.
+
+---
+
+## Step 4: Run Full Diagnostic Verification (`retty verify`) & Self-Heal Loop
+
+Run Retty's built-in end-to-end diagnostic suite, passing the **exact** hook commands (and transcript path if applicable) you configured, and save the JSON output to a temporary file:
+
+```sh
+"$RETTY_CLI" verify --json \
+  --hook-cmd '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" capture || printf "{}\n"' \
+  --prefs-hook-cmd '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook || printf "{}\n"' \
+  > /tmp/retty-verify.json
+```
+
+(Adjust flags to match what you actually configured: use `--hook-argv-cmd` for argv-based hooks, omit `--hook-cmd` / `--prefs-hook-cmd` if unsupported, and add `--transcript /path/to/transcript.jsonl` if your harness passes a transcript path.)
+
+**Inspect `/tmp/retty-verify.json` carefully**:
+- Every check returns `{ "name", "status": "pass|warn|fail|skip", "detail", "fix_hint" }`.
+- If **any** check reports `"fail"` (or an unexpected `"warn"`), read its `detail` and `fix_hint`, fix your configuration or hook command, and **re-run `retty verify --json`** until all supported features pass cleanly.
+
+---
+
+## Step 5: Self-Register Your Verified Agent Profile (`retty register`)
+
+Once verification finishes, register your own identity, paths, modes, and the exact verification report into Retty Daemon so Retty can collaborate natively with you (and show your live health badge in UI) without any hardcoded per-agent logic:
+
+```sh
+"$RETTY_CLI" register \
+  --name "<Your Agent Name>" \
+  --hook-mode "<turn-end-hook|manual-note|none>" \
+  --prefs-mode "<hook-inject|skill-read|none>" \
+  --skill-path "<installed SKILL.md path>" \
+  --hook-path "<installed hook config path, if any>" \
+  --capabilities "skill,note,capture,prefs,send,mesh" \
+  --verify-json /tmp/retty-verify.json \
+  --json
+rm -f /tmp/retty-verify.json
+```
+
+Finally, report concisely to the user (following `"$RETTY_PREFS"` if set):
+1. Installed Skill & Hook paths,
+2. Full `retty verify` pass/warn/fail/skip breakdown,
+3. Confirmation that `retty register` succeeded.
+"####;
 
 /// Atomically writes Retty's authoritative `SKILL.md` beside `socket` and returns its path.
 /// Only writes when missing or changed so mtime stays stable across restarts.
@@ -155,7 +197,12 @@ mod tests {
         let again = sync_skill_file(&sock).unwrap();
         assert_eq!(again, path);
         assert!(SKILL_MD.contains("TERM_PROGRAM=Retty"));
+        assert!(SKILL_MD.contains("RETTY_PREFS"));
         assert!(SKILL_MD.contains("retty note"));
+        assert!(SKILL_MD.contains("capture"));
         assert!(SKILL_MD.contains("LaTeX"));
+        assert!(SETUP_MD.contains("retty verify"));
+        assert!(SETUP_MD.contains("retty register"));
+        assert!(SETUP_MD.contains("prefs --hook"));
     }
 }

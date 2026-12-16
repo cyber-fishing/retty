@@ -10,8 +10,18 @@ pub const FILE_HELP: &str = "  retty sessions                   list hosted term
   retty observe SESSION_ID         follow a read-only screen, Ctrl+C to leave
   retty note [--title TITLE] [--file PATH] [--cwd DIR] [--json]
                                    push Markdown (+ LaTeX math & auto-bundled images) to Scratchpad
+  retty capture [--cwd DIR] [--title TITLE] [--dry-run] [JSON]
+                                   turn-end hook sink: zero-token auto-capture into this tab's Scratchpad
+  retty prefs [--hook] [--format auto|plain|inject-steps|additional-context] [--json]
+                                   read live user Reply Preferences synced from Retty Settings
+  retty verify [--json] [--hook-cmd CMD] [--prefs-hook-cmd CMD] [--transcript PATH]
+                                   run end-to-end bootstrap diagnostics with structured fix hints
+  retty register --name NAME [--hook-mode MODE] [--prefs-mode MODE] [--verify-json PATH|-]
+                                   self-register this Agent's profile and verified health status
+  retty agents [--json] [--delete ID]
+                                   list or remove self-registered Agent profiles on this daemon
   retty notes [--json]             list stored Scratchpad notes on this daemon
-  retty skill                      print the authoritative Retty Agent Skill (SKILL.md)
+  retty skill [--setup]            print slim runtime SKILL.md (or full --setup bootstrap guide)
   retty context [--json]           inspect Retty session environment and capabilities
   retty peers [--json]             list online daemon peers on connected hubs
   retty exec NODE [--cwd DIR] [--timeout SECS] [--json] [--] CMD [ARGS...]
@@ -627,16 +637,46 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             note_cli(args, &path, implicit)?;
             return Ok(true);
         }
+        Some("capture") => {
+            crate::capture::run(args, explicit.as_deref())?;
+            return Ok(true);
+        }
+        Some("prefs") => {
+            crate::agents::prefs_cli(args, explicit.as_deref())?;
+            return Ok(true);
+        }
+        Some("verify") => {
+            crate::verify::run(args, explicit.as_deref())?;
+            return Ok(true);
+        }
+        Some("register") => {
+            crate::agents::register_cli(args, explicit.as_deref())?;
+            return Ok(true);
+        }
+        Some("agents") => {
+            crate::agents::agents_cli(args, explicit.as_deref())?;
+            return Ok(true);
+        }
         Some("notes") => {
             let path = resolve_socket()?;
             notes_cli(args, &path, implicit)?;
             return Ok(true);
         }
         Some("skill") => {
-            if args.next().is_some_and(|a| a != "--help" && a != "-h") {
-                return Err(invalid("usage: retty skill"));
+            let setup = match args.next() {
+                None => false,
+                Some(flag) if flag == "--setup" && args.next().is_none() => true,
+                Some(flag) if flag == "--help" || flag == "-h" => {
+                    println!("usage: retty skill [--setup]");
+                    return Ok(true);
+                }
+                _ => return Err(invalid("usage: retty skill [--setup]")),
+            };
+            if setup {
+                print!("{}", crate::skill::SETUP_MD);
+            } else {
+                print!("{}", crate::skill::SKILL_MD);
             }
-            print!("{}", crate::skill::SKILL_MD);
             return Ok(true);
         }
         Some("context") => {
@@ -880,10 +920,46 @@ fn note_cli(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let (mut bundled, warnings) = bundle_note_images(&body, &base_dir);
+
+    if implicit {
+        ensure_installed(socket)?;
+    }
+    let note = Client::post_note(socket, resolved_title, session_id, &body, &mut bundled)
+        .map_err(|e| Error::new(e.kind(), format!("post note via {}: {e}", socket.display())))?;
+
+    if json {
+        let out = serde_json::json!({
+            "note": note,
+            "warnings": warnings,
+        });
+        println!("{}", serde_json::to_string(&out)?);
+    } else {
+        for warn in &warnings {
+            eprintln!("retty note warning: {warn}");
+        }
+        if note.images.is_empty() {
+            println!("posted {}  {}", note.id, note.title);
+        } else {
+            println!(
+                "posted {}  {}  ({} image(s))",
+                note.id,
+                note.title,
+                note.images.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn bundle_note_images(
+    body: &str,
+    base_dir: &Path,
+) -> (Vec<(crate::NoteImageOffer, std::fs::File)>, Vec<String>) {
     let mut bundled: Vec<(crate::NoteImageOffer, std::fs::File)> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut total_image_bytes = 0u64;
-    for src in crate::notes::extract_local_images(&body) {
+    for src in crate::notes::extract_local_images(body) {
         if bundled.len() >= crate::MAX_NOTE_IMAGES {
             warnings.push(format!("skipped {src}: exceeded max 16 images"));
             continue;
@@ -943,35 +1019,7 @@ fn note_cli(
         total_image_bytes = total_image_bytes.saturating_add(bytes);
         bundled.push((crate::NoteImageOffer { src, name, bytes }, file));
     }
-
-    if implicit {
-        ensure_installed(socket)?;
-    }
-    let note = Client::post_note(socket, resolved_title, session_id, &body, &mut bundled)
-        .map_err(|e| Error::new(e.kind(), format!("post note via {}: {e}", socket.display())))?;
-
-    if json {
-        let out = serde_json::json!({
-            "note": note,
-            "warnings": warnings,
-        });
-        println!("{}", serde_json::to_string(&out)?);
-    } else {
-        for warn in &warnings {
-            eprintln!("retty note warning: {warn}");
-        }
-        if note.images.is_empty() {
-            println!("posted {}  {}", note.id, note.title);
-        } else {
-            println!(
-                "posted {}  {}  ({} image(s))",
-                note.id,
-                note.title,
-                note.images.len()
-            );
-        }
-    }
-    Ok(())
+    (bundled, warnings)
 }
 
 fn notes_cli(
@@ -1024,6 +1072,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     let retty_socket = std::env::var("RETTY_SOCKET").ok().filter(|s| !s.is_empty());
     let retty_cli = std::env::var("RETTY_CLI").ok().filter(|s| !s.is_empty());
     let retty_skill = std::env::var("RETTY_SKILL").ok().filter(|s| !s.is_empty());
+    let retty_prefs = std::env::var("RETTY_PREFS").ok().filter(|s| !s.is_empty());
     let session_id = std::env::var("RETTY_SESSION_ID")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1040,6 +1089,8 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     let mut daemon_connected = false;
     let mut daemon_protocol: Option<u32> = None;
     let mut notes_count: Option<usize> = None;
+    let mut prefs_bytes: Option<usize> = None;
+    let mut registered_agents: Vec<crate::AgentProfile> = Vec::new();
     if let Some(sock) = socket
         && let Ok(mut client) = Client::connect(sock)
         && let Ok(info) = client.hello()
@@ -1048,6 +1099,10 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         daemon_protocol = Some(info.protocol);
         if info.supports_notes() {
             notes_count = client.notes().ok().map(|n| n.len());
+        }
+        if info.supports_agents() {
+            prefs_bytes = client.prefs().ok().map(|p| p.len());
+            registered_agents = client.agents().unwrap_or_default();
         }
     }
     let inbox_files = crate::cache::inbox().unwrap_or_default();
@@ -1060,11 +1115,14 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "socket": retty_socket.or_else(|| socket.map(|p| p.display().to_string())),
             "cli": retty_cli,
             "skill": retty_skill,
+            "prefs": retty_prefs,
+            "prefs_bytes": prefs_bytes,
             "capabilities": capabilities,
             "scratchpad_formats": ["gfm", "latex-math", "embedded-images", "mermaid", "rune-note"],
             "daemon_connected": daemon_connected,
             "daemon_protocol": daemon_protocol,
             "notes_count": notes_count,
+            "registered_agents": registered_agents,
             "inbox_count": inbox_files.len(),
         });
         println!("{}", serde_json::to_string(&payload)?);

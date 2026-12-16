@@ -480,6 +480,34 @@ pub struct FileSubscription(UnixStream);
 /// A connection used only for receiving Scratchpad note updates, including the initial snapshot.
 pub struct NoteSubscription(UnixStream);
 
+/// A connection used only for receiving registered Agent profile updates, including the initial snapshot.
+pub struct AgentSubscription(UnixStream);
+
+fn agent_list(response: Response) -> io::Result<Vec<crate::AgentProfile>> {
+    let Response::Agents(items) = response else {
+        return Err(unexpected(response));
+    };
+    if items.len() > crate::agents::MAX_REGISTERED_AGENTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many registered agents",
+        ));
+    }
+    items
+        .into_iter()
+        .map(crate::AgentProfile::sanitize_and_validate)
+        .collect()
+}
+
+impl AgentSubscription {
+    pub fn recv(&mut self) -> io::Result<Vec<crate::AgentProfile>> {
+        agent_list(check(read_message(&mut self.0, RESPONSE_LIMIT)?)?)
+    }
+    pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
+        Ok(ShutdownHandle(self.0.try_clone()?, Default::default()))
+    }
+}
+
 fn note_list(response: Response) -> io::Result<Vec<crate::Note>> {
     let Response::Notes(items) = response else {
         return Err(unexpected(response));
@@ -656,6 +684,57 @@ impl Client {
 
     pub fn clear_notes(&mut self) -> io::Result<()> {
         self.ack(&Request::ClearNotes)
+    }
+
+    pub fn prefs(&mut self) -> io::Result<String> {
+        match self.call(&Request::GetPrefs)? {
+            Response::Prefs(text) => Ok(text),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn set_prefs(&mut self, text: &str) -> io::Result<String> {
+        if text.len() > crate::agents::MAX_PREFS_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reply preferences exceed 32 KiB limit",
+            ));
+        }
+        match self.call(&Request::SetPrefs {
+            text: text.to_owned(),
+        })? {
+            Response::Prefs(saved) => Ok(saved),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn register_agent(
+        &mut self,
+        profile: crate::AgentProfile,
+    ) -> io::Result<crate::AgentProfile> {
+        match self.call(&Request::RegisterAgent { profile })? {
+            Response::Agent(saved) => saved.sanitize_and_validate(),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    pub fn agents(&mut self) -> io::Result<Vec<crate::AgentProfile>> {
+        agent_list(self.call(&Request::Agents { watch: false })?)
+    }
+
+    pub fn subscribe_agents(path: &Path) -> io::Result<AgentSubscription> {
+        let mut client = Self::connect(path)?;
+        write_message(
+            &mut client.stream,
+            &Request::Agents { watch: true },
+            REQUEST_LIMIT,
+        )?;
+        client.stream.set_read_timeout(None)?;
+        Ok(AgentSubscription(client.stream))
+    }
+
+    pub fn delete_agent(&mut self, id: &str) -> io::Result<()> {
+        self.ack(&Request::DeleteAgent { id: id.to_owned() })
     }
 
     /// Submits a Markdown note and streams any already-open bundled images.

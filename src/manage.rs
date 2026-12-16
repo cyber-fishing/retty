@@ -22,6 +22,7 @@ pub struct SettingsForm {
     pub tab: SettingsTab,
     return_to_inbox: bool,
     pub fields: [TextEdit; 2],
+    pub reply_prefs: TextEdit,
     pub appearance: crate::appearance::Appearance,
     pub persist: bool,
     pub reduce_motion: bool,
@@ -180,7 +181,15 @@ impl AppState {
     /// The text field `index` of the open form (a scratch field once it closed).
     pub fn form_field(&mut self, index: usize) -> &mut TextEdit {
         match &mut self.panel {
-            Panel::Settings(form) if index < form.fields.len() => &mut form.fields[index],
+            Panel::Settings(form) => {
+                if index < form.fields.len() {
+                    &mut form.fields[index]
+                } else if index == form.fields.len() {
+                    &mut form.reply_prefs
+                } else {
+                    &mut self.scratch
+                }
+            }
             Panel::Import(form) => &mut form.input,
             Panel::Switcher { query, .. } => query,
             Panel::Machine(form) => {
@@ -810,6 +819,9 @@ impl AppState {
         self.font_pickers = Default::default();
         self.language_picker = Default::default();
         self.font_catalog.load(self.wake.clone());
+        let reply_prefs = self
+            .config
+            .effective_reply_prefs(self.config.appearance.language.messages());
         self.panel = Panel::Settings(Box::new(SettingsForm {
             tab: if return_to_inbox {
                 SettingsTab::General
@@ -822,6 +834,7 @@ impl AppState {
                 edit(self.config.font_size.to_string()),
                 edit(self.config.forward_idle_minutes.to_string()),
             ],
+            reply_prefs: TextEdit::new(reply_prefs),
             persist: self.config.persist_sessions,
             reduce_motion: self.config.reduce_motion,
             show_tray: self.config.show_tray,
@@ -874,7 +887,12 @@ impl AppState {
             || form.auto_receive != self.config.auto_receive
             || form.auto_check_updates != self.config.auto_check_updates
             || form.fields[0].text != self.config.font_size.to_string()
-            || form.fields[1].text != self.config.forward_idle_minutes.to_string();
+            || form.fields[1].text != self.config.forward_idle_minutes.to_string()
+            || form.reply_prefs.text.trim()
+                != self
+                    .config
+                    .effective_reply_prefs(self.config.appearance.language.messages())
+                    .trim();
         let draft = std::mem::replace(&mut self.panel, Panel::None);
         self.connect_machine(id);
         if dirty {
@@ -925,6 +943,18 @@ impl AppState {
         self.config.confirm_paste = form.confirm_paste;
         self.config.auto_receive = form.auto_receive;
         self.config.auto_check_updates = form.auto_check_updates;
+        let default_prefs = crate::config::default_reply_prefs(form.appearance.language.messages());
+        let normalized_prefs = form.reply_prefs.text.replace("\r\n", "\n");
+        let trimmed_prefs = normalized_prefs.trim();
+        self.config.reply_prefs = if trimmed_prefs == default_prefs.trim() {
+            None
+        } else {
+            Some(trimmed_prefs.to_owned())
+        };
+        let effective_prefs = self
+            .config
+            .effective_reply_prefs(self.config.appearance.language.messages());
+        self.scratchpad.set_reply_prefs(effective_prefs);
         self.forwards
             .set_idle_lease(std::time::Duration::from_secs(lease * 60));
         self.dismiss_panel();

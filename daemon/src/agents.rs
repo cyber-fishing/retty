@@ -1,0 +1,959 @@
+//! Live user Reply Preferences (`PREFS.md`) and Agent Self-Registration (`agents.json`).
+//!
+//! Retty never hardcodes per-agent adapters or writes into third-party agent config
+//! directories. Instead:
+//! - Desktop Settings syncs the user's Reply Preferences to every local & remote daemon
+//!   (`PREFS.md`, exported to every PTY as `RETTY_PREFS` and served via `retty prefs`).
+//! - After running Retty's bootstrap setup and `retty verify --json`, any Agent registers
+//!   its own identity, capabilities, hook/prefs mode, and diagnostic health snapshot via
+//!   `retty register`, which streams live to Desktop UI.
+
+use crate::client::Client;
+use crate::protocol::SessionId;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+
+pub const MAX_PREFS_BYTES: usize = 32 * 1024;
+pub const MAX_REGISTERED_AGENTS: usize = 32;
+pub const MAX_AGENT_CAPABILITIES: usize = 32;
+pub const MAX_AGENT_CHECKS: usize = 24;
+
+const MAX_HOOK_STDIN_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+    Skip,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VerifyCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<String>,
+}
+
+impl VerifyCheck {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.name.trim().is_empty() || self.name.len() > 64 {
+            return Err(invalid_input("invalid check name"));
+        }
+        if self.detail.len() > 512 {
+            return Err(invalid_input("check detail exceeds 512 bytes"));
+        }
+        if self.fix_hint.as_deref().is_some_and(|h| h.len() > 512) {
+            return Err(invalid_input("check fix_hint exceeds 512 bytes"));
+        }
+        Ok(())
+    }
+}
+
+/// Self-reported metadata and latest verification results for an Agent running in Retty.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentProfile {
+    /// Stable profile identifier (e.g. `antigravity`, `claude-code`, `codex`).
+    pub id: String,
+    /// Display name (e.g. `Antigravity`, `Claude Code`, `Codex`).
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Daemon session ID where this agent last registered (links cleanly to a Tab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Reply capture mode: `turn-end-hook` | `manual-note` | `none`.
+    #[serde(default)]
+    pub hook_mode: String,
+    /// Reply preference delivery mode: `hook-inject` | `skill-read` | `none`.
+    #[serde(default)]
+    pub prefs_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<VerifyCheck>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl AgentProfile {
+    pub fn sanitize_and_validate(mut self) -> io::Result<Self> {
+        self.name = sanitize_single_line(&self.name, 64);
+        if self.name.is_empty() {
+            return Err(invalid_input("agent name must not be empty"));
+        }
+        let raw_id = if self.id.trim().is_empty() {
+            slugify_id(&self.name)
+        } else {
+            slugify_id(&self.id)
+        };
+        if raw_id.is_empty() {
+            return Err(invalid_input(
+                "agent id must contain alphanumeric characters",
+            ));
+        }
+        self.id = raw_id;
+        self.version = self
+            .version
+            .map(|v| sanitize_single_line(&v, 48))
+            .filter(|v| !v.is_empty());
+        self.hook_mode = sanitize_single_line(&self.hook_mode, 32);
+        if self.hook_mode.is_empty() {
+            self.hook_mode = "none".to_owned();
+        }
+        self.prefs_mode = sanitize_single_line(&self.prefs_mode, 32);
+        if self.prefs_mode.is_empty() {
+            self.prefs_mode = "none".to_owned();
+        }
+        self.skill_path = self
+            .skill_path
+            .map(|v| sanitize_single_line(&v, 256))
+            .filter(|v| !v.is_empty());
+        self.hook_path = self
+            .hook_path
+            .map(|v| sanitize_single_line(&v, 256))
+            .filter(|v| !v.is_empty());
+
+        let mut caps = Vec::new();
+        for cap in self.capabilities {
+            let clean = sanitize_single_line(&cap, 48);
+            if !clean.is_empty() && !caps.contains(&clean) {
+                caps.push(clean);
+                if caps.len() >= MAX_AGENT_CAPABILITIES {
+                    break;
+                }
+            }
+        }
+        self.capabilities = caps;
+
+        if self.checks.len() > MAX_AGENT_CHECKS {
+            self.checks.truncate(MAX_AGENT_CHECKS);
+        }
+        for check in &mut self.checks {
+            check.name = sanitize_single_line(&check.name, 64);
+            check.detail = sanitize_single_line(&check.detail, 512);
+            check.fix_hint = check
+                .fix_hint
+                .take()
+                .map(|h| sanitize_single_line(&h, 512))
+                .filter(|h| !h.is_empty());
+            check.validate()?;
+        }
+        if self.updated_at == 0 {
+            self.updated_at = now_secs();
+        }
+        Ok(self)
+    }
+
+    pub fn fail_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Fail)
+            .count()
+    }
+
+    pub fn warn_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Warn)
+            .count()
+    }
+
+    pub fn pass_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Pass)
+            .count()
+    }
+}
+
+/// Persistent, live-synced store for the user's Reply Preferences (`PREFS.md`).
+pub struct PrefsStore {
+    path: PathBuf,
+    text: Mutex<String>,
+}
+
+impl PrefsStore {
+    pub fn open(socket: &Path) -> Self {
+        let dir = socket.parent().unwrap_or_else(|| Path::new("."));
+        let path = dir.join("PREFS.md");
+        let existing = fs::read_to_string(&path)
+            .ok()
+            .filter(|s| s.len() <= MAX_PREFS_BYTES)
+            .unwrap_or_default();
+        Self {
+            path,
+            text: Mutex::new(existing),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn get(&self) -> String {
+        self.text.lock().unwrap().clone()
+    }
+
+    pub fn set(&self, raw: &str) -> io::Result<String> {
+        let normalized = normalize_prefs(raw);
+        if normalized.len() > MAX_PREFS_BYTES {
+            return Err(invalid_input("reply preferences exceed 32 KiB limit"));
+        }
+        atomic_write_private(&self.path, normalized.as_bytes())?;
+        *self.text.lock().unwrap() = normalized.clone();
+        Ok(normalized)
+    }
+}
+
+/// Persistent store + live watch broadcaster for self-registered Agent profiles.
+pub struct AgentRegistry {
+    path: PathBuf,
+    items: Mutex<Vec<AgentProfile>>,
+    pub changed: watch::Sender<()>,
+}
+
+impl AgentRegistry {
+    pub fn open(socket: &Path) -> Self {
+        let dir = socket.parent().unwrap_or_else(|| Path::new("."));
+        let path = dir.join("agents.json");
+        let mut loaded: Vec<AgentProfile> = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<AgentProfile>>(&bytes).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.sanitize_and_validate().ok())
+            .collect();
+        loaded.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        loaded.truncate(MAX_REGISTERED_AGENTS);
+        let (changed, _) = watch::channel(());
+        Self {
+            path,
+            items: Mutex::new(loaded),
+            changed,
+        }
+    }
+
+    pub fn list(&self) -> Vec<AgentProfile> {
+        self.items.lock().unwrap().clone()
+    }
+
+    pub fn upsert(&self, profile: AgentProfile) -> io::Result<AgentProfile> {
+        let mut clean = profile.sanitize_and_validate()?;
+        clean.updated_at = now_secs();
+        let snapshot = {
+            let mut items = self.items.lock().unwrap();
+            items.retain(|existing| existing.id != clean.id);
+            items.insert(0, clean.clone());
+            items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+            items.truncate(MAX_REGISTERED_AGENTS);
+            items.clone()
+        };
+        let encoded = serde_json::to_vec_pretty(&snapshot)?;
+        atomic_write_private(&self.path, &encoded)?;
+        let _ = self.changed.send(());
+        Ok(clean)
+    }
+
+    pub fn delete(&self, id: &str) -> io::Result<()> {
+        let target = slugify_id(id);
+        let (changed, snapshot) = {
+            let mut items = self.items.lock().unwrap();
+            let before = items.len();
+            items.retain(|existing| existing.id != target && existing.id != id);
+            (items.len() != before, items.clone())
+        };
+        if changed {
+            let encoded = serde_json::to_vec_pretty(&snapshot)?;
+            atomic_write_private(&self.path, &encoded)?;
+            let _ = self.changed.send(());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrefsHookFormat {
+    Auto,
+    Plain,
+    InjectSteps,
+    AdditionalContext,
+}
+
+/// CLI handler for `retty prefs`.
+pub fn prefs_cli(
+    mut args: impl Iterator<Item = OsString>,
+    explicit_socket: Option<&Path>,
+) -> io::Result<()> {
+    let usage = "usage: retty prefs [--hook] [--format auto|plain|inject-steps|additional-context] [--event NAME] [--json] [--set TEXT | --set-file PATH | --clear]";
+    let mut hook_mode = false;
+    let mut format = PrefsHookFormat::Auto;
+    let mut event_override: Option<String> = None;
+    let mut json_mode = false;
+    let mut set_value: Option<String> = None;
+    let mut clear = false;
+
+    while let Some(arg) = args.next() {
+        if arg == "--hook" {
+            hook_mode = true;
+        } else if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--clear" {
+            clear = true;
+        } else if arg == "--format" {
+            let raw = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| {
+                    invalid_input("--format requires auto|plain|inject-steps|additional-context")
+                })?;
+            format = parse_prefs_format(&raw)?;
+            hook_mode = true;
+        } else if let Some(raw) = arg.to_str().and_then(|s| s.strip_prefix("--format=")) {
+            format = parse_prefs_format(raw)?;
+            hook_mode = true;
+        } else if arg == "--event" {
+            let raw = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| invalid_input("--event requires NAME"))?;
+            event_override = Some(raw);
+        } else if let Some(raw) = arg.to_str().and_then(|s| s.strip_prefix("--event=")) {
+            event_override = Some(raw.to_owned());
+        } else if arg == "--set" {
+            let raw = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| invalid_input("--set requires UTF-8 text"))?;
+            set_value = Some(raw);
+        } else if arg == "--set-file" {
+            let path = args
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid_input("--set-file requires PATH"))?;
+            set_value = Some(fs::read_to_string(path)?);
+        } else if arg == "-h" || arg == "--help" {
+            println!("{usage}");
+            return Ok(());
+        } else {
+            return Err(invalid_input(&format!(
+                "unexpected argument: {arg:?}\n{usage}"
+            )));
+        }
+    }
+
+    let socket = resolve_optional_socket(explicit_socket);
+
+    if clear || set_value.is_some() {
+        let sock = socket.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "RETTY_SOCKET is not set")
+        })?;
+        let text = if clear {
+            String::new()
+        } else {
+            set_value.unwrap_or_default()
+        };
+        let saved = Client::connect(&sock)?.set_prefs(&text)?;
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "prefs": saved,
+                    "bytes": saved.len(),
+                }))?
+            );
+        } else if saved.is_empty() {
+            println!("cleared reply preferences");
+        } else {
+            println!("saved reply preferences ({} bytes)", saved.len());
+        }
+        return Ok(());
+    }
+
+    if hook_mode {
+        // Strict fail-open outside Retty (<1 ms no-op).
+        if socket.is_none()
+            && std::env::var_os("RETTY_PREFS")
+                .filter(|v| !v.is_empty())
+                .is_none()
+        {
+            println!("{{}}");
+            return Ok(());
+        }
+        let stdin_json = read_optional_stdin_json();
+        let prefs = load_live_prefs(socket.as_deref());
+        let output = format_prefs_hook_output(
+            &prefs,
+            format,
+            event_override.as_deref(),
+            stdin_json.as_ref(),
+        );
+        if !output.is_empty() {
+            println!("{output}");
+        }
+        return Ok(());
+    }
+
+    let prefs = load_live_prefs(socket.as_deref());
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "in_retty": socket.is_some() || std::env::var_os("TERM_PROGRAM").is_some_and(|v| v == "Retty"),
+                "path": std::env::var("RETTY_PREFS").ok().filter(|s| !s.is_empty()),
+                "prefs": prefs,
+                "bytes": prefs.len(),
+            }))?
+        );
+    } else if !prefs.is_empty() {
+        println!("{prefs}");
+    }
+    Ok(())
+}
+
+/// Formats live Reply Preferences for hook injection (returns `{}` when empty or debounced).
+pub fn format_prefs_hook_output(
+    prefs: &str,
+    format: PrefsHookFormat,
+    event_override: Option<&str>,
+    stdin_json: Option<&Value>,
+) -> String {
+    let trimmed = prefs.trim();
+    if trimmed.is_empty() {
+        return match format {
+            PrefsHookFormat::Plain => String::new(),
+            _ => "{}".to_owned(),
+        };
+    }
+
+    // For Antigravity `PreInvocation`, debounce to `invocationNum == 0` so we inject once per turn.
+    if let Some(obj) = stdin_json.and_then(Value::as_object)
+        && obj.get("hookEventName").and_then(Value::as_str) == Some("PreInvocation")
+        && obj
+            .get("invocationNum")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    {
+        return "{}".to_owned();
+    }
+
+    let wrapped = format!(
+        "[Retty Live User Reply Preferences — follow this structure/style and self-review your answer before replying]\n{trimmed}"
+    );
+
+    let effective = match format {
+        PrefsHookFormat::Auto => detect_hook_format(stdin_json),
+        other => other,
+    };
+
+    match effective {
+        PrefsHookFormat::Plain => wrapped,
+        PrefsHookFormat::InjectSteps => serde_json::json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": wrapped
+                    }
+                }
+            ]
+        })
+        .to_string(),
+        PrefsHookFormat::AdditionalContext => {
+            let event = event_override.map(ToOwned::to_owned).or_else(|| {
+                stdin_json
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("hook_event_name").or_else(|| o.get("hookEventName")))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+            if let Some(ev) = event {
+                serde_json::json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": ev,
+                        "additionalContext": wrapped
+                    }
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "hookSpecificOutput": {
+                        "additionalContext": wrapped
+                    }
+                })
+                .to_string()
+            }
+        }
+        PrefsHookFormat::Auto => unreachable!(),
+    }
+}
+
+fn detect_hook_format(stdin_json: Option<&Value>) -> PrefsHookFormat {
+    let Some(obj) = stdin_json.and_then(Value::as_object) else {
+        return PrefsHookFormat::AdditionalContext;
+    };
+    if obj.contains_key("hookEventName") || obj.contains_key("conversationId") {
+        PrefsHookFormat::InjectSteps
+    } else {
+        PrefsHookFormat::AdditionalContext
+    }
+}
+
+fn parse_prefs_format(raw: &str) -> io::Result<PrefsHookFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(PrefsHookFormat::Auto),
+        "plain" | "text" => Ok(PrefsHookFormat::Plain),
+        "inject-steps" | "inject_steps" | "agy" => Ok(PrefsHookFormat::InjectSteps),
+        "additional-context" | "additional_context" | "claude" | "gemini" => {
+            Ok(PrefsHookFormat::AdditionalContext)
+        }
+        other => Err(invalid_input(&format!(
+            "unknown --format '{other}' (expected auto|plain|inject-steps|additional-context)"
+        ))),
+    }
+}
+
+/// CLI handler for `retty register`.
+pub fn register_cli(
+    mut args: impl Iterator<Item = OsString>,
+    explicit_socket: Option<&Path>,
+) -> io::Result<()> {
+    let usage = "usage: retty register --name NAME [--id ID] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
+    let mut id = String::new();
+    let mut name = String::new();
+    let mut version: Option<String> = None;
+    let mut hook_mode = String::from("manual-note");
+    let mut prefs_mode = String::from("skill-read");
+    let mut skill_path: Option<String> = None;
+    let mut hook_path: Option<String> = None;
+    let mut capabilities: Vec<String> = Vec::new();
+    let mut verify_source: Option<String> = None;
+    let mut json_mode = false;
+
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--name" {
+            name = next_utf8(&mut args, "--name")?;
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--name=")) {
+            name = v.to_owned();
+        } else if arg == "--id" {
+            id = next_utf8(&mut args, "--id")?;
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--id=")) {
+            id = v.to_owned();
+        } else if arg == "--version" {
+            version = Some(next_utf8(&mut args, "--version")?);
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--version=")) {
+            version = Some(v.to_owned());
+        } else if arg == "--hook-mode" {
+            hook_mode = next_utf8(&mut args, "--hook-mode")?;
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--hook-mode=")) {
+            hook_mode = v.to_owned();
+        } else if arg == "--prefs-mode" {
+            prefs_mode = next_utf8(&mut args, "--prefs-mode")?;
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--prefs-mode=")) {
+            prefs_mode = v.to_owned();
+        } else if arg == "--skill-path" {
+            skill_path = Some(next_utf8(&mut args, "--skill-path")?);
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--skill-path=")) {
+            skill_path = Some(v.to_owned());
+        } else if arg == "--hook-path" {
+            hook_path = Some(next_utf8(&mut args, "--hook-path")?);
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--hook-path=")) {
+            hook_path = Some(v.to_owned());
+        } else if arg == "--capabilities" {
+            let raw = next_utf8(&mut args, "--capabilities")?;
+            capabilities.extend(
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            );
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--capabilities=")) {
+            capabilities.extend(
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            );
+        } else if arg == "--verify-json" {
+            verify_source = Some(next_utf8(&mut args, "--verify-json")?);
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--verify-json=")) {
+            verify_source = Some(v.to_owned());
+        } else if arg == "-h" || arg == "--help" {
+            println!("{usage}");
+            return Ok(());
+        } else {
+            return Err(invalid_input(&format!(
+                "unexpected argument: {arg:?}\n{usage}"
+            )));
+        }
+    }
+
+    if name.trim().is_empty() {
+        return Err(invalid_input(&format!("--name is required\n{usage}")));
+    }
+
+    let checks = match verify_source.as_deref() {
+        Some("-") => {
+            let mut raw = String::new();
+            io::stdin()
+                .take(MAX_HOOK_STDIN_BYTES)
+                .read_to_string(&mut raw)?;
+            parse_verify_checks(&raw)?
+        }
+        Some(path) => {
+            let raw = fs::read_to_string(path)?;
+            parse_verify_checks(&raw)?
+        }
+        None => Vec::new(),
+    };
+
+    let session_id: Option<SessionId> = std::env::var("RETTY_SESSION_ID")
+        .ok()
+        .and_then(|raw| raw.parse().ok());
+
+    let sock = resolve_optional_socket(explicit_socket)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "RETTY_SOCKET is not set"))?;
+
+    let profile = AgentProfile {
+        id,
+        name,
+        version,
+        session_id,
+        hook_mode,
+        prefs_mode,
+        skill_path,
+        hook_path,
+        capabilities,
+        checks,
+        updated_at: now_secs(),
+    }
+    .sanitize_and_validate()?;
+
+    let registered = Client::connect(&sock)?.register_agent(profile)?;
+    if json_mode {
+        println!("{}", serde_json::to_string(&registered)?);
+    } else {
+        println!(
+            "registered {} ({})  hook={}  prefs={}  checks={}/{}",
+            registered.name,
+            registered.id,
+            registered.hook_mode,
+            registered.prefs_mode,
+            registered.pass_count(),
+            registered.checks.len(),
+        );
+    }
+    Ok(())
+}
+
+/// CLI handler for `retty agents`.
+pub fn agents_cli(
+    mut args: impl Iterator<Item = OsString>,
+    explicit_socket: Option<&Path>,
+) -> io::Result<()> {
+    let usage = "usage: retty agents [--json] [--delete ID]";
+    let mut json_mode = false;
+    let mut delete_id: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--delete" {
+            delete_id = Some(next_utf8(&mut args, "--delete")?);
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--delete=")) {
+            delete_id = Some(v.to_owned());
+        } else if arg == "-h" || arg == "--help" {
+            println!("{usage}");
+            return Ok(());
+        } else {
+            return Err(invalid_input(&format!(
+                "unexpected argument: {arg:?}\n{usage}"
+            )));
+        }
+    }
+
+    let sock = resolve_optional_socket(explicit_socket)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "RETTY_SOCKET is not set"))?;
+    let mut client = Client::connect(&sock)?;
+
+    if let Some(id) = delete_id {
+        client.delete_agent(&id)?;
+        if json_mode {
+            println!("{}", serde_json::json!({"deleted": id}));
+        } else {
+            println!("removed agent {id}");
+        }
+        return Ok(());
+    }
+
+    let list = client.agents()?;
+    if json_mode {
+        println!("{}", serde_json::to_string(&list)?);
+    } else if list.is_empty() {
+        println!("no agents registered");
+    } else {
+        for agent in list {
+            println!(
+                "{}\t{}\thook={}\tprefs={}\tpass={}\tfail={}",
+                agent.id,
+                agent.name,
+                agent.hook_mode,
+                agent.prefs_mode,
+                agent.pass_count(),
+                agent.fail_count(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_verify_checks(raw: &str) -> io::Result<Vec<VerifyCheck>> {
+    let val: Value = serde_json::from_str(raw.trim())
+        .map_err(|e| invalid_input(&format!("invalid verify JSON: {e}")))?;
+    if let Some(arr) = val.get("checks") {
+        return serde_json::from_value(arr.clone())
+            .map_err(|e| invalid_input(&format!("invalid checks array: {e}")));
+    }
+    if val.is_array() {
+        return serde_json::from_value(val)
+            .map_err(|e| invalid_input(&format!("invalid checks list: {e}")));
+    }
+    Err(invalid_input(
+        "verify JSON must be a verify report object with `checks` or an array of checks",
+    ))
+}
+
+pub(crate) fn load_live_prefs(socket: Option<&Path>) -> String {
+    if let Some(sock) = socket
+        && let Ok(mut client) = Client::connect(sock)
+        && let Ok(text) = client.prefs()
+    {
+        return text;
+    }
+    if let Some(path) = std::env::var_os("RETTY_PREFS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && let Ok(text) = fs::read_to_string(path)
+        && text.len() <= MAX_PREFS_BYTES
+    {
+        return text;
+    }
+    String::new()
+}
+
+pub(crate) fn resolve_optional_socket(explicit_socket: Option<&Path>) -> Option<PathBuf> {
+    match explicit_socket {
+        Some(p) => Some(p.to_path_buf()),
+        None => std::env::var_os("RETTY_SOCKET")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    }
+}
+
+fn read_optional_stdin_json() -> Option<Value> {
+    if io::stdin().is_terminal() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    io::stdin()
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let text = String::from_utf8(buf).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+fn next_utf8(args: &mut impl Iterator<Item = OsString>, flag: &str) -> io::Result<String> {
+    args.next()
+        .and_then(|v| v.into_string().ok())
+        .ok_or_else(|| invalid_input(&format!("{flag} requires UTF-8 text")))
+}
+
+fn normalize_prefs(raw: &str) -> String {
+    raw.replace("\r\n", "\n").trim().to_owned()
+}
+
+fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for ch in compact.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn slugify_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_alphanumeric() || low == '_' {
+            out.push(low);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| invalid_input("target has no parent dir"))?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("retty.tmp");
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn invalid_input(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_store_persists_privately_and_formats_hook_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let store = PrefsStore::open(&sock);
+        assert!(store.get().is_empty());
+
+        let saved = store.set("1. 结论先行\r\n2. 说人话、不谄媚\n").unwrap();
+        assert_eq!(saved, "1. 结论先行\n2. 说人话、不谄媚");
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), saved);
+
+        // Antigravity SessionStart / PreInvocation auto-detection + debounce.
+        let agy_session =
+            serde_json::json!({"hookEventName": "SessionStart", "conversationId": "abc"});
+        let out = format_prefs_hook_output(&saved, PrefsHookFormat::Auto, None, Some(&agy_session));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let injected = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(injected.contains("结论先行"));
+
+        let agy_pre_second =
+            serde_json::json!({"hookEventName": "PreInvocation", "invocationNum": 2});
+        assert_eq!(
+            format_prefs_hook_output(&saved, PrefsHookFormat::Auto, None, Some(&agy_pre_second)),
+            "{}"
+        );
+
+        // Claude Code / Gemini CLI snake_case auto-detection.
+        let claude = serde_json::json!({"hook_event_name": "UserPromptSubmit"});
+        let out2 = format_prefs_hook_output(&saved, PrefsHookFormat::Auto, None, Some(&claude));
+        let parsed2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(
+            parsed2["hookSpecificOutput"]["hookEventName"],
+            "UserPromptSubmit"
+        );
+        assert!(
+            parsed2["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("说人话")
+        );
+
+        // Empty prefs always fail open with `{}`.
+        assert_eq!(
+            format_prefs_hook_output("", PrefsHookFormat::InjectSteps, None, None),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn agent_registry_upserts_persists_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let reg = AgentRegistry::open(&sock);
+        assert!(reg.list().is_empty());
+
+        let saved = reg
+            .upsert(AgentProfile {
+                id: String::new(),
+                name: "Claude Code".into(),
+                version: Some("1.0".into()),
+                session_id: None,
+                hook_mode: "turn-end-hook".into(),
+                prefs_mode: "hook-inject".into(),
+                skill_path: Some("~/.claude/skills/retty/SKILL.md".into()),
+                hook_path: Some("~/.claude/settings.json".into()),
+                capabilities: vec!["capture".into(), "prefs".into(), "capture".into()],
+                checks: vec![VerifyCheck {
+                    name: "hook_capture".into(),
+                    status: CheckStatus::Pass,
+                    detail: "verified".into(),
+                    fix_hint: None,
+                }],
+                updated_at: 0,
+            })
+            .unwrap();
+        assert_eq!(saved.id, "claude-code");
+        assert_eq!(saved.capabilities, vec!["capture", "prefs"]);
+
+        // Re-opening from disk recovers persisted agents.
+        let reloaded = AgentRegistry::open(&sock);
+        assert_eq!(reloaded.list().len(), 1);
+        assert_eq!(reloaded.list()[0].name, "Claude Code");
+
+        reloaded.delete("claude-code").unwrap();
+        assert!(reloaded.list().is_empty());
+    }
+}

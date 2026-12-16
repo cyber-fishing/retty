@@ -2,7 +2,8 @@ use super::*;
 use crate::appearance::{Accent, Fonts, NERD_FONT, SYSTEM_MONO, SYSTEM_UI, Theme, UI_FONT};
 use crate::i18n::Language;
 use crate::manage::SettingsTab;
-use rune_kit_core::{Combobox, ComboboxOption, Kit};
+use crate::scratchpad::{AgentCheckStatus, RegisteredAgent};
+use rune_kit_core::{Combobox, ComboboxOption, Kit, TextArea};
 
 pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mut Vec<El>) -> El {
     match form.tab {
@@ -101,6 +102,8 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         ))
         .child(update_card(ui, state))
         .child(agent_skill_card(ui))
+        .child(reply_prefs_card(ui, form))
+        .child(registered_agents_card(ui, state))
 }
 
 fn agent_skill_card(ui: &Ui) -> El {
@@ -185,6 +188,240 @@ fn agent_skill_card(ui: &Ui) -> El {
                 )
                 .children(copy_skill_button),
         )
+}
+
+fn reply_prefs_card(ui: &Ui, form: &SettingsForm) -> El {
+    let k = kit(ui);
+    let area = TextArea::new(&form.reply_prefs)
+        .plain()
+        .width(None)
+        .rows(5)
+        .max_height(152.)
+        .scroll_bar(true)
+        .return_inserts_newline(true)
+        .label(tr!(ui, "scratchpad.replyPrefsTitle"))
+        .placeholder(tr!(ui, "scratchpad.replyPrefsPlaceholder"))
+        .on_edit(|s: &mut AppState| s.form_field(2))
+        .build(&k)
+        .key("settings-reply-prefs");
+
+    col()
+        .key("settings-reply-prefs-card")
+        .w_full()
+        .px(12.)
+        .py(11.)
+        .gap(8.)
+        .radius(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(
+            row()
+                .w_full()
+                .gap(8.)
+                .center_y()
+                .child(
+                    text(tr!(ui, "scratchpad.replyPrefsTitle"))
+                        .font(label_font(12.5, 600.))
+                        .color(ui.foreground),
+                )
+                .child(el().grow(1.))
+                .child(
+                    text_button(
+                        ui,
+                        "settings-reply-prefs-reset",
+                        tr!(ui, "scratchpad.replyPrefsReset"),
+                        false,
+                        |s, _| {
+                            if let Panel::Settings(f) = &mut s.panel {
+                                let preset = crate::config::default_reply_prefs(
+                                    f.appearance.language.messages(),
+                                );
+                                f.reply_prefs = rune::TextEdit::new(preset);
+                            }
+                            s.acknowledge(tr!("scratchpad.replyPrefsResetDone"));
+                        },
+                    )
+                    .h(24.)
+                    .px(8.),
+                ),
+        )
+        .child(
+            text(tr!(ui, "scratchpad.replyPrefsHelp"))
+                .font(label_font(11.5, 450.))
+                .color(ui.muted),
+        )
+        .child(
+            col()
+                .w_full()
+                .px(6.)
+                .py(6.)
+                .radius(8.)
+                .clip_rounded(8.)
+                .fill(ui.bg)
+                .border(1., ui.border)
+                .child(area),
+        )
+}
+
+fn agent_hook_label(ui: &Ui, mode: &str) -> &'static str {
+    match mode {
+        "turn-end-hook" => tr!(ui, "scratchpad.agentsHookAuto"),
+        "manual-note" => tr!(ui, "scratchpad.agentsHookManual"),
+        _ => tr!(ui, "scratchpad.agentsHookNone"),
+    }
+}
+
+fn agent_prefs_label(ui: &Ui, mode: &str) -> Option<&'static str> {
+    match mode {
+        "hook-inject" => Some(tr!(ui, "scratchpad.agentsPrefsHook")),
+        "skill-read" => Some(tr!(ui, "scratchpad.agentsPrefsSkill")),
+        _ => None,
+    }
+}
+
+fn agent_health_color(ui: &Ui, agent: &RegisteredAgent) -> rune::Color {
+    if agent.fail_count() > 0 {
+        ui.danger
+    } else if agent.warn_count() > 0 {
+        ui.warning
+    } else {
+        ui.online
+    }
+}
+
+fn registered_agents_card(ui: &Ui, state: &AppState) -> El {
+    let mut card = col()
+        .key("settings-registered-agents")
+        .w_full()
+        .px(12.)
+        .py(11.)
+        .gap(8.)
+        .radius(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(
+                    text(tr!(ui, "scratchpad.agentsTitle"))
+                        .font(label_font(12.5, 600.))
+                        .color(ui.foreground),
+                )
+                .children((!state.scratchpad.agents.is_empty()).then(|| {
+                    text(state.scratchpad.agents.len().to_string())
+                        .font(label_font(11., 600.))
+                        .color(ui.muted)
+                        .px(6.)
+                        .py(1.)
+                        .radius(999.)
+                        .fill(ui.raised)
+                })),
+        );
+
+    if state.scratchpad.agents.is_empty() {
+        return card.child(
+            text(tr!(ui, "scratchpad.agentsEmpty"))
+                .font(label_font(11.5, 450.))
+                .color(ui.muted),
+        );
+    }
+
+    for agent in &state.scratchpad.agents {
+        let dot_color = agent_health_color(ui, agent);
+        let pass = agent.pass_count();
+        let fail = agent.fail_count();
+        let check_summary = if fail > 0 {
+            tr!(
+                ui,
+                "scratchpad.agentsChecksFailed",
+                pass = pass,
+                fail = fail
+            )
+        } else {
+            tr!(ui, "scratchpad.agentsChecksPassed", pass = pass)
+        };
+        let mut subtitle_parts = vec![agent_hook_label(ui, &agent.hook_mode).to_owned()];
+        if let Some(prefs_tag) = agent_prefs_label(ui, &agent.prefs_mode) {
+            subtitle_parts.push(prefs_tag.to_owned());
+        }
+        if !agent.checks.is_empty() {
+            subtitle_parts.push(check_summary);
+        }
+        let host_for_del = agent.host.clone();
+        let id_for_del = agent.id.clone();
+        let del_key = format!("settings-agent-delete-{}-{}", agent.host, agent.id);
+        let row_key = format!("settings-agent-row-{}-{}", agent.host, agent.id);
+
+        let mut entry = col()
+            .key(row_key)
+            .w_full()
+            .px(10.)
+            .py(8.)
+            .gap(4.)
+            .radius(8.)
+            .fill(ui.bg)
+            .border(1., ui.hairline)
+            .child(
+                row()
+                    .w_full()
+                    .gap(7.)
+                    .center_y()
+                    .child(el().size(7., 7.).radius(4.).fill(dot_color))
+                    .child(
+                        text(agent.name.clone())
+                            .font(label_font(12.5, 600.))
+                            .color(ui.foreground),
+                    )
+                    .children(
+                        (agent.host != "local" && !agent.machine.is_empty()).then(|| {
+                            text(agent.machine.clone())
+                                .font(label_font(10.5, 550.))
+                                .color(ui.muted)
+                                .px(6.)
+                                .py(1.5)
+                                .radius(5.)
+                                .fill(ui.raised)
+                        }),
+                    )
+                    .child(el().grow(1.))
+                    .child(
+                        button(ui, row())
+                            .key(del_key)
+                            .role("button")
+                            .label(tr!(ui, "scratchpad.agentsRemove"))
+                            .size(22., 22.)
+                            .center()
+                            .radius(5.)
+                            .hover_fill(ui.raised)
+                            .on_press(move |s: &mut AppState| {
+                                s.scratchpad.delete_agent(&host_for_del, &id_for_del);
+                            })
+                            .child(symbol(&CLOSE, 10., ui.muted)),
+                    ),
+            )
+            .child(
+                text(subtitle_parts.join(" · "))
+                    .font(label_font(11.2, 450.))
+                    .color(ui.muted),
+            );
+
+        if let Some(issue) = agent.first_issue() {
+            let issue_color = if issue.status == AgentCheckStatus::Fail {
+                ui.danger
+            } else {
+                ui.warning
+            };
+            entry = entry.child(
+                text(format!("{}: {}", issue.name, issue.detail))
+                    .font(label_font(11., 500.))
+                    .color(issue_color),
+            );
+        }
+        card = card.child(entry);
+    }
+    card
 }
 
 fn update_card(ui: &Ui, state: &AppState) -> El {

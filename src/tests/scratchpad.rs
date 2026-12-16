@@ -512,3 +512,197 @@ fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() 
     let _ = retty_daemon::Client::connect(&sock).and_then(|mut c| c.shutdown(true));
     let _ = server.join();
 }
+
+#[cfg(unix)]
+#[test]
+fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_tab_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let srv_sock = sock.clone();
+    let server = std::thread::spawn(move || {
+        let _ = retty_daemon::run_blocking(&srv_sock);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while retty_daemon::Client::connect(&sock).is_err() {
+        assert!(std::time::Instant::now() < deadline, "daemon did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut state = state_with_terminal();
+    state.scratchpad.watch("local", "Local", sock.clone());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Initial default reply preferences sync automatically to the watched daemon.
+    let expected_default = rt
+        .state
+        .config
+        .effective_reply_prefs(rt.state.config.appearance.language.messages());
+    assert!(!expected_default.trim().is_empty());
+    let sync_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while retty_daemon::Client::connect(&sock)
+        .and_then(|mut c| c.prefs())
+        .ok()
+        .as_deref()
+        != Some(expected_default.trim())
+    {
+        assert!(
+            std::time::Instant::now() < sync_deadline,
+            "default reply prefs did not sync to daemon on connect"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Editing reply preferences in Settings -> General saves and live-syncs to daemon.
+    rt.update(|s, _| {
+        s.open_update_settings();
+        if let crate::app::Panel::Settings(form) = &mut s.panel {
+            form.reply_prefs = rune::TextEdit::new("1. 结论先行\n2. 说人话、不谄媚");
+        }
+        assert!(s.save_settings());
+    });
+    let update_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while retty_daemon::Client::connect(&sock)
+        .and_then(|mut c| c.prefs())
+        .ok()
+        .as_deref()
+        != Some("1. 结论先行\n2. 说人话、不谄媚")
+    {
+        assert!(
+            std::time::Instant::now() < update_deadline,
+            "updated reply prefs did not sync to daemon"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Self-registering an Agent on the daemon streams live to Desktop UI (Tab badge + Settings).
+    retty_daemon::Client::connect(&sock)
+        .unwrap()
+        .register_agent(retty_daemon::AgentProfile {
+            id: String::new(),
+            name: "Antigravity".into(),
+            version: Some("2.0".into()),
+            session_id: None,
+            hook_mode: "turn-end-hook".into(),
+            prefs_mode: "hook-inject".into(),
+            skill_path: Some("~/.gemini/config/skills/retty/SKILL.md".into()),
+            hook_path: Some("~/.gemini/antigravity-cli/hooks.json".into()),
+            capabilities: vec!["capture".into(), "prefs".into()],
+            checks: vec![retty_daemon::VerifyCheck {
+                name: "hook_capture_in_retty".into(),
+                status: retty_daemon::CheckStatus::Pass,
+                detail: "verified".into(),
+                fix_hint: None,
+            }],
+            updated_at: 0,
+        })
+        .unwrap();
+
+    assert!(
+        wait(&mut rt, |s| s.scratchpad.agents.len() == 1),
+        "registered agent did not stream to Desktop UI"
+    );
+
+    // Tab Scratchpad workspace bar renders the clickable Agent badge.
+    rt.update(|s, _| s.open_scratchpad());
+    rt.frame(0.3);
+    assert!(rt.find("scratchpad-agent-badge").is_some());
+    press_button(&mut rt, "scratchpad-agent-badge");
+    rt.frame(0.3);
+    assert!(matches!(rt.state.panel, crate::app::Panel::Settings(_)));
+
+    // Scrolling Settings -> General exposes both Reply Prefs card and Registered Agents card.
+    let (px, py) = rt.find("panel").expect("Settings panel");
+    for _ in 0..3 {
+        rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+        rt.frame(0.2);
+    }
+    assert!(rt.find("settings-reply-prefs-card").is_some());
+    assert!(rt.find("settings-registered-agents").is_some());
+    assert!(rt.find("settings-agent-row-local-antigravity").is_some());
+
+    // Removing the agent updates both local UI and daemon store.
+    rt.update(|s, _| s.scratchpad.delete_agent("local", "antigravity"));
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad.agents.is_empty());
+    let del_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !retty_daemon::Client::connect(&sock)
+        .and_then(|mut c| c.agents())
+        .unwrap_or_default()
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < del_deadline,
+            "agent delete did not reach daemon"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let _ = retty_daemon::Client::connect(&sock).and_then(|mut c| c.shutdown(true));
+    let _ = server.join();
+}
+
+#[test]
+fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
+    let mut state = state_with_terminal();
+    state
+        .scratchpad
+        .push_test_agent(crate::scratchpad::RegisteredAgent {
+            host: "local".into(),
+            machine: "Local".into(),
+            id: "demo-agent".into(),
+            name: "Demo Agent".into(),
+            version: Some("1.0".into()),
+            session_id: None,
+            hook_mode: "manual-note".into(),
+            prefs_mode: "skill-read".into(),
+            skill_path: None,
+            hook_path: None,
+            capabilities: vec!["note".into()],
+            checks: vec![
+                crate::scratchpad::AgentCheck {
+                    name: "note_delivery".into(),
+                    status: crate::scratchpad::AgentCheckStatus::Pass,
+                    detail: "ok".into(),
+                    fix_hint: None,
+                },
+                crate::scratchpad::AgentCheck {
+                    name: "hook_transcript".into(),
+                    status: crate::scratchpad::AgentCheckStatus::Warn,
+                    detail: "custom schema".into(),
+                    fix_hint: Some("wrap extractor".into()),
+                },
+            ],
+            updated_at: 1,
+        });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.open_scratchpad());
+    rt.frame(0.3);
+    assert!(rt.find("scratchpad-agent-badge").is_some());
+
+    rt.update(|s, _| {
+        s.open_update_settings();
+        if let crate::app::Panel::Settings(form) = &mut s.panel {
+            form.reply_prefs = rune::TextEdit::new("Custom brief style");
+        }
+    });
+    rt.frame(0.3);
+    let (px, py) = rt.find("panel").expect("Settings panel");
+    for _ in 0..3 {
+        rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+        rt.frame(0.2);
+    }
+    assert!(rt.find("settings-reply-prefs-reset").is_some());
+    assert!(rt.find("settings-agent-row-local-demo-agent").is_some());
+    press_button(&mut rt, "settings-reply-prefs-reset");
+    rt.frame(0.2);
+    let expected =
+        crate::config::default_reply_prefs(rt.state.config.appearance.language.messages());
+    let current_text = match &rt.state.panel {
+        crate::app::Panel::Settings(f) => f.reply_prefs.text.clone(),
+        _ => String::new(),
+    };
+    assert_eq!(current_text.trim(), expected.trim());
+}

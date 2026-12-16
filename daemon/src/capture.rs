@@ -1,0 +1,668 @@
+//! Universal, zero-token turn-end hook capture (`retty capture`).
+//!
+//! Designed to be wired into any Agent harness's turn-end lifecycle hook
+//! (`Stop`, `AfterAgent`, `notify`, etc.):
+//! - Outside Retty (`RETTY_SOCKET` unset and no `--socket`): immediately prints `{}`
+//!   and exits `0` (<1 ms no-op).
+//! - Inside Retty: extracts the Agent's final Markdown response from stdin/argv JSON
+//!   or transcript JSONL (preferring `transcript_full.jsonl` when present), resolves
+//!   and bundles referenced local images relative to `cwd`, deduplicates against the
+//!   session's latest stored note, posts to the daemon tagged with `RETTY_SESSION_ID`,
+//!   and always prints `{}` and exits `0` (fail-open, never interrupts an Agent).
+
+use crate::client::Client;
+use crate::notes::{MAX_NOTE_BODY_BYTES, infer_title, sanitize_title};
+use crate::protocol::SessionId;
+use serde_json::Value;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+const MAX_HOOK_STDIN_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+const TRUNCATED_SUFFIX: &str = "\n\n…(truncated at 256 KiB)";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExtractedReply {
+    pub body: String,
+    pub cwd: Option<PathBuf>,
+    pub source: &'static str,
+}
+
+pub fn run(
+    mut args: impl Iterator<Item = OsString>,
+    explicit_socket: Option<&Path>,
+) -> io::Result<()> {
+    let usage = "usage: retty capture [--cwd DIR] [--title TITLE] [--dry-run] [JSON_PAYLOAD]";
+    let mut cwd_override: Option<PathBuf> = None;
+    let mut title_override: Option<String> = None;
+    let mut dry_run = false;
+    let mut positional: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        if arg == "--dry-run" {
+            dry_run = true;
+        } else if arg == "--cwd" {
+            let val = args
+                .next()
+                .map(PathBuf::from)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--cwd requires DIR"))?;
+            cwd_override = Some(val);
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--cwd=")) {
+            cwd_override = Some(PathBuf::from(val));
+        } else if arg == "--title" {
+            let val = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--title requires UTF-8 text")
+                })?;
+            title_override = Some(val);
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--title=")) {
+            title_override = Some(val.to_owned());
+        } else if arg == "-h" || arg == "--help" {
+            println!("{usage}");
+            return Ok(());
+        } else if let Some(s) = arg.to_str() {
+            // Codex `notify` passes the JSON event payload as the trailing argument.
+            positional = Some(s.to_owned());
+        }
+    }
+
+    let socket = match explicit_socket {
+        Some(p) => Some(p.to_path_buf()),
+        None => std::env::var_os("RETTY_SOCKET")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    };
+
+    if !dry_run && socket.is_none() {
+        println!("{{}}");
+        return Ok(());
+    }
+
+    let raw_input = read_hook_input(positional.as_deref());
+    let Some(raw) = raw_input else {
+        if dry_run {
+            println!(
+                "{}",
+                serde_json::json!({"captured": false, "reason": "empty_input"})
+            );
+        } else {
+            println!("{{}}");
+        }
+        return Ok(());
+    };
+
+    let extracted = match parse_hook_payload(&raw) {
+        Some(found) => found,
+        None => {
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::json!({"captured": false, "reason": "no_reply_extracted"})
+                );
+            } else {
+                println!("{{}}");
+            }
+            return Ok(());
+        }
+    };
+
+    let body = clamp_body(&extracted.body);
+    let title = match title_override {
+        Some(t) if !t.trim().is_empty() => sanitize_title(&t),
+        _ => infer_capture_title(&body),
+    };
+    let base_dir = cwd_override
+        .or(extracted.cwd)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let session_id: Option<SessionId> = std::env::var("RETTY_SESSION_ID")
+        .ok()
+        .and_then(|raw| raw.parse().ok());
+
+    if dry_run {
+        let (bundled, warnings) = crate::cli::bundle_note_images(&body, &base_dir);
+        let out = serde_json::json!({
+            "captured": true,
+            "source": extracted.source,
+            "title": title,
+            "bytes": body.len(),
+            "session_id": session_id.map(|s| s.to_string()),
+            "cwd": base_dir.display().to_string(),
+            "images": bundled.iter().map(|(offer, _)| &offer.src).collect::<Vec<_>>(),
+            "warnings": warnings,
+            "socket": socket.as_ref().map(|p| p.display().to_string()),
+        });
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
+    }
+
+    if let Some(sock) = socket.as_deref() {
+        let _ = post_if_new(sock, title, session_id, &body, &base_dir);
+    }
+    // Always fail open with valid empty JSON so strict hook parsers (agy, Claude Code, etc.) succeed.
+    println!("{{}}");
+    Ok(())
+}
+
+fn post_if_new(
+    socket: &Path,
+    title: String,
+    session_id: Option<SessionId>,
+    body: &str,
+    base_dir: &Path,
+) -> io::Result<()> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Ok(mut client) = Client::connect(socket)
+        && let Ok(existing) = client.notes()
+        && existing
+            .iter()
+            .find(|n| n.session_id == session_id)
+            .is_some_and(|latest| latest.body.trim() == trimmed)
+    {
+        return Ok(());
+    }
+    let (mut bundled, _warnings) = crate::cli::bundle_note_images(body, base_dir);
+    let _ = Client::post_note(socket, title, session_id, body, &mut bundled)?;
+    Ok(())
+}
+
+fn read_hook_input(positional: Option<&str>) -> Option<String> {
+    if !io::stdin().is_terminal() {
+        let mut buf = Vec::new();
+        if io::stdin()
+            .take(MAX_HOOK_STDIN_BYTES)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && let Ok(text) = String::from_utf8(buf)
+            && !text.trim().is_empty()
+        {
+            return Some(text);
+        }
+    }
+    positional
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Parses a hook JSON payload (or raw Markdown fallback) into an [`ExtractedReply`].
+pub fn parse_hook_payload(raw: &str) -> Option<ExtractedReply> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(trimmed) else {
+        return None;
+    };
+    let obj = json.as_object()?;
+
+    if should_skip_event(obj) {
+        return None;
+    }
+
+    let cwd = extract_cwd(obj);
+
+    // Priority 1: Direct assistant response fields (Claude Code, Codex notify, Gemini CLI, generic).
+    for key in [
+        "last_assistant_message",
+        "last-assistant-message",
+        "prompt_response",
+        "assistant_message",
+        "assistantMessage",
+        "final_response",
+        "finalResponse",
+        "response",
+        "output",
+        "message",
+        "text",
+        "content",
+    ] {
+        if let Some(val) = obj.get(key)
+            && let Some(text) = value_to_markdown(val)
+        {
+            return Some(ExtractedReply {
+                body: text,
+                cwd,
+                source: key,
+            });
+        }
+    }
+
+    // Priority 2: Transcript JSONL path (Antigravity `Stop` hook, Claude Code transcript, etc.).
+    let transcript = obj
+        .get("transcriptPath")
+        .or_else(|| obj.get("transcript_path"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    if let Some(path) = transcript
+        && let Some(text) = extract_from_transcript(Path::new(path))
+    {
+        return Some(ExtractedReply {
+            body: text,
+            cwd,
+            source: "transcript",
+        });
+    }
+
+    None
+}
+
+fn should_skip_event(obj: &serde_json::Map<String, Value>) -> bool {
+    if let Some(reason) = obj
+        .get("terminationReason")
+        .or_else(|| obj.get("termination_reason"))
+        .and_then(Value::as_str)
+    {
+        let upper = reason.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "USER_CANCELED" | "USER_CANCELLED" | "CANCELLED" | "CANCELED" | "ERROR" | "ABORTED"
+        ) {
+            return true;
+        }
+    }
+    if let Some(kind) = obj.get("type").and_then(Value::as_str)
+        && kind.starts_with("agent-turn-")
+        && kind != "agent-turn-complete"
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_cwd(obj: &serde_json::Map<String, Value>) -> Option<PathBuf> {
+    if let Some(dir) = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(dir));
+    }
+    for key in ["workspacePaths", "workspace_paths"] {
+        if let Some(first) = obj
+            .get(key)
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(PathBuf::from(first));
+        }
+    }
+    None
+}
+
+fn value_to_markdown(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        parts.push(s.trim().to_owned());
+                    }
+                } else if let Some(map) = item.as_object() {
+                    let is_text = map
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t == "text" || t == "output_text");
+                    if is_text
+                        && let Some(t) = map
+                            .get("text")
+                            .or_else(|| map.get("content"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        parts.push(t.to_owned());
+                    }
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
+        }
+        Value::Object(map) => map
+            .get("content")
+            .or_else(|| map.get("text"))
+            .and_then(value_to_markdown),
+        _ => None,
+    }
+}
+
+/// Reads the most recent assistant final reply from a JSONL transcript file, preferring a
+/// sibling `transcript_full.jsonl` when present so truncated fields are recovered intact.
+pub fn extract_from_transcript(path: &Path) -> Option<String> {
+    let candidate = sibling_full_transcript(path)
+        .filter(|full| full.is_file())
+        .unwrap_or_else(|| path.to_path_buf());
+    let tail = read_file_tail(&candidate, MAX_TRANSCRIPT_TAIL_BYTES).ok()?;
+    extract_last_reply_from_jsonl(&tail)
+}
+
+fn sibling_full_transcript(path: &Path) -> Option<PathBuf> {
+    if path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
+        Some(path.with_file_name("transcript_full.jsonl"))
+    } else {
+        None
+    }
+}
+
+fn read_file_tail(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let skip_first_line = if len > max_bytes {
+        file.seek(SeekFrom::Start(len - max_bytes))?;
+        true
+    } else {
+        false
+    };
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if skip_first_line && let Some(idx) = text.find('\n') {
+        return Ok(text[idx + 1..].to_owned());
+    }
+    Ok(text)
+}
+
+fn extract_last_reply_from_jsonl(jsonl: &str) -> Option<String> {
+    for line in jsonl.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        if is_user_boundary(&obj) {
+            return None;
+        }
+
+        // Antigravity transcript format: `type == "PLANNER_RESPONSE"`, final reply has no `tool_calls`.
+        if obj.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
+            let has_tool_calls = obj
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if !has_tool_calls && let Some(text) = obj.get("content").and_then(value_to_markdown) {
+                return Some(text);
+            }
+            continue;
+        }
+
+        // Claude Code / OpenAI / generic JSONL transcript entries.
+        let role = obj
+            .get("role")
+            .or_else(|| obj.get("type"))
+            .or_else(|| obj.get("message").and_then(|m| m.get("role")))
+            .and_then(Value::as_str);
+        if matches!(role, Some("assistant" | "model")) {
+            let content_val = obj
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .or_else(|| obj.get("content"));
+            let has_tool_calls = obj
+                .get("tool_calls")
+                .or_else(|| obj.get("message").and_then(|m| m.get("tool_calls")))
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || content_val.and_then(Value::as_array).is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_use"))
+                });
+            if has_tool_calls {
+                continue;
+            }
+            let extracted = obj
+                .get("content")
+                .and_then(value_to_markdown)
+                .or_else(|| obj.get("message").and_then(value_to_markdown))
+                .or_else(|| obj.get("text").and_then(value_to_markdown));
+            if let Some(text) = extracted {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn is_user_boundary(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "USER" || s.starts_with("USER_"))
+    {
+        return true;
+    }
+    let kind = obj
+        .get("type")
+        .or_else(|| obj.get("role"))
+        .and_then(Value::as_str);
+    if matches!(kind, Some("USER_INPUT" | "user_input")) {
+        return true;
+    }
+    if matches!(kind, Some("user")) {
+        // In Claude Code transcripts, tool results also carry `type: "user"` with `tool_result` blocks.
+        let is_tool_result = obj
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .or_else(|| obj.get("content"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr
+                        .iter()
+                        .all(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+            });
+        return !is_tool_result;
+    }
+    false
+}
+
+fn clamp_body(body: &str) -> String {
+    if body.len() <= MAX_NOTE_BODY_BYTES {
+        return body.to_owned();
+    }
+    let budget = MAX_NOTE_BODY_BYTES.saturating_sub(TRUNCATED_SUFFIX.len());
+    let mut end = budget.min(body.len());
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + TRUNCATED_SUFFIX.len());
+    out.push_str(&body[..end]);
+    out.push_str(TRUNCATED_SUFFIX);
+    out
+}
+
+/// Infers a readable note title for an auto-captured AI reply: uses the first Markdown heading
+/// when present, otherwise a clean 48-character summary of the first non-empty text line.
+pub fn infer_capture_title(body: &str) -> String {
+    let heading = infer_title(body, None);
+    if heading != "Note" {
+        return heading;
+    }
+    for line in body.lines() {
+        let mut s = line.trim();
+        if s.is_empty() || s.starts_with("```") || s.starts_with("~~~") || s.starts_with("---") {
+            continue;
+        }
+        while let Some(rest) = s
+            .strip_prefix("> ")
+            .or_else(|| s.strip_prefix("- [ ] "))
+            .or_else(|| s.strip_prefix("- [x] "))
+            .or_else(|| s.strip_prefix("- [X] "))
+            .or_else(|| s.strip_prefix("- "))
+            .or_else(|| s.strip_prefix("* "))
+        {
+            s = rest.trim_start();
+        }
+        let plain = strip_inline_markdown(s);
+        let compact = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compact.is_empty() {
+            let mut chars = compact.chars();
+            let head: String = chars.by_ref().take(48).collect();
+            let candidate = if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            };
+            return sanitize_title(&candidate);
+        }
+    }
+    "AI Reply".to_owned()
+}
+
+fn strip_inline_markdown(input: &str) -> String {
+    // Simplify `[label](url)` into `label` and remove `*`/`_`/`~`/`\`` emphasis markers.
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(close_bracket) = input[i + 1..].find(']')
+        {
+            let after = i + 1 + close_bracket + 1;
+            if bytes.get(after) == Some(&b'(')
+                && let Some(close_paren) = input[after + 1..].find(')')
+            {
+                let label = &input[i + 1..i + 1 + close_bracket];
+                out.push_str(label);
+                i = after + 1 + close_paren + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        if !matches!(ch, '*' | '`' | '~') {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn extracts_claude_codex_and_gemini_direct_payloads() {
+        let claude = r###"{"hook_event_name":"Stop","last_assistant_message":"## Summary\n\nAll tests pass.","cwd":"/tmp/app"}"###;
+        let parsed = parse_hook_payload(claude).unwrap();
+        assert_eq!(parsed.source, "last_assistant_message");
+        assert_eq!(parsed.body, "## Summary\n\nAll tests pass.");
+        assert_eq!(parsed.cwd, Some(PathBuf::from("/tmp/app")));
+
+        let codex = r#"{"type":"agent-turn-complete","last-assistant-message":"Done refactoring.","cwd":"/work"}"#;
+        let parsed = parse_hook_payload(codex).unwrap();
+        assert_eq!(parsed.source, "last-assistant-message");
+        assert_eq!(parsed.body, "Done refactoring.");
+
+        let gemini = r#"{"prompt_response":"Answer with $E=mc^2$."}"#;
+        let parsed = parse_hook_payload(gemini).unwrap();
+        assert_eq!(parsed.source, "prompt_response");
+        assert_eq!(parsed.body, "Answer with $E=mc^2$.");
+    }
+
+    #[test]
+    fn skips_aborted_and_non_complete_hook_events() {
+        assert!(
+            parse_hook_payload(
+                r#"{"terminationReason":"USER_CANCELED","last_assistant_message":"partial"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            parse_hook_payload(r#"{"type":"agent-turn-start","last-assistant-message":"ignored"}"#)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn extracts_untruncated_reply_from_antigravity_transcript_full_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let compact = dir.path().join("transcript.jsonl");
+        let full = dir.path().join("transcript_full.jsonl");
+        let mut f1 = File::create(&compact).unwrap();
+        writeln!(
+            f1,
+            r#"{{"source":"USER","type":"USER_INPUT","content":"Explain math"}}"#
+        )
+        .unwrap();
+        writeln!(
+            f1,
+            r#"{{"source":"MODEL","type":"PLANNER_RESPONSE","content":"Truncated...","truncated_fields":["content"]}}"#
+        )
+        .unwrap();
+        let mut f2 = File::create(&full).unwrap();
+        writeln!(
+            f2,
+            r#"{{"source":"USER","type":"USER_INPUT","content":"Explain math"}}"#
+        )
+        .unwrap();
+        writeln!(
+            f2,
+            r#"{{"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{{"name":"read_file"}}],"content":"intermediate"}}"#
+        )
+        .unwrap();
+        writeln!(
+            f2,
+            r###"{{"source":"MODEL","type":"PLANNER_RESPONSE","content":"## Full Derivation\n\n$$a^2 + b^2 = c^2$$"}}"###
+        )
+        .unwrap();
+
+        let hook_json = serde_json::json!({
+            "terminationReason": "NO_TOOL_CALL",
+            "transcriptPath": compact.display().to_string(),
+            "cwd": dir.path().display().to_string(),
+        })
+        .to_string();
+        let parsed = parse_hook_payload(&hook_json).unwrap();
+        assert_eq!(parsed.source, "transcript");
+        assert_eq!(parsed.body, "## Full Derivation\n\n$$a^2 + b^2 = c^2$$");
+    }
+
+    #[test]
+    fn stops_at_user_boundary_so_old_replies_are_never_recaptured() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let mut f = File::create(&path).unwrap();
+        writeln!(f, r#"{{"role":"assistant","content":"Old turn answer"}}"#).unwrap();
+        writeln!(f, r#"{{"role":"user","content":"New turn prompt"}}"#).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Let me check..."}},{{"type":"tool_use","name":"bash"}}]}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","content":"ok"}}]}}}}"#
+        )
+        .unwrap();
+        assert!(extract_from_transcript(&path).is_none());
+    }
+
+    #[test]
+    fn infer_capture_title_prefers_heading_else_clean_first_line() {
+        assert_eq!(
+            infer_capture_title("## Root Cause\n\nDetails here"),
+            "Root Cause"
+        );
+        assert_eq!(
+            infer_capture_title("- **Fixed** [parser.rs](file:///parser.rs) bug cleanly."),
+            "Fixed parser.rs bug cleanly."
+        );
+    }
+}

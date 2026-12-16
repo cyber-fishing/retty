@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        13
+        14
     };
 }
 
@@ -76,6 +76,11 @@ impl DaemonInfo {
     /// Protocol 13 adds Scratchpad notes and bundled image delivery.
     pub fn supports_notes(&self) -> bool {
         (13..=PROTOCOL_VERSION).contains(&self.protocol)
+    }
+
+    /// Protocol 14 adds live Reply Preferences (`PREFS.md`) and Agent Self-Registration.
+    pub fn supports_agents(&self) -> bool {
+        (14..=PROTOCOL_VERSION).contains(&self.protocol)
     }
 }
 
@@ -385,6 +390,24 @@ pub(crate) enum Request {
     },
     /// Removes all stored Scratchpad notes from this daemon.
     ClearNotes,
+    /// Persists the user's live Reply Preferences (`PREFS.md`) synced from Desktop Settings.
+    SetPrefs {
+        text: String,
+    },
+    /// Reads the daemon's currently synced Reply Preferences (`PREFS.md`).
+    GetPrefs,
+    /// Registers or updates an Agent's self-reported profile & verification status.
+    RegisterAgent {
+        profile: crate::AgentProfile,
+    },
+    /// Lists or live-watches self-registered Agent profiles on this daemon.
+    Agents {
+        watch: bool,
+    },
+    /// Removes one registered Agent profile by ID.
+    DeleteAgent {
+        id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +476,9 @@ pub(crate) enum Response {
     MeshSent(crate::MeshSendResult),
     Note(crate::Note),
     Notes(Vec<crate::Note>),
+    Prefs(String),
+    Agent(crate::AgentProfile),
+    Agents(Vec<crate::AgentProfile>),
     Ack,
     Error { code: ErrorCode, message: String },
 }

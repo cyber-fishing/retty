@@ -475,6 +475,10 @@ pub struct AppConfig {
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
+    /// User's live Reply Preferences synced to local & remote daemons (`PREFS.md`).
+    /// `None` uses the built-in localized default preset; `Some("")` explicitly disables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_prefs: Option<String>,
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -498,11 +502,23 @@ impl Default for AppConfig {
             confirm_paste: true,
             auto_receive: true,
             auto_check_updates: true,
+            reply_prefs: None,
         }
     }
 }
 
+pub fn default_reply_prefs(messages: &I18n) -> String {
+    tr!(@get messages, "scratchpad.defaultReplyPrefs").to_owned()
+}
+
 impl AppConfig {
+    pub fn effective_reply_prefs(&self, messages: &I18n) -> String {
+        match &self.reply_prefs {
+            Some(custom) => custom.clone(),
+            None => default_reply_prefs(messages),
+        }
+    }
+
     pub fn load_from(path: &Path) -> io::Result<Self> {
         let mut config: Self = read_json(path)?;
         config.repair();

@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+pub mod agents;
 pub mod cache;
+pub mod capture;
 mod cli;
 mod client;
 pub use cli::{FILE_HELP, file_cli, relay_cli};
@@ -24,6 +26,9 @@ mod session;
 pub mod shell;
 pub mod skill;
 mod transfer;
+pub mod verify;
+
+pub use agents::{AgentProfile, CheckStatus, MAX_PREFS_BYTES, VerifyCheck};
 
 pub use notes::{
     MAX_NOTE_BODY_BYTES, MAX_NOTE_IMAGE_BYTES, MAX_NOTE_IMAGES, MAX_NOTE_TOTAL_IMAGE_BYTES, Note,
@@ -32,7 +37,8 @@ pub use notes::{
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{
-    AttachOptions, Attachment, Client, FileSubscription, NoteSubscription, ShutdownHandle,
+    AgentSubscription, AttachOptions, Attachment, Client, FileSubscription, NoteSubscription,
+    ShutdownHandle,
 };
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{

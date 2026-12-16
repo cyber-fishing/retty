@@ -28,6 +28,8 @@ struct Shared {
     stopping: std::sync::atomic::AtomicBool,
     outbox: crate::transfer::Outbox,
     notes: crate::notes::Notes,
+    prefs: crate::agents::PrefsStore,
+    agents: crate::agents::AgentRegistry,
     relay: crate::relay_host::RelayHost,
     socket: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
@@ -91,6 +93,8 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
         stopping: Default::default(),
         outbox: crate::transfer::Outbox::open(path),
         notes: crate::notes::Notes::open(path),
+        prefs: crate::agents::PrefsStore::open(&abs_public),
+        agents: crate::agents::AgentRegistry::open(&abs_public),
         relay: if private {
             crate::relay_host::RelayHost::disabled()
         } else {
@@ -394,6 +398,17 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     }
                 }
             }
+            Ok(Request::Agents { watch: true }) => {
+                let mut updates = state.agents.changed.subscribe();
+                loop {
+                    let list = Response::Agents(state.agents.list());
+                    write_response(&mut writer, &list).await?;
+                    tokio::select! {
+                        _ = reader.read_u8() => return Ok(()),
+                        _ = updates.changed() => {}
+                    }
+                }
+            }
             Ok(Request::Outbox { watch: true }) => {
                 // The initial list and each change are pushed over one SSH
                 // channel. An idle inbox sends no polling traffic.
@@ -522,6 +537,23 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             blocking(move || state.notes.clear()).await?;
             Response::Ack
         }
+        Request::SetPrefs { text } => {
+            let state = state.clone();
+            let saved = blocking(move || state.prefs.set(&text)).await?;
+            Response::Prefs(saved)
+        }
+        Request::GetPrefs => Response::Prefs(state.prefs.get()),
+        Request::RegisterAgent { profile } => {
+            let state = state.clone();
+            let registered = blocking(move || state.agents.upsert(profile)).await?;
+            Response::Agent(registered)
+        }
+        Request::Agents { watch: false } => Response::Agents(state.agents.list()),
+        Request::DeleteAgent { id } => {
+            let state = state.clone();
+            blocking(move || state.agents.delete(&id)).await?;
+            Response::Ack
+        }
         Request::Received { id, sha256 } => {
             let state = state.clone();
             blocking(move || state.outbox.received(id, &sha256)).await?;
@@ -621,6 +653,10 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             if let Some(skill) = state.skill_path.as_ref() {
                 env.push(("RETTY_SKILL".into(), skill.to_string_lossy().into_owned()));
             }
+            env.push((
+                "RETTY_PREFS".into(),
+                state.prefs.path().to_string_lossy().into_owned(),
+            ));
             if let Some(exe) = state.exe.as_ref() {
                 env.push(("RETTY_CLI".into(), exe.to_string_lossy().into_owned()));
                 if exe.file_name().is_some_and(|name| name == "daemon")
@@ -715,6 +751,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::PostNote { .. }
         | Request::FetchNoteImage { .. }
         | Request::Notes { watch: true }
+        | Request::Agents { watch: true }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }

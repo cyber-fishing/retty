@@ -231,6 +231,47 @@ fn workspace_bar(
         .child(switcher)
         .child(el().grow(1.));
 
+    if let Some(agent) = state.scratchpad.agent_for_scope(scope) {
+        let dot_color = if agent.fail_count() > 0 {
+            ui.danger
+        } else if agent.warn_count() > 0 {
+            ui.warning
+        } else {
+            ui.online
+        };
+        let mode_label = match agent.hook_mode.as_str() {
+            "turn-end-hook" => tr!(ui, "scratchpad.agentsHookAuto"),
+            "manual-note" => tr!(ui, "scratchpad.agentsHookManual"),
+            _ => tr!(ui, "scratchpad.agentsHookNone"),
+        };
+        let badge_text = format!("{} · {mode_label}", agent.name);
+        bar = bar.child(
+            button(ui, row())
+                .key("scratchpad-agent-badge")
+                .role("button")
+                .label(badge_text.clone())
+                .h(24.)
+                .max_w(220.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.raised)
+                .border(1., ui.hairline)
+                .hover_border(ui.border)
+                .on_press(|s: &mut AppState| s.open_update_settings())
+                .child(el().size(6.5, 6.5).radius(4.).fill(dot_color))
+                .child(
+                    text(badge_text)
+                        .font(label_font(11., 550.))
+                        .color(ui.muted)
+                        .min_w(0.)
+                        .shrink()
+                        .truncate_fade(),
+                ),
+        );
+    }
+
     if let Some(pane_name) = split_group_pane {
         bar = bar.child(
             row()

@@ -1722,6 +1722,350 @@ fn notes_push_stream_bundle_local_images_and_reject_symlinks() {
     assert!(sub.recv().unwrap().is_empty());
 }
 
+#[test]
+fn capture_cli_handles_setup_noop_direct_argv_transcript_images_dedup_and_dry_run() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+
+    // `retty skill --setup` outputs the one-time Agent Skill + Hook blueprint.
+    let setup_out = daemon_cmd(&daemon)
+        .args(["skill", "--setup"])
+        .output()
+        .unwrap();
+    assert!(setup_out.status.success());
+    assert_eq!(
+        String::from_utf8(setup_out.stdout).unwrap(),
+        retty_daemon::skill::SETUP_MD
+    );
+
+    // Outside Retty (RETTY_SOCKET unset): instant fail-open `{}` no-op.
+    let mut noop_child = daemon_command()
+        .env_remove("RETTY_SOCKET")
+        .env_remove("RETTY_SESSION_ID")
+        .arg("capture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    noop_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"last_assistant_message":"Should not post outside Retty"}"#)
+        .unwrap();
+    let noop_out = noop_child.wait_with_output().unwrap();
+    assert!(noop_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&noop_out.stdout).trim(), "{}");
+    assert!(client.notes().unwrap().is_empty());
+
+    // Inside Retty: direct stdin JSON (Claude Code Stop / generic) posts and deduplicates.
+    let session_id = retty_daemon::SessionId::new_v4();
+    let direct_payload =
+        br###"{"hook_event_name":"Stop","last_assistant_message":"## Build Passed\n\nAll checks green."}"###;
+    for _ in 0..2 {
+        let mut child = daemon_cmd(&daemon)
+            .env("RETTY_SESSION_ID", session_id.to_string())
+            .arg("capture")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(direct_payload)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    }
+    let notes = client.notes().unwrap();
+    assert_eq!(notes.len(), 1, "identical capture must deduplicate");
+    assert_eq!(notes[0].title, "Build Passed");
+    assert_eq!(notes[0].session_id, Some(session_id));
+    assert_eq!(notes[0].body, "## Build Passed\n\nAll checks green.");
+
+    // Trailing argv JSON (Codex `notify` style) with closed stdin.
+    let codex_arg =
+        r#"{"type":"agent-turn-complete","last-assistant-message":"Refactored parser cleanly."}"#;
+    let codex_out = daemon_cmd(&daemon)
+        .env("RETTY_SESSION_ID", session_id.to_string())
+        .args(["capture", codex_arg])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(codex_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&codex_out.stdout).trim(), "{}");
+    let notes = client.notes().unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].title, "Refactored parser cleanly.");
+
+    // Transcript extraction preferring `transcript_full.jsonl` + local image bundling + `--dry-run`.
+    let dir = tempfile::tempdir().unwrap();
+    let png_bytes = include_bytes!("../../assets/tray-18.png");
+    std::fs::write(dir.path().join("chart.png"), png_bytes).unwrap();
+    let compact = dir.path().join("transcript.jsonl");
+    let full = dir.path().join("transcript_full.jsonl");
+    std::fs::write(
+        &compact,
+        "{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"Plot\"}\n\
+         {\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"Truncated...\",\"truncated_fields\":[\"content\"]}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &full,
+        "{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"Plot\"}\n\
+         {\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"# Metrics\\n\\n![Chart](./chart.png)\"}\n",
+    )
+    .unwrap();
+    let agy_payload = serde_json::json!({
+        "terminationReason": "NO_TOOL_CALL",
+        "transcriptPath": compact.display().to_string(),
+        "cwd": dir.path().display().to_string(),
+    })
+    .to_string();
+
+    // First verify `--dry-run` inspects without posting.
+    let mut dry_child = daemon_cmd(&daemon)
+        .env("RETTY_SESSION_ID", session_id.to_string())
+        .args(["capture", "--dry-run"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    dry_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(agy_payload.as_bytes())
+        .unwrap();
+    let dry_out = dry_child.wait_with_output().unwrap();
+    assert!(dry_out.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["captured"], true);
+    assert_eq!(dry_json["source"], "transcript");
+    assert_eq!(dry_json["title"], "Metrics");
+    assert_eq!(dry_json["images"][0], "./chart.png");
+    assert_eq!(client.notes().unwrap().len(), 2, "dry-run must not post");
+
+    // Now run live capture against the transcript.
+    let mut live_child = daemon_cmd(&daemon)
+        .env("RETTY_SESSION_ID", session_id.to_string())
+        .arg("capture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    live_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(agy_payload.as_bytes())
+        .unwrap();
+    let live_out = live_child.wait_with_output().unwrap();
+    assert!(live_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&live_out.stdout).trim(), "{}");
+
+    let notes = client.notes().unwrap();
+    assert_eq!(notes.len(), 3);
+    assert_eq!(notes[0].title, "Metrics");
+    assert_eq!(notes[0].images.len(), 1);
+    assert_eq!(notes[0].images[0].src, "./chart.png");
+    let fetched = Client::fetch_note_image(
+        &daemon.socket,
+        notes[0].id,
+        &notes[0].images[0].sha256,
+        notes[0].images[0].bytes,
+    )
+    .unwrap();
+    assert_eq!(fetched.as_slice(), png_bytes);
+}
+
+#[test]
+fn bootstrap_prefs_verify_and_agent_register_flow_works_end_to_end() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let daemon = Daemon::start();
+    let mut client = daemon.client();
+    let mut agent_sub = Client::subscribe_agents(&daemon.socket).unwrap();
+    assert!(agent_sub.recv().unwrap().is_empty());
+
+    // Spawn a real session and verify RETTY_PREFS is exported alongside RETTY_SESSION_ID.
+    let info = client
+        .create(CreateSpec {
+            shell: Some(PathBuf::from("/bin/sh")),
+            ..CreateSpec::default()
+        })
+        .unwrap();
+    let sid = info.id;
+    let expected_prefs = daemon.socket.parent().unwrap().join("PREFS.md");
+    client
+        .input(sid, b"printf 'PREFS_ENV=%s\\n' \"$RETTY_PREFS\"\r")
+        .unwrap();
+    wait_snapshot(
+        &mut client,
+        sid,
+        &format!("PREFS_ENV={}", expected_prefs.display()),
+    );
+
+    // Sync live Reply Preferences and verify plain + hook output shapes + outside-Retty no-op.
+    let saved_prefs = client.set_prefs("1. 结论先行\n2. 说人话、不谄媚").unwrap();
+    assert_eq!(saved_prefs, "1. 结论先行\n2. 说人话、不谄媚");
+    assert_eq!(
+        std::fs::read_to_string(&expected_prefs).unwrap(),
+        saved_prefs
+    );
+
+    let prefs_plain = daemon_cmd(&daemon).arg("prefs").output().unwrap();
+    assert!(prefs_plain.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&prefs_plain.stdout).trim(),
+        saved_prefs
+    );
+
+    let mut agy_hook = daemon_cmd(&daemon)
+        .args(["prefs", "--hook", "--format", "inject-steps"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    agy_hook
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hookEventName":"SessionStart","conversationId":"conv-1"}"#)
+        .unwrap();
+    let agy_out = agy_hook.wait_with_output().unwrap();
+    assert!(agy_out.status.success());
+    let agy_json: serde_json::Value = serde_json::from_slice(&agy_out.stdout).unwrap();
+    assert!(
+        agy_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("结论先行")
+    );
+
+    let outside_prefs = daemon_command()
+        .env_remove("RETTY_SOCKET")
+        .env_remove("RETTY_PREFS")
+        .args(["prefs", "--hook"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(outside_prefs.status.success());
+    assert_eq!(String::from_utf8_lossy(&outside_prefs.stdout).trim(), "{}");
+
+    // Prepare a realistic JSONL transcript and run full `retty verify --json`.
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"Bootstrap\"}\n\
+         {\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"## Ready\\n\\nVerified.\"}\n",
+    )
+    .unwrap();
+    let bin_path = env!("CARGO_BIN_EXE_retty-daemon");
+    let skill_path = daemon.socket.parent().unwrap().join("SKILL.md");
+    let hook_cmd =
+        r#"[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" capture || printf '{}\n'"#;
+    let prefs_hook_cmd = r#"[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook || printf '{}\n'"#;
+
+    let verify_out = daemon_cmd(&daemon)
+        .env("TERM_PROGRAM", "Retty")
+        .env("RETTY_CLI", bin_path)
+        .env("RETTY_SESSION_ID", sid.to_string())
+        .env("RETTY_SKILL", &skill_path)
+        .env("RETTY_PREFS", &expected_prefs)
+        .args([
+            "verify",
+            "--json",
+            "--hook-cmd",
+            hook_cmd,
+            "--prefs-hook-cmd",
+            prefs_hook_cmd,
+            "--transcript",
+            transcript.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "verify failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&verify_out.stdout).unwrap();
+    assert_eq!(report["ok"], true, "report: {report}");
+    assert_eq!(report["failed"], 0);
+    assert_eq!(report["warned"], 0);
+    assert!(report["passed"].as_u64().unwrap() >= 8);
+    // Verify cleaned up its own synthetic probe notes.
+    assert!(client.notes().unwrap().is_empty());
+
+    // Pipe the verify report straight into `retty register` and confirm live watch delivery.
+    let mut reg_child = daemon_cmd(&daemon)
+        .env("RETTY_SESSION_ID", sid.to_string())
+        .args([
+            "register",
+            "--name",
+            "Antigravity",
+            "--hook-mode",
+            "turn-end-hook",
+            "--prefs-mode",
+            "hook-inject",
+            "--skill-path",
+            "~/.gemini/config/skills/retty/SKILL.md",
+            "--hook-path",
+            "~/.gemini/antigravity-cli/hooks.json",
+            "--capabilities",
+            "skill,capture,prefs,verify",
+            "--verify-json",
+            "-",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    reg_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&verify_out.stdout)
+        .unwrap();
+    let reg_out = reg_child.wait_with_output().unwrap();
+    assert!(
+        reg_out.status.success(),
+        "register failed: {}",
+        String::from_utf8_lossy(&reg_out.stderr)
+    );
+    let pushed = agent_sub.recv().unwrap();
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0].id, "antigravity");
+    assert_eq!(pushed[0].name, "Antigravity");
+    assert_eq!(pushed[0].session_id, Some(sid));
+    assert_eq!(pushed[0].hook_mode, "turn-end-hook");
+    assert_eq!(pushed[0].prefs_mode, "hook-inject");
+    assert_eq!(pushed[0].fail_count(), 0);
+    assert!(pushed[0].pass_count() >= 8);
+
+    // `retty agents --delete` removes the profile and pushes update.
+    let del_out = daemon_cmd(&daemon)
+        .args(["agents", "--delete", "antigravity"])
+        .output()
+        .unwrap();
+    assert!(del_out.status.success());
+    assert!(agent_sub.recv().unwrap().is_empty());
+
+    client.close(sid).unwrap();
+}
+
 fn daemon_cmd(daemon: &Daemon) -> Command {
     let mut cmd = daemon_command();
     cmd.env("RETTY_SOCKET", &daemon.socket);
