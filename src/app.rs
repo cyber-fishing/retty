@@ -383,7 +383,6 @@ pub enum DrawerTab {
     Connections,
     #[cfg(unix)]
     Inbox,
-    Scratchpad,
 }
 
 /// Mutually exclusive forms and popovers.
@@ -986,6 +985,7 @@ impl AppState {
             && self.search.is_none()
             && self.closing.is_none()
             && !self.tools_open
+            && !self.scratchpad_open()
             && self.pending_paste.is_none()
             && self.pending_file_send.is_none()
             && self.renaming.is_none()
@@ -1154,11 +1154,15 @@ impl AppState {
         }
         {
             changed |= self.scratchpad.zoom.poll(clock, tx);
-            let poll = self.scratchpad.poll(self.scratchpad_open());
+            let active_scope = self.focused_scratchpad_scope();
+            let active_visible =
+                self.scratchpad_open() && !self.tools_open && matches!(self.panel, Panel::None);
+            let split_capable = self.scratchpad_split_capable();
+            let poll = self
+                .scratchpad
+                .poll(active_scope.as_ref(), active_visible, split_capable);
             changed |= poll.changed;
-            if let Some(title) = poll.arrived
-                && !self.scratchpad_open()
-            {
+            if let Some(title) = poll.arrived {
                 self.acknowledge(tr!("scratchpad.arrived", title = title));
             }
             #[cfg(unix)]
@@ -1170,8 +1174,10 @@ impl AppState {
                             && session.alive()
                         {
                             session.paste(&quoted_path);
-                            self.scratchpad.mark_draft_injected(done.draft_id);
-                            self.close_drawer();
+                            self.scratchpad
+                                .mark_draft_injected(done.terminal, done.draft_id);
+                            self.scratchpad.close_for(done.terminal);
+                            self.focus_requested = true;
                             self.acknowledge(tr!("scratchpad.injectedFile"));
                         } else {
                             self.warn(tr!("scratchpad.noTerminal"));

@@ -374,6 +374,7 @@ impl AppState {
 
     /// Ends a terminal's program and removes its tab.
     pub fn close_terminal(&mut self, id: usize) {
+        self.scratchpad.remove_session(id);
         if self
             .closing
             .as_ref()
@@ -482,6 +483,13 @@ impl AppState {
         self.focus_requested = true;
         self.cancel_ime();
         self.ensure_terminal();
+        if let Some(scope) = self.focused_scratchpad_scope()
+            && self.scratchpad.is_open(scope.session_id)
+        {
+            let split_capable = self.scratchpad_split_capable();
+            self.scratchpad.sync_visible_for(&scope, split_capable);
+            self.focus_requested = false;
+        }
         self.save();
     }
 

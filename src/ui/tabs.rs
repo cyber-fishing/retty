@@ -291,6 +291,25 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
                 .color(ui.accent),
         );
     }
+    let scratch_unread = state.scratchpad_unread_for_tab(id);
+    if scratch_unread > 0 {
+        tab = tab.child(
+            row()
+                .key(format!("tab-scratchpad-unread-{id}"))
+                .inert()
+                .min_w(16.)
+                .h(16.)
+                .px(4.)
+                .center()
+                .radius(5.)
+                .fill(ui.accent.alpha(0.18))
+                .child(
+                    text(scratch_unread.to_string())
+                        .font(label_font(10., 700.))
+                        .color(ui.accent),
+                ),
+        );
+    }
     tab = tab.child(close_button);
     Some(tab)
 }
@@ -579,6 +598,13 @@ pub(super) fn tab_bar(
             |s, tx| s.open_search(tx),
         ));
     }
+    if state.focused_id().is_some() {
+        bar = bar.child(tab_view_switch(
+            ui,
+            state,
+            width - chrome.leading - chrome.trailing > 640.,
+        ));
+    }
     let group = state.active_group().is_some();
     bar.child(
         glyph_button(
@@ -602,6 +628,103 @@ pub(super) fn tab_bar(
     .child(tools_toggle_button(ui, state))
 }
 
+fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool) -> El {
+    let sp_open = state.scratchpad_open();
+    let unread = state
+        .focused_scratchpad_scope()
+        .map_or(0, |scope| state.scratchpad.unread_for(&scope));
+
+    let mut term_btn = button(ui, row())
+        .key("tab-view-terminal")
+        .role("tab")
+        .checked(!sp_open)
+        .label(tr!(ui, "scratchpad.terminalView"))
+        .help(tr!(ui, "scratchpad.terminalView"))
+        .h(24.)
+        .px(if show_labels { 8. } else { 6. })
+        .gap(4.)
+        .center_y()
+        .radius(6.)
+        .fill(if !sp_open {
+            ui.raised
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .on_press(|s: &mut AppState| s.close_scratchpad())
+        .child(symbol(
+            &PROMPT,
+            12.5,
+            if !sp_open { ui.accent } else { ui.muted },
+        ));
+    if show_labels {
+        term_btn = term_btn.child(
+            text(tr!(ui, "scratchpad.terminalView"))
+                .font(label_font(11.5, if !sp_open { 650. } else { 500. }))
+                .color(if !sp_open { ui.foreground } else { ui.muted }),
+        );
+    }
+
+    let mut sp_btn = button(ui, row())
+        .key("tab-view-scratchpad")
+        .role("tab")
+        .checked(sp_open)
+        .label(tr!(ui, "scratchpad.title"))
+        .help(tr!(ui, "scratchpad.tabToggleHelp"))
+        .h(24.)
+        .px(if show_labels { 8. } else { 6. })
+        .gap(4.)
+        .center_y()
+        .radius(6.)
+        .fill(if sp_open {
+            ui.raised
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .on_press(|s: &mut AppState| s.open_scratchpad())
+        .child(symbol(
+            &DOCUMENT,
+            12.5,
+            if sp_open { ui.accent } else { ui.muted },
+        ));
+    if show_labels {
+        sp_btn = sp_btn.child(
+            text(tr!(ui, "scratchpad.title"))
+                .font(label_font(11.5, if sp_open { 650. } else { 500. }))
+                .color(if sp_open { ui.foreground } else { ui.muted }),
+        );
+    }
+    if unread > 0 {
+        sp_btn = sp_btn.child(
+            row()
+                .key("tab-view-scratchpad-count")
+                .inert()
+                .min_w(16.)
+                .h(16.)
+                .px(4.)
+                .center()
+                .radius(5.)
+                .fill(ui.accent.alpha(0.18))
+                .child(
+                    text(unread.to_string())
+                        .font(label_font(10., 700.))
+                        .color(ui.accent),
+                ),
+        );
+    }
+
+    row()
+        .key("tab-view-switch")
+        .h(28.)
+        .px(2.)
+        .gap(2.)
+        .center_y()
+        .radius(8.)
+        .fill(ui.field_bg)
+        .border(1., ui.hairline)
+        .child(term_btn)
+        .child(sp_btn)
+}
+
 struct TopLatency {
     display: String,
     dot_color: rune::Color,
@@ -616,9 +739,9 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
         tr!(ui, "tools.toggle")
     };
     #[cfg(unix)]
-    let inbox_count = state.inbox.unread() + state.inbox.pending() + state.scratchpad.unread();
+    let inbox_count = state.inbox.unread() + state.inbox.pending();
     #[cfg(not(unix))]
-    let inbox_count = state.scratchpad.unread();
+    let inbox_count = 0usize;
     let badge = (inbox_count > 0).then(|| {
         row()
             .key("unread-count")

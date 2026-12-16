@@ -536,15 +536,8 @@ impl AppState {
                 self.back();
                 return true;
             }
-            if self.scratchpad_open()
-                && self.scratchpad.can_shortcut_inject()
-                && event.mods.cmd
-                && event.key == Key::Enter
-            {
-                self.inject_scratchpad();
-                return true;
-            }
             if event.is_command('e') && event.mods.shift {
+                self.close_drawer();
                 self.toggle_scratchpad();
                 return true;
             }
@@ -617,6 +610,60 @@ impl AppState {
         }
         if self.renaming.is_some() || self.search.is_some() && !event.mods.cmd {
             return false;
+        }
+        if self.scratchpad_open() {
+            if event.key == Key::Escape {
+                self.back();
+                return true;
+            }
+            if event.mods.cmd
+                && event.key == Key::Enter
+                && let Some(id) = self.focused_id()
+                && self
+                    .scratchpad
+                    .can_shortcut_inject(id, self.scratchpad_split_capable())
+            {
+                self.inject_scratchpad();
+                return true;
+            }
+            if event.is_command('e') && event.mods.shift {
+                self.toggle_scratchpad();
+                return true;
+            }
+            let linux_shortcut = !cfg!(target_os = "macos") && event.mods.ctrl && event.mods.cmd;
+            if linux_shortcut && !event.mods.shift && !event.is_command(',') {
+                return false;
+            }
+            let shift = if linux_shortcut {
+                event.mods.alt
+            } else {
+                event.mods.shift
+            };
+            if event.is_command('t') {
+                self.add_terminal();
+            } else if event.is_command('b') {
+                if shift {
+                    self.toggle_tools();
+                } else {
+                    self.sidebar_open = !self.sidebar_open;
+                    self.save();
+                }
+            } else if event.is_command(',') {
+                self.open_settings();
+            } else if event.is_command('k') && !shift {
+                self.open_switcher();
+            } else if cfg!(unix) && event.is_command('i') && event.mods.shift {
+                self.open_inbox();
+            } else if event.is_command(']') || (shift && event.is_command('}')) {
+                self.cycle_terminal(1);
+            } else if event.is_command('[') || (shift && event.is_command('{')) {
+                self.cycle_terminal(-1);
+            } else if let rune::Key::Command(digit @ '1'..='9') = event.key {
+                self.activate_index(digit as usize - '1' as usize);
+            } else {
+                return false;
+            }
+            return true;
         }
         if self.search.is_none()
             && let Some(action) = crate::command_blocks::shortcut(event)

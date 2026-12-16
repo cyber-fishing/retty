@@ -1,19 +1,19 @@
-//! Right-drawer Markdown Scratchpad UI built on official `rune_kit_core` components
-//! (`Markdown`, `Note`, `TextArea`, `SegmentedControl`, `ImageZoom`/`Preview`).
+//! Tab-owned Markdown Scratchpad workspace embedded natively below the tab bar.
+//! Built on official `rune_kit_core` components (`Markdown`, `Note`, `TextArea`,
+//! `SegmentedControl`, `ImageZoom`/`Preview`).
 //!
-//! Strictly separates Agent incoming messages (`AI 消息`, read-only with its own history)
-//! from user-composed Markdown Notepads (`我的草稿`, multi-tab history with independent
-//! Edit/Preview mode, attachments, target-terminal indicator, and clean injection).
-//! When expanded to full-window workspace mode, supports three one-click layouts:
-//! `仅 AI` (full-width reader), `左右双栏` (side-by-side with draggable divider),
-//! and `仅草稿` (full-width Markdown editor).
+//! Each terminal session owns its own read-only `AI 消息` stream (routed via
+//! `RETTY_SESSION`), multi-tab `我的草稿` Notepads, attachments, and 3-mode layout
+//! (`仅 AI` | `左右双栏` + draggable divider | `仅草稿`). Injecting always targets
+//! the owning tab's terminal and flips back to the Terminal view ready for Enter.
 
 use super::*;
-use crate::scratchpad::{AttachmentStatus, Draft, Mode, Pane, StoredNote, WideLayout};
+use crate::scratchpad::{
+    AttachmentStatus, Draft, Mode, Pane, SPLIT_MIN_WIDTH, SessionPad, SessionScope, StoredNote,
+    WideLayout,
+};
 use rune_kit_core::{Markdown, Note, Preview, SegmentedControl, TextArea};
 use std::collections::HashMap;
-
-const SPLIT_MIN_WIDTH: f32 = 760.0;
 
 fn has_note_blocks(src: &str) -> bool {
     src.lines().any(|line| {
@@ -132,110 +132,158 @@ fn session_label(ui: &Ui, state: &AppState, sess_id: usize) -> Option<String> {
     })
 }
 
-/// Returns `(source_session_id, source_page_id, source_label, focused_label)` when the
-/// currently active AI message originated from a live Retty session different from the
-/// currently focused terminal.
-fn source_session_mismatch(ui: &Ui, state: &AppState) -> Option<(usize, String, String, String)> {
-    let note = state.scratchpad.active_note_ref()?;
-    let sid = note.session_id.as_deref()?;
-    let source = state
-        .sessions
-        .iter()
-        .find(|s| s.alive() && s.daemon_id().map(|id| id.to_string()).as_deref() == Some(sid))?;
-    let focused_id = state.focused_id()?;
-    if source.id == focused_id {
-        return None;
-    }
-    let source_name = session_label(ui, state, source.id)?;
-    let focused_name = session_label(ui, state, focused_id)?;
-    Some((source.id, source.page_id.clone(), source_name, focused_name))
-}
+fn workspace_bar(
+    ui: &Ui,
+    state: &AppState,
+    scope: &SessionScope,
+    notes_count: usize,
+    unread: usize,
+    split_capable: bool,
+    k: &rune_kit_core::Kit,
+) -> El {
+    let pad = state.scratchpad.pad(scope.session_id);
+    let drafts_total = pad.drafts.len();
+    let scope_for_switch = scope.clone();
 
-fn pane_switcher(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit) -> El {
-    let unread = state.scratchpad.unread();
-    let notes_total = state.scratchpad.notes.len();
-    let drafts_total = state.scratchpad.drafts.len();
-    let messages_label = if unread > 0 {
-        format!("{} ({unread})", tr!(ui, "scratchpad.messages"))
-    } else if notes_total > 0 {
-        format!("{} ({notes_total})", tr!(ui, "scratchpad.messages"))
-    } else {
-        tr!(ui, "scratchpad.messages").to_owned()
-    };
-    let drafts_label = if drafts_total > 1 {
-        format!("{} ({drafts_total})", tr!(ui, "scratchpad.drafts"))
-    } else {
-        tr!(ui, "scratchpad.drafts").to_owned()
-    };
-    let selected = match state.scratchpad.pane {
-        Pane::Messages => 0,
-        Pane::Drafts => 1,
-    };
-    let switch = SegmentedControl::new(
-        &[messages_label.as_str(), drafts_label.as_str()],
-        Some(selected),
-    )
-    .on_pick(|s: &mut AppState, idx, _| {
-        s.scratchpad.select_pane(if idx == 0 {
-            Pane::Messages
+    let switcher = if split_capable {
+        let only_ai = if unread > 0 {
+            format!("{} ({unread})", tr!(ui, "scratchpad.layoutMessages"))
+        } else if notes_count > 0 {
+            format!("{} ({notes_count})", tr!(ui, "scratchpad.layoutMessages"))
         } else {
-            Pane::Drafts
-        });
-    })
-    .build(k)
-    .key("scratchpad-pane-switch");
-
-    row().w_full().px(18.).child(switch)
-}
-
-fn wide_layout_bar(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit) -> El {
-    let unread = state.scratchpad.unread();
-    let notes_total = state.scratchpad.notes.len();
-    let drafts_total = state.scratchpad.drafts.len();
-    let only_ai = if unread > 0 {
-        format!("{} ({unread})", tr!(ui, "scratchpad.layoutMessages"))
-    } else if notes_total > 0 {
-        format!("{} ({notes_total})", tr!(ui, "scratchpad.layoutMessages"))
-    } else {
-        tr!(ui, "scratchpad.layoutMessages").to_owned()
-    };
-    let split = tr!(ui, "scratchpad.layoutSplit").to_owned();
-    let only_drafts = if drafts_total > 1 {
-        format!("{} ({drafts_total})", tr!(ui, "scratchpad.layoutDrafts"))
-    } else {
-        tr!(ui, "scratchpad.layoutDrafts").to_owned()
-    };
-    let selected = match state.scratchpad.wide_layout {
-        WideLayout::MessagesOnly => 0,
-        WideLayout::Split => 1,
-        WideLayout::DraftsOnly => 2,
-    };
-    let switch = SegmentedControl::new(
-        &[only_ai.as_str(), split.as_str(), only_drafts.as_str()],
-        Some(selected),
-    )
-    .fit()
-    .on_pick(|s: &mut AppState, idx, _| {
-        let layout = match idx {
-            0 => WideLayout::MessagesOnly,
-            2 => WideLayout::DraftsOnly,
-            _ => WideLayout::Split,
+            tr!(ui, "scratchpad.layoutMessages").to_owned()
         };
-        s.scratchpad.set_wide_layout(layout);
-    })
-    .build(k)
-    .key("scratchpad-wide-layout");
+        let split = tr!(ui, "scratchpad.layoutSplit").to_owned();
+        let only_drafts = if drafts_total > 1 {
+            format!("{} ({drafts_total})", tr!(ui, "scratchpad.layoutDrafts"))
+        } else {
+            tr!(ui, "scratchpad.layoutDrafts").to_owned()
+        };
+        let selected = match pad.layout {
+            WideLayout::MessagesOnly => 0,
+            WideLayout::Split => 1,
+            WideLayout::DraftsOnly => 2,
+        };
+        SegmentedControl::new(
+            &[only_ai.as_str(), split.as_str(), only_drafts.as_str()],
+            Some(selected),
+        )
+        .fit()
+        .on_pick(move |s: &mut AppState, idx, _| {
+            let layout = match idx {
+                0 => WideLayout::MessagesOnly,
+                2 => WideLayout::DraftsOnly,
+                _ => WideLayout::Split,
+            };
+            s.scratchpad.set_layout(&scope_for_switch, layout);
+        })
+        .build(k)
+        .key("scratchpad-wide-layout")
+    } else {
+        let messages_label = if unread > 0 {
+            format!("{} ({unread})", tr!(ui, "scratchpad.messages"))
+        } else if notes_count > 0 {
+            format!("{} ({notes_count})", tr!(ui, "scratchpad.messages"))
+        } else {
+            tr!(ui, "scratchpad.messages").to_owned()
+        };
+        let drafts_label = if drafts_total > 1 {
+            format!("{} ({drafts_total})", tr!(ui, "scratchpad.drafts"))
+        } else {
+            tr!(ui, "scratchpad.drafts").to_owned()
+        };
+        let selected = match pad.pane {
+            Pane::Messages => 0,
+            Pane::Drafts => 1,
+        };
+        SegmentedControl::new(
+            &[messages_label.as_str(), drafts_label.as_str()],
+            Some(selected),
+        )
+        .fit()
+        .on_pick(move |s: &mut AppState, idx, _| {
+            s.scratchpad.select_pane(
+                &scope_for_switch,
+                if idx == 0 {
+                    Pane::Messages
+                } else {
+                    Pane::Drafts
+                },
+            );
+        })
+        .build(k)
+        .key("scratchpad-pane-switch")
+    };
 
-    row()
-        .key("scratchpad-wide-bar")
+    let split_group_pane = state
+        .active_group()
+        .filter(|g| g.members.len() > 1)
+        .and_then(|_| session_label(ui, state, scope.session_id));
+
+    let mut bar = row()
+        .key("scratchpad-workspace-bar")
         .w_full()
+        .h(40.)
         .px(16.)
+        .gap(8.)
         .center_y()
-        .child(switch)
+        .border_sides([0., 0., 1., 0.], ui.hairline)
+        .child(switcher)
+        .child(el().grow(1.));
+
+    if let Some(pane_name) = split_group_pane {
+        bar = bar.child(
+            row()
+                .key("scratchpad-bound-pane")
+                .h(24.)
+                .max_w(200.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.raised)
+                .child(symbol(&SPLIT, 11.5, ui.accent))
+                .child(
+                    text(pane_name)
+                        .font(label_font(11., 600.))
+                        .color(ui.muted)
+                        .min_w(0.)
+                        .shrink()
+                        .truncate_fade(),
+                ),
+        );
+    }
+
+    bar.child(
+        button(ui, row())
+            .key("scratchpad-close")
+            .role("button")
+            .label(tr!(ui, "scratchpad.backToTerminal"))
+            .help(tr!(ui, "scratchpad.backToTerminalHelp"))
+            .h(26.)
+            .px(9.)
+            .gap(5.)
+            .center_y()
+            .radius(7.)
+            .fill(ui.raised)
+            .on_press(|s: &mut AppState| s.close_scratchpad())
+            .child(symbol(&PROMPT, 12.5, ui.muted))
+            .child(
+                text(tr!(ui, "scratchpad.backToTerminal"))
+                    .font(label_font(11.5, 600.))
+                    .color(ui.foreground),
+            ),
+    )
 }
 
-fn notes_strip(ui: &Ui, state: &AppState, pad_x: f32) -> Option<El> {
-    if state.scratchpad.notes.is_empty() {
+fn notes_strip(
+    ui: &Ui,
+    scope: &SessionScope,
+    notes: &[&StoredNote],
+    active_note_id: Option<&str>,
+    pad_x: f32,
+) -> Option<El> {
+    if notes.is_empty() {
         return None;
     }
     let mut strip = row()
@@ -247,10 +295,12 @@ fn notes_strip(ui: &Ui, state: &AppState, pad_x: f32) -> Option<El> {
         .h(28.)
         .gap(6.)
         .center_y();
-    for (idx, note) in state.scratchpad.notes.iter().enumerate() {
-        let selected = state.scratchpad.active_note.as_deref() == Some(note.id.as_str());
+    for (idx, note) in notes.iter().enumerate() {
+        let selected = active_note_id == Some(note.id.as_str());
         let id = note.id.clone();
         let delete_id = note.id.clone();
+        let scope_select = scope.clone();
+        let scope_delete = scope.clone();
         let mut chip = button(ui, row())
             .key(format!("scratchpad-note-{idx}"))
             .role("button")
@@ -269,7 +319,7 @@ fn notes_strip(ui: &Ui, state: &AppState, pad_x: f32) -> Option<El> {
             } else {
                 ui.raised
             })
-            .on_press(move |s: &mut AppState| s.scratchpad.select_note(&id));
+            .on_press(move |s: &mut AppState| s.scratchpad.select_note(&scope_select, &id));
         if !note.read {
             chip = chip.child(dot(ui.accent));
         }
@@ -296,11 +346,14 @@ fn notes_strip(ui: &Ui, state: &AppState, pad_x: f32) -> Option<El> {
                     .center()
                     .radius(4.)
                     .group_opacity(0., 1.)
-                    .on_press(move |s: &mut AppState| s.scratchpad.delete_note(&delete_id))
+                    .on_press(move |s: &mut AppState| {
+                        s.scratchpad.delete_note(&scope_delete, &delete_id)
+                    })
                     .child(symbol(&CLOSE, 11., ui.muted)),
             );
         strip = strip.child(chip);
     }
+    let scope_clear = scope.clone();
     Some(
         row()
             .w_full()
@@ -314,28 +367,34 @@ fn notes_strip(ui: &Ui, state: &AppState, pad_x: f32) -> Option<El> {
                     "scratchpad-clear-notes",
                     tr!(ui, "scratchpad.clearNotes"),
                     &TRASH,
-                    |s, _| s.scratchpad.clear_notes(),
+                    move |s, _| s.scratchpad.clear_notes_for(&scope_clear),
                 )
                 .size(26., 26.),
             ),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn messages_column(
     ui: &Ui,
     state: &AppState,
+    scope: &SessionScope,
+    notes: &[&StoredNote],
+    active_note: Option<&StoredNote>,
     k: &rune_kit_core::Kit,
-    wide_workspace: bool,
+    split_capable: bool,
     split_view: bool,
     grow_weight: f32,
 ) -> El {
-    let pad_x = if wide_workspace { 16. } else { 18. };
+    let pad_x = 16.;
+    let session_id = scope.session_id;
     let mut column = col()
         .key("scratchpad-messages-pane")
         .flex_basis(0.)
         .grow(grow_weight)
         .min_w(0.)
         .min_h(0.)
+        .pt(8.)
         .gap(8.);
     column = if split_view {
         column.h_full()
@@ -343,13 +402,9 @@ fn messages_column(
         column.w_full()
     };
 
-    if wide_workspace {
-        let count = state.scratchpad.notes.len();
-        let copy_body = state
-            .scratchpad
-            .active_note_ref()
-            .map(|n| n.body.clone())
-            .unwrap_or_default();
+    if split_capable {
+        let count = notes.len();
+        let copy_body = active_note.map(|n| n.body.clone()).unwrap_or_default();
         let mut header = row()
             .key("scratchpad-messages-header")
             .w_full()
@@ -394,6 +449,7 @@ fn messages_column(
                 .size(26., 26.),
             );
         }
+        let scope_layout = scope.clone();
         if split_view {
             header = header.child(
                 glyph_button(
@@ -401,7 +457,10 @@ fn messages_column(
                     "scratchpad-focus-messages",
                     tr!(ui, "scratchpad.focusMessages"),
                     &EXPAND,
-                    |s, _| s.scratchpad.set_wide_layout(WideLayout::MessagesOnly),
+                    move |s, _| {
+                        s.scratchpad
+                            .set_layout(&scope_layout, WideLayout::MessagesOnly)
+                    },
                 )
                 .size(26., 26.),
             );
@@ -412,7 +471,7 @@ fn messages_column(
                     "scratchpad-restore-split-from-messages",
                     tr!(ui, "scratchpad.layoutSplit"),
                     &SPLIT,
-                    |s, _| s.scratchpad.set_wide_layout(WideLayout::Split),
+                    move |s, _| s.scratchpad.set_layout(&scope_layout, WideLayout::Split),
                 )
                 .size(26., 26.),
             );
@@ -420,11 +479,12 @@ fn messages_column(
         column = column.child(header);
     }
 
-    if let Some(strip) = notes_strip(ui, state, pad_x) {
+    let active_note_id = active_note.map(|n| n.id.as_str());
+    if let Some(strip) = notes_strip(ui, scope, notes, active_note_id, pad_x) {
         column = column.child(strip);
     }
 
-    let Some(note) = state.scratchpad.active_note_ref() else {
+    let Some(note) = active_note else {
         let mut actions = row().mt(4.).gap(8.).center().flex_wrap();
         if !split_view {
             actions = actions.child(
@@ -433,8 +493,8 @@ fn messages_column(
                     "scratchpad-start-edit",
                     tr!(ui, "scratchpad.newDraft"),
                     true,
-                    |s, _| {
-                        s.scratchpad.reply_in_new_draft();
+                    move |s, _| {
+                        s.scratchpad.reply_in_new_draft(session_id);
                     },
                 )
                 .h(30.)
@@ -479,6 +539,7 @@ fn messages_column(
 
     let images = collect_note_images(state, note);
     let raw = note.body.as_str();
+    let scope_task = scope.clone();
     let rendered = if has_note_blocks(raw) && !has_markdown_images(raw) {
         Note::new(raw).key("scratchpad-markdown").build(k)
     } else {
@@ -498,42 +559,21 @@ fn messages_column(
                     })
             })
             .on_link_tx(|_: &mut AppState, url, tx| open_safe_link(url, tx))
-            .on_task(|s: &mut AppState, _block, offset, checked| {
-                s.scratchpad.toggle_active_note_task(offset, checked);
+            .on_task(move |s: &mut AppState, _block, offset, checked| {
+                s.scratchpad.toggle_note_task(&scope_task, offset, checked);
             })
             .build(k)
     };
 
-    let mut meta = row().w_full().gap(6.).center_y();
-    let source_session = note.session_id.as_deref().and_then(|sid| {
-        state
-            .sessions
-            .iter()
-            .find(|s| s.daemon_id().map(|id| id.to_string()).as_deref() == Some(sid))
-    });
-    let source_badge = if let Some(sess) = source_session {
-        let sess_id = sess.id;
-        let page_id = sess.page_id.clone();
-        let label = ui
-            .titles
-            .get(&sess_id)
-            .map(|t| format!("{} · {t}", note.machine))
-            .unwrap_or_else(|| note.machine.clone());
-        button(ui, row())
-            .key("scratchpad-source-session")
-            .role("button")
-            .label(label.clone())
-            .px(6.)
-            .h(20.)
-            .center()
-            .radius(5.)
-            .fill(ui.raised)
-            .on_press(move |s: &mut AppState| {
-                s.select_page(&page_id);
-                s.activate_terminal(sess_id);
-            })
-            .child(text(label).font(label_font(10.5, 550.)).color(ui.muted))
-    } else {
+    let mut meta = row().w_full().gap(6.).center_y().child(
+        text(note.title.clone())
+            .font(label_font(12., 600.))
+            .color(ui.muted)
+            .min_w(0.)
+            .grow(1.)
+            .truncate_fade(),
+    );
+    meta = meta.child(
         row()
             .px(6.)
             .h(20.)
@@ -544,18 +584,8 @@ fn messages_column(
                 text(note.machine.clone())
                     .font(label_font(10.5, 550.))
                     .color(ui.muted),
-            )
-    };
-    meta = meta
-        .child(
-            text(note.title.clone())
-                .font(label_font(12., 600.))
-                .color(ui.muted)
-                .min_w(0.)
-                .grow(1.)
-                .truncate_fade(),
-        )
-        .child(source_badge);
+            ),
+    );
     #[cfg(unix)]
     if !note.images.is_empty() {
         meta = meta.child(
@@ -574,7 +604,7 @@ fn messages_column(
                 ),
         );
     }
-    if !wide_workspace {
+    if !split_capable {
         let copy_body = note.body.clone();
         meta = meta.child(
             glyph_button(
@@ -632,7 +662,8 @@ fn messages_column(
                 .radius(8.)
                 .fill(ui.raised)
                 .on_press(move |s: &mut AppState| {
-                    s.scratchpad.fork_note_to_draft(&note_id_for_fork);
+                    s.scratchpad
+                        .fork_note_to_draft(session_id, &note_id_for_fork);
                 })
                 .child(symbol(&COPY, 13., ui.muted))
                 .child(
@@ -658,8 +689,8 @@ fn messages_column(
                 } else {
                     ui.accent
                 })
-                .on_press(|s: &mut AppState| {
-                    s.scratchpad.reply_in_new_draft();
+                .on_press(move |s: &mut AppState| {
+                    s.scratchpad.reply_in_new_draft(session_id);
                 })
                 .child(symbol(
                     &PLUS,
@@ -686,11 +717,13 @@ fn messages_column(
 
 fn drafts_tab_strip(
     ui: &Ui,
-    state: &AppState,
+    scope: &SessionScope,
+    pad: &SessionPad,
     pad_x: f32,
-    wide_workspace: bool,
+    split_capable: bool,
     split_view: bool,
 ) -> El {
+    let session_id = scope.session_id;
     let fallback = tr!(ui, "scratchpad.draftFallback");
     let mut strip = row()
         .key("scratchpad-drafts-strip")
@@ -702,9 +735,9 @@ fn drafts_tab_strip(
         .gap(5.)
         .center_y();
 
-    for draft in &state.scratchpad.drafts {
+    for draft in &pad.drafts {
         let id = draft.id;
-        let selected = state.scratchpad.active_draft == id;
+        let selected = pad.active_draft == id;
         let title = draft.display_title(fallback);
         let help = if draft.injected_count > 0 {
             format!(
@@ -740,7 +773,7 @@ fn drafts_tab_strip(
                     rune::Color::TRANSPARENT
                 },
             )
-            .on_press(move |s: &mut AppState| s.scratchpad.select_draft(id));
+            .on_press(move |s: &mut AppState| s.scratchpad.select_draft(session_id, id));
         if draft.injected_count > 0 {
             tab = tab.child(symbol(&CHECK, 11.5, ui.accent));
         }
@@ -762,7 +795,7 @@ fn drafts_tab_strip(
                     .center()
                     .radius(4.)
                     .group_opacity(0., 1.)
-                    .on_press(move |s: &mut AppState| s.scratchpad.close_draft(id))
+                    .on_press(move |s: &mut AppState| s.scratchpad.close_draft(session_id, id))
                     .child(symbol(&CLOSE, 11., ui.muted)),
             );
         strip = strip.child(tab);
@@ -780,25 +813,26 @@ fn drafts_tab_strip(
                 "scratchpad-new-draft",
                 tr!(ui, "scratchpad.newDraft"),
                 &PLUS,
-                |s, _| {
-                    s.scratchpad.new_draft();
+                move |s, _| {
+                    s.scratchpad.new_draft(session_id);
                 },
             )
             .size(26., 26.),
         );
-    if state.scratchpad.drafts.len() > 1 {
+    if pad.drafts.len() > 1 {
         bar = bar.child(
             glyph_button(
                 ui,
                 "scratchpad-clear-drafts",
                 tr!(ui, "scratchpad.clearDrafts"),
                 &TRASH,
-                |s, _| s.scratchpad.clear_drafts(),
+                move |s, _| s.scratchpad.clear_drafts(session_id),
             )
             .size(26., 26.),
         );
     }
-    if wide_workspace {
+    if split_capable {
+        let scope_layout = scope.clone();
         if split_view {
             bar = bar.child(
                 glyph_button(
@@ -806,7 +840,10 @@ fn drafts_tab_strip(
                     "scratchpad-focus-drafts",
                     tr!(ui, "scratchpad.focusDrafts"),
                     &EXPAND,
-                    |s, _| s.scratchpad.set_wide_layout(WideLayout::DraftsOnly),
+                    move |s, _| {
+                        s.scratchpad
+                            .set_layout(&scope_layout, WideLayout::DraftsOnly)
+                    },
                 )
                 .size(26., 26.),
             );
@@ -817,7 +854,7 @@ fn drafts_tab_strip(
                     "scratchpad-restore-split-from-drafts",
                     tr!(ui, "scratchpad.layoutSplit"),
                     &SPLIT,
-                    |s, _| s.scratchpad.set_wide_layout(WideLayout::Split),
+                    move |s, _| s.scratchpad.set_layout(&scope_layout, WideLayout::Split),
                 )
                 .size(26., 26.),
             );
@@ -828,6 +865,7 @@ fn drafts_tab_strip(
 
 fn md_chip(
     ui: &Ui,
+    session_id: usize,
     key: &'static str,
     label: &'static str,
     help: &'static str,
@@ -843,7 +881,7 @@ fn md_chip(
         .center()
         .radius(6.)
         .fill(ui.raised)
-        .on_press(move |s: &mut AppState| s.scratchpad.append_markdown_snippet(snippet))
+        .on_press(move |s: &mut AppState| s.scratchpad.append_markdown_snippet(session_id, snippet))
         .child(
             text(label)
                 .font(label_font(11., 600.).mono())
@@ -853,10 +891,11 @@ fn md_chip(
 
 fn draft_toolbar(
     ui: &Ui,
+    session_id: usize,
     draft: &Draft,
     k: &rune_kit_core::Kit,
     pad_x: f32,
-    wide_workspace: bool,
+    split_capable: bool,
 ) -> El {
     let selected = match draft.mode {
         Mode::Edit => 0,
@@ -867,8 +906,9 @@ fn draft_toolbar(
         Some(selected),
     )
     .fit()
-    .on_pick(|s: &mut AppState, idx, _| {
-        s.scratchpad.active_draft_mut().mode = if idx == 0 { Mode::Edit } else { Mode::Preview };
+    .on_pick(move |s: &mut AppState, idx, _| {
+        s.scratchpad.pad_mut(session_id).active_draft_mut().mode =
+            if idx == 0 { Mode::Edit } else { Mode::Preview };
     })
     .build(k)
     .key("scratchpad-mode");
@@ -882,10 +922,11 @@ fn draft_toolbar(
         .center_y()
         .child(mode_switch);
 
-    if wide_workspace && draft.mode == Mode::Edit {
+    if split_capable && draft.mode == Mode::Edit {
         bar = bar
             .child(md_chip(
                 ui,
+                session_id,
                 "scratchpad-md-heading",
                 "H",
                 tr!(ui, "scratchpad.mdHeading"),
@@ -893,6 +934,7 @@ fn draft_toolbar(
             ))
             .child(md_chip(
                 ui,
+                session_id,
                 "scratchpad-md-code",
                 "</>",
                 tr!(ui, "scratchpad.mdCode"),
@@ -900,6 +942,7 @@ fn draft_toolbar(
             ))
             .child(md_chip(
                 ui,
+                session_id,
                 "scratchpad-md-math",
                 "$$",
                 tr!(ui, "scratchpad.mdMath"),
@@ -907,6 +950,7 @@ fn draft_toolbar(
             ))
             .child(md_chip(
                 ui,
+                session_id,
                 "scratchpad-md-task",
                 "[ ]",
                 tr!(ui, "scratchpad.mdTask"),
@@ -936,20 +980,16 @@ fn draft_toolbar(
 fn draft_editor_pane(
     ui: &Ui,
     state: &AppState,
+    session_id: usize,
     draft: &Draft,
     k: &rune_kit_core::Kit,
     pad_x: f32,
-    wide_workspace: bool,
-    has_mismatch: bool,
 ) -> El {
-    let mut chrome_reserve = if wide_workspace { 316. } else { 324. };
+    let mut chrome_reserve = 286.;
     if !draft.attachments.is_empty() {
         chrome_reserve += 44.;
     }
     if state.scratchpad.drop_hover {
-        chrome_reserve += 38.;
-    }
-    if has_mismatch {
         chrome_reserve += 38.;
     }
     let max_h = (ui.panel.height - chrome_reserve).max(96.);
@@ -962,7 +1002,9 @@ fn draft_editor_pane(
         .return_inserts_newline(true)
         .label(tr!(ui, "scratchpad.drafts"))
         .placeholder(tr!(ui, "scratchpad.placeholder"))
-        .on_edit(|s: &mut AppState| &mut s.scratchpad.active_draft_mut().edit)
+        .on_edit(move |s: &mut AppState| {
+            &mut s.scratchpad.pad_mut(session_id).active_draft_mut().edit
+        })
         .on_submit(|s: &mut AppState, _| s.inject_scratchpad())
         .build(k)
         .key("scratchpad-editor");
@@ -1001,6 +1043,7 @@ fn draft_editor_pane(
 fn draft_preview_pane(
     ui: &Ui,
     state: &AppState,
+    session_id: usize,
     draft: &Draft,
     k: &rune_kit_core::Kit,
     pad_x: f32,
@@ -1033,7 +1076,9 @@ fn draft_preview_pane(
                     "scratchpad-draft-back-edit",
                     tr!(ui, "scratchpad.startWriting"),
                     true,
-                    |s, _| s.scratchpad.active_draft_mut().mode = Mode::Edit,
+                    move |s, _| {
+                        s.scratchpad.pad_mut(session_id).active_draft_mut().mode = Mode::Edit;
+                    },
                 )
                 .h(30.)
                 .px(12.),
@@ -1060,8 +1105,9 @@ fn draft_preview_pane(
                     })
             })
             .on_link_tx(|_: &mut AppState, url, tx| open_safe_link(url, tx))
-            .on_task(|s: &mut AppState, _block, offset, checked| {
-                s.scratchpad.toggle_active_draft_task(offset, checked);
+            .on_task(move |s: &mut AppState, _block, offset, checked| {
+                s.scratchpad
+                    .toggle_active_draft_task(session_id, offset, checked);
             })
             .build(k)
     };
@@ -1076,7 +1122,13 @@ fn draft_preview_pane(
         .child(col().w_full().px(pad_x).py(8.).child(rendered))
 }
 
-fn attachments_bar(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32) -> Option<El> {
+fn attachments_bar(
+    ui: &Ui,
+    state: &AppState,
+    session_id: usize,
+    draft: &Draft,
+    pad_x: f32,
+) -> Option<El> {
     if draft.attachments.is_empty() {
         return None;
     }
@@ -1129,7 +1181,9 @@ fn attachments_bar(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32) -> Opti
                     ui.border
                 },
             )
-            .on_press(move |s: &mut AppState| s.scratchpad.insert_attachment_into_draft(id))
+            .on_press(move |s: &mut AppState| {
+                s.scratchpad.insert_attachment_into_draft(session_id, id)
+            })
             .child(symbol(
                 if att.is_image { &PHOTO } else { &DOCUMENT },
                 13.,
@@ -1160,60 +1214,14 @@ fn attachments_bar(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32) -> Opti
     Some(bar)
 }
 
-fn mismatch_banner(
+fn draft_footer(
     ui: &Ui,
+    state: &AppState,
+    session_id: usize,
+    draft: &Draft,
     pad_x: f32,
-    source_id: usize,
-    source_page_id: String,
-    source_name: String,
-    focused_name: String,
+    split_capable: bool,
 ) -> El {
-    row()
-        .key("scratchpad-target-mismatch")
-        .mx(pad_x)
-        .px(10.)
-        .h(30.)
-        .gap(8.)
-        .center_y()
-        .radius(7.)
-        .fill(ui.warning.alpha(0.12))
-        .border(1., ui.warning.alpha(0.32))
-        .child(symbol(&ALERT, 13., ui.warning))
-        .child(
-            text(tr!(
-                ui,
-                "scratchpad.targetMismatch",
-                focused = focused_name,
-                source = source_name
-            ))
-            .font(label_font(11., 550.))
-            .color(ui.foreground)
-            .min_w(0.)
-            .grow(1.)
-            .truncate_fade(),
-        )
-        .child(
-            button(ui, row())
-                .key("scratchpad-switch-to-source")
-                .role("button")
-                .label(tr!(ui, "scratchpad.switchToSource"))
-                .h(22.)
-                .px(8.)
-                .center()
-                .radius(5.)
-                .fill(ui.warning.alpha(0.20))
-                .on_press(move |s: &mut AppState| {
-                    s.focus_scratchpad_target(&source_page_id, source_id);
-                })
-                .child(
-                    text(tr!(ui, "scratchpad.switchToSource"))
-                        .font(label_font(11., 650.))
-                        .color(ui.warning),
-                ),
-        )
-}
-
-fn draft_footer(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32, wide_workspace: bool) -> El {
     let auto_file = draft.edit.text.len() > crate::scratchpad::LONG_DRAFT_BYTES;
     let as_file = draft.effective_as_file();
     let shortcut = if cfg!(target_os = "macos") {
@@ -1221,9 +1229,7 @@ fn draft_footer(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32, wide_works
     } else {
         "Ctrl+↵"
     };
-    let focused_target = state
-        .focused_id()
-        .and_then(|id| session_label(ui, state, id));
+    let target_label = session_label(ui, state, session_id);
 
     let mut bar = row()
         .key("scratchpad-footer")
@@ -1255,8 +1261,8 @@ fn draft_footer(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32, wide_works
                 } else {
                     ui.raised
                 })
-                .on_press(|s: &mut AppState| {
-                    let d = s.scratchpad.active_draft_mut();
+                .on_press(move |s: &mut AppState| {
+                    let d = s.scratchpad.pad_mut(session_id).active_draft_mut();
                     d.deliver_as_file = !d.deliver_as_file;
                 })
                 .child(symbol(
@@ -1270,7 +1276,7 @@ fn draft_footer(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32, wide_works
                         .color(if as_file { ui.accent } else { ui.muted }),
                 ),
         );
-    if wide_workspace && let Some(target_name) = focused_target {
+    if split_capable && let Some(target_name) = target_label {
         bar = bar.child(
             row()
                 .key("scratchpad-inject-target")
@@ -1307,7 +1313,7 @@ fn draft_footer(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32, wide_works
             .shrink()
             .truncate_fade(),
         );
-    } else if wide_workspace {
+    } else if split_capable {
         bar = bar.child(
             text(tr!(ui, "scratchpad.injectHint", shortcut = shortcut))
                 .font(label_font(11., 500.))
@@ -1344,23 +1350,27 @@ fn draft_footer(ui: &Ui, state: &AppState, draft: &Draft, pad_x: f32, wide_works
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drafts_column(
     ui: &Ui,
     state: &AppState,
+    scope: &SessionScope,
+    pad: &SessionPad,
     k: &rune_kit_core::Kit,
-    wide_workspace: bool,
+    split_capable: bool,
     split_view: bool,
     grow_weight: f32,
 ) -> El {
-    let pad_x = if wide_workspace { 16. } else { 18. };
-    let draft = state.scratchpad.active_draft();
-    let mismatch = source_session_mismatch(ui, state);
+    let pad_x = 16.;
+    let session_id = scope.session_id;
+    let draft = pad.active_draft();
     let mut column = col()
         .key("scratchpad-drafts-pane")
         .flex_basis(0.)
         .grow(grow_weight)
         .min_w(0.)
         .min_h(0.)
+        .pt(8.)
         .gap(8.);
     column = if split_view {
         column.h_full()
@@ -1370,12 +1380,20 @@ fn drafts_column(
     column = column
         .child(drafts_tab_strip(
             ui,
-            state,
+            scope,
+            pad,
             pad_x,
-            wide_workspace,
+            split_capable,
             split_view,
         ))
-        .child(draft_toolbar(ui, draft, k, pad_x, wide_workspace));
+        .child(draft_toolbar(
+            ui,
+            session_id,
+            draft,
+            k,
+            pad_x,
+            split_capable,
+        ));
 
     if state.scratchpad.drop_hover {
         column = column.child(
@@ -1399,37 +1417,25 @@ fn drafts_column(
     }
 
     column = column.child(match draft.mode {
-        Mode::Edit => draft_editor_pane(
-            ui,
-            state,
-            draft,
-            k,
-            pad_x,
-            wide_workspace,
-            mismatch.is_some(),
-        ),
-        Mode::Preview => draft_preview_pane(ui, state, draft, k, pad_x),
+        Mode::Edit => draft_editor_pane(ui, state, session_id, draft, k, pad_x),
+        Mode::Preview => draft_preview_pane(ui, state, session_id, draft, k, pad_x),
     });
 
-    if let Some(att_bar) = attachments_bar(ui, state, draft, pad_x) {
+    if let Some(att_bar) = attachments_bar(ui, state, session_id, draft, pad_x) {
         column = column.child(att_bar);
     }
 
-    if let Some((source_id, source_page_id, source_name, focused_name)) = mismatch {
-        column = column.child(mismatch_banner(
-            ui,
-            pad_x,
-            source_id,
-            source_page_id,
-            source_name,
-            focused_name,
-        ));
-    }
-
-    column.child(draft_footer(ui, state, draft, pad_x, wide_workspace))
+    column.child(draft_footer(
+        ui,
+        state,
+        session_id,
+        draft,
+        pad_x,
+        split_capable,
+    ))
 }
 
-fn split_divider(ui: &Ui) -> El {
+fn split_divider(ui: &Ui, session_id: usize) -> El {
     el().key("scratchpad-split-divider")
         .w(9.)
         .mx(-4.)
@@ -1441,38 +1447,39 @@ fn split_divider(ui: &Ui) -> El {
         .cursor(rune::Cursor::ResizeColumn)
         .preserve_focus_on_press(true)
         .help(tr!(ui, "scratchpad.splitResize"))
-        .on_drag(|s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
-            s.scratchpad.resize_split(drag);
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
+            s.scratchpad.resize_split(session_id, drag);
         })
         .child(el().w(1.).h_full().fill(ui.hairline))
 }
 
-pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
+pub(super) fn view(
+    ui: &Ui,
+    state: &AppState,
+    main_width: f32,
+    overlays: &mut Vec<El>,
+) -> Option<El> {
+    let scope = state.focused_scratchpad_scope()?;
+    if !state.scratchpad.is_open(scope.session_id) {
+        return None;
+    }
     let k = ui_kit(ui);
     push_zoom_overlay(ui, state, &k, overlays);
 
-    let drawer_w = scratchpad_drawer_width(ui, state);
-    let wide_workspace = state.scratchpad.wide && drawer_w >= SPLIT_MIN_WIDTH;
+    let pad = state.scratchpad.pad(scope.session_id);
+    let notes = state.scratchpad.notes_for(&scope);
+    let unread = state.scratchpad.unread_for(&scope);
+    let active_note = state.scratchpad.active_note_for(&scope);
+    let split_capable = main_width >= SPLIT_MIN_WIDTH;
 
-    let root = col()
-        .key("scratchpad-body")
-        .w_full()
-        .flex_basis(0.)
-        .grow(1.)
-        .min_h(0.)
-        .gap(8.)
-        .accepts_drag(|s: &AppState, paths| s.accepts_scratchpad_drop(paths))
-        .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.scratchpad.drop_hover = over)
-        .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
-            s.drop_scratchpad_files(files.to_vec())
-        });
-
-    if wide_workspace {
-        let content = match state.scratchpad.wide_layout {
-            WideLayout::MessagesOnly => messages_column(ui, state, &k, true, false, 1.0),
-            WideLayout::DraftsOnly => drafts_column(ui, state, &k, true, false, 1.0),
+    let content = if split_capable {
+        match pad.layout {
+            WideLayout::MessagesOnly => {
+                messages_column(ui, state, &scope, &notes, active_note, &k, true, false, 1.0)
+            }
+            WideLayout::DraftsOnly => drafts_column(ui, state, &scope, pad, &k, true, false, 1.0),
             WideLayout::Split => {
-                let left_ratio = state.scratchpad.split_ratio;
+                let left_ratio = pad.split_ratio;
                 row()
                     .key("scratchpad-split")
                     .w_full()
@@ -1481,18 +1488,68 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                     .min_h(0.)
                     .min_w(0.)
                     .on_layout(|s: &mut AppState, r| s.scratchpad.split_width = r[2])
-                    .child(messages_column(ui, state, &k, true, true, left_ratio))
-                    .child(split_divider(ui))
-                    .child(drafts_column(ui, state, &k, true, true, 1.0 - left_ratio))
+                    .child(messages_column(
+                        ui,
+                        state,
+                        &scope,
+                        &notes,
+                        active_note,
+                        &k,
+                        true,
+                        true,
+                        left_ratio,
+                    ))
+                    .child(split_divider(ui, scope.session_id))
+                    .child(drafts_column(
+                        ui,
+                        state,
+                        &scope,
+                        pad,
+                        &k,
+                        true,
+                        true,
+                        1.0 - left_ratio,
+                    ))
             }
-        };
-        root.child(wide_layout_bar(ui, state, &k)).child(content)
+        }
     } else {
-        let active_column = match state.scratchpad.pane {
-            Pane::Messages => messages_column(ui, state, &k, false, false, 1.0),
-            Pane::Drafts => drafts_column(ui, state, &k, false, false, 1.0),
-        };
-        root.child(pane_switcher(ui, state, &k))
-            .child(active_column)
-    }
+        match pad.pane {
+            Pane::Messages => messages_column(
+                ui,
+                state,
+                &scope,
+                &notes,
+                active_note,
+                &k,
+                false,
+                false,
+                1.0,
+            ),
+            Pane::Drafts => drafts_column(ui, state, &scope, pad, &k, false, false, 1.0),
+        }
+    };
+
+    Some(
+        col()
+            .key("tab-scratchpad-layer")
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .fill(ui.panel_bg)
+            .accepts_drag(|s: &AppState, paths| s.accepts_scratchpad_drop(paths))
+            .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.scratchpad.drop_hover = over)
+            .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
+                s.drop_scratchpad_files(files.to_vec())
+            })
+            .child(workspace_bar(
+                ui,
+                state,
+                &scope,
+                notes.len(),
+                unread,
+                split_capable,
+                &k,
+            ))
+            .child(content),
+    )
 }

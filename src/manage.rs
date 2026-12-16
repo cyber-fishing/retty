@@ -237,7 +237,7 @@ impl AppState {
         self.closing = None;
         self.pending_paste = None;
         self.pending_file_send = None;
-        self.focus_requested = true;
+        self.focus_requested = !self.scratchpad_open();
     }
 
     pub fn inbox_open(&self) -> bool {
@@ -255,8 +255,57 @@ impl AppState {
         self.tools_open && matches!(self.drawer_tab, DrawerTab::Connections)
     }
 
+    pub fn session_scope(&self, id: usize) -> Option<crate::scratchpad::SessionScope> {
+        let session = self.session(id)?;
+        let host = self
+            .config
+            .page(&session.page_id)
+            .map(|p| p.machine_id.clone())
+            .unwrap_or_else(|| "local".into());
+        let daemon_id = session.daemon_id().map(|d| d.to_string());
+        Some(crate::scratchpad::SessionScope {
+            session_id: id,
+            host,
+            daemon_id,
+        })
+    }
+
+    pub fn focused_scratchpad_scope(&self) -> Option<crate::scratchpad::SessionScope> {
+        self.focused_id().and_then(|id| self.session_scope(id))
+    }
+
+    pub fn scratchpad_split_capable(&self) -> bool {
+        let width = if self.main_width > 0.0 {
+            self.main_width
+        } else {
+            (self.window_width
+                - if self.sidebar_open {
+                    crate::ui::sidebar_width(self.window_width)
+                } else {
+                    0.0
+                })
+            .max(0.0)
+        };
+        width == 0.0 || width >= crate::scratchpad::SPLIT_MIN_WIDTH
+    }
+
     pub fn scratchpad_open(&self) -> bool {
-        self.tools_open && matches!(self.drawer_tab, DrawerTab::Scratchpad)
+        self.focused_id()
+            .is_some_and(|id| self.scratchpad.is_open(id))
+    }
+
+    pub fn scratchpad_unread_for_tab(&self, tab_id: usize) -> usize {
+        if let Some(group) = self.current_view().and_then(|v| v.group_of(tab_id)) {
+            group
+                .members
+                .iter()
+                .filter_map(|&id| self.session_scope(id))
+                .map(|scope| self.scratchpad.unread_for(&scope))
+                .sum()
+        } else {
+            self.session_scope(tab_id)
+                .map_or(0, |scope| self.scratchpad.unread_for(&scope))
+        }
     }
 
     pub(crate) fn confirming_removal(&self) -> bool {
@@ -341,16 +390,20 @@ impl AppState {
             self.close_drawer();
             return;
         }
+        if self.tools_open {
+            self.close_drawer();
+            return;
+        }
+        if !matches!(self.panel, Panel::None) {
+            self.dismiss_panel();
+            return;
+        }
         if self.scratchpad_open() {
             if self.scratchpad.zoom_target.is_some() {
                 self.scratchpad.close_zoom();
                 return;
             }
-            self.close_drawer();
-            return;
-        }
-        if self.tools_open {
-            self.close_drawer();
+            self.close_scratchpad();
             return;
         }
         self.dismiss_panel();
@@ -414,9 +467,6 @@ impl AppState {
             }
         }
         self.drawer_tab = tab;
-        if tab == DrawerTab::Scratchpad {
-            self.scratchpad.on_open();
-        }
         self.save();
     }
 
@@ -426,14 +476,12 @@ impl AppState {
         }
         self.tools_open = false;
         self.tools_machine = None;
-        self.scratchpad.zoom_target = None;
-        self.scratchpad.drop_hover = false;
         #[cfg(unix)]
         {
             self.inbox.actions = None;
             self.inbox.clear_confirmations();
         }
-        self.focus_requested = true;
+        self.focus_requested = !self.scratchpad_open();
         self.save();
     }
 
@@ -447,14 +495,6 @@ impl AppState {
     }
 
     pub fn toggle_tools(&mut self) {
-        if self.scratchpad_open() {
-            if self.scratchpad.zoom_target.is_some() {
-                self.scratchpad.close_zoom();
-                return;
-            }
-            self.close_drawer();
-            return;
-        }
         if self.tools_open {
             self.close_drawer();
         } else {
@@ -547,37 +587,28 @@ impl AppState {
         }
     }
 
-    /// Switches the target workspace/terminal behind the open Scratchpad without closing
-    /// the Scratchpad drawer, so the user can align the injection target and keep editing.
-    pub fn focus_scratchpad_target(&mut self, page_id: &str, session_id: usize) {
-        if self.config.active_page_id != page_id {
-            let Some(machine_id) = self.config.page(page_id).map(|p| p.machine_id.clone()) else {
-                return;
-            };
-            self.close_search();
-            self.renaming = None;
-            self.config.active_page_id = page_id.to_owned();
-            #[cfg(unix)]
-            {
-                self.file_drop_hover = None;
-            }
-            self.mouse_report = None;
-            self.selection_scroll = None;
-            self.wheel_accum = 0.0;
-            self.collapsed.remove(&machine_id);
-            self.cancel_ime();
-        }
-        self.activate_terminal(session_id);
-        self.focus_requested = false;
+    pub fn open_scratchpad(&mut self) {
+        let Some(scope) = self.focused_scratchpad_scope() else {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        };
+        self.begin_panel();
+        self.focus_form = false;
+        self.panel = Panel::None;
+        let split_capable = self.scratchpad_split_capable();
+        self.scratchpad.open_for(&scope, split_capable);
     }
 
-    pub fn open_scratchpad(&mut self) {
-        self.select_drawer_tab(DrawerTab::Scratchpad);
+    pub fn close_scratchpad(&mut self) {
+        if let Some(id) = self.focused_id() {
+            self.scratchpad.close_for(id);
+        }
+        self.focus_requested = true;
     }
 
     pub fn toggle_scratchpad(&mut self) {
         if self.scratchpad_open() {
-            self.close_drawer();
+            self.close_scratchpad();
         } else {
             self.open_scratchpad();
         }
@@ -605,6 +636,9 @@ impl AppState {
         if !self.accepts_scratchpad_drop(&files) {
             return;
         }
+        let Some(session_id) = self.focused_id() else {
+            return;
+        };
         let target_host = self.config.active_page().machine_id.clone();
         #[cfg(unix)]
         {
@@ -629,16 +663,17 @@ impl AppState {
                 None
             };
             self.scratchpad
-                .stage_dropped_files(files, target_host, remote_target);
+                .stage_dropped_files(session_id, files, target_host, remote_target);
         }
         #[cfg(not(unix))]
         {
-            self.scratchpad.stage_dropped_files(files, target_host);
+            self.scratchpad
+                .stage_dropped_files(session_id, files, target_host);
         }
     }
 
-    /// Cleanly injects the Scratchpad draft (plus validated attachments) into the focused
-    /// terminal without any boilerplate suffix and without auto-submitting Enter.
+    /// Cleanly injects this tab's Scratchpad draft (plus validated attachments) into THIS
+    /// tab's terminal without any boilerplate suffix and without auto-submitting Enter.
     pub fn inject_scratchpad(&mut self) {
         if self.scratchpad.injecting {
             self.acknowledge(tr!("scratchpad.staging"));
@@ -656,18 +691,18 @@ impl AppState {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
         }
-        let (draft_id, combined) = match self.scratchpad.build_injection_text() {
+        let (draft_id, combined) = match self.scratchpad.build_injection_text(id) {
             Ok(pair) => pair,
             Err(err) => {
                 self.warn(err);
                 return;
             }
         };
-        let as_file = self.scratchpad.effective_as_file();
+        let as_file = self.scratchpad.effective_as_file(id);
         if !as_file {
             session.paste(&combined);
-            self.scratchpad.mark_draft_injected(draft_id);
-            self.close_drawer();
+            self.scratchpad.mark_draft_injected(id, draft_id);
+            self.close_scratchpad();
             self.acknowledge(tr!("scratchpad.injected"));
             return;
         }
@@ -703,8 +738,8 @@ impl AppState {
                     && session.alive()
                 {
                     session.paste(&quoted_path);
-                    self.scratchpad.mark_draft_injected(draft_id);
-                    self.close_drawer();
+                    self.scratchpad.mark_draft_injected(id, draft_id);
+                    self.close_scratchpad();
                     self.acknowledge(tr!("scratchpad.injectedFile"));
                 }
             }
@@ -730,13 +765,18 @@ impl AppState {
         let prompt =
             crate::scratchpad::agent_onboarding_prompt(self.appearance().language.messages());
         session.paste(&prompt);
+        self.scratchpad.close_for(id);
         self.close_panel();
         self.acknowledge(tr!("scratchpad.setupInjected"));
     }
 
     #[cfg(unix)]
     pub fn open_inbox_file_in_scratchpad(&mut self, id: retty_daemon::TransferId) {
-        let Some((path, name, host, machine)) = self
+        let Some(scope) = self.focused_scratchpad_scope() else {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        };
+        let Some((path, name, machine)) = self
             .inbox
             .entries
             .iter()
@@ -745,7 +785,6 @@ impl AppState {
                 (
                     e.record.path(&self.inbox.root),
                     e.record.file.name.clone(),
-                    e.record.host.clone(),
                     e.record.machine.clone(),
                 )
             })
@@ -754,11 +793,11 @@ impl AppState {
         };
         match self
             .scratchpad
-            .open_markdown_file(&path, &name, &host, &machine)
+            .open_markdown_file(&scope, &path, &name, &machine)
         {
             Ok(()) => {
                 self.inbox.mark_read(id);
-                self.select_drawer_tab(DrawerTab::Scratchpad);
+                self.open_scratchpad();
             }
             Err(err) => self.warn(err),
         }

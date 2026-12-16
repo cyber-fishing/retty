@@ -141,7 +141,7 @@ fn button(ui: &Ui, node: El) -> El {
 }
 
 pub const SIDEBAR_WIDTH: f32 = 226.0;
-const DRAWER_WIDTH: f32 = 420.;
+const DRAWER_WIDTH: f32 = 408.;
 const TITLEBAR_HEIGHT: f32 = 52.0;
 pub fn sidebar_width(width: f32) -> f32 {
     if width < 940. {
@@ -402,18 +402,8 @@ fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
     kit
 }
 
-fn scratchpad_drawer_width(ui: &Ui, state: &AppState) -> f32 {
-    let max_w = (ui.panel.width - 18.).max(260.);
-    if state.scratchpad_open() && state.scratchpad.wide {
-        max_w
-    } else {
-        DRAWER_WIDTH.min(max_w)
-    }
-}
-
 fn drawer(ui: &Ui, state: &AppState, body: El) -> El {
-    let width = scratchpad_drawer_width(ui, state);
-    layer(ui, state, body, width, ui.panel.height, true)
+    layer(ui, state, body, DRAWER_WIDTH, ui.panel.height, true)
 }
 
 // Transient messages never participate in layout, hit testing or focus.
@@ -510,6 +500,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         panel(ui, state, &mut overlays)
     };
     let toast_over_panel = overlay.is_some();
+    let tab_scratchpad = scratchpad::view(ui, state, bar_width, &mut overlays);
     let main = col()
         .key("main")
         .grow(1.)
@@ -520,7 +511,8 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(c(ui.terminal.background))
         .child(panes::workspace(ui, state))
         .children(link_preview(ui, state))
-        .children(search_bar(ui, state));
+        .children(search_bar(ui, state))
+        .children(tab_scratchpad);
     let workspace = col()
         .key("workspace")
         .min_w(0.)
@@ -541,7 +533,9 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let app_root = col()
         .key("app")
         .on_paste_content(|s: &mut AppState, content, _| {
-            if let Some(id) = s.focused_id() {
+            if s.terminal_active()
+                && let Some(id) = s.focused_id()
+            {
                 s.paste_clipboard(id, content)
             }
         })

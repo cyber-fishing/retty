@@ -99,7 +99,15 @@ impl AppState {
             }
             self.save();
         }
-        self.focus_requested = true;
+        if let Some(scope) = self.session_scope(id)
+            && self.scratchpad.is_open(id)
+        {
+            let split_capable = self.scratchpad_split_capable();
+            self.scratchpad.sync_visible_for(&scope, split_capable);
+            self.focus_requested = false;
+        } else {
+            self.focus_requested = true;
+        }
     }
 
     pub fn focus_slot(&mut self, slot: usize) {

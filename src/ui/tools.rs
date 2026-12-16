@@ -1063,7 +1063,6 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
     use crate::app::DrawerTab;
     #[cfg(unix)]
     let inbox_count = state.inbox.unread() + state.inbox.pending();
-    let scratch_count = state.scratchpad.unread();
     let mut group = row()
         .key("drawer-tabs")
         .grow(1.)
@@ -1074,6 +1073,7 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
         .px(3.)
         .fill(ui.field_bg)
         .radius(9.);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut tabs: Vec<(
         &'static str,
         &'static rune::Icon,
@@ -1097,14 +1097,6 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
         DrawerTab::Inbox,
         inbox_count,
         "drawer-inbox-count",
-    ));
-    tabs.push((
-        "drawer-tab-scratchpad",
-        &DOCUMENT,
-        tr!(ui, "scratchpad.title"),
-        DrawerTab::Scratchpad,
-        scratch_count,
-        "drawer-scratchpad-count",
     ));
     for (key, icon, label, choice, badge, badge_key) in tabs {
         let selected = state.drawer_tab == choice;
@@ -1205,20 +1197,6 @@ pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> 
             },
         ));
     }
-    if state.scratchpad_open() {
-        let wide = state.scratchpad.wide;
-        header = header.child(glyph_button(
-            ui,
-            "scratchpad-wide-toggle",
-            if wide {
-                tr!(ui, "scratchpad.narrow")
-            } else {
-                tr!(ui, "scratchpad.widen")
-            },
-            if wide { &SHRINK } else { &EXPAND },
-            |s, _| s.scratchpad.toggle_wide(),
-        ));
-    }
     header = header.child(glyph_button(
         ui,
         "close-panel",
@@ -1231,8 +1209,9 @@ pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> 
         crate::app::DrawerTab::Connections => connections_body(ui, state),
         #[cfg(unix)]
         crate::app::DrawerTab::Inbox => super::inbox::body(ui, state, overlays),
-        crate::app::DrawerTab::Scratchpad => super::scratchpad::body(ui, state, overlays),
     };
+    #[cfg(not(unix))]
+    let _ = overlays;
 
     col()
         .key("right-drawer")
