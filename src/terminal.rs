@@ -465,7 +465,6 @@ pub struct TerminalSession {
     pending_input: std::cell::Cell<usize>,
     /// Changes when recovery replaces the backend, unlike input_version which
     /// changes for every user edit.
-    #[cfg_attr(not(unix), allow(dead_code))]
     instance: u64,
     status: SessionStatus,
     #[cfg(unix)]
@@ -899,7 +898,6 @@ impl TerminalSession {
         self.input_version.get()
     }
 
-    #[cfg(unix)]
     pub(crate) fn instance(&self) -> u64 {
         self.instance
     }
