@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        15
+        16
     };
 }
 
@@ -81,6 +81,11 @@ impl DaemonInfo {
     /// Protocol 14 adds live Reply Preferences (`PREFS.md`) and Agent Self-Registration.
     pub fn supports_agents(&self) -> bool {
         (14..=PROTOCOL_VERSION).contains(&self.protocol)
+    }
+
+    /// Protocol 16 adds portable conversation identities and fenced hook writes.
+    pub fn supports_conversations(&self) -> bool {
+        (16..=PROTOCOL_VERSION).contains(&self.protocol)
     }
 
     /// Protocol 15 binds each registration and revocation to one live PTY.
@@ -373,6 +378,8 @@ pub(crate) enum Request {
     /// After `Response::Ack`, the caller streams `body_bytes` UTF-8 Markdown
     /// followed by each image's exact raw bytes in `images` order.
     PostNote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_id: Option<SessionId>,
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
@@ -385,6 +392,12 @@ pub(crate) enum Request {
     /// Lists or live-watches stored Scratchpad notes on this daemon.
     Notes {
         watch: bool,
+    },
+    /// Fetch the next page outside the live window for this writer (oldest first).
+    ConversationHistory {
+        session_id: SessionId,
+        binding_id: SessionId,
+        after: Option<crate::NoteId>,
     },
     /// Streams one bundled image blob belonging to a stored note after `Response::Ack`.
     FetchNoteImage {
@@ -415,6 +428,8 @@ pub(crate) enum Request {
     },
     /// Protocol 15. A distinct request prevents old daemons from deleting every sibling.
     UnregisterAgent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_id: Option<SessionId>,
         id: String,
         session_id: SessionId,
     },

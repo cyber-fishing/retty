@@ -60,6 +60,9 @@ pub struct Note {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// Stable per harness and conversation. Only the daemon may assign this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_key: Option<String>,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<NoteImage>,
@@ -115,6 +118,9 @@ impl Note {
     pub fn validate(&self) -> io::Result<()> {
         if self.id.is_nil() {
             return Err(invalid("nil note id"));
+        }
+        if let Some(key) = &self.conversation_key {
+            check_sha256(key)?;
         }
         if self.title.len() > MAX_NOTE_TITLE_BYTES || self.title.chars().any(char::is_control) {
             return Err(invalid("invalid note title"));
@@ -396,6 +402,9 @@ fn remove_note_dir(dir: &Path) {
 struct Store {
     /// Newest note first.
     items: VecDeque<Note>,
+    /// Eviction from the live subscription must not delete a bound conversation
+    /// or its images. Only retain the index in memory, oldest first.
+    older: Vec<(NoteId, String)>,
 }
 
 pub(crate) struct Notes {
@@ -415,29 +424,78 @@ impl Notes {
                 if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                     continue;
                 }
-                let meta_path = entry.path().join("note.json");
-                let Ok(raw) = fs::read(&meta_path) else {
-                    continue;
-                };
-                let Ok(note) = serde_json::from_slice::<Note>(&raw) else {
-                    continue;
-                };
-                if note.validate().is_ok() {
-                    loaded.push(note);
+                let name = entry.file_name();
+                if let Some(id) = name.to_str().and_then(|s| s.parse::<NoteId>().ok())
+                    && name == std::ffi::OsStr::new(&id.to_string())
+                    && let Ok(note) = Self::read_note(&dir, id)
+                {
+                    loaded.push((note.created_at, id, note.conversation_key));
                 }
             }
         }
         // Newest first.
-        loaded.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-        loaded.truncate(MAX_STORED_NOTES);
+        loaded.sort_unstable_by(|a, b| b.cmp(a));
+        let mut store = Store::default();
+        for (_, id, key) in loaded {
+            if store.items.len() < MAX_STORED_NOTES {
+                if let Ok(note) = Self::read_note(&dir, id) {
+                    store.items.push_back(note);
+                }
+            } else if let Some(key) = key {
+                store.older.push((id, key));
+            }
+        }
+        store.older.reverse();
         let (changed, _) = watch::channel(());
         Self {
             dir,
-            store: Mutex::new(Store {
-                items: loaded.into(),
-            }),
+            store: Mutex::new(store),
             changed,
         }
+    }
+
+    fn read_note(dir: &Path, id: NoteId) -> io::Result<Note> {
+        let path = dir.join(id.to_string()).join("note.json");
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?;
+        let note: Note = serde_json::from_reader(io::BufReader::new(file))?;
+        note.validate()?;
+        if note.id != id {
+            return Err(invalid("note id mismatch"));
+        }
+        Ok(note)
+    }
+
+    pub fn history(&self, key: &str, after: Option<NoteId>) -> io::Result<Vec<Note>> {
+        let ids: Vec<_> = {
+            let store = self.store.lock().unwrap();
+            let start = match after {
+                Some(cursor) => store
+                    .older
+                    .iter()
+                    .position(|(id, k)| *id == cursor && k == key)
+                    .map_or(store.older.len(), |i| i + 1),
+                None => 0,
+            };
+            // Bound the response even for heavily escaped JSON bodies.
+            store.older[start..]
+                .iter()
+                .filter(|(_, k)| k == key)
+                .take(8)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        ids.into_iter()
+            .map(|id| {
+                let note = Self::read_note(&self.dir, id)?;
+                if note.conversation_key.as_deref() != Some(key) {
+                    return Err(invalid("conversation mismatch"));
+                }
+                Ok(note)
+            })
+            .collect()
     }
 
     pub fn list(&self) -> Vec<Note> {
@@ -447,6 +505,7 @@ impl Notes {
     pub fn delete(&self, id: NoteId) -> io::Result<()> {
         let removed = {
             let mut store = self.store.lock().unwrap();
+            store.older.retain(|(old, _)| *old != id);
             let before = store.items.len();
             store.items.retain(|n| n.id != id);
             store.items.len() != before
@@ -461,7 +520,9 @@ impl Notes {
     pub fn clear(&self) -> io::Result<()> {
         let ids: Vec<NoteId> = {
             let mut store = self.store.lock().unwrap();
-            store.items.drain(..).map(|n| n.id).collect()
+            let mut ids: Vec<_> = store.older.drain(..).map(|(id, _)| id).collect();
+            ids.extend(store.items.drain(..).map(|n| n.id));
+            ids
         };
         for id in ids {
             remove_note_dir(&self.dir.join(id.to_string()));
@@ -474,7 +535,11 @@ impl Notes {
         &self,
         mut stream: UnixStream,
         title: String,
-        session_id: Option<SessionId>,
+        target: (
+            Option<SessionId>,
+            Option<SessionId>,
+            &crate::agents::AgentRegistry,
+        ),
         prompt: Option<String>,
         body_bytes: u64,
         images: Vec<NoteImageOffer>,
@@ -483,7 +548,7 @@ impl Notes {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
-        let result = self.receive_post(&mut stream, title, session_id, prompt, body_bytes, images);
+        let result = self.receive_post(&mut stream, title, target, prompt, body_bytes, images);
         match result {
             Ok(note) => write_message(&mut stream, &Response::Note(note), RESPONSE_LIMIT),
             Err(err) => write_message(&mut stream, &Response::error(&err), RESPONSE_LIMIT),
@@ -494,11 +559,17 @@ impl Notes {
         &self,
         stream: &mut UnixStream,
         title: String,
-        session_id: Option<SessionId>,
+        target: (
+            Option<SessionId>,
+            Option<SessionId>,
+            &crate::agents::AgentRegistry,
+        ),
         prompt: Option<String>,
         body_bytes: u64,
         images: Vec<NoteImageOffer>,
     ) -> io::Result<Note> {
+        let (session_id, binding_id, agents) = target;
+        agents.with_binding(session_id, binding_id, |_| Ok(()))?;
         let title = sanitize_title(&title);
         let prompt = prompt
             .map(|p| p.replace("\r\n", "\n").trim().to_owned())
@@ -579,25 +650,28 @@ impl Notes {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let note = Note {
-                id,
-                title,
-                body,
-                prompt,
-                session_id,
-                created_at,
-                images: stored_images,
-            };
-            note.validate()?;
+            agents.with_binding(session_id, binding_id, |conversation_key| {
+                let note = Note {
+                    conversation_key,
+                    id,
+                    title,
+                    body,
+                    prompt,
+                    session_id,
+                    created_at,
+                    images: stored_images,
+                };
+                note.validate()?;
 
-            let json = serde_json::to_vec(&note)?;
-            let tmp_meta = entry_dir.join("note.json.tmp");
-            let mut meta_file = private_file(&tmp_meta)?;
-            meta_file.write_all(&json)?;
-            meta_file.sync_all()?;
-            drop(meta_file);
-            fs::rename(&tmp_meta, entry_dir.join("note.json"))?;
-            Ok(note)
+                let json = serde_json::to_vec(&note)?;
+                let tmp_meta = entry_dir.join("note.json.tmp");
+                let mut meta_file = private_file(&tmp_meta)?;
+                meta_file.write_all(&json)?;
+                meta_file.sync_all()?;
+                drop(meta_file);
+                fs::rename(&tmp_meta, entry_dir.join("note.json"))?;
+                Ok(note)
+            })
         })();
 
         let note = match outcome {
@@ -614,7 +688,11 @@ impl Notes {
             let mut old = Vec::new();
             while store.items.len() > MAX_STORED_NOTES {
                 if let Some(dropped) = store.items.pop_back() {
-                    old.push(dropped.id);
+                    if let Some(key) = dropped.conversation_key {
+                        store.older.push((dropped.id, key));
+                    } else {
+                        old.push(dropped.id);
+                    }
                 }
             }
             old
@@ -639,11 +717,15 @@ impl Notes {
             let result = (|| -> io::Result<u64> {
                 check_sha256(sha256)?;
                 let store = self.store.lock().unwrap();
-                let note = store
-                    .items
-                    .iter()
-                    .find(|n| n.id == note_id)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "note not found"))?;
+                let from_disk;
+                let note = if let Some(live) = store.items.iter().find(|n| n.id == note_id) {
+                    live
+                } else if store.older.iter().any(|(id, _)| *id == note_id) {
+                    from_disk = Self::read_note(&self.dir, note_id)?;
+                    &from_disk
+                } else {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "note not found"));
+                };
                 let img = note
                     .images
                     .iter()
@@ -732,6 +814,44 @@ mod tests {
                 "/tmp/confusion_matrix.svg",
                 "./charts/my plot.webp",
             ]
+        );
+    }
+
+    #[test]
+    fn reopen_indexes_only_bound_history_and_respects_deletions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("daemon.sock");
+        let key = "a".repeat(64);
+        let dir = socket.with_added_extension("notes");
+        for i in 0..MAX_STORED_NOTES + 11 {
+            let id = NoteId::new_v4();
+            let note = Note {
+                id,
+                title: "test".into(),
+                body: i.to_string(),
+                prompt: None,
+                session_id: None,
+                conversation_key: (i != 1).then(|| key.clone()),
+                created_at: i as u64,
+                images: vec![],
+            };
+            let folder = dir.join(id.to_string());
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("note.json"), serde_json::to_vec(&note).unwrap()).unwrap();
+        }
+        let notes = Notes::open(&socket);
+        assert_eq!(notes.list().len(), MAX_STORED_NOTES);
+        let first = notes.history(&key, None).unwrap();
+        assert_eq!(first.len(), 8);
+        assert_eq!(first[0].body, "0");
+        assert_eq!(first[1].body, "2");
+        assert_eq!(notes.history(&key, Some(first[7].id)).unwrap().len(), 2);
+        assert!(notes.history(&"b".repeat(64), None).unwrap().is_empty());
+        notes.delete(first[0].id).unwrap();
+        drop(notes);
+        assert_eq!(
+            Notes::open(&socket).history(&key, None).unwrap()[0].body,
+            "2"
         );
     }
 

@@ -356,6 +356,12 @@ fn registered_agents_card(ui: &Ui, state: &AppState) -> El {
         let host_for_del = agent.host.clone();
         let id_for_del = agent.id.clone();
         let session = agent.session_id.clone();
+        let binding = agent.binding_id.clone();
+        subtitle_parts.push(if agent.conversation_key.is_some() {
+            tr!(ui, "scratchpad.conversationBound").to_owned()
+        } else {
+            tr!(ui, "scratchpad.terminalOnly").to_owned()
+        });
         let suffix = session
             .as_ref()
             .map_or_else(String::new, |sid| format!("-{sid}"));
@@ -411,6 +417,7 @@ fn registered_agents_card(ui: &Ui, state: &AppState) -> El {
                                     &host_for_del,
                                     &id_for_del,
                                     session.clone(),
+                                    binding.clone(),
                                 );
                             })
                             .child(symbol(&CLOSE, 10., ui.muted)),

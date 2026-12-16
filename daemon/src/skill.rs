@@ -14,8 +14,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Comma-separated capability tokens advertised in `RETTY_CAPABILITIES`.
-pub const CAPABILITIES: &str =
-    "note,note-images,capture,prefs,verify,register,math,mermaid,send,inbox,mesh";
+pub const CAPABILITIES: &str = "note,note-images,capture,prefs,verify,register,conversation-binding,math,mermaid,send,inbox,mesh";
 
 /// Slim, low-token runtime Skill document synced to `$RETTY_SKILL` and `retty skill`.
 pub const SKILL_MD: &str = r#"---
@@ -36,8 +35,10 @@ description: >
 ## On every new terminal session
 
 - Require the inherited RETTY_SOCKET, executable RETTY_CLI and RETTY_SESSION_ID together. Never invent or borrow a session ID, socket, or executable. Without a complete context, continue normally in chat without posting to a Scratchpad.
+- Check the current registration first. On protocol 16 with a stable native conversation ID add `--agent-session-id "$THREAD"` to both registration commands. Match both IDs. Keep the returned binding_id for capture, manual notes and cleanup. Never replace a named binding with a bare --ensure.
 - Once per session, run `"$RETTY_CLI" register --ensure --name "YOUR_AGENT_NAME" --json` with your actual stable name and the same ID and hook modes used at setup. Check that the returned session_id matches RETTY_SESSION_ID. Repeating --ensure preserves existing checks. A different terminal needs its own registration, even on the same host.
 - If registration fails, keep the answer in chat. Inspect `"$RETTY_CLI" context --json` in this terminal. Never claim delivery or silently edit harness configuration. Use `"$RETTY_CLI" skill --setup` only for installation or repair.
+- For conversation bindings, append `--binding-id "$BINDING"` to capture, note and agents --delete. Reject late events for another conversation. Without a stable native ID keep the pad local to this PTY.
 - When an agent-end hook is supported, release this binding with `"$RETTY_CLI" agents --delete YOUR_AGENT_ID` in the same session, never on each turn.
 
 ## Live Reply Preferences & Pre-Reply Self-Review
@@ -86,6 +87,16 @@ fi
 ```
 
 The command checks membership in a running PTY. Never copy identifiers from another shell. Verify that the response from a manual run matches RETTY_SESSION_ID. Run the full verification below on installation and after changing hooks. Do not run diagnostic probes on each turn.
+
+### Protocol 16: resume the correct Scratchpad
+
+Use the main harness conversation ID only when stable across resume. Check the native hook payload for `session_id`, `sessionId` or `conversationId`. Never infer it from a directory, PTY, timestamp, user prompt or turn. Ignore subagent events. Without a stable ID or on protocol 15 use the PTY-only examples below.
+
+For a named conversation adapt the examples in steps 2 and 5 as follows.
+
+1. At startup and resume, add `--agent-session-id "$THREAD"` to `register --ensure` and `register --verify-json "$report"`. Read the JSON response instead of discarding it. Verify session_id against RETTY_SESSION_ID and agent_session_id against the native conversation. Save the returned binding_id privately per host, PTY, harness and conversation. A new PTY taking over invalidates the earlier binding.
+2. On a real Stop check the event belongs to the same conversation and use `"$RETTY_CLI" capture --binding-id "$BINDING"`. Use the same flag on manual `note` commands. Never retrieve an arbitrary current writer for a late event. Verification sends a synthetic Stop without a conversation ID, which uses unbound capture and must not appear in a named pad.
+3. On session end call `"$RETTY_CLI" agents --delete "$AGENT_ID" --binding-id "$BINDING"` from the original terminal. Discard the cached token. Never retry a stale write without its token.
 
 ## Step 2: Wire the Turn-End Auto-Capture Hook (`retty capture`)
 
@@ -223,6 +234,9 @@ mod tests {
         assert!(SKILL_MD.contains("register --ensure"));
         assert!(SKILL_MD.contains("RETTY_SESSION_ID"));
         assert!(SETUP_MD.contains("session-start hook"));
+        for flag in ["--agent-session-id", "--binding-id"] {
+            assert!(SKILL_MD.contains(flag) && SETUP_MD.contains(flag));
+        }
         assert!(SKILL_MD.contains("retty note"));
         assert!(SKILL_MD.contains("capture"));
         assert!(SKILL_MD.contains("LaTeX"));

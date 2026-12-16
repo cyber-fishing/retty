@@ -8,17 +8,17 @@ use std::path::{Path, PathBuf};
 
 pub const FILE_HELP: &str = "  retty sessions                   list hosted terminals
   retty observe SESSION_ID         follow a read-only screen, Ctrl+C to leave
-  retty note [--title TITLE] [--file PATH] [--cwd DIR] [--json]
+  retty note [--binding-id UUID] [--title TITLE] [--file PATH] [--cwd DIR] [--json]
                                    push Markdown (+ LaTeX math & auto-bundled images) to Scratchpad
-  retty capture [--cwd DIR] [--title TITLE] [--dry-run] [JSON]
+  retty capture [--binding-id UUID] [--cwd DIR] [--title TITLE] [--dry-run] [JSON]
                                    turn-end hook sink: zero-token auto-capture into this tab's Scratchpad
   retty prefs [--hook] [--format auto|plain|inject-steps|additional-context] [--json]
                                    read live user Reply Preferences synced from Retty Settings
   retty verify [--json] [--hook-cmd CMD] [--prefs-hook-cmd CMD] [--transcript PATH]
                                    run end-to-end bootstrap diagnostics with structured fix hints
-  retty register --name NAME [--ensure] [--hook-mode MODE] [--prefs-mode MODE] [--verify-json PATH|-]
+  retty register --name NAME [--agent-session-id ID] [--ensure] [--hook-mode MODE] [--prefs-mode MODE] [--verify-json PATH|-]
                                    self-register this Agent's profile and verified health status
-  retty agents [--json] [--delete ID]
+  retty agents [--json] [--delete ID [--binding-id UUID]]
                                    list or remove self-registered Agent profiles on this daemon
   retty notes [--json]             list stored Scratchpad notes on this daemon
   retty skill [--setup]            print slim runtime SKILL.md (or full --setup bootstrap guide)
@@ -832,7 +832,9 @@ fn note_cli(
     implicit: bool,
 ) -> io::Result<()> {
     use std::io::Read;
-    let usage = "usage: retty note [--title TITLE] [--file PATH] [--cwd DIR] [--json]";
+    let usage =
+        "usage: retty note [--binding-id UUID] [--title TITLE] [--file PATH] [--cwd DIR] [--json]";
+    let mut binding_id = None;
     let mut title: Option<String> = None;
     let mut file_path: Option<PathBuf> = None;
     let mut cwd: Option<PathBuf> = None;
@@ -840,6 +842,12 @@ fn note_cli(
     while let Some(arg) = args.next() {
         if arg == "--json" {
             json = true;
+        } else if arg == "--binding-id" {
+            binding_id = Some(
+                args.next()
+                    .and_then(|v| v.to_str()?.parse().ok())
+                    .ok_or_else(|| invalid("invalid binding id"))?,
+            );
         } else if arg == "--title" {
             let val = args
                 .next()
@@ -925,8 +933,16 @@ fn note_cli(
     if implicit {
         ensure_installed(socket)?;
     }
-    let note = Client::post_note(socket, resolved_title, session_id, &body, &mut bundled)
-        .map_err(|e| Error::new(e.kind(), format!("post note via {}: {e}", socket.display())))?;
+    let note = Client::post_bound_note(
+        socket,
+        resolved_title,
+        session_id,
+        binding_id,
+        None,
+        &body,
+        &mut bundled,
+    )
+    .map_err(|e| Error::new(e.kind(), format!("post note via {}: {e}", socket.display())))?;
 
     if json {
         let out = serde_json::json!({
@@ -1107,7 +1123,13 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     }
     let inbox_files = crate::cache::inbox().unwrap_or_default();
     if json {
+        let pty = session_id.as_deref().and_then(|id| id.parse().ok());
+        let current = registered_agents
+            .iter()
+            .find(|a| pty.is_some() && a.session_id == pty);
         let payload = serde_json::json!({
+            "agent_session_id": current.and_then(|a| a.agent_session_id.as_deref()),
+            "binding_id": current.and_then(|a| a.binding_id),
             "in_retty": in_retty,
             "term_program": term_program,
             "version": env!("CARGO_PKG_VERSION"),
@@ -1122,7 +1144,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "daemon_connected": daemon_connected,
             "daemon_protocol": daemon_protocol,
             "notes_count": notes_count,
-            "session_agents": registered_agents.iter().filter(|agent| agent.session_id.is_some() && agent.session_id == session_id.as_deref().and_then(|id|id.parse().ok())).map(|a|a.id.as_str()).collect::<Vec<_>>(),
+            "session_agents": current.map(|a|a.id.as_str()).into_iter().collect::<Vec<_>>(),
             "registered_agents": registered_agents,
             "inbox_count": inbox_files.len(),
         });

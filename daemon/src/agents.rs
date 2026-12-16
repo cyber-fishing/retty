@@ -73,6 +73,12 @@ pub struct AgentProfile {
     /// Active PTY binding. Older persisted installation metadata may have no session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// Opaque harness conversation id, never a PTY id or a display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
+    /// Issued by this daemon. Changes when ownership moves, including A → B → A.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<SessionId>,
     /// Reply capture mode: `turn-end-hook` | `manual-note` | `none`.
     #[serde(default)]
     pub hook_mode: String,
@@ -92,6 +98,17 @@ pub struct AgentProfile {
 }
 
 impl AgentProfile {
+    /// Host scoping is supplied by the desktop. Do not slugify opaque IDs.
+    pub fn conversation_key(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let thread = self.agent_session_id.as_ref()?;
+        let mut hasher = Sha256::new();
+        hasher.update(self.id.as_bytes());
+        hasher.update([0]);
+        hasher.update(thread.as_bytes());
+        Some(format!("{:x}", hasher.finalize()))
+    }
+
     pub fn sanitize_and_validate(mut self) -> io::Result<Self> {
         self.name = sanitize_single_line(&self.name, 64);
         if self.name.is_empty() {
@@ -106,6 +123,22 @@ impl AgentProfile {
             return Err(invalid_input(
                 "agent id must contain alphanumeric characters",
             ));
+        }
+        if let Some(thread) = &self.agent_session_id {
+            if thread.is_empty()
+                || thread.len() > 512
+                || thread.trim() != thread
+                || thread.chars().any(char::is_control)
+            {
+                return Err(invalid_input(
+                    "expected a nonempty agent session id of at most 512 bytes",
+                ));
+            }
+            if self.session_id.is_none() || thread.parse::<SessionId>().ok() == self.session_id {
+                return Err(invalid_input(
+                    "agent session id must be distinct from the PTY",
+                ));
+            }
         }
         self.id = raw_id;
         self.version = self
@@ -281,17 +314,30 @@ impl AgentRegistry {
             ));
         }
         let mut items = self.items.lock().unwrap();
-        if ensure
-            && let Some(existing) = items
-                .iter()
-                .find(|a| a.session_id == Some(sid) && a.id == clean.id && a.fail_count() == 0)
-        {
-            return Ok(existing.clone());
+        let existing = items.iter().find(|a| {
+            a.session_id == Some(sid)
+                && a.id == clean.id
+                && a.agent_session_id == clean.agent_session_id
+                && a.fail_count() == 0
+        });
+        if ensure && let Some(current) = existing {
+            return Ok(current.clone());
         }
+        // Never accept a binding token chosen by the registering client.
+        clean.binding_id = clean.agent_session_id.as_ref().map(|_| {
+            existing
+                .and_then(|a| a.binding_id)
+                .unwrap_or_else(SessionId::new_v4)
+        });
         clean.updated_at = now_secs();
         let mut next = items.clone();
-        // A terminal has a single current Agent. The same Agent may occupy many terminals.
-        next.retain(|a| a.session_id != Some(sid) && !(a.session_id.is_none() && a.id == clean.id));
+        // Replace both ends in one snapshot. Two anonymous terminals never match.
+        next.retain(|a| {
+            let same_thread =
+                clean.agent_session_id.is_some() && a.agent_session_id == clean.agent_session_id;
+            a.session_id != Some(sid)
+                && !(a.id == clean.id && (a.session_id.is_none() || same_thread))
+        });
         if next.len() >= MAX_REGISTERED_AGENTS {
             if let Some(index) = next
                 .iter()
@@ -317,11 +363,41 @@ impl AgentRegistry {
         Ok(())
     }
 
+    /// Validate again at commit after receiving any images. Do not hold this
+    /// lock across socket I/O. Unscoped notes never enter a named conversation.
+    pub(crate) fn with_binding<T>(
+        &self,
+        sid: Option<SessionId>,
+        token: Option<SessionId>,
+        f: impl FnOnce(Option<String>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let Some(token) = token else { return f(None) };
+        let items = self.items.lock().unwrap();
+        let key = items
+            .iter()
+            .find(|a| sid.is_some() && a.session_id == sid && a.binding_id == Some(token))
+            .and_then(AgentProfile::conversation_key)
+            .ok_or_else(|| invalid_input("expired or mismatched agent binding"))?;
+        f(Some(key))
+    }
+
     pub fn delete(&self, id: &str, session: Option<SessionId>) -> io::Result<()> {
+        self.delete_bound(id, session, None)
+    }
+
+    pub(crate) fn delete_bound(
+        &self,
+        id: &str,
+        session: Option<SessionId>,
+        token: Option<SessionId>,
+    ) -> io::Result<()> {
         let target = slugify_id(id);
         let mut items = self.items.lock().unwrap();
         let mut next = items.clone();
-        next.retain(|a| a.id != target || (session.is_some() && a.session_id != session));
+        next.retain(|a| {
+            a.id != target
+                || (session.is_some() && (a.session_id != session || a.binding_id != token))
+        });
         if next.len() != items.len() {
             self.commit(&mut items, next)?
         }
@@ -579,7 +655,7 @@ pub fn register_cli(
     mut args: impl Iterator<Item = OsString>,
     explicit_socket: Option<&Path>,
 ) -> io::Result<()> {
-    let usage = "usage: retty register --name NAME [--id ID] [--ensure] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
+    let usage = "usage: retty register --name NAME [--id ID] [--agent-session-id ID] [--ensure] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
     let mut id = String::new();
     let mut name = String::new();
     let mut version: Option<String> = None;
@@ -589,12 +665,20 @@ pub fn register_cli(
     let mut hook_path: Option<String> = None;
     let mut capabilities: Vec<String> = Vec::new();
     let mut ensure = false;
+    let mut agent_session_id = None;
     let mut verify_source: Option<String> = None;
     let mut json_mode = false;
 
     while let Some(arg) = args.next() {
         if arg == "--json" {
             json_mode = true;
+        } else if arg == "--agent-session-id" {
+            agent_session_id = Some(next_utf8(&mut args, "--agent-session-id")?);
+        } else if let Some(v) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--agent-session-id="))
+        {
+            agent_session_id = Some(v.to_owned());
         } else if arg == "--ensure" {
             ensure = true;
         } else if arg == "--name" {
@@ -685,6 +769,8 @@ pub fn register_cli(
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "RETTY_SOCKET is not set"))?;
 
     let profile = AgentProfile {
+        agent_session_id: agent_session_id.clone(),
+        binding_id: None,
         id,
         name,
         version,
@@ -700,13 +786,22 @@ pub fn register_cli(
     .sanitize_and_validate()?;
 
     let mut client = Client::connect(&sock)?;
-    if !client.hello()?.supports_session_agents() {
+    let info = client.hello()?;
+    if agent_session_id.is_some() && !info.supports_conversations() {
+        return Err(invalid_input(
+            "conversation registration requires Retty daemon protocol 16",
+        ));
+    }
+    if !info.supports_session_agents() {
         return Err(invalid_input(
             "session registration requires Retty daemon protocol 15 or later; reconnect to upgrade",
         ));
     }
     let registered = client.register_session_agent(profile, ensure)?;
-    if registered.session_id != session_id {
+    if registered.session_id != session_id
+        || registered.agent_session_id != agent_session_id
+        || registered.binding_id.is_some() != agent_session_id.is_some()
+    {
         return Err(invalid_input("daemon returned a different session"));
     }
     if json_mode {
@@ -730,13 +825,20 @@ pub fn agents_cli(
     mut args: impl Iterator<Item = OsString>,
     explicit_socket: Option<&Path>,
 ) -> io::Result<()> {
-    let usage = "usage: retty agents [--json] [--delete ID]";
+    let usage = "usage: retty agents [--json] [--delete ID [--binding-id UUID]]";
+    let mut binding_id = None;
     let mut json_mode = false;
     let mut delete_id: Option<String> = None;
 
     while let Some(arg) = args.next() {
         if arg == "--json" {
             json_mode = true;
+        } else if arg == "--binding-id" {
+            binding_id = Some(
+                next_utf8(&mut args, "--binding-id")?
+                    .parse()
+                    .map_err(|_| invalid_input("invalid binding id"))?,
+            );
         } else if arg == "--delete" {
             delete_id = Some(next_utf8(&mut args, "--delete")?);
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--delete=")) {
@@ -756,8 +858,8 @@ pub fn agents_cli(
     let mut client = Client::connect(&sock)?;
 
     if let Some(id) = delete_id {
-        if std::env::var_os("RETTY_SESSION_ID").is_some() {
-            client.unregister_agent(&id, current_session()?)?;
+        if binding_id.is_some() || std::env::var_os("RETTY_SESSION_ID").is_some() {
+            client.unregister_binding(&id, current_session()?, binding_id)?;
         } else {
             client.delete_agent(&id)?;
         }
@@ -1014,6 +1116,8 @@ mod tests {
                     name: "Claude Code".into(),
                     version: Some("1.0".into()),
                     session_id: Some(sid),
+                    agent_session_id: None,
+                    binding_id: None,
                     hook_mode: "turn-end-hook".into(),
                     prefs_mode: "hook-inject".into(),
                     skill_path: Some("~/.claude/skills/retty/SKILL.md".into()),

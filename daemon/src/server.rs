@@ -364,6 +364,7 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     .await;
             }
             Ok(Request::PostNote {
+                binding_id,
                 title,
                 session_id,
                 prompt,
@@ -375,9 +376,14 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     .map_err(io::Error::other)?
                     .into_std()?;
                 return blocking(move || {
-                    state
-                        .notes
-                        .serve_post(socket, title, session_id, prompt, body_bytes, images)
+                    state.notes.serve_post(
+                        socket,
+                        title,
+                        (session_id, binding_id, &state.agents),
+                        prompt,
+                        body_bytes,
+                        images,
+                    )
                 })
                 .await;
             }
@@ -576,6 +582,18 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         }),
         Request::Outbox { watch: false } => Response::Files(state.outbox.list()),
         Request::Notes { watch: false } => Response::Notes(state.notes.list()),
+        Request::ConversationHistory {
+            session_id,
+            binding_id,
+            after,
+        } => {
+            let state = state.clone();
+            let key = state
+                .agents
+                .with_binding(Some(session_id), Some(binding_id), Ok)?
+                .ok_or_else(|| protocol::invalid("missing conversation binding"))?;
+            Response::Notes(blocking(move || state.notes.history(&key, after)).await?)
+        }
         Request::DeleteNote { id } => {
             let state = state.clone();
             blocking(move || state.notes.delete(id)).await?;
@@ -599,9 +617,13 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             Response::Agent(registered)
         }
         Request::Agents { watch: false } => active_agents(state).await?,
-        Request::UnregisterAgent { id, session_id } => {
+        Request::UnregisterAgent {
+            id,
+            session_id,
+            binding_id,
+        } => {
             let state = state.clone();
-            blocking(move || state.agents.delete(&id, Some(session_id))).await?;
+            blocking(move || state.agents.delete_bound(&id, Some(session_id), binding_id)).await?;
             Response::Ack
         }
         Request::DeleteAgent { id } => {

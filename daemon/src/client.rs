@@ -678,6 +678,19 @@ impl Client {
         note_list(self.call(&Request::Notes { watch: false })?)
     }
 
+    pub fn conversation_history(
+        &mut self,
+        session_id: SessionId,
+        binding_id: SessionId,
+        after: Option<crate::NoteId>,
+    ) -> io::Result<Vec<crate::Note>> {
+        note_list(self.call(&Request::ConversationHistory {
+            session_id,
+            binding_id,
+            after,
+        })?)
+    }
+
     pub fn delete_note(&mut self, id: crate::NoteId) -> io::Result<()> {
         self.ack(&Request::DeleteNote { id })
     }
@@ -742,7 +755,22 @@ impl Client {
     }
 
     pub fn unregister_agent(&mut self, id: &str, session_id: SessionId) -> io::Result<()> {
+        self.unregister_binding(id, session_id, None)
+    }
+
+    pub fn unregister_binding(
+        &mut self,
+        id: &str,
+        session_id: SessionId,
+        binding_id: Option<SessionId>,
+    ) -> io::Result<()> {
+        if binding_id.is_some() && !self.hello()?.supports_conversations() {
+            return Err(io::Error::other(
+                "daemon does not support conversation bindings",
+            ));
+        }
         self.ack(&Request::UnregisterAgent {
+            binding_id,
             id: id.to_owned(),
             session_id,
         })
@@ -768,6 +796,18 @@ impl Client {
         path: &Path,
         title: String,
         session_id: Option<SessionId>,
+        prompt: Option<String>,
+        body: &str,
+        images: &mut [(crate::NoteImageOffer, std::fs::File)],
+    ) -> io::Result<crate::Note> {
+        Self::post_bound_note(path, title, session_id, None, prompt, body, images)
+    }
+
+    pub fn post_bound_note(
+        path: &Path,
+        title: String,
+        session_id: Option<SessionId>,
+        binding_id: Option<SessionId>,
         prompt: Option<String>,
         body: &str,
         images: &mut [(crate::NoteImageOffer, std::fs::File)],
@@ -815,7 +855,13 @@ impl Client {
         client
             .stream
             .set_write_timeout(Some(Duration::from_secs(60)))?;
+        if binding_id.is_some() && !client.hello()?.supports_conversations() {
+            return Err(io::Error::other(
+                "daemon does not support conversation bindings",
+            ));
+        }
         client.ack(&Request::PostNote {
+            binding_id,
             title,
             session_id,
             prompt,

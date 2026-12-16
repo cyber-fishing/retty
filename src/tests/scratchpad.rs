@@ -24,9 +24,19 @@ impl Drop for PadDaemon {
 #[cfg(unix)]
 impl PadDaemon {
     fn bind(&self, rt: &mut Runtime<AppState>, id: usize) {
-        retty_daemon::Client::connect(&self.sock)
+        self.identify(rt, id, None);
+    }
+    fn identify(
+        &self,
+        rt: &mut Runtime<AppState>,
+        id: usize,
+        thread: Option<&str>,
+    ) -> retty_daemon::AgentProfile {
+        let profile = retty_daemon::Client::connect(&self.sock)
             .unwrap()
             .register_agent(retty_daemon::AgentProfile {
+                agent_session_id: thread.map(str::to_owned),
+                binding_id: None,
                 id: "demo".into(),
                 name: "Demo".into(),
                 version: None,
@@ -40,8 +50,11 @@ impl PadDaemon {
                 updated_at: 0,
             })
             .unwrap();
-        assert!(wait(rt, |s| s.registered_scope(id).is_some()));
+        assert!(wait(rt, |s| s.registered_scope(id).is_some_and(
+            |scope| scope.conversation_key == profile.conversation_key()
+        )));
         rt.frame(0.2);
+        profile
     }
 }
 
@@ -690,6 +703,8 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
             name: "Antigravity".into(),
             version: Some("2.0".into()),
             session_id: Some(sid),
+            agent_session_id: None,
+            binding_id: None,
             hook_mode: "turn-end-hook".into(),
             prefs_mode: "hook-inject".into(),
             skill_path: Some("~/.gemini/config/skills/retty/SKILL.md".into()),
@@ -734,7 +749,7 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
     // Removing the agent updates both local UI and daemon store.
     rt.update(|s, _| {
         s.scratchpad
-            .delete_agent("local", "antigravity", Some(sid.to_string()))
+            .delete_agent("local", "antigravity", Some(sid.to_string()), None)
     });
     assert!(wait(&mut rt, |s| s.scratchpad.agents.is_empty()));
     let del_deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -763,6 +778,8 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
             name: "Demo Agent".into(),
             version: Some("1.0".into()),
             session_id: None,
+            conversation_key: None,
+            binding_id: None,
             hook_mode: "manual-note".into(),
             prefs_mode: "skill-read".into(),
             skill_path: None,
@@ -1130,6 +1147,27 @@ fn delayed_auto_submit_aborts_if_terminal_input_changes_or_agent_unregisters() {
 
 #[cfg(unix)]
 #[test]
+fn delayed_auto_submit_is_cancelled_when_the_same_agent_switches_conversation() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    daemon.identify(&mut rt, id, Some("thread-A"));
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("echo ONLY_A");
+        s.inject_scratchpad();
+        assert_eq!(s.pending_submits.len(), 1);
+        // Keep the timer from firing while the registry update is in flight.
+        s.pending_submits[0].fire_at = Some(1e6);
+    });
+    daemon.identify(&mut rt, id, Some("thread-B"));
+    assert!(rt.state.pending_submits.is_empty());
+    assert!(rt.state.session(id).unwrap().has_pending_input());
+}
+
+#[cfg(unix)]
+#[test]
 fn delayed_remote_completion_cannot_overwrite_an_edit_or_paste_into_another_tab() {
     let (daemon, state) = managed_state();
     let mut rt = runtime(state);
@@ -1173,4 +1211,237 @@ fn delayed_remote_completion_cannot_overwrite_an_edit_or_paste_into_another_tab(
         assert_eq!(s.session(a).unwrap().input_version(), latest);
         assert!(s.scratchpad_open());
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn conversation_rebind_recovers_only_its_own_draft_notes_and_pins() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let a = rt.state.focused_id().unwrap();
+    let original = daemon.identify(&mut rt, a, Some("thread-A"));
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        let step =
+            s.scratchpad
+                .commit_injected_step(a, "question".into(), vec!["diagram.png".into()]);
+        s.scratchpad.toggle_pin_step(a, &format!("sent:{step}"));
+        s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("secret A");
+    });
+    retty_daemon::Client::post_bound_note(
+        &daemon.sock,
+        "answer".into(),
+        original.session_id,
+        original.binding_id,
+        Some("question".into()),
+        "only A",
+        &mut [],
+    )
+    .unwrap();
+    assert!(wait(&mut rt, |s| s.scratchpad.pad(a).sent_steps[0]
+        .paired_note_id
+        .is_some()));
+    let old_scope = rt.state.registered_scope(a).unwrap();
+    daemon.identify(&mut rt, a, Some("thread-B"));
+    assert!(!rt.state.scratchpad_open());
+    assert!(rt.state.scratchpad.pad(a).composer.is_empty());
+    assert!(
+        rt.state
+            .scratchpad
+            .timeline_for(&rt.state.registered_scope(a).unwrap())
+            .is_empty()
+    );
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("secret B");
+        s.scratchpad.clear_timeline_for(&old_scope);
+        s.add_terminal();
+    });
+    rt.frame(0.2);
+    let b = rt.state.focused_id().unwrap();
+    assert_ne!(a, b);
+    daemon.identify(&mut rt, b, Some("thread-A"));
+    assert_eq!(rt.state.scratchpad.pad(a).composer.edit.text, "secret B");
+    assert_eq!(rt.state.scratchpad.pad(b).composer.edit.text, "secret A");
+    let history = rt
+        .state
+        .scratchpad
+        .timeline_for(&rt.state.registered_scope(b).unwrap());
+    assert_eq!(history.len(), 1);
+    assert!(history[0].pinned);
+    assert_eq!(history[0].note.as_ref().unwrap().body, "only A");
+    daemon.identify(&mut rt, a, Some("thread-A"));
+    assert!(rt.state.registered_scope(b).is_none());
+    assert!(rt.state.scratchpad.pad(b).composer.is_empty());
+    assert_eq!(rt.state.scratchpad.pad(a).composer.edit.text, "secret A");
+    daemon.bind(&mut rt, a);
+    assert!(rt.state.scratchpad.pad(a).composer.is_empty());
+    assert!(
+        rt.state
+            .scratchpad
+            .timeline_for(&rt.state.registered_scope(a).unwrap())
+            .is_empty()
+    );
+    daemon.identify(&mut rt, a, Some("thread-B"));
+    assert_eq!(rt.state.scratchpad.pad(a).composer.edit.text, "secret B");
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_on_a_different_pty_keeps_an_archived_conversation_after_note_eviction() {
+    let (daemon, state) = managed_state();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft.md");
+    std::fs::write(&path, "work").unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let a = rt.state.focused_id().unwrap();
+    let p = daemon.identify(&mut rt, a, Some("opaque/../thread"));
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        let step = s
+            .scratchpad
+            .commit_injected_step(a, "question".into(), vec![]);
+        s.scratchpad.toggle_pin_step(a, &format!("sent:{step}"));
+        s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("unsent");
+        s.scratchpad
+            .stage_dropped_files(a, vec![path.clone()], None);
+    });
+    retty_daemon::Client::post_bound_note(
+        &daemon.sock,
+        "title".into(),
+        p.session_id,
+        p.binding_id,
+        None,
+        "saved reply",
+        &mut [],
+    )
+    .unwrap();
+    assert!(wait(&mut rt, |s| s.scratchpad.pad(a).sent_steps[0]
+        .paired_note_id
+        .is_some()));
+    for i in 0..retty_daemon::notes::MAX_STORED_NOTES {
+        retty_daemon::Client::post_note(
+            &daemon.sock,
+            format!("other {i}"),
+            None,
+            "not ours",
+            &mut [],
+        )
+        .unwrap();
+    }
+    assert!(wait(&mut rt, |s| s
+        .scratchpad
+        .notes
+        .iter()
+        .any(|n| n.title == "other 31")));
+    rt.update(|s, _| s.close_terminal(a));
+    drop(rt);
+    let root = daemon._dir.path();
+    let files = std::fs::read_dir(root.join("scratchpads"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(files[0].metadata().unwrap().permissions().mode() & 0o077, 0);
+    let state = AppState::open(root.to_path_buf(), || {
+        remote::DaemonLink::connect(daemon.sock.clone())
+            .map(Some)
+            .map_err(|e| e.to_string())
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let b = rt.state.focused_id().unwrap();
+    let restored = daemon.identify(&mut rt, b, Some("opaque/../thread"));
+    assert_ne!(p.session_id, restored.session_id);
+    let pad = rt.state.scratchpad.pad(b);
+    assert_eq!(pad.composer.edit.text, "unsent");
+    assert_eq!(pad.composer.attachments[0].source_path, path);
+    assert!(!pad.open);
+    let steps = rt
+        .state
+        .scratchpad
+        .timeline_for(&rt.state.registered_scope(b).unwrap());
+    assert_eq!(steps.len(), 1);
+    assert!(steps[0].pinned);
+    assert_eq!(steps[0].note.as_ref().unwrap().body, "saved reply");
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_fetches_offline_conversation_beyond_the_live_daemon_window() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    let registered = daemon.identify(&mut rt, id, Some("offline"));
+    // No desktop polling during these turns; the final window only has anonymous notes.
+    let mut client = retty_daemon::Client::connect(&daemon.sock).unwrap();
+    for i in 0..11 {
+        retty_daemon::Client::post_bound_note(
+            &daemon.sock,
+            format!("archived {i}"),
+            registered.session_id,
+            registered.binding_id,
+            None,
+            "older",
+            &mut [],
+        )
+        .unwrap();
+    }
+    for i in 0..retty_daemon::notes::MAX_STORED_NOTES {
+        retty_daemon::Client::post_note(
+            &daemon.sock,
+            format!("other {i}"),
+            None,
+            "not part of the conversation",
+            &mut [],
+        )
+        .unwrap();
+    }
+    assert!(
+        client
+            .notes()
+            .unwrap()
+            .iter()
+            .all(|n| n.conversation_key.is_none())
+    );
+    // Discard all local state and load into a fresh window and PTY.
+    drop(rt);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = local_config();
+    config.persist_sessions = true;
+    config.save(&dir.path().join("config.json")).unwrap();
+    let state = AppState::open(dir.path().to_path_buf(), || {
+        remote::DaemonLink::connect(daemon.sock.clone())
+            .map(Some)
+            .map_err(|e| e.to_string())
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.update(|s, _| s.add_terminal());
+    rt.frame(0.2);
+    let next = rt.state.focused_id().unwrap();
+    let other = daemon.identify(&mut rt, next, Some("different"));
+    assert!(
+        client
+            .conversation_history(other.session_id.unwrap(), other.binding_id.unwrap(), None)
+            .unwrap()
+            .is_empty()
+    );
+    daemon.identify(&mut rt, next, Some("offline"));
+    assert!(wait(&mut rt, |s| s
+        .scratchpad
+        .timeline_for(&s.registered_scope(next).unwrap())
+        .len()
+        == 11));
+    let scope = rt.state.registered_scope(next).unwrap();
+    assert!(
+        rt.state
+            .scratchpad
+            .notes_for(&scope)
+            .iter()
+            .all(|n| n.body == "older")
+    );
 }

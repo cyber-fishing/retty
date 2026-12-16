@@ -35,14 +35,24 @@ pub fn run(
     mut args: impl Iterator<Item = OsString>,
     explicit_socket: Option<&Path>,
 ) -> io::Result<()> {
-    let usage = "usage: retty capture [--cwd DIR] [--title TITLE] [--dry-run] [JSON_PAYLOAD]";
+    let usage = "usage: retty capture [--binding-id UUID] [--cwd DIR] [--title TITLE] [--dry-run] [JSON_PAYLOAD]";
     let mut cwd_override: Option<PathBuf> = None;
     let mut title_override: Option<String> = None;
     let mut dry_run = false;
+    let mut binding_id = None;
     let mut positional: Option<String> = None;
 
     while let Some(arg) = args.next() {
-        if arg == "--dry-run" {
+        if arg == "--binding-id" {
+            let Some(token) = args
+                .next()
+                .and_then(|v| v.to_str()?.parse::<SessionId>().ok())
+            else {
+                println!("{{}}");
+                return Ok(());
+            };
+            binding_id = Some(token);
+        } else if arg == "--dry-run" {
             dry_run = true;
         } else if arg == "--cwd" {
             let val = args
@@ -145,7 +155,9 @@ pub fn run(
     }
 
     if let Some(sock) = socket.as_deref() {
-        let _ = post_if_new(sock, title, session_id, prompt, &body, &base_dir);
+        let _ = post_if_new(
+            sock, title, session_id, binding_id, prompt, &body, &base_dir,
+        );
     }
     // Always fail open with valid empty JSON so strict hook parsers (agy, Claude Code, etc.) succeed.
     println!("{{}}");
@@ -156,6 +168,7 @@ fn post_if_new(
     socket: &Path,
     title: String,
     session_id: Option<SessionId>,
+    binding_id: Option<SessionId>,
     prompt: Option<String>,
     body: &str,
     base_dir: &Path,
@@ -164,17 +177,38 @@ fn post_if_new(
     if trimmed.is_empty() {
         return Ok(());
     }
-    if let Ok(mut client) = Client::connect(socket)
-        && let Ok(existing) = client.notes()
+    let mut client = Client::connect(socket)?;
+    let key = if let Some(token) = binding_id {
+        let Some(key) = client
+            .agents()?
+            .iter()
+            .find(|a| a.session_id == session_id && a.binding_id == Some(token))
+            .and_then(crate::AgentProfile::conversation_key)
+        else {
+            return Ok(());
+        };
+        Some(key)
+    } else {
+        None
+    };
+    if let Ok(existing) = client.notes()
         && existing
             .iter()
-            .find(|n| n.session_id == session_id)
+            .find(|n| n.session_id == session_id && n.conversation_key == key)
             .is_some_and(|latest| latest.body.trim() == trimmed)
     {
         return Ok(());
     }
     let (mut bundled, _warnings) = crate::cli::bundle_note_images(body, base_dir);
-    let _ = Client::post_note_with_prompt(socket, title, session_id, prompt, body, &mut bundled)?;
+    let _ = Client::post_bound_note(
+        socket,
+        title,
+        session_id,
+        binding_id,
+        prompt,
+        body,
+        &mut bundled,
+    )?;
     Ok(())
 }
 

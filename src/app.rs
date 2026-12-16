@@ -463,6 +463,7 @@ impl AppState {
             state.inbox = crate::inbox::Inbox::new(dir.join("inbox"), wake.clone());
         }
         state.scratchpad.set_waker(wake.clone());
+        state.scratchpad.enable_archive(dir.join("scratchpads"));
         state.wake = wake;
         state.persistence = Some(persistence);
         if state.config.persist_sessions && std::env::var_os("RETTY_NO_DAEMON").is_none() {
@@ -1219,6 +1220,10 @@ impl AppState {
                     }
                     changed = true;
                 }
+            }
+            self.scratchpad.schedule_save(clock, tx);
+            if let Some(error) = self.scratchpad.archive_error() {
+                self.warn(tr!("config.save", error = error));
             }
             if let Some(title) = poll.arrived
                 && self.scratchpad_available()

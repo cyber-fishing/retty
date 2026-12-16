@@ -272,11 +272,17 @@ impl AppState {
             .map(|p| p.machine_id.clone())
             .unwrap_or_else(|| "local".into());
         let daemon_id = session.daemon_id().map(|d| d.to_string());
-        Some(crate::scratchpad::SessionScope {
+        let mut scope = crate::scratchpad::SessionScope {
             session_id: id,
             host,
             daemon_id,
-        })
+            conversation_key: None,
+        };
+        scope.conversation_key = self
+            .scratchpad
+            .agent_for_scope(&scope)
+            .and_then(|a| a.conversation_key.clone());
+        Some(scope)
     }
 
     pub fn focused_scratchpad_scope(&self) -> Option<crate::scratchpad::SessionScope> {
@@ -724,7 +730,7 @@ impl AppState {
         let Some(agent_id) = self
             .registered_scope(id)
             .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
-            .map(|agent| agent.id.clone())
+            .map(|agent| agent.writer_id().to_owned())
         else {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
@@ -872,7 +878,7 @@ impl AppState {
             let still_registered = self
                 .registered_scope(pending.terminal)
                 .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
-                .is_some_and(|agent| agent.id == pending.agent_id);
+                .is_some_and(|agent| agent.writer_id() == pending.agent_id);
             let session_unchanged = self.session(pending.terminal).is_some_and(|s| {
                 s.alive()
                     && s.instance() == pending.session_instance
@@ -891,9 +897,7 @@ impl AppState {
                 }
             } else {
                 tx.wake_after(std::time::Duration::from_secs_f64(
-                    (until - clock)
-                        .max(0.001)
-                        .min(crate::app::SCRATCHPAD_SUBMIT_DELAY),
+                    (until - clock).clamp(0.001, crate::app::SCRATCHPAD_SUBMIT_DELAY),
                 ));
                 remaining.push(pending);
             }
@@ -923,7 +927,7 @@ impl AppState {
             && !self.tools_open
             && matches!(self.panel, Panel::None)
             && self.scratchpad.is_open(id)
-            && current.is_some_and(|agent| agent.id == done.agent_id)
+            && current.is_some_and(|agent| agent.writer_id() == done.agent_id)
             && self.scratchpad.build_injection_payload(id).as_ref().ok() == Some(&done.payload)
         {
             self.complete_scratchpad_delivery(

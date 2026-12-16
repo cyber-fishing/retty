@@ -32,7 +32,7 @@ pub use transfer::{Transfer, TransferId, MAX_FILE_SIZE};
 pub use protocol::{DaemonInfo, Frame, SessionId, SessionInfo, Size, Status, TextRange};
 pub use server::serve;          // async fn serve(path: &Path) -> io::Result<()>
 pub use session::CreateSpec;    // { cwd, size, shell, args, env }，实现 Default/Clone/Debug
-pub const PROTOCOL_VERSION: u32; // 当前为 9
+pub const PROTOCOL_VERSION: u32; // 当前为 16
 pub fn build_id() -> &'static str; // "0.1.0+protocol.9+<64 个十六进制字符>"
 pub fn process_cwd(pid: u32) -> Option<PathBuf>;
 pub fn socket_path() -> io::Result<PathBuf>;
@@ -105,13 +105,15 @@ impl ShutdownHandle {
 
 ## 协议
 
+协议 16 为注册记录增加可选的 `agent_session_id` 和 daemon 分配的 `binding_id`，支持恢复同一对话及分页读取早期回复。接管、写入和退出规则见[会话与草稿本](../docs/design.md#76-agent-会话与草稿本)。
+
 协议 9 为创建会话增加可选的 `colors`，通过 `palette` 更新后续查询所用的颜色。数组依次包含前景、背景、光标和 16 个 ANSI 色值，均为 RGB 整数。历史查询可选 `logical`，默认仍按物理行返回。旧 PTY 进程继续存活期间跳过这些扩展。见[终端兼容性](../docs/terminal-compatibility.md)。
 
 协议 9 的可选字段 `Frame.shell` 保存 OSC 133 命令边界与退出码，`Frame.pictures` 保存位图位置及像素。每次挂接的首帧和独立快照都携带完整像素。同一订阅中仍可见的位图通过序号复用，客户端在合并显示帧之前补齐像素。GUI 将挂接首帧中的剪贴板序号作为基准，避免重连时再次写入。
 
 协议 8 在 `Frame` 中增加可选的 `links` 字段，用于保留 OSC 8 的 HTTP(S) 地址、可见行号和列区间。旧版本缺少此字段时，客户端仍可从显示文本中识别普通网址。
 
-每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 9）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
+每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 16）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
 
 | 请求（`op` 字段） | 响应 |
 | --- | --- |

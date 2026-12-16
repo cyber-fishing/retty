@@ -4,6 +4,7 @@
 //! reply (+ LaTeX math, Mermaid, bundled images), navigated by a collapsible left
 //! Timeline Spine with pinning and anchored by one clean advancing Composer.
 
+mod archive;
 use crate::terminal::{SharedWaker, wake};
 use rune::{Image, ImageCache, TextEdit};
 use rune_kit_core::ImageZoom;
@@ -42,10 +43,11 @@ pub struct SessionScope {
     pub session_id: usize,
     pub host: String,
     pub daemon_id: Option<String>,
+    pub conversation_key: Option<String>,
 }
 
 /// Active view mode inside the advancing Composer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     Preview,
     #[default]
@@ -53,7 +55,7 @@ pub enum Mode {
 }
 
 /// Workspace layout inside a Tab's Scratchpad.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TimelineLayout {
     /// Default: Left collapsible Timeline Spine + Right (selected step top, advancing Composer bottom).
     #[default]
@@ -64,7 +66,7 @@ pub enum TimelineLayout {
     Stream,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum AttachmentStatus {
     #[cfg_attr(not(unix), allow(dead_code))]
     Uploading,
@@ -72,7 +74,7 @@ pub enum AttachmentStatus {
     Failed(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Attachment {
     pub id: u64,
     pub name: String,
@@ -80,11 +82,12 @@ pub struct Attachment {
     pub is_image: bool,
     pub status: AttachmentStatus,
     #[cfg(unix)]
+    #[serde(skip)]
     cancel: crate::upload::Cancellation,
 }
 
 /// Read-only incoming message pushed by an Agent (`retty capture` / `retty note`) or opened from Inbox.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct StoredNote {
     pub id: String,
     pub host: String,
@@ -94,6 +97,7 @@ pub struct StoredNote {
     /// Optional triggering user prompt captured from hook/transcript (for terminal-typed turns).
     pub prompt: Option<String>,
     pub session_id: Option<String>,
+    pub conversation_key: Option<String>,
     /// Explicit local Retty session binding (for Inbox-opened `.md` files and tests).
     pub target_session: Option<usize>,
     pub created_at: u64,
@@ -108,8 +112,32 @@ pub struct StoredNote {
 }
 
 impl StoredNote {
+    #[cfg(unix)]
+    fn from_daemon(host: &str, machine: &str, note: retty_daemon::Note, was_read: bool) -> Self {
+        Self {
+            id: format!("{host}:{}", note.id),
+            host: host.to_owned(),
+            machine: machine.to_owned(),
+            title: note.title,
+            body: note.body,
+            prompt: note.prompt,
+            session_id: note.session_id.map(|s| s.to_string()),
+            conversation_key: note.conversation_key,
+            target_session: None,
+            created_at: note.created_at,
+            read: was_read,
+            base_dir: None,
+            daemon_note_id: Some(note.id),
+            images: note.images,
+        }
+    }
+
+    /// Named conversations never fall back to matching the originating PTY.
     /// Returns true if this note belongs to the given Retty terminal session.
     pub fn belongs_to(&self, scope: &SessionScope) -> bool {
+        if self.conversation_key.is_some() || scope.conversation_key.is_some() {
+            return self.host == scope.host && self.conversation_key == scope.conversation_key;
+        }
         if let Some(target) = self.target_session {
             return target == scope.session_id;
         }
@@ -122,7 +150,7 @@ impl StoredNote {
 }
 
 /// One user message committed onto this Tab's Timeline by injecting from the Composer.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SentStep {
     pub id: u64,
     pub text: String,
@@ -152,8 +180,9 @@ pub struct TimelineStep {
 }
 
 /// Single clean Composer advancing this Tab's Timeline to step `#(N+1)`.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Composer {
+    #[serde(with = "archive::editor")]
     pub edit: TextEdit,
     pub mode: Mode,
     pub attachments: Vec<Attachment>,
@@ -211,9 +240,11 @@ pub struct InjectionPayload {
 }
 
 /// Independent Scratchpad Timeline state owned by one terminal session / tab.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SessionPad {
+    #[serde(skip)]
     pub selection_quote: Option<String>,
+    #[serde(skip)]
     pub open: bool,
     pub layout: TimelineLayout,
     pub spine_open: bool,
@@ -377,6 +408,8 @@ pub struct RegisteredAgent {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub version: Option<String>,
     pub session_id: Option<String>,
+    pub conversation_key: Option<String>,
+    pub binding_id: Option<String>,
     pub hook_mode: String,
     pub prefs_mode: String,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -391,6 +424,10 @@ pub struct RegisteredAgent {
 }
 
 impl RegisteredAgent {
+    pub fn writer_id(&self) -> &str {
+        self.binding_id.as_deref().unwrap_or(&self.id)
+    }
+
     pub fn pass_count(&self) -> usize {
         self.checks
             .iter()
@@ -431,6 +468,8 @@ fn convert_agent(
     profile: retty_daemon::AgentProfile,
 ) -> RegisteredAgent {
     RegisteredAgent {
+        conversation_key: profile.conversation_key(),
+        binding_id: profile.binding_id.map(|id| id.to_string()),
         host: host.to_owned(),
         machine: machine.to_owned(),
         id: profile.id,
@@ -462,6 +501,12 @@ fn convert_agent(
 }
 
 enum Event {
+    #[cfg(unix)]
+    History {
+        terminal: usize,
+        writer: String,
+        notes: Vec<StoredNote>,
+    },
     #[cfg(unix)]
     Notes {
         host: String,
@@ -547,6 +592,7 @@ struct NoteSource {
 }
 
 pub struct Scratchpad {
+    archive: archive::Archive,
     pads: HashMap<usize, SessionPad>,
     default_pad: SessionPad,
     pub notes: Vec<StoredNote>,
@@ -580,6 +626,7 @@ impl Scratchpad {
         let wake_clone = waker.clone();
         let image_cache = ImageCache::new(std::sync::Arc::new(move || wake(&wake_clone)));
         Self {
+            archive: archive::Archive::default(),
             pads: HashMap::new(),
             default_pad: SessionPad::new(),
             notes: Vec::new(),
@@ -619,6 +666,7 @@ impl Scratchpad {
     }
 
     pub fn pad_mut(&mut self, session_id: usize) -> &mut SessionPad {
+        self.archive.dirty.insert(session_id);
         self.pads.entry(session_id).or_default()
     }
 
@@ -627,6 +675,8 @@ impl Scratchpad {
     }
 
     pub fn remove_session(&mut self, session_id: usize) {
+        self.park_conversation(session_id);
+        self.archive.temporary.remove(&session_id);
         if let Some(mut pad) = self.pads.remove(&session_id) {
             pad.composer.clear();
         }
@@ -972,20 +1022,27 @@ impl Scratchpad {
     }
 
     /// Let the daemon's live snapshot confirm removal before changing the UI.
-    pub fn delete_agent(&mut self, host: &str, id: &str, session_id: Option<String>) {
+    pub fn delete_agent(
+        &mut self,
+        host: &str,
+        id: &str,
+        session_id: Option<String>,
+        binding_id: Option<String>,
+    ) {
         #[cfg(unix)]
         if let Some(source) = self.sources.get(host)
             && let Some(sid) = session_id.and_then(|s| s.parse().ok())
         {
             let socket = source.socket.clone();
             let agent_id = id.to_owned();
+            let binding_id = binding_id.and_then(|value| value.parse().ok());
             let tx = self.tx.clone();
             let waker = self.wake.clone();
             let _ = std::thread::Builder::new()
                 .name("retty-agent-del".into())
                 .spawn(move || {
                     if let Err(error) = retty_daemon::Client::connect(&socket)
-                        .and_then(|mut c| c.unregister_agent(&agent_id, sid))
+                        .and_then(|mut c| c.unregister_binding(&agent_id, sid, binding_id))
                     {
                         let _ = tx.send(Event::AgentDeleteFailed(error.to_string()));
                         wake(&waker);
@@ -993,7 +1050,7 @@ impl Scratchpad {
                 });
         }
         #[cfg(not(unix))]
-        let _ = (host, id, session_id);
+        let _ = (host, id, session_id, binding_id);
     }
 
     /// A host-level installation, or a registration for a sibling PTY, never grants access.
@@ -1177,7 +1234,15 @@ impl Scratchpad {
             return Err(tr!("scratchpad.fileTooLarge").into());
         }
         let body = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let id = format!("file:{}:{}", scope.session_id, path.display());
+        let id = format!(
+            "file:{}:{}:{}",
+            scope.host,
+            scope
+                .conversation_key
+                .clone()
+                .unwrap_or_else(|| scope.session_id.to_string()),
+            path.display()
+        );
         let base_dir = path.parent().map(Path::to_path_buf);
         self.notes.retain(|n| n.id != id);
         self.notes.insert(
@@ -1190,7 +1255,8 @@ impl Scratchpad {
                 body,
                 prompt: None,
                 session_id: None,
-                target_session: Some(scope.session_id),
+                conversation_key: scope.conversation_key.clone(),
+                target_session: scope.conversation_key.is_none().then_some(scope.session_id),
                 created_at: now_secs(),
                 read: true,
                 base_dir,
@@ -1217,6 +1283,7 @@ impl Scratchpad {
     }
 
     pub fn toggle_step_note_task(&mut self, note_id: &str, offset: usize, checked: bool) {
+        self.archive.dirty.extend(self.archive.bound.keys());
         if let Some(note) = self.notes.iter_mut().find(|n| n.id == note_id)
             && let Some(updated) = toggle_task_checkbox(&note.body, offset, checked)
         {
@@ -1234,6 +1301,10 @@ impl Scratchpad {
     /// Removes one step (`sent:<id>` or `note:<id>`) from this Tab's Timeline (and deletes
     /// any paired daemon note).
     pub fn delete_step(&mut self, scope: &SessionScope, key: &str) {
+        if !self.current_scope(scope) {
+            return;
+        }
+        self.archive.dirty.insert(scope.session_id);
         let mut note_to_delete: Option<String> = None;
         if let Some(raw_id) = key.strip_prefix("sent:")
             && let Ok(step_id) = raw_id.parse::<u64>()
@@ -1256,7 +1327,12 @@ impl Scratchpad {
             }
         }
 
-        if let Some(note_id) = note_to_delete {
+        if let Some(note_id) = note_to_delete
+            && self
+                .notes
+                .iter()
+                .any(|n| n.id == note_id && n.belongs_to(scope))
+        {
             self.delete_stored_note(&note_id);
         }
         self.mark_selected_read_for(scope);
@@ -1270,6 +1346,7 @@ impl Scratchpad {
             let socket = self.sources.get(&n.host)?.socket.clone();
             Some((socket, note_id))
         });
+        self.archive.removed.insert(id.to_string());
         self.notes.retain(|n| n.id != id);
         #[cfg(unix)]
         if let Some((socket, note_id)) = daemon_target {
@@ -1284,6 +1361,10 @@ impl Scratchpad {
     /// Clears this Tab's entire Timeline (committed steps + notes belonging to `scope`) while
     /// keeping the user's in-progress Composer and all other Tabs untouched.
     pub fn clear_timeline_for(&mut self, scope: &SessionScope) {
+        if !self.current_scope(scope) {
+            return;
+        }
+        self.archive.dirty.insert(scope.session_id);
         #[cfg(unix)]
         let daemon_deletes: Vec<(PathBuf, retty_daemon::NoteId)> = self
             .notes
@@ -1295,6 +1376,12 @@ impl Scratchpad {
                 Some((socket, note_id))
             })
             .collect();
+        self.archive.removed.extend(
+            self.notes
+                .iter()
+                .filter(|n| n.belongs_to(scope))
+                .map(|n| n.id.clone()),
+        );
         self.notes.retain(|n| !n.belongs_to(scope));
         if let Some(pad) = self.pads.get_mut(&scope.session_id) {
             pad.sent_steps.clear();
@@ -1335,6 +1422,7 @@ impl Scratchpad {
     }
 
     pub fn remove_attachment(&mut self, id: u64) {
+        self.archive.dirty.extend(self.archive.bound.keys());
         for pad in self.pads.values_mut() {
             if let Some(pos) = pad.composer.attachments.iter().position(|a| a.id == id) {
                 let removed = pad.composer.attachments.remove(pos);
@@ -1834,6 +1922,29 @@ impl Scratchpad {
             changed = true;
             match event {
                 #[cfg(unix)]
+                Event::History {
+                    terminal,
+                    writer,
+                    notes,
+                } => {
+                    // Do not pair a history replay with this terminal's pending question.
+                    if let Some(scope) = scopes.iter().find(|s| s.session_id == terminal)
+                        && let Some(agent) = self.agent_for_scope(scope)
+                        && agent.writer_id() == writer
+                    {
+                        let key = agent.conversation_key.clone();
+                        for note in notes {
+                            if note.host == scope.host
+                                && note.conversation_key == key
+                                && self.known_ids.insert(note.id.clone())
+                            {
+                                self.notes.push(note);
+                                self.archive.dirty.insert(terminal);
+                            }
+                        }
+                    }
+                }
+                #[cfg(unix)]
                 Event::Notes {
                     host,
                     machine,
@@ -1846,31 +1957,28 @@ impl Scratchpad {
                         .map(|n| (n.id.clone(), n.read))
                         .collect();
                     let mut newly_arrived: Vec<StoredNote> = Vec::new();
+                    // A daemon window is bounded. Keep already observed conversation
+                    // history locally even when a reply rolls off that window.
+                    let live: HashSet<_> = notes.iter().map(|n| n.id).collect();
                     let mut merged: Vec<StoredNote> = self
                         .notes
                         .iter()
-                        .filter(|n| n.host != host || n.daemon_note_id.is_none())
+                        .filter(|n| {
+                            n.host != host
+                                || n.daemon_note_id.is_none()
+                                || (n.conversation_key.is_some()
+                                    && n.daemon_note_id.is_some_and(|id| !live.contains(&id)))
+                        })
                         .cloned()
                         .collect();
                     for note in notes {
                         let key = format!("{host}:{}", note.id);
+                        if self.archive.removed.contains(&key) {
+                            continue;
+                        }
                         let is_new = self.known_ids.insert(key.clone());
                         let was_read = prev_read.get(&key).copied().unwrap_or(false);
-                        let stored = StoredNote {
-                            id: key,
-                            host: host.clone(),
-                            machine: machine.clone(),
-                            title: note.title,
-                            body: note.body,
-                            prompt: note.prompt,
-                            session_id: note.session_id.map(|s| s.to_string()),
-                            target_session: None,
-                            created_at: note.created_at,
-                            read: was_read,
-                            base_dir: None,
-                            daemon_note_id: Some(note.id),
-                            images: note.images,
-                        };
+                        let stored = StoredNote::from_daemon(&host, &machine, note, was_read);
                         if is_new {
                             newly_arrived.push(stored.clone());
                         }
@@ -1940,6 +2048,7 @@ impl Scratchpad {
                     }
                 }
                 Event::AttachmentDone { id, result } => {
+                    self.archive.dirty.extend(self.archive.bound.keys());
                     for pad in self.pads.values_mut() {
                         if let Some(att) = pad.composer.attachments.iter_mut().find(|a| a.id == id)
                         {
@@ -1958,6 +2067,7 @@ impl Scratchpad {
                 }
             }
         }
+        changed |= self.reconcile_conversations(scopes);
         PollResult {
             changed,
             arrived,
@@ -2005,6 +2115,7 @@ impl Scratchpad {
             body: body.into(),
             prompt: prompt.map(ToOwned::to_owned),
             session_id: None,
+            conversation_key: None,
             target_session: Some(session_id),
             created_at: now_secs(),
             read: false,
@@ -2127,11 +2238,13 @@ mod tests {
         let scope_a = SessionScope {
             session_id: 1,
             host: "local".into(),
+            conversation_key: None,
             daemon_id: Some("sess-a".into()),
         };
         let scope_b = SessionScope {
             session_id: 2,
             host: "local".into(),
+            conversation_key: None,
             daemon_id: Some("sess-b".into()),
         };
 

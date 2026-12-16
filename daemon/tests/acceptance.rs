@@ -2165,3 +2165,130 @@ fn registration_is_bound_to_live_sessions_and_siblings_survive_revocation() {
     client.close(b).unwrap();
     assert!(client.agents().unwrap().is_empty());
 }
+
+#[test]
+fn conversation_registration_fences_delayed_writes_and_exits() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let a = c.create(spec(d._dir.path())).unwrap().id;
+    let b = c.create(spec(d._dir.path())).unwrap().id;
+    let register = |pty: SessionId, agent: &str, thread: Option<&str>| {
+        let mut cmd = daemon_cmd(&d);
+        cmd.env("RETTY_SESSION_ID", pty.to_string())
+            .args(["register", "--name", agent, "--ensure", "--json"]);
+        if let Some(id) = thread {
+            cmd.args(["--agent-session-id", id]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let record: retty_daemon::AgentProfile = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(record.session_id, Some(pty));
+        assert_eq!(record.agent_session_id.as_deref(), thread);
+        assert_eq!(record.binding_id.is_some(), thread.is_some());
+        record
+    };
+    let capture = |p: &retty_daemon::AgentProfile, text: &str| {
+        let payload = serde_json::json!({"last_assistant_message":text}).to_string();
+        let out = daemon_cmd(&d)
+            .env("RETTY_SESSION_ID", p.session_id.unwrap().to_string())
+            .args([
+                "capture",
+                "--binding-id",
+                &p.binding_id.unwrap().to_string(),
+                &payload,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    };
+    let original = register(a, "Codex", Some("Case/A"));
+    assert_eq!(register(a, "Codex", Some("Case/A")), original);
+    capture(&original, "same answer");
+    let second = register(a, "Codex", Some("case/a"));
+    assert_ne!(original.conversation_key(), second.conversation_key());
+    capture(&second, "same answer");
+    capture(&second, "same answer");
+    capture(&original, "late answer");
+    let notes = c.notes().unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].conversation_key, second.conversation_key());
+    assert_eq!(notes[1].conversation_key, original.conversation_key());
+    assert!(
+        Client::post_bound_note(
+            &d.socket,
+            "old".into(),
+            Some(a),
+            original.binding_id,
+            None,
+            "late",
+            &mut []
+        )
+        .is_err()
+    );
+    assert!(
+        Client::post_bound_note(
+            &d.socket,
+            "wrong PTY".into(),
+            Some(b),
+            second.binding_id,
+            None,
+            "late",
+            &mut []
+        )
+        .is_err()
+    );
+    let moved = register(b, "Codex", Some("case/a"));
+    assert_eq!(moved.conversation_key(), second.conversation_key());
+    assert_ne!(moved.binding_id, second.binding_id);
+    assert_eq!(c.agents().unwrap(), std::slice::from_ref(&moved));
+    let other = register(a, "Claude", Some("case/a"));
+    assert_ne!(other.conversation_key(), moved.conversation_key());
+    assert_eq!(c.agents().unwrap().len(), 2);
+    let back = register(a, "Codex", Some("case/a"));
+    assert_ne!(back.binding_id, second.binding_id);
+    capture(&moved, "late after takeover");
+    c.unregister_binding("codex", a, second.binding_id).unwrap();
+    c.unregister_agent("codex", a).unwrap();
+    assert_eq!(c.agents().unwrap(), std::slice::from_ref(&back));
+    let remove = daemon_cmd(&d)
+        .env("RETTY_SESSION_ID", a.to_string())
+        .args([
+            "agents",
+            "--delete",
+            "codex",
+            "--binding-id",
+            &back.binding_id.unwrap().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(remove.status.success());
+    assert!(c.agents().unwrap().is_empty());
+    capture(&back, "after unregister");
+    assert_eq!(c.notes().unwrap().len(), 2);
+    for invalid in [
+        "",
+        "  ",
+        " leading",
+        "id\nnewline",
+        &a.to_string(),
+        &"x".repeat(513),
+    ] {
+        let result = daemon_cmd(&d)
+            .env("RETTY_SESSION_ID", a.to_string())
+            .args(["register", "--name", "Codex", "--agent-session-id", invalid])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+    }
+    register(a, "Codex", None);
+    register(b, "Codex", None);
+    assert_eq!(c.agents().unwrap().len(), 2);
+    c.close(a).unwrap();
+    c.close(b).unwrap();
+}
