@@ -486,8 +486,7 @@ impl AppState {
         if let Some(scope) = self.focused_scratchpad_scope()
             && self.scratchpad.is_open(scope.session_id)
         {
-            let split_capable = self.scratchpad_split_capable();
-            self.scratchpad.sync_visible_for(&scope, split_capable);
+            self.scratchpad.sync_visible_for(&scope);
             self.focus_requested = false;
         }
         self.save();

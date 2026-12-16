@@ -1874,6 +1874,7 @@ fn capture_cli_handles_setup_noop_direct_argv_transcript_images_dedup_and_dry_ru
     let notes = client.notes().unwrap();
     assert_eq!(notes.len(), 3);
     assert_eq!(notes[0].title, "Metrics");
+    assert_eq!(notes[0].prompt.as_deref(), Some("Plot"));
     assert_eq!(notes[0].images.len(), 1);
     assert_eq!(notes[0].images[0].src, "./chart.png");
     let fetched = Client::fetch_note_image(

@@ -1157,13 +1157,17 @@ impl AppState {
         }
         {
             changed |= self.scratchpad.zoom.poll(clock, tx);
+            let scopes: Vec<crate::scratchpad::SessionScope> = self
+                .sessions
+                .iter()
+                .filter_map(|s| self.session_scope(s.id))
+                .collect();
             let active_scope = self.focused_scratchpad_scope();
             let active_visible =
                 self.scratchpad_open() && !self.tools_open && matches!(self.panel, Panel::None);
-            let split_capable = self.scratchpad_split_capable();
             let poll = self
                 .scratchpad
-                .poll(active_scope.as_ref(), active_visible, split_capable);
+                .poll(&scopes, active_scope.as_ref(), active_visible);
             changed |= poll.changed;
             if let Some(title) = poll.arrived {
                 self.acknowledge(tr!("scratchpad.arrived", title = title));
@@ -1177,8 +1181,11 @@ impl AppState {
                             && session.alive()
                         {
                             session.paste(&quoted_path);
-                            self.scratchpad
-                                .mark_draft_injected(done.terminal, done.draft_id);
+                            self.scratchpad.commit_injected_step(
+                                done.terminal,
+                                done.display_text,
+                                done.attachment_names,
+                            );
                             self.scratchpad.close_for(done.terminal);
                             self.focus_requested = true;
                             self.acknowledge(tr!("scratchpad.injectedFile"));

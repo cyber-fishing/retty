@@ -1,10 +1,10 @@
 use super::*;
 #[cfg(unix)]
 use crate::scratchpad::AttachmentStatus;
-use crate::scratchpad::{Mode, WideLayout};
+use crate::scratchpad::{Mode, TimelineLayout};
 
 #[test]
-fn tab_owned_scratchpad_embeds_under_tab_bar_preserves_pty_size_and_supports_three_modes() {
+fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_layouts() {
     let mut state = state_with_terminal();
     let tab_id = state.focused_id().unwrap();
     let sample = "# Experiment Report\n\n\
@@ -14,12 +14,14 @@ fn tab_owned_scratchpad_embeds_under_tab_bar_preserves_pty_size_and_supports_thr
         - [x] Second task\n\n\
         | Run | Score |\n| --- | ---: |\n| A | 91.2 |\n\n\
         ```mermaid\nflowchart LR\n  A[Agent] --> B[Scratchpad]\n```\n";
-    let first_draft_id = state.scratchpad.pad(tab_id).active_draft;
-    state.scratchpad.pad_mut(tab_id).active_draft_mut().edit =
-        rune::TextEdit::new("# My Own Draft\n\nDo not overwrite me.");
-    state
-        .scratchpad
-        .push_test_note(tab_id, "Experiment Report", sample);
+    state.scratchpad.pad_mut(tab_id).composer.edit =
+        rune::TextEdit::new("# Next Follow-up\n\nDo not overwrite me.");
+    state.scratchpad.push_test_note_with_prompt(
+        tab_id,
+        "Experiment Report",
+        sample,
+        Some("Run baseline experiment"),
+    );
 
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -33,7 +35,7 @@ fn tab_owned_scratchpad_embeds_under_tab_bar_preserves_pty_size_and_supports_thr
     press_button(&mut rt, "close-panel");
     rt.frame(0.3);
 
-    // Unread AI note lights up directly on THIS tab and on the tab bar's Scratchpad toggle.
+    // Unread AI step lights up directly on THIS tab and on the tab bar's Scratchpad toggle.
     assert!(
         rt.find(&format!("tab-scratchpad-unread-{tab_id}"))
             .is_some()
@@ -44,7 +46,7 @@ fn tab_owned_scratchpad_embeds_under_tab_bar_preserves_pty_size_and_supports_thr
 
     let pty_size_before = rt.state.session(tab_id).unwrap().size();
 
-    // Open this tab's embedded Scratchpad workspace via the tab bar switch.
+    // Open this tab's embedded Timeline Scratchpad via the tab bar switch.
     press_button(&mut rt, "tab-view-scratchpad");
     rt.frame(0.4);
     assert!(rt.state.scratchpad_open());
@@ -64,29 +66,76 @@ fn tab_owned_scratchpad_embeds_under_tab_bar_preserves_pty_size_and_supports_thr
         "opening tab Scratchpad must never resize the underlying PTY"
     );
 
-    // Default split layout shows AI messages + draggable divider + user drafts side by side.
-    assert_eq!(rt.state.scratchpad.pad(tab_id).layout, WideLayout::Split);
-    assert!(rt.find("scratchpad-wide-layout").is_some());
-    assert!(rt.find("scratchpad-messages-pane").is_some());
-    assert!(rt.find("scratchpad-split-divider").is_some());
-    assert!(rt.find("scratchpad-drafts-pane").is_some());
+    // Default Advance layout shows left Timeline Spine + causal step #1 (You -> Agent) + Composer.
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).layout,
+        TimelineLayout::Advance
+    );
+    assert!(rt.find("scratchpad-layout-switch").is_some());
+    assert!(rt.find("scratchpad-spine").is_some());
+    assert!(rt.find("scratchpad-step-1").is_some());
+    assert!(rt.find("scratchpad-frontier-step").is_some());
+    assert!(rt.find("scratchpad-step-user-1").is_some());
     assert!(rt.find("scratchpad-markdown").is_some());
+    assert!(rt.find("scratchpad-composer").is_some());
     assert!(rt.find("scratchpad-editor").is_some());
     assert!(rt.find("scratchpad-inject-target").is_some());
     assert_eq!(
-        rt.state.scratchpad.pad(tab_id).active_draft().edit.text,
-        "# My Own Draft\n\nDo not overwrite me."
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        "# Next Follow-up\n\nDo not overwrite me."
     );
 
-    // Drag center divider right and verify ratio grows, then double-click to reset to 46%.
+    // Pin step #1 and quote it into the Composer without overwriting existing text.
+    press_button(&mut rt, "scratchpad-pin-step");
+    rt.frame(0.2);
+    let scope = rt.state.session_scope(tab_id).unwrap();
+    assert!(rt.state.scratchpad.timeline_for(&scope)[0].pinned);
+    assert!(rt.find("scratchpad-filter-pinned").is_some());
+
+    press_button(&mut rt, "scratchpad-quote-step");
+    rt.frame(0.2);
+    assert!(
+        rt.state
+            .scratchpad
+            .pad(tab_id)
+            .composer
+            .edit
+            .text
+            .contains("# Next Follow-up")
+    );
+    assert!(
+        rt.state
+            .scratchpad
+            .pad(tab_id)
+            .composer
+            .edit
+            .text
+            .contains("#1 · Experiment Report")
+    );
+
+    // Toggle left Spine collapsed & back open.
+    press_button(&mut rt, "scratchpad-toggle-spine");
+    rt.frame(0.2);
+    assert!(rt.find("scratchpad-spine").is_none());
+    assert!(rt.find("scratchpad-step-strip").is_some());
+    press_button(&mut rt, "scratchpad-toggle-spine");
+    rt.frame(0.2);
+    assert!(rt.find("scratchpad-spine").is_some());
+
+    // Switch to Split layout, drag center divider right, and double-click to reset to 50%.
+    rt.update(|s, _| s.scratchpad.set_layout(&scope, TimelineLayout::Split));
+    rt.frame(0.3);
+    assert!(rt.find("scratchpad-timeline-pane").is_some());
+    assert!(rt.find("scratchpad-split-divider").is_some());
+    assert!(rt.find("scratchpad-composer-pane").is_some());
     let initial_ratio = rt.state.scratchpad.pad(tab_id).split_ratio;
     let (dx, dy) = rt.find("scratchpad-split-divider").unwrap();
     rt.pointer_move(dx, dy);
     rt.pointer_down(dx, dy);
-    rt.pointer_move(dx + 160.0, dy);
-    rt.pointer_up(dx + 160.0, dy);
+    rt.pointer_move(dx + 140.0, dy);
+    rt.pointer_up(dx + 140.0, dy);
     rt.frame(0.2);
-    assert!(rt.state.scratchpad.pad(tab_id).split_ratio > initial_ratio + 0.08);
+    assert!(rt.state.scratchpad.pad(tab_id).split_ratio > initial_ratio + 0.06);
     let (dx2, dy2) = rt.find("scratchpad-split-divider").unwrap();
     rt.pointer_move(dx2, dy2);
     rt.pointer_down(dx2, dy2);
@@ -95,57 +144,33 @@ fn tab_owned_scratchpad_embeds_under_tab_bar_preserves_pty_size_and_supports_thr
     rt.pointer_down(dx2, dy2);
     rt.pointer_up(dx2, dy2);
     rt.frame(0.2);
-    assert!((rt.state.scratchpad.pad(tab_id).split_ratio - 0.46).abs() < 0.01);
+    assert!((rt.state.scratchpad.pad(tab_id).split_ratio - 0.50).abs() < 0.01);
 
-    // Focus ONLY AI Messages full-tab width.
-    press_button(&mut rt, "scratchpad-focus-messages");
-    rt.frame(0.3);
-    assert_eq!(
-        rt.state.scratchpad.pad(tab_id).layout,
-        WideLayout::MessagesOnly
-    );
-    assert!(!rt.state.scratchpad.can_shortcut_inject(tab_id, true));
-    assert!(rt.find("scratchpad-messages-pane").is_some());
-    assert!(rt.find("scratchpad-drafts-pane").is_none());
-
-    // Clicking "Copy to draft" restores Split with a forked draft while leaving AI note intact.
-    press_button(&mut rt, "scratchpad-fork-note");
-    rt.frame(0.3);
-    assert_eq!(rt.state.scratchpad.pad(tab_id).layout, WideLayout::Split);
-    assert_eq!(rt.state.scratchpad.pad(tab_id).drafts.len(), 2);
-    assert!(
-        rt.state
-            .scratchpad
-            .pad(tab_id)
-            .active_draft()
-            .edit
-            .text
-            .contains("Experiment Report")
-    );
-
-    // Focus ONLY Drafts full-tab width, switch to Preview, and restore Split.
-    press_button(&mut rt, "scratchpad-focus-drafts");
-    rt.frame(0.3);
-    assert_eq!(
-        rt.state.scratchpad.pad(tab_id).layout,
-        WideLayout::DraftsOnly
-    );
-    assert!(rt.find("scratchpad-messages-pane").is_none());
-    assert!(rt.find("scratchpad-drafts-pane").is_some());
-    press_button(&mut rt, "scratchpad-restore-split-from-drafts");
-    rt.frame(0.3);
-    assert_eq!(rt.state.scratchpad.pad(tab_id).layout, WideLayout::Split);
+    // Switch Composer to Preview mode cleanly inside Split.
     rt.update(|s, _| {
-        s.scratchpad.pad_mut(tab_id).active_draft_mut().mode = Mode::Preview;
+        s.scratchpad.pad_mut(tab_id).composer.mode = Mode::Preview;
     });
     rt.frame(0.3);
     assert!(rt.find("scratchpad-markdown").is_some());
-    assert!(rt.find("scratchpad-draft-markdown").is_some());
+    assert!(rt.find("scratchpad-draft-preview").is_some());
 
-    // Switch back to Draft #1 and return to Terminal view cleanly.
-    press_button(&mut rt, &format!("scratchpad-draft-{first_draft_id}"));
-    rt.frame(0.2);
-    assert_eq!(rt.state.scratchpad.pad(tab_id).active_draft, first_draft_id);
+    // Switch to Stream mode (hides Composer, disables Cmd+Enter inject shortcut).
+    rt.update(|s, _| s.scratchpad.set_layout(&scope, TimelineLayout::Stream));
+    rt.frame(0.3);
+    assert!(!rt.state.scratchpad.can_shortcut_inject(tab_id));
+    assert!(rt.find("scratchpad-stream-scroll").is_some());
+    assert!(rt.find("scratchpad-composer").is_none());
+
+    // Clicking "Next reply" in Stream returns cleanly to Advance mode.
+    press_button(&mut rt, "scratchpad-stream-advance");
+    rt.frame(0.3);
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).layout,
+        TimelineLayout::Advance
+    );
+    assert!(rt.find("scratchpad-composer").is_some());
+
+    // Return to Terminal view cleanly.
     press_button(&mut rt, "scratchpad-close");
     rt.frame(0.3);
     assert!(!rt.state.scratchpad_open());
@@ -234,14 +259,17 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
     assert!(rt.state.scratchpad.is_open(tab_b));
     assert!(!rt.state.scratchpad.is_open(tab_a));
     let scope_b = rt.state.session_scope(tab_b).unwrap();
-    assert_eq!(rt.state.scratchpad.notes_for(&scope_b).len(), 1);
+    assert_eq!(rt.state.scratchpad.timeline_for(&scope_b).len(), 1);
     assert_eq!(
-        rt.state.scratchpad.active_note_for(&scope_b).unwrap().title,
+        rt.state
+            .scratchpad
+            .selected_step_for(&scope_b)
+            .unwrap()
+            .summary,
         "Agent B Summary"
     );
     rt.update(|s, _| {
-        s.scratchpad.pad_mut(tab_b).active_draft_mut().edit =
-            rune::TextEdit::new("REPLY_ONLY_FOR_B");
+        s.scratchpad.pad_mut(tab_b).composer.edit = rune::TextEdit::new("REPLY_ONLY_FOR_B");
     });
     rt.frame(0.2);
 
@@ -258,23 +286,29 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
         "Tab B should remember its Scratchpad was open"
     );
 
-    // Open Tab A's Scratchpad, verify ONLY Agent A's message is visible, compose & inject to Tab A.
+    // Open Tab A's Scratchpad, verify ONLY Agent A's step is visible, compose & inject to Tab A.
     press_button(&mut rt, "tab-view-scratchpad");
     rt.frame(0.3);
     let scope_a = rt.state.session_scope(tab_a).unwrap();
-    assert_eq!(rt.state.scratchpad.notes_for(&scope_a).len(), 1);
+    assert_eq!(rt.state.scratchpad.timeline_for(&scope_a).len(), 1);
     assert_eq!(
-        rt.state.scratchpad.active_note_for(&scope_a).unwrap().title,
+        rt.state
+            .scratchpad
+            .selected_step_for(&scope_a)
+            .unwrap()
+            .summary,
         "Agent A Summary"
     );
     rt.update(|s, _| {
-        s.scratchpad.pad_mut(tab_a).active_draft_mut().edit =
-            rune::TextEdit::new("REPLY_ONLY_FOR_A");
+        s.scratchpad.pad_mut(tab_a).composer.edit = rune::TextEdit::new("REPLY_ONLY_FOR_A");
     });
     rt.frame(0.2);
     press_button(&mut rt, "scratchpad-inject");
     rt.frame(0.3);
     assert!(!rt.state.scratchpad_open());
+    // Injecting advances Tab A's timeline to step #2 (waiting for Agent A) and clears Composer!
+    assert!(rt.state.scratchpad.pad(tab_a).composer.is_empty());
+    assert_eq!(rt.state.scratchpad.timeline_for(&scope_a).len(), 2);
     assert!(wait(&mut rt, |s| {
         s.session(tab_a)
             .is_some_and(|sess| sess.contents().contains("REPLY_ONLY_FOR_A"))
@@ -288,12 +322,27 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
         "Tab A injection must never leak into Tab B"
     );
 
-    // Switch back to Tab B: Tab B is STILL open in Scratchpad with its own draft preserved!
+    // Agent A finishes replying -> automatically pairs onto Tab A's step #2!
+    retty_daemon::Client::post_note_with_prompt(
+        &sock,
+        "Agent A Follow-up".into(),
+        Some(daemon_a),
+        Some("REPLY_ONLY_FOR_A".into()),
+        "Closed loop on Tab A.",
+        &mut [],
+    )
+    .unwrap();
+    assert!(wait(&mut rt, |s| {
+        let steps = s.scratchpad.timeline_for(&scope_a);
+        steps.len() == 2 && steps[1].note.is_some()
+    }));
+
+    // Switch back to Tab B: Tab B is STILL open in Scratchpad with its own Composer preserved!
     press_button(&mut rt, &format!("terminal-tab-{tab_b}"));
     rt.frame(0.3);
     assert!(rt.state.scratchpad_open());
     assert_eq!(
-        rt.state.scratchpad.pad(tab_b).active_draft().edit.text,
+        rt.state.scratchpad.pad(tab_b).composer.edit.text,
         "REPLY_ONLY_FOR_B"
     );
     press_button(&mut rt, "scratchpad-inject");
@@ -339,16 +388,11 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
     rt.update(|s, _| s.drop_scratchpad_files(vec![png.clone()]));
     rt.frame(0.2);
     assert_eq!(
-        rt.state
-            .scratchpad
-            .pad(tab_id)
-            .active_draft()
-            .attachments
-            .len(),
+        rt.state.scratchpad.pad(tab_id).composer.attachments.len(),
         1
     );
     assert!(matches!(
-        rt.state.scratchpad.pad(tab_id).active_draft().attachments[0].status,
+        rt.state.scratchpad.pad(tab_id).composer.attachments[0].status,
         AttachmentStatus::Ready(_)
     ));
     let scope = rt.state.session_scope(tab_id).unwrap();
@@ -361,26 +405,19 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
     );
 
     rt.update(|s, _| {
-        s.scratchpad.pad_mut(tab_id).active_draft_mut().edit =
-            rune::TextEdit::new("CHECK_PURE_INJECT");
+        s.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new("CHECK_PURE_INJECT");
     });
     rt.frame(0.3);
     press_button(&mut rt, "scratchpad-inject");
     rt.frame(0.3);
 
     assert!(!rt.state.scratchpad_open());
-    assert_eq!(
-        rt.state.scratchpad.pad(tab_id).active_draft().edit.text,
-        "CHECK_PURE_INJECT"
-    );
-    assert_eq!(
-        rt.state
-            .scratchpad
-            .pad(tab_id)
-            .active_draft()
-            .injected_count,
-        1
-    );
+    // Committed onto Timeline as Step #1 and Composer cleared for Step #2!
+    assert!(rt.state.scratchpad.pad(tab_id).composer.is_empty());
+    let steps = rt.state.scratchpad.timeline_for(&scope);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].user_text.as_deref(), Some("CHECK_PURE_INJECT"));
+    assert_eq!(steps[0].user_attachments, vec!["chart.png"]);
     assert!(
         wait(&mut rt, |s| screen(s).contains("CHECK_PURE_INJECT")),
         "expected injected text in terminal:\n{}",
@@ -392,30 +429,20 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
         "normal injection must never append boilerplate: {shown}"
     );
 
-    // Long draft (> 2048 bytes) in a second Notepad stages a managed `.md` file and keeps Draft #1.
+    // Long draft (> 2048 bytes) stages a managed `.md` file and advances Timeline to Step #2.
     let long_draft = format!("# Long Plan\n\n{}", "detail line\n".repeat(260));
-    let mut long_id = 0;
     rt.update(|s, _| {
         s.open_scratchpad();
-        long_id = s.scratchpad.new_draft(tab_id);
-        s.scratchpad.clear_active_attachments(tab_id);
-        s.scratchpad.pad_mut(tab_id).active_draft_mut().edit = rune::TextEdit::new(&long_draft);
+        s.scratchpad.clear_composer_attachments(tab_id);
+        s.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new(&long_draft);
     });
     assert!(rt.state.scratchpad.effective_as_file(tab_id));
     rt.frame(0.3);
     press_button(&mut rt, "scratchpad-inject");
     rt.frame(0.3);
     assert!(!rt.state.scratchpad_open());
-    assert_eq!(rt.state.scratchpad.pad(tab_id).active_draft, long_id);
-    assert_eq!(rt.state.scratchpad.pad(tab_id).drafts.len(), 2);
-    assert_eq!(
-        rt.state
-            .scratchpad
-            .pad(tab_id)
-            .active_draft()
-            .injected_count,
-        1
-    );
+    assert!(rt.state.scratchpad.pad(tab_id).composer.is_empty());
+    assert_eq!(rt.state.scratchpad.timeline_for(&scope).len(), 2);
     assert!(
         wait(&mut rt, |s| screen(s).contains("scratchpad.md")),
         "expected staged .md path in terminal:\n{}",
@@ -440,8 +467,7 @@ fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() 
 
     let mut state = state_with_terminal();
     let tab_id = state.focused_id().unwrap();
-    state.scratchpad.pad_mut(tab_id).active_draft_mut().edit =
-        rune::TextEdit::new("WIP user reply");
+    state.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new("WIP user reply");
     state.scratchpad.watch("local", "Local", sock.clone());
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -472,9 +498,9 @@ fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() 
     let scope = rt.state.session_scope(tab_id).unwrap();
     assert_eq!(rt.state.scratchpad.unread_for(&scope), 1);
     assert_eq!(
-        rt.state.scratchpad.pad(tab_id).active_draft().edit.text,
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
         "WIP user reply",
-        "incoming daemon note must never overwrite user draft"
+        "incoming daemon note must never overwrite active Composer"
     );
 
     // Opening this tab's Scratchpad marks note read and fetches the bundled image.

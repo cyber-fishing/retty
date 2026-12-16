@@ -283,21 +283,6 @@ impl AppState {
         self.focused_id().and_then(|id| self.session_scope(id))
     }
 
-    pub fn scratchpad_split_capable(&self) -> bool {
-        let width = if self.main_width > 0.0 {
-            self.main_width
-        } else {
-            (self.window_width
-                - if self.sidebar_open {
-                    crate::ui::sidebar_width(self.window_width)
-                } else {
-                    0.0
-                })
-            .max(0.0)
-        };
-        width == 0.0 || width >= crate::scratchpad::SPLIT_MIN_WIDTH
-    }
-
     pub fn scratchpad_open(&self) -> bool {
         self.focused_id()
             .is_some_and(|id| self.scratchpad.is_open(id))
@@ -604,8 +589,7 @@ impl AppState {
         self.begin_panel();
         self.focus_form = false;
         self.panel = Panel::None;
-        let split_capable = self.scratchpad_split_capable();
-        self.scratchpad.open_for(&scope, split_capable);
+        self.scratchpad.open_for(&scope);
     }
 
     pub fn close_scratchpad(&mut self) {
@@ -648,9 +632,9 @@ impl AppState {
         let Some(session_id) = self.focused_id() else {
             return;
         };
-        let target_host = self.config.active_page().machine_id.clone();
         #[cfg(unix)]
         {
+            let target_host = self.config.active_page().machine_id.clone();
             let remote_machine = self
                 .config
                 .machine(&target_host)
@@ -672,12 +656,11 @@ impl AppState {
                 None
             };
             self.scratchpad
-                .stage_dropped_files(session_id, files, target_host, remote_target);
+                .stage_dropped_files(session_id, files, remote_target);
         }
         #[cfg(not(unix))]
         {
-            self.scratchpad
-                .stage_dropped_files(session_id, files, target_host);
+            self.scratchpad.stage_dropped_files(session_id, files);
         }
     }
 
@@ -700,8 +683,8 @@ impl AppState {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
         }
-        let (draft_id, combined) = match self.scratchpad.build_injection_text(id) {
-            Ok(pair) => pair,
+        let payload = match self.scratchpad.build_injection_payload(id) {
+            Ok(payload) => payload,
             Err(err) => {
                 self.warn(err);
                 return;
@@ -709,8 +692,12 @@ impl AppState {
         };
         let as_file = self.scratchpad.effective_as_file(id);
         if !as_file {
-            session.paste(&combined);
-            self.scratchpad.mark_draft_injected(id, draft_id);
+            session.paste(&payload.wire_text);
+            self.scratchpad.commit_injected_step(
+                id,
+                payload.display_text,
+                payload.attachment_names,
+            );
             self.close_scratchpad();
             self.acknowledge(tr!("scratchpad.injected"));
             return;
@@ -734,20 +721,24 @@ impl AppState {
             match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
                 Ok(target) => {
                     self.scratchpad
-                        .stage_remote_draft(id, instance, draft_id, combined, target);
+                        .stage_remote_draft(id, instance, payload, target);
                     self.acknowledge(tr!("scratchpad.staging"));
                 }
                 Err(err) => self.warn(err),
             }
             return;
         }
-        match crate::scratchpad::Scratchpad::stage_local_draft(&combined) {
+        match crate::scratchpad::Scratchpad::stage_local_draft(&payload.wire_text) {
             Ok(quoted_path) => {
                 if let Some(session) = self.session(id)
                     && session.alive()
                 {
                     session.paste(&quoted_path);
-                    self.scratchpad.mark_draft_injected(id, draft_id);
+                    self.scratchpad.commit_injected_step(
+                        id,
+                        payload.display_text,
+                        payload.attachment_names,
+                    );
                     self.close_scratchpad();
                     self.acknowledge(tr!("scratchpad.injectedFile"));
                 }

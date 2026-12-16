@@ -365,6 +365,7 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
             Ok(Request::PostNote {
                 title,
                 session_id,
+                prompt,
                 body_bytes,
                 images,
             }) => {
@@ -375,7 +376,7 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                 return blocking(move || {
                     state
                         .notes
-                        .serve_post(socket, title, session_id, body_bytes, images)
+                        .serve_post(socket, title, session_id, prompt, body_bytes, images)
                 })
                 .await;
             }

@@ -371,6 +371,8 @@ pub(crate) enum Request {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
         body_bytes: u64,
         #[serde(default)]
         images: Vec<crate::NoteImageOffer>,

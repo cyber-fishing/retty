@@ -619,9 +619,7 @@ impl AppState {
             if event.mods.cmd
                 && event.key == Key::Enter
                 && let Some(id) = self.focused_id()
-                && self
-                    .scratchpad
-                    .can_shortcut_inject(id, self.scratchpad_split_capable())
+                && self.scratchpad.can_shortcut_inject(id)
             {
                 self.inject_scratchpad();
                 return true;

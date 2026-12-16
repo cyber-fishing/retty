@@ -745,11 +745,32 @@ impl Client {
         body: &str,
         images: &mut [(crate::NoteImageOffer, std::fs::File)],
     ) -> io::Result<crate::Note> {
+        Self::post_note_with_prompt(path, title, session_id, None, body, images)
+    }
+
+    /// Submits a Markdown note paired with the triggering user prompt (for timeline pairing).
+    pub fn post_note_with_prompt(
+        path: &Path,
+        title: String,
+        session_id: Option<SessionId>,
+        prompt: Option<String>,
+        body: &str,
+        images: &mut [(crate::NoteImageOffer, std::fs::File)],
+    ) -> io::Result<crate::Note> {
         use std::io::{Read, Seek, Write};
         if body.len() > crate::MAX_NOTE_BODY_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "note body exceeds 256 KiB limit",
+            ));
+        }
+        if prompt
+            .as_deref()
+            .is_some_and(|p| p.len() > crate::notes::MAX_NOTE_PROMPT_BYTES)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "note prompt exceeds 16 KiB limit",
             ));
         }
         if images.len() > crate::MAX_NOTE_IMAGES {
@@ -782,6 +803,7 @@ impl Client {
         client.ack(&Request::PostNote {
             title,
             session_id,
+            prompt,
             body_bytes: body.len() as u64,
             images: offers,
         })?;

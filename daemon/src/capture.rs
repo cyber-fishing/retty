@@ -11,7 +11,7 @@
 //!   and always prints `{}` and exits `0` (fail-open, never interrupts an Agent).
 
 use crate::client::Client;
-use crate::notes::{MAX_NOTE_BODY_BYTES, infer_title, sanitize_title};
+use crate::notes::{MAX_NOTE_BODY_BYTES, MAX_NOTE_PROMPT_BYTES, infer_title, sanitize_title};
 use crate::protocol::SessionId;
 use serde_json::Value;
 use std::ffi::OsString;
@@ -26,6 +26,7 @@ const TRUNCATED_SUFFIX: &str = "\n\n…(truncated at 256 KiB)";
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExtractedReply {
     pub body: String,
+    pub prompt: Option<String>,
     pub cwd: Option<PathBuf>,
     pub source: &'static str,
 }
@@ -111,6 +112,7 @@ pub fn run(
     };
 
     let body = clamp_body(&extracted.body);
+    let prompt = extracted.prompt.as_deref().and_then(clamp_prompt);
     let title = match title_override {
         Some(t) if !t.trim().is_empty() => sanitize_title(&t),
         _ => infer_capture_title(&body),
@@ -130,6 +132,7 @@ pub fn run(
             "source": extracted.source,
             "title": title,
             "bytes": body.len(),
+            "prompt_bytes": prompt.as_ref().map_or(0, String::len),
             "session_id": session_id.map(|s| s.to_string()),
             "cwd": base_dir.display().to_string(),
             "images": bundled.iter().map(|(offer, _)| &offer.src).collect::<Vec<_>>(),
@@ -141,7 +144,7 @@ pub fn run(
     }
 
     if let Some(sock) = socket.as_deref() {
-        let _ = post_if_new(sock, title, session_id, &body, &base_dir);
+        let _ = post_if_new(sock, title, session_id, prompt, &body, &base_dir);
     }
     // Always fail open with valid empty JSON so strict hook parsers (agy, Claude Code, etc.) succeed.
     println!("{{}}");
@@ -152,6 +155,7 @@ fn post_if_new(
     socket: &Path,
     title: String,
     session_id: Option<SessionId>,
+    prompt: Option<String>,
     body: &str,
     base_dir: &Path,
 ) -> io::Result<()> {
@@ -169,7 +173,7 @@ fn post_if_new(
         return Ok(());
     }
     let (mut bundled, _warnings) = crate::cli::bundle_note_images(body, base_dir);
-    let _ = Client::post_note(socket, title, session_id, body, &mut bundled)?;
+    let _ = Client::post_note_with_prompt(socket, title, session_id, prompt, body, &mut bundled)?;
     Ok(())
 }
 
@@ -208,6 +212,7 @@ pub fn parse_hook_payload(raw: &str) -> Option<ExtractedReply> {
     }
 
     let cwd = extract_cwd(obj);
+    let direct_prompt = extract_prompt_from_object(obj);
 
     // Priority 1: Direct assistant response fields (Claude Code, Codex notify, Gemini CLI, generic).
     for key in [
@@ -229,6 +234,7 @@ pub fn parse_hook_payload(raw: &str) -> Option<ExtractedReply> {
         {
             return Some(ExtractedReply {
                 body: text,
+                prompt: direct_prompt,
                 cwd,
                 source: key,
             });
@@ -242,16 +248,65 @@ pub fn parse_hook_payload(raw: &str) -> Option<ExtractedReply> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
     if let Some(path) = transcript
-        && let Some(text) = extract_from_transcript(Path::new(path))
+        && let Some((text, transcript_prompt)) = extract_turn_from_transcript(Path::new(path))
     {
         return Some(ExtractedReply {
             body: text,
+            prompt: direct_prompt.or(transcript_prompt),
             cwd,
             source: "transcript",
         });
     }
 
     None
+}
+
+fn extract_prompt_from_object(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in [
+        "lastUserInput",
+        "last_user_input",
+        "user_prompt",
+        "userPrompt",
+        "prompt",
+    ] {
+        if let Some(val) = obj.get(key)
+            && let Some(raw) = value_to_markdown(val)
+            && let Some(clean) = clean_user_prompt(&raw)
+        {
+            return Some(clean);
+        }
+    }
+    if let Some(items) = obj
+        .get("input-messages")
+        .or_else(|| obj.get("input_messages"))
+        .and_then(Value::as_array)
+        && let Some(last) = items.last()
+        && let Some(raw) = value_to_markdown(last)
+        && let Some(clean) = clean_user_prompt(&raw)
+    {
+        return Some(clean);
+    }
+    None
+}
+
+fn clean_user_prompt(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some(start) = s.find("<USER_REQUEST>") {
+        let rest = &s[start + "<USER_REQUEST>".len()..];
+        s = match rest.find("</USER_REQUEST>") {
+            Some(end) => &rest[..end],
+            None => rest,
+        };
+    }
+    if let Some(meta) = s.find("<ADDITIONAL_METADATA>") {
+        s = &s[..meta];
+    }
+    let cleaned = s.trim();
+    if cleaned.is_empty() || cleaned.starts_with("<CONTEXT_SUMMARY>") {
+        None
+    } else {
+        Some(cleaned.to_owned())
+    }
 }
 
 fn should_skip_event(obj: &serde_json::Map<String, Value>) -> bool {
@@ -342,11 +397,15 @@ fn value_to_markdown(val: &Value) -> Option<String> {
 /// Reads the most recent assistant final reply from a JSONL transcript file, preferring a
 /// sibling `transcript_full.jsonl` when present so truncated fields are recovered intact.
 pub fn extract_from_transcript(path: &Path) -> Option<String> {
+    extract_turn_from_transcript(path).map(|(body, _)| body)
+}
+
+fn extract_turn_from_transcript(path: &Path) -> Option<(String, Option<String>)> {
     let candidate = sibling_full_transcript(path)
         .filter(|full| full.is_file())
         .unwrap_or_else(|| path.to_path_buf());
     let tail = read_file_tail(&candidate, MAX_TRANSCRIPT_TAIL_BYTES).ok()?;
-    extract_last_reply_from_jsonl(&tail)
+    extract_last_turn_from_jsonl(&tail)
 }
 
 fn sibling_full_transcript(path: &Path) -> Option<PathBuf> {
@@ -375,7 +434,8 @@ fn read_file_tail(path: &Path, max_bytes: u64) -> io::Result<String> {
     Ok(text)
 }
 
-fn extract_last_reply_from_jsonl(jsonl: &str) -> Option<String> {
+fn extract_last_turn_from_jsonl(jsonl: &str) -> Option<(String, Option<String>)> {
+    let mut found_reply: Option<String> = None;
     for line in jsonl.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -386,7 +446,18 @@ fn extract_last_reply_from_jsonl(jsonl: &str) -> Option<String> {
         };
 
         if is_user_boundary(&obj) {
-            return None;
+            let reply = found_reply?;
+            let user_text = obj
+                .get("content")
+                .and_then(value_to_markdown)
+                .or_else(|| obj.get("message").and_then(value_to_markdown))
+                .or_else(|| obj.get("text").and_then(value_to_markdown))
+                .and_then(|raw| clean_user_prompt(&raw));
+            return Some((reply, user_text));
+        }
+
+        if found_reply.is_some() {
+            continue;
         }
 
         // Antigravity transcript format: `type == "PLANNER_RESPONSE"`, final reply has no `tool_calls`.
@@ -396,7 +467,7 @@ fn extract_last_reply_from_jsonl(jsonl: &str) -> Option<String> {
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty());
             if !has_tool_calls && let Some(text) = obj.get("content").and_then(value_to_markdown) {
-                return Some(text);
+                found_reply = Some(text);
             }
             continue;
         }
@@ -431,11 +502,11 @@ fn extract_last_reply_from_jsonl(jsonl: &str) -> Option<String> {
                 .or_else(|| obj.get("message").and_then(value_to_markdown))
                 .or_else(|| obj.get("text").and_then(value_to_markdown));
             if let Some(text) = extracted {
-                return Some(text);
+                found_reply = Some(text);
             }
         }
     }
-    None
+    found_reply.map(|reply| (reply, None))
 }
 
 fn is_user_boundary(obj: &serde_json::Map<String, Value>) -> bool {
@@ -484,6 +555,23 @@ fn clamp_body(body: &str) -> String {
     out.push_str(&body[..end]);
     out.push_str(TRUNCATED_SUFFIX);
     out
+}
+
+fn clamp_prompt(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_NOTE_PROMPT_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let suffix = "…";
+    let budget = MAX_NOTE_PROMPT_BYTES.saturating_sub(suffix.len());
+    let mut end = budget.min(trimmed.len());
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}{suffix}", &trimmed[..end]))
 }
 
 /// Infers a readable note title for an auto-captured AI reply: uses the first Markdown heading
@@ -632,6 +720,7 @@ mod tests {
         let parsed = parse_hook_payload(&hook_json).unwrap();
         assert_eq!(parsed.source, "transcript");
         assert_eq!(parsed.body, "## Full Derivation\n\n$$a^2 + b^2 = c^2$$");
+        assert_eq!(parsed.prompt.as_deref(), Some("Explain math"));
     }
 
     #[test]

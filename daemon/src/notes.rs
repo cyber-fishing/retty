@@ -21,6 +21,7 @@ use tokio::sync::watch;
 pub type NoteId = uuid::Uuid;
 
 pub const MAX_NOTE_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_NOTE_PROMPT_BYTES: usize = 16 * 1024;
 pub const MAX_NOTE_TITLE_BYTES: usize = 256;
 pub const MAX_NOTE_IMAGES: usize = 16;
 pub const MAX_NOTE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -55,6 +56,8 @@ pub struct Note {
     pub id: NoteId,
     pub title: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
     pub created_at: u64,
@@ -118,6 +121,13 @@ impl Note {
         }
         if self.body.len() > MAX_NOTE_BODY_BYTES {
             return Err(invalid("note body exceeds 256 KiB"));
+        }
+        if self
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.len() > MAX_NOTE_PROMPT_BYTES)
+        {
+            return Err(invalid("note prompt exceeds 16 KiB"));
         }
         if self.images.len() > MAX_NOTE_IMAGES {
             return Err(invalid("too many note images"));
@@ -465,6 +475,7 @@ impl Notes {
         mut stream: UnixStream,
         title: String,
         session_id: Option<SessionId>,
+        prompt: Option<String>,
         body_bytes: u64,
         images: Vec<NoteImageOffer>,
     ) -> io::Result<()> {
@@ -472,7 +483,7 @@ impl Notes {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
-        let result = self.receive_post(&mut stream, title, session_id, body_bytes, images);
+        let result = self.receive_post(&mut stream, title, session_id, prompt, body_bytes, images);
         match result {
             Ok(note) => write_message(&mut stream, &Response::Note(note), RESPONSE_LIMIT),
             Err(err) => write_message(&mut stream, &Response::error(&err), RESPONSE_LIMIT),
@@ -484,10 +495,20 @@ impl Notes {
         stream: &mut UnixStream,
         title: String,
         session_id: Option<SessionId>,
+        prompt: Option<String>,
         body_bytes: u64,
         images: Vec<NoteImageOffer>,
     ) -> io::Result<Note> {
         let title = sanitize_title(&title);
+        let prompt = prompt
+            .map(|p| p.replace("\r\n", "\n").trim().to_owned())
+            .filter(|p| !p.is_empty());
+        if prompt
+            .as_deref()
+            .is_some_and(|p| p.len() > MAX_NOTE_PROMPT_BYTES)
+        {
+            return Err(invalid_input("note prompt exceeds 16 KiB limit"));
+        }
         if body_bytes as usize > MAX_NOTE_BODY_BYTES {
             return Err(invalid_input("note body exceeds 256 KiB limit"));
         }
@@ -562,6 +583,7 @@ impl Notes {
                 id,
                 title,
                 body,
+                prompt,
                 session_id,
                 created_at,
                 images: stored_images,
