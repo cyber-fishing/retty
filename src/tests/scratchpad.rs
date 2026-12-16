@@ -369,15 +369,26 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
     });
     rt.frame(0.2);
     press_button(&mut rt, "scratchpad-inject");
-    rt.frame(0.3);
-    assert!(!rt.state.scratchpad_open());
-    // Injecting advances Tab A's timeline to step #2 (waiting for Agent A) and clears Composer!
+    rt.frame(0.1);
+    assert!(
+        rt.state.scratchpad_open(),
+        "sending to a registered Agent should keep Scratchpad open"
+    );
+    // Sending advances Tab A's timeline to step #2 (waiting for Agent A) and clears Composer!
     assert!(rt.state.scratchpad.pad(tab_a).composer.is_empty());
     assert_eq!(rt.state.scratchpad.timeline_for(&scope_a).len(), 2);
     assert!(wait(&mut rt, |s| {
         s.session(tab_a)
             .is_some_and(|sess| sess.contents().contains("REPLY_ONLY_FOR_A"))
     }));
+    assert!(
+        wait(&mut rt, |s| {
+            s.pending_submits.is_empty()
+                && s.session(tab_a)
+                    .is_some_and(|sess| !sess.has_pending_input())
+        }),
+        "auto-submit should deliver standalone Enter after paste delay"
+    );
     assert!(
         !rt.state
             .session(tab_b)
@@ -411,11 +422,14 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
         "REPLY_ONLY_FOR_B"
     );
     press_button(&mut rt, "scratchpad-inject");
-    rt.frame(0.3);
-    assert!(!rt.state.scratchpad_open());
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad_open());
     assert!(wait(&mut rt, |s| {
         s.session(tab_b)
             .is_some_and(|sess| sess.contents().contains("REPLY_ONLY_FOR_B"))
+            && s.pending_submits.is_empty()
+            && s.session(tab_b)
+                .is_some_and(|sess| !sess.has_pending_input())
     }));
     assert!(
         !rt.state
@@ -472,9 +486,12 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
     });
     rt.frame(0.3);
     press_button(&mut rt, "scratchpad-inject");
-    rt.frame(0.3);
+    rt.frame(0.1);
 
-    assert!(!rt.state.scratchpad_open());
+    assert!(
+        rt.state.scratchpad_open(),
+        "registered Agent send keeps Scratchpad open"
+    );
     // Committed onto Timeline as Step #1 and Composer cleared for Step #2!
     assert!(rt.state.scratchpad.pad(tab_id).composer.is_empty());
     let steps = rt.state.scratchpad.timeline_for(&scope);
@@ -482,27 +499,34 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
     assert_eq!(steps[0].user_text.as_deref(), Some("CHECK_PURE_INJECT"));
     assert_eq!(steps[0].user_attachments, vec!["chart.png"]);
     assert!(
-        wait(&mut rt, |s| screen(s).contains("CHECK_PURE_INJECT")),
-        "expected injected text in terminal:\n{}",
+        wait(&mut rt, |s| {
+            screen(s).contains("CHECK_PURE_INJECT")
+                && s.pending_submits.is_empty()
+                && s.focused_session()
+                    .is_some_and(|sess| !sess.has_pending_input())
+        }),
+        "expected sent text and auto-submit in terminal:\n{}",
         screen(&rt.state)
     );
     let shown = screen(&rt.state);
     assert!(
         !shown.contains("RETTY_CLI"),
-        "normal injection must never append boilerplate: {shown}"
+        "normal send must never append boilerplate: {shown}"
     );
 
-    // Long draft (> 2048 bytes) stages a managed `.md` file and advances Timeline to Step #2.
+    // Long draft (> 2048 bytes) stages a managed `.md` file and advances Timeline to Step #2
+    // without leaving Scratchpad or manually clearing the terminal when idle.
     let long_draft = format!("# Long Plan\n\n{}", "detail line\n".repeat(260));
     rt.update(|s, _| {
-        s.open_scratchpad();
         s.scratchpad.clear_composer_attachments(tab_id);
         s.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new(&long_draft);
+        // Simulate unsent manual input in the terminal: must block sending to avoid corrupting it.
+        s.focused_session().unwrap().send(b"half typed".to_vec());
     });
     assert!(rt.state.scratchpad.effective_as_file(tab_id));
-    rt.frame(0.3);
+    rt.frame(0.2);
     press_button(&mut rt, "scratchpad-inject");
-    rt.frame(0.3);
+    rt.frame(0.2);
     assert!(
         rt.state.scratchpad_open(),
         "do not append to pending terminal input"
@@ -512,19 +536,22 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
         long_draft
     );
     rt.update(|s, _| {
-        s.close_scratchpad();
         s.focused_session().unwrap().send(b"\x15".to_vec());
-        s.open_scratchpad();
     });
-    rt.frame(0.3);
+    rt.frame(0.2);
     press_button(&mut rt, "scratchpad-inject");
-    rt.frame(0.3);
-    assert!(!rt.state.scratchpad_open());
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad_open());
     assert!(rt.state.scratchpad.pad(tab_id).composer.is_empty());
     assert_eq!(rt.state.scratchpad.timeline_for(&scope).len(), 2);
     assert!(
-        wait(&mut rt, |s| screen(s).contains("scratchpad.md")),
-        "expected staged .md path in terminal:\n{}",
+        wait(&mut rt, |s| {
+            screen(s).contains("scratchpad.md")
+                && s.pending_submits.is_empty()
+                && s.focused_session()
+                    .is_some_and(|sess| !sess.has_pending_input())
+        }),
+        "expected staged .md path auto-submitted in terminal:\n{}",
         screen(&rt.state)
     );
 }
@@ -1003,6 +1030,7 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
     type_text(&mut rt, "!");
     rt.frame(0.2);
     assert_eq!(rt.state.scratchpad.pad(id).composer.edit.text, "draft42!");
+    // Cmd+Enter auto-submits to the registered Agent and keeps Scratchpad open.
     rt.key(KeyEvent {
         key: Key::Enter,
         mods: rune::Mods {
@@ -1011,10 +1039,93 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
             ..Default::default()
         },
     });
+    rt.frame(0.02);
+    assert!(rt.state.scratchpad_open());
+    assert_eq!(rt.state.pending_submits.len(), 1);
+    assert!(rt.state.focused_session().unwrap().has_pending_input());
+    assert!(wait(&mut rt, |s| {
+        s.pending_submits.is_empty()
+            && s.focused_session()
+                .is_some_and(|sess| !sess.has_pending_input())
+            && screen(s).contains("draft42!")
+    }));
+
+    // Shift+Cmd+Enter inserts without Enter and returns focus to the terminal.
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("insert_only_99");
+    });
+    rt.frame(0.1);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: rune::Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            shift: true,
+            ..Default::default()
+        },
+    });
     rt.frame(0.2);
     assert!(rt.state.terminal_active());
+    assert!(rt.state.pending_submits.is_empty());
     assert!(rt.state.focused_session().unwrap().has_pending_input());
-    assert!(wait(&mut rt, |s| screen(s).contains("draft42!")));
+    assert!(wait(&mut rt, |s| screen(s).contains("insert_only_99")));
+}
+
+#[cfg(unix)]
+#[test]
+fn delayed_auto_submit_aborts_if_terminal_input_changes_or_agent_unregisters() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    let sid = rt.state.session(id).unwrap().daemon_id().unwrap();
+    daemon.bind(&mut rt, id);
+
+    // 1) Manual terminal input during the submit delay cancels the queued Enter.
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("echo CANCEL_BY_EDIT");
+        s.inject_scratchpad();
+    });
+    assert_eq!(rt.state.pending_submits.len(), 1);
+    rt.frame(0.01); // stamps fire_at = clock + 0.05
+    assert_eq!(rt.state.pending_submits.len(), 1);
+    rt.update(|s, _| {
+        s.session(id).unwrap().send(b"x".to_vec());
+    });
+    rt.frame(0.1);
+    assert!(
+        rt.state.pending_submits.is_empty(),
+        "queued Enter must be discarded after manual input"
+    );
+    assert!(
+        rt.state.session(id).unwrap().has_pending_input(),
+        "Enter must not have fired after input_version changed"
+    );
+    rt.update(|s, _| {
+        s.session(id).unwrap().send(b"\x15".to_vec());
+    });
+    rt.frame(0.1);
+
+    // 2) Unregistering the Agent during the submit delay cancels the queued Enter.
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("echo CANCEL_BY_REVOKE");
+        s.inject_scratchpad();
+    });
+    assert_eq!(rt.state.pending_submits.len(), 1);
+    rt.frame(0.01);
+    retty_daemon::Client::connect(&daemon.sock)
+        .unwrap()
+        .unregister_agent("demo", sid)
+        .unwrap();
+    assert!(wait(&mut rt, |s| s.registered_scope(id).is_none()));
+    rt.frame(0.1);
+    assert!(rt.state.pending_submits.is_empty());
+    assert!(
+        rt.state.session(id).unwrap().has_pending_input(),
+        "Enter must not have fired after Agent unregistered"
+    );
 }
 
 #[cfg(unix)]
@@ -1038,6 +1149,7 @@ fn delayed_remote_completion_cannot_overwrite_an_edit_or_paste_into_another_tab(
         input_version,
         agent_id: "demo".into(),
         payload: payload.clone(),
+        auto_submit: true,
         result: Ok("'/remote/draft.md'".to_owned()),
     };
     rt.update(|s, _| s.add_terminal());

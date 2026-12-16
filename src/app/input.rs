@@ -626,7 +626,11 @@ impl AppState {
                 && let Some(id) = self.focused_id()
                 && self.scratchpad.can_shortcut_inject(id)
             {
-                self.inject_scratchpad();
+                if event.mods.shift {
+                    self.inject_scratchpad_only();
+                } else {
+                    self.inject_scratchpad();
+                }
                 return true;
             }
             if event.is_command('e') && event.mods.shift && self.scratchpad_available() {

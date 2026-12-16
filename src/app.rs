@@ -248,8 +248,22 @@ pub struct AppState {
     pub(crate) signals_seen: HashMap<usize, u64>,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
+    /// Delayed standalone Enter keys queued after pasting a Scratchpad message into a registered Agent.
+    pub(crate) pending_submits: Vec<PendingScratchpadSubmit>,
     pub updater: crate::update::Manager,
     last_tools_tick: f64,
+}
+
+/// Delay between bracketed paste end and standalone Enter so TUIs submit rather than insert a newline.
+pub(crate) const SCRATCHPAD_SUBMIT_DELAY: f64 = 0.05;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingScratchpadSubmit {
+    pub terminal: usize,
+    pub session_instance: u64,
+    pub input_version: u64,
+    pub agent_id: String,
+    pub fire_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -616,6 +630,7 @@ impl AppState {
             #[cfg(unix)]
             signals_seen: HashMap::new(),
             scratch: TextEdit::new(""),
+            pending_submits: Vec::new(),
             updater: crate::update::Manager::new(false),
             last_tools_tick: -1.0,
         }
@@ -1218,6 +1233,7 @@ impl AppState {
             for done in poll.staged {
                 self.finish_staged_injection(done);
             }
+            changed |= self.poll_pending_submits(clock, tx);
         }
         let focused = self.focused_id();
         if self

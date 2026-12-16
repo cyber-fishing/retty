@@ -334,6 +334,7 @@ pub(crate) struct StagedInjection {
     pub input_version: u64,
     pub agent_id: String,
     pub payload: InjectionPayload,
+    pub auto_submit: bool,
     pub result: Result<String, String>,
 }
 
@@ -1679,6 +1680,7 @@ impl Scratchpad {
     }
 
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_remote_draft(
         &mut self,
         terminal: usize,
@@ -1686,6 +1688,7 @@ impl Scratchpad {
         input_version: u64,
         agent_id: String,
         payload: InjectionPayload,
+        auto_submit: bool,
         target: crate::upload::Target,
     ) -> std::io::Result<()> {
         let tx = self.tx.clone();
@@ -1703,6 +1706,7 @@ impl Scratchpad {
                     input_version,
                     agent_id,
                     payload,
+                    auto_submit,
                     result,
                 }));
                 wake(&waker);

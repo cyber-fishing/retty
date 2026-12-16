@@ -696,9 +696,20 @@ impl AppState {
         }
     }
 
-    /// Cleanly injects this tab's Scratchpad draft (plus validated attachments) into THIS
-    /// tab's terminal without any boilerplate suffix and without auto-submitting Enter.
+    /// Sends this tab's Scratchpad draft (plus validated attachments) to its registered Agent
+    /// by pasting cleanly and automatically submitting a standalone Enter after a short delay,
+    /// keeping the Scratchpad open for a seamless conversation loop.
     pub fn inject_scratchpad(&mut self) {
+        self.deliver_scratchpad(true);
+    }
+
+    /// Inserts this tab's Scratchpad draft into its terminal without auto-submitting Enter
+    /// and returns focus to the terminal so the user can edit or submit manually.
+    pub fn inject_scratchpad_only(&mut self) {
+        self.deliver_scratchpad(false);
+    }
+
+    fn deliver_scratchpad(&mut self, auto_submit: bool) {
         if !self.scratchpad_open() || self.tools_open || !matches!(self.panel, Panel::None) {
             return;
         }
@@ -710,6 +721,14 @@ impl AppState {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
         };
+        let Some(agent_id) = self
+            .registered_scope(id)
+            .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
+            .map(|agent| agent.id.clone())
+        else {
+            self.warn(tr!("scratchpad.noTerminal"));
+            return;
+        };
         let Some(session) = self.session(id) else {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
@@ -718,7 +737,7 @@ impl AppState {
             self.warn(tr!("scratchpad.noTerminal"));
             return;
         }
-        if session.has_pending_input() {
+        if session.has_pending_input() || self.pending_submits.iter().any(|p| p.terminal == id) {
             self.warn(tr!("scratchpad.promptBusy"));
             return;
         }
@@ -733,27 +752,21 @@ impl AppState {
         let as_file = self.scratchpad.effective_as_file(id)
             || (!session.screen().bracketed_paste() && payload.wire_text.contains(['\n', '\r']));
         if !as_file {
-            session.paste(&payload.wire_text);
-            self.scratchpad.commit_injected_step(
+            self.complete_scratchpad_delivery(
                 id,
+                &payload.wire_text,
+                agent_id,
                 payload.display_text,
                 payload.attachment_names,
+                false,
+                auto_submit,
             );
-            self.close_scratchpad();
-            self.acknowledge(tr!("scratchpad.injected"));
             return;
         }
         #[cfg(unix)]
         if session.is_remote() {
             let instance = session.instance();
             let version = session.input_version();
-            let Some(agent) = self
-                .session_scope(id)
-                .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
-            else {
-                return;
-            };
-            let agent_id = agent.id.clone();
             let page_id = session.page_id.clone();
             let Some(machine) = self
                 .config
@@ -769,10 +782,15 @@ impl AppState {
             }
             match crate::upload::Target::new(machine, self.hosts.control(&machine.id)) {
                 Ok(target) => {
-                    match self
-                        .scratchpad
-                        .stage_remote_draft(id, instance, version, agent_id, payload, target)
-                    {
+                    match self.scratchpad.stage_remote_draft(
+                        id,
+                        instance,
+                        version,
+                        agent_id,
+                        payload,
+                        auto_submit,
+                        target,
+                    ) {
                         Ok(()) => self.acknowledge(tr!("scratchpad.staging")),
                         Err(err) => self.warn(err.to_string()),
                     }
@@ -783,21 +801,105 @@ impl AppState {
         }
         match crate::scratchpad::Scratchpad::stage_local_draft(&payload.wire_text) {
             Ok(quoted_path) => {
-                if let Some(session) = self.session(id)
-                    && session.alive()
-                {
-                    session.paste(&quoted_path);
-                    self.scratchpad.commit_injected_step(
-                        id,
-                        payload.display_text,
-                        payload.attachment_names,
-                    );
-                    self.close_scratchpad();
-                    self.acknowledge(tr!("scratchpad.injectedFile"));
-                }
+                self.complete_scratchpad_delivery(
+                    id,
+                    &quoted_path,
+                    agent_id,
+                    payload.display_text,
+                    payload.attachment_names,
+                    true,
+                    auto_submit,
+                );
             }
             Err(err) => self.warn(err),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_scratchpad_delivery(
+        &mut self,
+        id: usize,
+        text: &str,
+        agent_id: String,
+        display_text: String,
+        attachment_names: Vec<String>,
+        as_file: bool,
+        auto_submit: bool,
+    ) {
+        let Some(session) = self.session(id).filter(|s| s.alive()) else {
+            return;
+        };
+        let session_instance = session.instance();
+        session.paste(text);
+        let input_version = session.input_version();
+        self.scratchpad
+            .commit_injected_step(id, display_text, attachment_names);
+        if auto_submit {
+            self.pending_submits.retain(|p| p.terminal != id);
+            self.pending_submits
+                .push(crate::app::PendingScratchpadSubmit {
+                    terminal: id,
+                    session_instance,
+                    input_version,
+                    agent_id,
+                    fire_at: None,
+                });
+            self.acknowledge(if as_file {
+                tr!("scratchpad.injectedFile")
+            } else {
+                tr!("scratchpad.injected")
+            });
+        } else {
+            self.close_scratchpad();
+            self.acknowledge(if as_file {
+                tr!("scratchpad.insertedFileOnly")
+            } else {
+                tr!("scratchpad.insertedOnly")
+            });
+        }
+    }
+
+    /// Fires delayed standalone Enter keys queued after pasting into a registered Agent,
+    /// aborting cleanly if the session closed, changed input, or unregistered in the meantime.
+    pub(crate) fn poll_pending_submits(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
+        if self.pending_submits.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut remaining = Vec::with_capacity(self.pending_submits.len());
+        let queued = std::mem::take(&mut self.pending_submits);
+        for mut pending in queued {
+            let still_registered = self
+                .registered_scope(pending.terminal)
+                .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
+                .is_some_and(|agent| agent.id == pending.agent_id);
+            let session_unchanged = self.session(pending.terminal).is_some_and(|s| {
+                s.alive()
+                    && s.instance() == pending.session_instance
+                    && s.input_version() == pending.input_version
+            });
+            if !still_registered || !session_unchanged {
+                continue;
+            }
+            let until = *pending
+                .fire_at
+                .get_or_insert(clock + crate::app::SCRATCHPAD_SUBMIT_DELAY);
+            if clock >= until {
+                if let Some(session) = self.session(pending.terminal) {
+                    session.send(b"\r".to_vec());
+                    changed = true;
+                }
+            } else {
+                tx.wake_after(std::time::Duration::from_secs_f64(
+                    (until - clock)
+                        .max(0.001)
+                        .min(crate::app::SCRATCHPAD_SUBMIT_DELAY),
+                ));
+                remaining.push(pending);
+            }
+        }
+        self.pending_submits = remaining;
+        changed
     }
 
     /// Recheck the entire destination after a potentially slow remote file upload.
@@ -824,14 +926,15 @@ impl AppState {
             && current.is_some_and(|agent| agent.id == done.agent_id)
             && self.scratchpad.build_injection_payload(id).as_ref().ok() == Some(&done.payload)
         {
-            session.paste(&path);
-            self.scratchpad.commit_injected_step(
+            self.complete_scratchpad_delivery(
                 id,
+                &path,
+                done.agent_id,
                 done.payload.display_text,
                 done.payload.attachment_names,
+                true,
+                done.auto_submit,
             );
-            self.close_scratchpad();
-            self.acknowledge(tr!("scratchpad.injectedFile"));
         } else {
             self.warn(tr!("scratchpad.targetChanged"));
         }
