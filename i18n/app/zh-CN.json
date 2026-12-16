@@ -735,6 +735,7 @@
   "workspace.commands": "初始化命令（每行一条）",
   "workspace.cwd": "根目录",
   "workspace.default": "临时终端",
+  "workspace.delete": "删除页面",
   "workspace.down": "下移页面",
   "workspace.env": "环境变量（每行 KEY=VALUE）",
   "workspace.initHint": "例如 source .venv/bin/activate",

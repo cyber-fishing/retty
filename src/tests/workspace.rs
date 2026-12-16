@@ -649,6 +649,60 @@ fn program_reports_surface_only_on_their_own_tab_page_or_collapsed_machine() {
 }
 
 #[test]
+fn sidebar_delete_confirms_the_chosen_page_without_switching_to_it() {
+    let mut state = state_with_terminal();
+    state.new_page("local");
+    let target = state.active_page_id();
+    let target_tab = state.focused_id().unwrap();
+    state.new_page("local");
+    let active = state.active_page_id();
+    let active_tab = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.frame(0.4);
+    for cancel in [true, false] {
+        press_button(&mut rt, &format!("menu-page-{target}"));
+        rt.frame(0.4);
+        press_button(&mut rt, &format!("page-delete-{target}"));
+        rt.frame(0.4);
+        rt.frame(0.4);
+        assert!(rt.find("remove-prompt").is_some());
+        assert!(rt.find("context-menu").is_none());
+        assert!(rt.find("form-save").is_none());
+        assert_eq!(focused_key(&rt).as_deref(), Some("confirm-cancel"));
+        assert_eq!(rt.state.active_page_id(), active);
+        assert!(rt.state.session(target_tab).is_some());
+        if cancel {
+            rt.key(Key::Escape.into());
+        } else {
+            press_button(&mut rt, "confirm-remove");
+        }
+        rt.frame(0.4);
+        assert!(matches!(rt.state.panel, app::Panel::None));
+        assert_eq!(rt.state.config.page(&target).is_some(), cancel);
+        assert_eq!(rt.state.session(target_tab).is_some(), cancel);
+        assert_eq!(rt.state.active_page_id(), active);
+        assert_eq!(rt.state.focused_id(), Some(active_tab));
+    }
+}
+
+#[test]
+fn sidebar_keeps_the_last_page() {
+    let mut state = state_with_terminal();
+    let page = state.active_page_id();
+    assert!(state.config.rename_page(&page, "only workspace"));
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.frame(0.4);
+    press_button(&mut rt, &format!("menu-page-{page}"));
+    rt.frame(0.4);
+    assert!(rt.find(&format!("page-settings-{page}")).is_some());
+    assert!(rt.find(&format!("page-delete-{page}")).is_none());
+    rt.state.request_delete();
+    assert!(rt.state.confirm_delete.is_none());
+}
+
+#[test]
 fn removal_prompt_keeps_the_draft_and_requires_a_separate_action() {
     let mut state = state_with_terminal();
     let local = state.config.active_page().machine_id.clone();

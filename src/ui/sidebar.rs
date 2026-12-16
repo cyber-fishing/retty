@@ -616,11 +616,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
     } else {
         format!("menu-page-{id}")
     };
-    let item = |key: String,
-                title: &'static str,
-                icon: &'static rune::Icon,
-                act: fn(&mut AppState, &str, &mut Tx)| {
-        let id = id.clone();
+    let menu_row = |key: String, title: &'static str| {
         button(ui, row())
             .key(key)
             .role("button")
@@ -631,6 +627,13 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             .radius(6.)
             .gap(10.)
             .center_y()
+    };
+    let item = |key: String,
+                title: &'static str,
+                icon: &'static rune::Icon,
+                act: fn(&mut AppState, &str, &mut Tx)| {
+        let id = id.clone();
+        menu_row(key, title)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.close_panel();
                 act(s, &id, tx)
@@ -721,6 +724,17 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             &SLIDERS,
             |s, id, _| s.open_page_settings(id),
         ));
+        if state.config.pages.len() > 1 {
+            let title = tr!(ui, "workspace.delete");
+            menu = menu
+                .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                .child(
+                    menu_row(format!("page-delete-{id}"), title)
+                        .on_press(|s: &mut AppState| s.request_delete())
+                        .child(symbol(&TRASH, 16., ui.danger))
+                        .child(text(title).font(field_font()).color(ui.danger)),
+                );
+        }
     }
     Some(present(state, floating(ui, menu, 11.), 0., -3.))
 }

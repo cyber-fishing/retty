@@ -37,7 +37,7 @@ use crate::terminal::is_env_name;
 
 pub const RENAME_FIELD: &str = "rename-field";
 
-/// The object captured when a destructive form action is requested.
+/// The object captured when deletion is requested from a form or a menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteTarget {
     Machine(String),
@@ -48,7 +48,8 @@ impl DeleteTarget {
     pub(crate) fn valid(&self, state: &AppState) -> bool {
         match self {
             Self::Page(id) => {
-                matches!(&state.panel, Panel::Page(form) if form.page_id == *id)
+                (matches!(&state.panel, Panel::Page(form) if form.page_id == *id)
+                    || matches!(&state.panel, Panel::PageMenu(page) if page == id))
                     && state.config.pages.len() > 1
                     && state.config.page(id).is_some()
             }
@@ -329,13 +330,14 @@ impl AppState {
         self.confirm_delete.is_some() || self.closing.is_some()
     }
 
-    /// Capture the form's object, rather than trusting whichever form is open later.
+    /// The page under the menu may be different from the active page.
     pub(crate) fn request_delete(&mut self) {
         if self.confirm_delete.is_some() {
             return;
         }
         let target = match &self.panel {
             Panel::Page(form) => Some(DeleteTarget::Page(form.page_id.clone())),
+            Panel::PageMenu(id) => Some(DeleteTarget::Page(id.clone())),
             Panel::Machine(form) => form.id.clone().map(DeleteTarget::Machine),
             _ => None,
         };
@@ -378,6 +380,9 @@ impl AppState {
             return;
         }
         if self.confirm_delete.take().is_some() {
+            if matches!(self.panel, Panel::PageMenu(_)) {
+                self.close_panel();
+            }
             return;
         }
         #[cfg(unix)]

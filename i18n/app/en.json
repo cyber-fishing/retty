@@ -735,6 +735,7 @@
   "workspace.commands": "Startup commands (one per line)",
   "workspace.cwd": "Root directory",
   "workspace.default": "Terminal",
+  "workspace.delete": "Delete page",
   "workspace.down": "Move page down",
   "workspace.env": "Environment variables (one KEY=VALUE per line)",
   "workspace.initHint": "e.g. source .venv/bin/activate",
