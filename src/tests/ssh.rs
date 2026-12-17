@@ -889,7 +889,7 @@ fn loopback_ssh_plain_forward_refusal_retry_and_cancel_preserve_the_shell() {
     rt.state
         .focused_session()
         .unwrap()
-        .send("RETTY_VERIFY=$((4*3)); echo BEFORE_$RETTY_VERIFY\r");
+        .send("RETTY_VERIFY=$((4*3)); printf '\\nBEFORE_%s\\n' \"$RETTY_VERIFY\"\r");
     assert!(
         wait(&mut rt, |s| has_result_line(&screen(s), "BEFORE_12")),
         "no result before retry: {:?}",
@@ -925,7 +925,7 @@ fn loopback_ssh_plain_forward_refusal_retry_and_cancel_preserve_the_shell() {
     rt.state
         .focused_session()
         .unwrap()
-        .send("echo STILL_$RETTY_VERIFY\r");
+        .send("printf '\\nSTILL_%s\\n' \"$RETTY_VERIFY\"\r");
     assert!(
         wait(&mut rt, |s| has_result_line(&screen(s), "STILL_12")),
         "shell after cancel: {:?}, {:?}",

@@ -1122,20 +1122,32 @@ fn reaper_loop(inner: Weak<Inner>, signal: Arc<ReaperSignal>, interval: Duration
 
 /// Ask the OS for an exclusive bind. The std listener enables SO_REUSEADDR
 /// on Unix, which may shadow a BSD wildcard listener; on Windows, binding a
-/// specific loopback address without SO_EXCLUSIVEADDRUSE shadows an existing
-/// wildcard (0.0.0.0) listener. Probing with connect would send unsolicited
-/// connections to unrelated services on this machine.
+/// specific loopback address can shadow an existing wildcard (0.0.0.0)
+/// listener even with SO_EXCLUSIVEADDRUSE under the same user, so probe the
+/// wildcard address with an unbound bind (never listen or connect) first.
+/// Probing with connect would send unsolicited connections to unrelated
+/// services on this machine.
 fn bind_local(preferred: u16, try_preferred: bool) -> io::Result<TcpListener> {
     if try_preferred {
         use socket2::{Domain, Socket, Type};
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, preferred));
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
         #[cfg(windows)]
-        let exclusive_ok = socket.set_exclusive_address(true).is_ok();
+        let wildcard_free = {
+            let probe = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+            let wild = SocketAddr::from((Ipv4Addr::UNSPECIFIED, preferred));
+            probe.set_exclusive_address(true).is_ok() && probe.bind(&wild.into()).is_ok()
+        };
         #[cfg(not(windows))]
-        let exclusive_ok = true;
-        if exclusive_ok && socket.bind(&addr.into()).is_ok() && socket.listen(128).is_ok() {
-            return Ok(socket.into());
+        let wildcard_free = true;
+        if wildcard_free {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+            #[cfg(windows)]
+            let exclusive_ok = socket.set_exclusive_address(true).is_ok();
+            #[cfg(not(windows))]
+            let exclusive_ok = true;
+            if exclusive_ok && socket.bind(&addr.into()).is_ok() && socket.listen(128).is_ok() {
+                return Ok(socket.into());
+            }
         }
     }
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1165,6 +1177,9 @@ mod tests {
                 existing.accept().unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
+            drop(existing);
+            let reclaimed = bind_local(port, true).unwrap();
+            assert_eq!(reclaimed.local_addr().unwrap().port(), port);
         }
     }
 
