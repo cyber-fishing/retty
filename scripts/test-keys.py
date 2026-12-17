@@ -238,7 +238,7 @@ def read_flags_reply(timeout, initial=b""):
 
 
 def probe_scratchpad(home):
-    """Bind from the actual PTY. No keystroke can reach it before explicit insertion."""
+    """Bind from the actual PTY. No keystroke can reach it before explicit delivery."""
     cli = os.environ["RETTY_CLI"]
     binding = json.loads(subprocess.check_output(
         [cli, "register", "--ensure", "--name", "Key probe", "--json"], timeout=5))
@@ -251,10 +251,24 @@ def probe_scratchpad(home):
         time.sleep(0.02)
     assert not select.select([0], [], [], 0.25)[0], "draft keystrokes leaked into the PTY"
     (home / "draft-isolated").touch()
+    # Ctrl+Enter auto-submits (text + delayed CR) while keeping the Scratchpad open.
+    submitted = read_some(READ_TIMEOUT)
+    while select.select([0], [], [], 0.25)[0]:
+        submitted += read_some(READ_TIMEOUT)
+    assert submitted == b"draft42\r", f"unexpected auto-submit payload: {submitted!r}"
+    (home / "draft-submitted").touch()
+    deadline = time.monotonic() + 10
+    while not (home / "insert-written").exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError("waiting for insert-only draft text")
+        time.sleep(0.02)
+    assert not select.select([0], [], [], 0.25)[0], "second draft keystrokes leaked into the PTY"
+    (home / "insert-isolated").touch()
+    # Ctrl+Shift+Enter inserts without Enter and returns focus to the terminal.
     received = read_some(READ_TIMEOUT)
     while select.select([0], [], [], 0.25)[0]:
         received += read_some(READ_TIMEOUT)
-    assert received == b"draft42", f"unexpected insertion or automatic submit: {received!r}"
+    assert received == b"draft43", f"unexpected insertion or automatic submit: {received!r}"
     subprocess.run([cli, "agents", "--delete", binding["id"]], stdout=subprocess.DEVNULL,
                    check=True, timeout=5)
     (home / "draft-inserted").touch()
@@ -416,8 +430,13 @@ def run(mode, harness, build, timeout):
                 (tmp / "draft-written").touch()
                 wait_path(tmp / "draft-isolated", "scratchpad owns keyboard input")
                 ui.keys("Control_L", "Return")
+                wait_path(tmp / "draft-submitted", "draft auto-submitted with Enter while staying open")
+                ui.type_text("draft43")
+                (tmp / "insert-written").touch()
+                wait_path(tmp / "insert-isolated", "scratchpad stays open and owns keyboard input")
+                ui.keys("Control_L", "Shift_L", "Return")
                 wait_path(tmp / "draft-inserted", "draft inserted once without Enter")
-                print("PASS managed scratchpad focus, insertion and scoped revocation", flush=True)
+                print("PASS managed scratchpad focus, auto-submit, insertion and scoped revocation", flush=True)
         finally:
             failed = sys.exc_info()[0] is not None
             if ui is not None:

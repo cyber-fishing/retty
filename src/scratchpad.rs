@@ -43,6 +43,27 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+fn now_millis_monotonic() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let mut prev = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = wall.max(prev.saturating_add(1));
+        match LAST.compare_exchange_weak(
+            prev,
+            next,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 /// Identifies a specific Retty terminal session for routing AI notes and isolating timelines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionScope {
@@ -107,6 +128,8 @@ pub struct StoredNote {
     /// Explicit local Retty session binding (for Inbox-opened `.md` files and tests).
     pub target_session: Option<usize>,
     pub created_at: u64,
+    #[serde(default)]
+    pub observed_at_ms: u64,
     pub read: bool,
     /// Optional base directory for resolving relative images when opened from a local `.md` file.
     #[cfg(unix)]
@@ -131,10 +154,19 @@ impl StoredNote {
             conversation_key: note.conversation_key,
             target_session: None,
             created_at: note.created_at,
+            observed_at_ms: 0,
             read: was_read,
             base_dir: None,
             daemon_note_id: Some(note.id),
             images: note.images,
+        }
+    }
+
+    pub fn sort_ms(&self) -> u64 {
+        if self.observed_at_ms > 0 {
+            self.observed_at_ms
+        } else {
+            self.created_at.saturating_mul(1000)
         }
     }
 
@@ -162,8 +194,20 @@ pub struct SentStep {
     pub text: String,
     pub attachments: Vec<String>,
     pub created_at: u64,
+    #[serde(default)]
+    pub created_at_ms: u64,
     /// Paired Agent reply (`StoredNote.id`) once the Agent completes this turn.
     pub paired_note_id: Option<String>,
+}
+
+impl SentStep {
+    pub fn sort_ms(&self) -> u64 {
+        if self.created_at_ms > 0 {
+            self.created_at_ms
+        } else {
+            self.created_at.saturating_mul(1000)
+        }
+    }
 }
 
 /// One unified chronological step on a Tab's causal Timeline (`#1`, `#2`, `#3`…).
@@ -171,7 +215,7 @@ pub struct SentStep {
 pub struct TimelineStep {
     /// 1-based chronological step number.
     pub index: usize,
-    /// Stable step identifier (`sent:<id>` or `note:<id>`).
+    /// Stable step identifier (`sent:<id>` or `note:<first_note_id>`).
     pub key: String,
     /// Concise single-line topic shown in the Timeline Spine and step header.
     pub summary: String,
@@ -179,10 +223,26 @@ pub struct TimelineStep {
     pub user_text: Option<String>,
     /// Attachment names sent from the Composer on this step.
     pub user_attachments: Vec<String>,
-    /// Paired Agent reply (`None` while waiting for the Agent after injection).
-    pub note: Option<StoredNote>,
+    /// Chronological Agent reply segments produced for this turn (empty while waiting).
+    pub notes: Vec<StoredNote>,
     pub pinned: bool,
     pub unread: bool,
+}
+
+impl TimelineStep {
+    /// Returns the combined Markdown body across all reply segments in chronological order.
+    pub fn combined_body(&self) -> Option<String> {
+        if self.notes.is_empty() {
+            return None;
+        }
+        Some(
+            self.notes
+                .iter()
+                .map(|n| n.body.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n"),
+        )
+    }
 }
 
 /// Single clean Composer advancing this Tab's Timeline to step `#(N+1)`.
@@ -225,12 +285,18 @@ impl Composer {
             .any(|a| matches!(a.status, AttachmentStatus::Uploading))
     }
 
+    pub(crate) fn replace_text(&mut self, text: &str) {
+        let focused = self.edit.focused;
+        self.edit = TextEdit::new(text);
+        self.edit.focused = focused;
+    }
+
     pub fn clear(&mut self) {
         #[cfg(unix)]
         for att in &self.attachments {
             att.cancel.cancel();
         }
-        self.edit = TextEdit::new("");
+        self.replace_text("");
         self.mode = Mode::Edit;
         self.attachments.clear();
         self.deliver_as_file = false;
@@ -335,7 +401,6 @@ fn truncate_chars(s: &str, limit: usize) -> String {
     }
 }
 
-#[cfg(any(unix, test))]
 fn prompts_match(sent: &str, captured: &str) -> bool {
     let a = sent.trim();
     let b = captured.trim();
@@ -806,109 +871,229 @@ impl Scratchpad {
     }
 
     /// Builds the unified chronological Timeline (`#1 → #2 → #3 …`) for `scope`, merging
-    /// committed Composer steps with paired or direct Agent notes.
+    /// committed Composer steps with paired or direct Agent notes and grouping consecutive
+    /// Agent reply segments produced between two user inputs into one turn.
     pub fn timeline_for(&self, scope: &SessionScope) -> Vec<TimelineStep> {
         let pad = self.pad(scope.session_id);
-        let mut remaining_notes: HashMap<&str, &StoredNote> = self
+        // `self.notes` is maintained newest-first, so reverse index preserves exact arrival
+        // order even when two notes share a 1-second timestamp and random UUIDs.
+        let total_notes = self.notes.len();
+        let mut remaining_notes: HashMap<&str, (&StoredNote, usize)> = self
             .notes
             .iter()
-            .filter(|n| n.belongs_to(scope))
-            .map(|n| (n.id.as_str(), n))
+            .enumerate()
+            .filter(|(_, n)| n.belongs_to(scope))
+            .map(|(idx, n)| (n.id.as_str(), (n, total_notes - idx)))
             .collect();
 
-        struct RawStep {
-            sort_time: u64,
-            sort_kind: u8,
-            sort_id: String,
-            step: TimelineStep,
+        enum RawItem<'a> {
+            Sent {
+                sent: &'a SentStep,
+                paired: Option<(&'a StoredNote, usize)>,
+            },
+            Note(&'a StoredNote, usize),
         }
 
-        let mut raw: Vec<RawStep> = Vec::new();
+        struct SortEntry<'a> {
+            sort_time: u64,
+            sort_kind: u8,
+            sort_seq: u64,
+            sort_id: String,
+            item: RawItem<'a>,
+        }
+
+        let mut items: Vec<SortEntry<'_>> = Vec::new();
         for sent in &pad.sent_steps {
             let paired = sent
                 .paired_note_id
                 .as_deref()
-                .and_then(|nid| remaining_notes.remove(nid))
-                .cloned();
-            let key = format!("sent:{}", sent.id);
-            let summary = paired
+                .and_then(|nid| remaining_notes.remove(nid));
+            let sort_time = paired
                 .as_ref()
-                .map(|n| truncate_chars(&n.title, 36))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    let s = summarize_text(&sent.text, 36);
-                    if s.is_empty() {
-                        sent.attachments
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "…".to_owned())
-                    } else {
-                        s
-                    }
-                });
-            let unread = paired.as_ref().is_some_and(|n| !n.read);
-            let pinned = pad.pinned_keys.contains(&key);
-            raw.push(RawStep {
-                sort_time: sent.created_at,
+                .map_or(sent.sort_ms(), |(n, _)| sent.sort_ms().min(n.sort_ms()));
+            items.push(SortEntry {
+                sort_time,
                 sort_kind: 0,
+                sort_seq: sent.id,
                 sort_id: format!("{:020}", sent.id),
-                step: TimelineStep {
-                    index: 0,
-                    key,
-                    summary,
-                    user_text: Some(sent.text.clone()),
-                    user_attachments: sent.attachments.clone(),
-                    note: paired,
-                    pinned,
-                    unread,
-                },
+                item: RawItem::Sent { sent, paired },
             });
         }
 
-        // Unpaired notes (direct terminal turns captured via hook, manual `retty note`, or Inbox .md).
-        for note in remaining_notes.into_values() {
-            let key = format!("note:{}", note.id);
-            let summary = if !note.title.trim().is_empty() {
-                truncate_chars(note.title.trim(), 36)
-            } else {
-                note.prompt
-                    .as_deref()
-                    .map(|p| summarize_text(p, 36))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Agent".to_owned())
-            };
-            let pinned = pad.pinned_keys.contains(&key);
-            raw.push(RawStep {
-                sort_time: note.created_at,
+        // Unpaired notes (direct terminal turns, follow-up segments in a turn, manual notes, or files).
+        for (note, rank) in remaining_notes.into_values() {
+            items.push(SortEntry {
+                sort_time: note.sort_ms(),
                 sort_kind: 1,
+                sort_seq: rank as u64,
                 sort_id: note.id.clone(),
-                step: TimelineStep {
-                    index: 0,
-                    key,
-                    summary,
-                    user_text: note.prompt.clone(),
-                    user_attachments: Vec::new(),
-                    note: Some(note.clone()),
-                    pinned,
-                    unread: !note.read,
-                },
+                item: RawItem::Note(note, rank),
             });
         }
 
-        raw.sort_by(|a, b| {
+        items.sort_by(|a, b| {
             a.sort_time
                 .cmp(&b.sort_time)
                 .then(a.sort_kind.cmp(&b.sort_kind))
+                .then(a.sort_seq.cmp(&b.sort_seq))
                 .then(a.sort_id.cmp(&b.sort_id))
         });
 
-        raw.into_iter()
+        struct MergedStep {
+            step: TimelineStep,
+            ranks: Vec<usize>,
+            can_merge: bool,
+        }
+
+        let mut merged: Vec<MergedStep> = Vec::new();
+        for entry in items {
+            match entry.item {
+                RawItem::Sent { sent, paired } => {
+                    let key = format!("sent:{}", sent.id);
+                    let (notes, ranks) = match paired {
+                        Some((n, r)) => (vec![n.clone()], vec![r]),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    merged.push(MergedStep {
+                        step: TimelineStep {
+                            index: 0,
+                            key,
+                            summary: String::new(),
+                            user_text: Some(sent.text.clone()),
+                            user_attachments: sent.attachments.clone(),
+                            notes,
+                            pinned: false,
+                            unread: false,
+                        },
+                        ranks,
+                        can_merge: true,
+                    });
+                }
+                RawItem::Note(note, rank) => {
+                    if note.id.starts_with("file:") {
+                        merged.push(MergedStep {
+                            step: TimelineStep {
+                                index: 0,
+                                key: format!("note:{}", note.id),
+                                summary: String::new(),
+                                user_text: note.prompt.clone(),
+                                user_attachments: Vec::new(),
+                                notes: vec![note.clone()],
+                                pinned: false,
+                                unread: false,
+                            },
+                            ranks: vec![rank],
+                            can_merge: false,
+                        });
+                        continue;
+                    }
+
+                    let should_merge = if let Some(prev) = merged.last().filter(|m| m.can_merge) {
+                        match note.prompt.as_deref() {
+                            // No new user prompt between segments (e.g. manual `retty note`,
+                            // background-task wakeup, or continuation reply).
+                            None => true,
+                            // Same user prompt across multiple Stop hooks in one turn
+                            // (including staged-file turns matched via prior segment prompt).
+                            Some(note_prompt) => {
+                                prev.step
+                                    .user_text
+                                    .as_deref()
+                                    .is_some_and(|p| prompts_match(p, note_prompt))
+                                    || prev
+                                        .step
+                                        .notes
+                                        .last()
+                                        .and_then(|n| n.prompt.as_deref())
+                                        .is_some_and(|p| prompts_match(p, note_prompt))
+                            }
+                        }
+                    } else {
+                        false
+                    };
+
+                    if should_merge && let Some(prev) = merged.last_mut().filter(|m| m.can_merge) {
+                        let mut paired_notes: Vec<(StoredNote, usize)> = prev
+                            .step
+                            .notes
+                            .drain(..)
+                            .zip(prev.ranks.drain(..))
+                            .collect();
+                        paired_notes.push((note.clone(), rank));
+                        paired_notes.sort_by(|(na, ra), (nb, rb)| {
+                            na.sort_ms()
+                                .cmp(&nb.sort_ms())
+                                .then(ra.cmp(rb))
+                                .then(na.id.cmp(&nb.id))
+                        });
+                        for (n, r) in paired_notes {
+                            prev.step.notes.push(n);
+                            prev.ranks.push(r);
+                        }
+                    } else {
+                        merged.push(MergedStep {
+                            step: TimelineStep {
+                                index: 0,
+                                key: format!("note:{}", note.id),
+                                summary: String::new(),
+                                user_text: note.prompt.clone(),
+                                user_attachments: Vec::new(),
+                                notes: vec![note.clone()],
+                                pinned: false,
+                                unread: false,
+                            },
+                            ranks: vec![rank],
+                            can_merge: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        merged
+            .into_iter()
             .enumerate()
-            .map(|(i, mut entry)| {
-                entry.step.index = i + 1;
-                entry.step
+            .map(|(i, MergedStep { mut step, .. })| {
+                step.index = i + 1;
+                step.summary = step
+                    .notes
+                    .iter()
+                    .rev()
+                    .find_map(|n| {
+                        let t = n.title.trim();
+                        (!t.is_empty()).then(|| truncate_chars(t, 36))
+                    })
+                    .or_else(|| {
+                        step.user_text
+                            .as_deref()
+                            .map(|t| summarize_text(t, 36))
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| step.user_attachments.first().cloned())
+                    .unwrap_or_else(|| {
+                        if step.key.starts_with("sent:") {
+                            "…".to_owned()
+                        } else {
+                            "Agent".to_owned()
+                        }
+                    });
+                step.unread = step.notes.iter().any(|n| !n.read);
+                step.pinned = pad.pinned_keys.contains(&step.key)
+                    || step
+                        .notes
+                        .iter()
+                        .any(|n| pad.pinned_keys.contains(&format!("note:{}", n.id)));
+                step
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    fn step_key_for_note(&self, scope: &SessionScope, note_id: &str) -> Option<String> {
+        self.timeline_for(scope)
+            .into_iter()
+            .find(|step| step.notes.iter().any(|n| n.id == note_id))
+            .map(|step| step.key)
     }
 
     /// Resolves the active step in `scope` (falls back to the newest step on the timeline).
@@ -977,10 +1162,10 @@ impl Scratchpad {
     pub fn select_step(&mut self, scope: &SessionScope, key: &str) {
         let steps = self.timeline_for(scope);
         if let Some(step) = steps.iter().find(|s| s.key == key) {
-            if let Some(note) = &step.note
-                && let Some(stored) = self.notes.iter_mut().find(|n| n.id == note.id)
-            {
-                stored.read = true;
+            for note in &step.notes {
+                if let Some(stored) = self.notes.iter_mut().find(|n| n.id == note.id) {
+                    stored.read = true;
+                }
             }
             self.pad_mut(scope.session_id).selected_step = Some(key.to_owned());
             self.zoom_target = None;
@@ -1028,6 +1213,7 @@ impl Scratchpad {
             text: display_text,
             attachments: attachment_names,
             created_at: now_secs(),
+            created_at_ms: now_millis_monotonic(),
             paired_note_id: None,
         });
         pad.selected_step = Some(format!("sent:{id}"));
@@ -1043,8 +1229,8 @@ impl Scratchpad {
             return;
         };
         let excerpt_source = step
-            .note
-            .as_ref()
+            .notes
+            .last()
             .map(|n| n.body.as_str())
             .or(step.user_text.as_deref())
             .unwrap_or("");
@@ -1069,7 +1255,7 @@ impl Scratchpad {
             text.push_str("\n\n");
         }
         text.push_str(&quote);
-        pad.composer.edit = TextEdit::new(&text);
+        pad.composer.replace_text(&text);
         pad.composer.mode = Mode::Edit;
         self.zoom_target = None;
     }
@@ -1358,6 +1544,7 @@ impl Scratchpad {
                 conversation_key: scope.conversation_key.clone(),
                 target_session: scope.conversation_key.is_none().then_some(scope.session_id),
                 created_at: now_secs(),
+                observed_at_ms: now_millis_monotonic(),
                 read: true,
                 base_dir,
                 daemon_note_id: None,
@@ -1378,7 +1565,7 @@ impl Scratchpad {
             text.push('\n');
         }
         text.push_str(snippet);
-        pad.composer.edit = TextEdit::new(&text);
+        pad.composer.replace_text(&text);
         pad.composer.mode = Mode::Edit;
     }
 
@@ -1394,12 +1581,12 @@ impl Scratchpad {
     pub fn toggle_composer_task(&mut self, session_id: usize, offset: usize, checked: bool) {
         let composer = &mut self.pad_mut(session_id).composer;
         if let Some(updated) = toggle_task_checkbox(&composer.edit.text, offset, checked) {
-            composer.edit = TextEdit::new(&updated);
+            composer.replace_text(&updated);
         }
     }
 
     /// Removes one step (`sent:<id>` or `note:<id>`) from this Tab's Timeline (and deletes
-    /// any paired daemon note).
+    /// all paired or merged daemon notes belonging to that turn).
     pub fn delete_step(&mut self, scope: &SessionScope, key: &str) {
         if !self.core.matches_scope(
             scope.session_id,
@@ -1408,21 +1595,33 @@ impl Scratchpad {
         ) {
             return;
         }
-        let mut note_to_delete: Option<String> = None;
+        let mut notes_to_delete: Vec<String> = self
+            .timeline_for(scope)
+            .into_iter()
+            .find(|s| s.key == key)
+            .map(|s| s.notes.into_iter().map(|n| n.id).collect())
+            .unwrap_or_default();
+
         if let Some(raw_id) = key.strip_prefix("sent:")
             && let Ok(step_id) = raw_id.parse::<u64>()
         {
             let pad = self.pad_mut(scope.session_id);
             if let Some(pos) = pad.sent_steps.iter().position(|s| s.id == step_id) {
                 let removed = pad.sent_steps.remove(pos);
-                note_to_delete = removed.paired_note_id;
+                if let Some(nid) = removed.paired_note_id
+                    && !notes_to_delete.contains(&nid)
+                {
+                    notes_to_delete.push(nid);
+                }
             }
             pad.pinned_keys.remove(key);
             if pad.selected_step.as_deref() == Some(key) {
                 pad.selected_step = None;
             }
         } else if let Some(note_id) = key.strip_prefix("note:") {
-            note_to_delete = Some(note_id.to_owned());
+            if !notes_to_delete.iter().any(|id| id == note_id) {
+                notes_to_delete.push(note_id.to_owned());
+            }
             let pad = self.pad_mut(scope.session_id);
             pad.pinned_keys.remove(key);
             if pad.selected_step.as_deref() == Some(key) {
@@ -1430,13 +1629,21 @@ impl Scratchpad {
             }
         }
 
-        if let Some(note_id) = note_to_delete
-            && self
+        {
+            let pad = self.pad_mut(scope.session_id);
+            for nid in &notes_to_delete {
+                pad.pinned_keys.remove(&format!("note:{nid}"));
+            }
+        }
+
+        for note_id in notes_to_delete {
+            if self
                 .notes
                 .iter()
                 .any(|n| n.id == note_id && n.belongs_to(scope))
-        {
-            self.delete_stored_note(&note_id);
+            {
+                self.delete_stored_note(&note_id);
+            }
         }
         self.mark_selected_read_for(scope);
         self.prefetch_note_images_for(scope);
@@ -1524,10 +1731,10 @@ impl Scratchpad {
         let Some(step) = self.selected_step_for(scope) else {
             return;
         };
-        if let Some(note) = step.note
-            && let Some(stored) = self.notes.iter_mut().find(|n| n.id == note.id)
-        {
-            stored.read = true;
+        for note in step.notes {
+            if let Some(stored) = self.notes.iter_mut().find(|n| n.id == note.id) {
+                stored.read = true;
+            }
         }
     }
 
@@ -1571,7 +1778,7 @@ impl Scratchpad {
             text.push('\n');
         }
         text.push_str(&snippet);
-        composer.edit = TextEdit::new(&text);
+        composer.replace_text(&text);
     }
 
     #[cfg(unix)]
@@ -1720,9 +1927,8 @@ impl Scratchpad {
                     self.notes_for(scope).into_iter().cloned().collect()
                 } else {
                     self.selected_step_for(scope)
-                        .and_then(|s| s.note)
-                        .into_iter()
-                        .collect()
+                        .map(|s| s.notes)
+                        .unwrap_or_default()
                 };
             for note in notes {
                 self.prefetch_single_note_images(&note);
@@ -1821,10 +2027,12 @@ impl Scratchpad {
 
     #[cfg(all(test, unix))]
     pub fn resolve_image(&self, scope: &SessionScope, src: &str) -> Option<Image> {
-        if let Some(note) = self.selected_step_for(scope).and_then(|s| s.note)
-            && let Some(img) = self.resolve_note_image(&note, src)
-        {
-            return Some(img);
+        if let Some(step) = self.selected_step_for(scope) {
+            for note in step.notes.iter().rev() {
+                if let Some(img) = self.resolve_note_image(note, src) {
+                    return Some(img);
+                }
+            }
         }
         self.resolve_composer_image(&self.pad(scope.session_id).composer, src)
     }
@@ -2137,11 +2345,11 @@ impl Scratchpad {
             }
 
             for (host, machine, notes) in std::mem::take(&mut drained.notes) {
-                let prev_read: HashMap<String, bool> = self
+                let prev_meta: HashMap<String, (bool, u64)> = self
                     .notes
                     .iter()
                     .filter(|n| n.host == host)
-                    .map(|n| (n.id.clone(), n.read))
+                    .map(|n| (n.id.clone(), (n.read, n.observed_at_ms)))
                     .collect();
                 let mut newly_arrived: Vec<StoredNote> = Vec::new();
                 // A daemon window is bounded. Keep already observed conversation
@@ -2158,42 +2366,56 @@ impl Scratchpad {
                     })
                     .cloned()
                     .collect();
-                for note in notes {
+                let now_sec = now_secs();
+                // Iterate oldest-first so freshly arrived notes within the same second get
+                // strictly increasing `observed_at_ms` matching their true arrival order.
+                for note in notes.into_iter().rev() {
                     let key = format!("{host}:{}", note.id);
                     if self.archive.removed.contains(&key) {
                         continue;
                     }
                     let is_new = self.known_ids.insert(key.clone());
-                    let was_read = prev_read.get(&key).copied().unwrap_or(false);
-                    let stored = StoredNote::from_daemon(&host, &machine, note, was_read);
+                    let (was_read, prev_ms) = prev_meta.get(&key).copied().unwrap_or((false, 0));
+                    let mut stored = StoredNote::from_daemon(&host, &machine, note, was_read);
+                    stored.observed_at_ms = if prev_ms > 0 {
+                        prev_ms
+                    } else if now_sec.abs_diff(stored.created_at) <= 2 {
+                        now_millis_monotonic()
+                    } else {
+                        0
+                    };
                     if is_new {
                         newly_arrived.push(stored.clone());
                     }
                     merged.push(stored);
                 }
-                merged.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+                merged.sort_by(|a, b| b.sort_ms().cmp(&a.sort_ms()).then(b.id.cmp(&a.id)));
                 self.notes = merged;
 
                 // Pair newly arrived notes chronologically onto any matching session's Timeline.
-                for arrived_note in newly_arrived.iter().rev() {
+                for arrived_note in &newly_arrived {
                     for scope in scopes {
                         if arrived_note.belongs_to(scope) {
-                            let step_key = self.pair_new_note(scope.session_id, arrived_note);
+                            let fallback_key = self.pair_new_note(scope.session_id, arrived_note);
+                            let step_key = self
+                                .step_key_for_note(scope, &arrived_note.id)
+                                .unwrap_or(fallback_key);
                             self.pad_mut(scope.session_id).selected_step = Some(step_key);
                         }
                     }
                 }
 
                 if let Some(scope) = active_scope
-                    && let Some(newest) = newly_arrived.iter().find(|note| note.belongs_to(scope))
+                    && let Some(newest) = newly_arrived
+                        .iter()
+                        .rev()
+                        .find(|note| note.belongs_to(scope))
                 {
                     if !active_scratchpad_visible {
                         arrived = Some(newest.title.clone());
                     }
-                    if active_scratchpad_visible
-                        && let Some(n) = self.notes.iter_mut().find(|n| n.id == newest.id)
-                    {
-                        n.read = true;
+                    if active_scratchpad_visible {
+                        self.mark_selected_read_for(scope);
                     }
                     self.prefetch_note_images_for(scope);
                 } else if let Some(scope) = active_scope
@@ -2246,6 +2468,7 @@ impl Scratchpad {
             conversation_key: None,
             target_session: Some(session_id),
             created_at: now_secs(),
+            observed_at_ms: now_millis_monotonic(),
             read: false,
             #[cfg(unix)]
             base_dir: None,
@@ -2386,7 +2609,7 @@ mod tests {
             before_reply[0].user_text.as_deref(),
             Some("Investigate memory leak")
         );
-        assert!(before_reply[0].note.is_none());
+        assert!(before_reply[0].notes.is_empty());
 
         // Agent replies -> automatically pairs into Step #1 (no duplicate step!).
         sp.push_test_note_with_prompt(
@@ -2399,7 +2622,7 @@ mod tests {
         assert_eq!(after_reply.len(), 1);
         assert_eq!(after_reply[0].summary, "Leak Root Cause");
         assert_eq!(after_reply[0].user_attachments, vec!["heap.svg"]);
-        assert!(after_reply[0].note.is_some());
+        assert_eq!(after_reply[0].notes.len(), 1);
         assert_eq!(sp.unread_for(&scope_a), 1);
 
         // Step 2 on Tab A: user typed directly in terminal -> capture carries prompt + reply.
@@ -2436,5 +2659,132 @@ mod tests {
         sp.clear_timeline_for(&scope_a);
         assert!(sp.timeline_for(&scope_a).is_empty());
         assert_eq!(sp.timeline_for(&scope_b).len(), 1);
+    }
+
+    #[test]
+    fn merges_multiple_agent_outputs_within_one_user_turn_and_splits_on_next_input() {
+        let mut sp = Scratchpad::new(SharedWaker::default());
+        let scope = SessionScope {
+            session_id: 1,
+            host: "local".into(),
+            conversation_key: None,
+            daemon_id: Some("sess-merge".into()),
+        };
+
+        // Turn 1 (Composer): user sends one prompt, AI emits 3 segments before next user input.
+        sp.commit_injected_step(1, "Push and wrap up CI".into(), Vec::new());
+        sp.push_test_note_with_prompt(
+            1,
+            "Watching CI",
+            "Watching GitHub Actions in background.",
+            Some("Push and wrap up CI"),
+        );
+        sp.push_test_note_with_prompt(
+            1,
+            "Interim Progress",
+            "Fixed 3 platform issues; rebuilding.",
+            None,
+        );
+        sp.push_test_note_with_prompt(
+            1,
+            "All Green",
+            "All checks passed and issues closed.",
+            Some("Push and wrap up CI"),
+        );
+
+        let steps = sp.timeline_for(&scope);
+        assert_eq!(
+            steps.len(),
+            1,
+            "consecutive AI outputs in one turn must merge"
+        );
+        assert_eq!(steps[0].notes.len(), 3);
+        assert_eq!(steps[0].summary, "All Green");
+        assert_eq!(
+            steps[0]
+                .notes
+                .iter()
+                .map(|n| n.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Watching CI", "Interim Progress", "All Green"]
+        );
+        let combined = steps[0].combined_body().unwrap();
+        assert!(combined.contains("Watching GitHub Actions"));
+        assert!(combined.contains("Fixed 3 platform issues"));
+        assert!(combined.contains("All checks passed"));
+        assert_eq!(sp.unread_for(&scope), 3);
+
+        // Selecting/reading the merged step marks all segments read at once.
+        sp.select_step(&scope, &steps[0].key);
+        assert_eq!(sp.unread_for(&scope), 0);
+
+        // Turn 2 (direct terminal input, no SentStep): 2 AI segments merge, new prompt splits.
+        sp.push_test_note_with_prompt(
+            1,
+            "Checking Status",
+            "Querying issue state.",
+            Some("Check open issues"),
+        );
+        sp.push_test_note_with_prompt(
+            1,
+            "Issue Summary",
+            "21 closed, 6 open.",
+            Some("Check open issues"),
+        );
+        sp.push_test_note_with_prompt(
+            1,
+            "Bumped 1.0.2",
+            "Updated workspace to 1.0.2.",
+            Some("Bump version to 1.0.2"),
+        );
+
+        let steps = sp.timeline_for(&scope);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[1].notes.len(), 2);
+        assert_eq!(steps[1].summary, "Issue Summary");
+        assert_eq!(steps[1].user_text.as_deref(), Some("Check open issues"));
+        assert_eq!(steps[2].notes.len(), 1);
+        assert_eq!(steps[2].user_text.as_deref(), Some("Bump version to 1.0.2"));
+
+        // Standalone file notes never merge into an AI turn or with each other.
+        for (idx, (title, body)) in [("spec-a.md", "# Spec A"), ("spec-b.md", "# Spec B")]
+            .into_iter()
+            .enumerate()
+        {
+            sp.notes.insert(
+                0,
+                StoredNote {
+                    id: format!("file:local:1:spec-{idx}"),
+                    host: "local".into(),
+                    machine: "Local".into(),
+                    title: title.into(),
+                    body: body.into(),
+                    prompt: None,
+                    session_id: None,
+                    conversation_key: None,
+                    target_session: Some(1),
+                    created_at: now_secs(),
+                    observed_at_ms: now_millis_monotonic(),
+                    read: true,
+                    #[cfg(unix)]
+                    base_dir: None,
+                    #[cfg(unix)]
+                    daemon_note_id: None,
+                    #[cfg(unix)]
+                    images: Vec::new(),
+                },
+            );
+        }
+        assert_eq!(sp.timeline_for(&scope).len(), 5);
+
+        // Deleting a merged step deletes all constituent notes of that turn.
+        let turn1_key = steps[0].key.clone();
+        sp.delete_step(&scope, &turn1_key);
+        let after_delete = sp.timeline_for(&scope);
+        assert_eq!(after_delete.len(), 4);
+        assert!(!after_delete.iter().any(|s| s.key == turn1_key));
+        assert!(!sp.notes.iter().any(|n| n.title == "Watching CI"
+            || n.title == "Interim Progress"
+            || n.title == "All Green"));
     }
 }

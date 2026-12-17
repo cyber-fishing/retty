@@ -491,6 +491,7 @@
   "scratchpad.startWriting": "Start writing",
   "scratchpad.stepAgentOnly": "Agent note",
   "scratchpad.stepPairLabel": "You → Agent",
+  "scratchpad.stepSegments": "{{count}} parts",
   "scratchpad.stepUnreadTag": "New",
   "scratchpad.stepWaitingDetail": "Sent to this tab's Agent — its reply will close this step automatically…",
   "scratchpad.stepWaitingShort": "Waiting…",

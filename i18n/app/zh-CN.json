@@ -491,6 +491,7 @@
   "scratchpad.startWriting": "开始编写",
   "scratchpad.stepAgentOnly": "Agent 主动推送",
   "scratchpad.stepPairLabel": "你 → Agent",
+  "scratchpad.stepSegments": "{{count}} 段",
   "scratchpad.stepUnreadTag": "新",
   "scratchpad.stepWaitingDetail": "已发送给当前标签页的 Agent，回复完成后将自动闭环到这一步…",
   "scratchpad.stepWaitingShort": "等待回复…",

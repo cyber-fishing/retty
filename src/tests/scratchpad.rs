@@ -423,7 +423,7 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
     .unwrap();
     assert!(wait(&mut rt, |s| {
         let steps = s.scratchpad.timeline_for(&scope_a);
-        steps.len() == 2 && steps[1].note.is_some()
+        steps.len() == 2 && !steps[1].notes.is_empty()
     }));
 
     // Switch back to Tab B: Tab B is STILL open in Scratchpad with its own Composer preserved!
@@ -1047,7 +1047,7 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
     type_text(&mut rt, "!");
     rt.frame(0.2);
     assert_eq!(rt.state.scratchpad.pad(id).composer.edit.text, "draft42!");
-    // Cmd+Enter auto-submits to the registered Agent and keeps Scratchpad open.
+    // Cmd+Enter auto-submits to the registered Agent and keeps Scratchpad open and focused.
     rt.key(KeyEvent {
         key: Key::Enter,
         mods: rune::Mods {
@@ -1068,10 +1068,13 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
     }));
 
     // Shift+Cmd+Enter inserts without Enter and returns focus to the terminal.
-    rt.update(|s, _| {
-        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("insert_only_99");
-    });
+    type_text(&mut rt, "insert_only_99");
     rt.frame(0.1);
+    assert_eq!(
+        rt.state.scratchpad.pad(id).composer.edit.text,
+        "insert_only_99",
+        "composer should keep focus after Ctrl+Enter auto-submit"
+    );
     rt.key(KeyEvent {
         key: Key::Enter,
         mods: rune::Mods {
@@ -1270,7 +1273,7 @@ fn conversation_rebind_recovers_only_its_own_draft_notes_and_pins() {
         .timeline_for(&rt.state.registered_scope(b).unwrap());
     assert_eq!(history.len(), 1);
     assert!(history[0].pinned);
-    assert_eq!(history[0].note.as_ref().unwrap().body, "only A");
+    assert_eq!(history[0].notes[0].body, "only A");
     daemon.identify(&mut rt, a, Some("thread-A"));
     assert!(rt.state.registered_scope(b).is_none());
     assert!(rt.state.scratchpad.pad(b).composer.is_empty());
@@ -1366,7 +1369,7 @@ fn restart_on_a_different_pty_keeps_an_archived_conversation_after_note_eviction
         .timeline_for(&rt.state.registered_scope(b).unwrap());
     assert_eq!(steps.len(), 1);
     assert!(steps[0].pinned);
-    assert_eq!(steps[0].note.as_ref().unwrap().body, "saved reply");
+    assert_eq!(steps[0].notes[0].body, "saved reply");
 }
 
 #[cfg(unix)]
@@ -1432,12 +1435,13 @@ fn resume_fetches_offline_conversation_beyond_the_live_daemon_window() {
             .is_empty()
     );
     daemon.identify(&mut rt, next, Some("offline"));
-    assert!(wait(&mut rt, |s| s
-        .scratchpad
-        .timeline_for(&s.registered_scope(next).unwrap())
-        .len()
-        == 11));
+    assert!(wait(&mut rt, |s| {
+        let scope = s.registered_scope(next).unwrap();
+        let steps = s.scratchpad.timeline_for(&scope);
+        steps.len() == 1 && steps[0].notes.len() == 11
+    }));
     let scope = rt.state.registered_scope(next).unwrap();
+    assert_eq!(rt.state.scratchpad.notes_for(&scope).len(), 11);
     assert!(
         rt.state
             .scratchpad

@@ -425,19 +425,29 @@ fn timeline_spine(
             let has_top = pos > 0;
             let dot_color = if step.unread {
                 ui.accent
-            } else if step.note.is_none() {
+            } else if step.notes.is_empty() {
                 ui.warning
             } else if step.user_text.is_some() {
                 ui.online
             } else {
                 ui.muted
             };
-            let role_meta = if step.note.is_none() {
-                tr!(ui, "scratchpad.stepWaitingShort")
-            } else if step.user_text.is_some() {
-                tr!(ui, "scratchpad.stepPairLabel")
+            let role_meta = if step.notes.is_empty() {
+                tr!(ui, "scratchpad.stepWaitingShort").to_owned()
             } else {
-                tr!(ui, "scratchpad.stepAgentOnly")
+                let base = if step.user_text.is_some() {
+                    tr!(ui, "scratchpad.stepPairLabel")
+                } else {
+                    tr!(ui, "scratchpad.stepAgentOnly")
+                };
+                if step.notes.len() > 1 {
+                    format!(
+                        "{base} · {}",
+                        tr!(ui, "scratchpad.stepSegments", count = step.notes.len())
+                    )
+                } else {
+                    base.to_owned()
+                }
             };
             let scope_sel = scope.clone();
             let key_sel = step.key.clone();
@@ -516,7 +526,7 @@ fn timeline_spine(
                                     .truncate_fade(),
                             )
                             .child(text(role_meta).font(label_font(10., 500.)).color(
-                                if step.note.is_none() {
+                                if step.notes.is_empty() {
                                     ui.warning
                                 } else {
                                     ui.faint
@@ -693,9 +703,7 @@ fn step_detail_card(
     let scope_quote = scope.clone();
     let scope_del = scope.clone();
     let copy_text = step
-        .note
-        .as_ref()
-        .map(|n| n.body.clone())
+        .combined_body()
         .or_else(|| step.user_text.clone())
         .unwrap_or_default();
 
@@ -850,50 +858,32 @@ fn step_detail_card(
         );
     }
 
-    // Causal Part 2: Agent's full rendered Markdown reply (or calm waiting indicator).
-    if let Some(note) = &step.note {
-        let images = collect_note_images(state, note);
-        let raw = note.body.as_str();
-        let md_key = if primary_view {
-            "scratchpad-markdown".to_owned()
-        } else {
-            format!("scratchpad-markdown-{}", step.index)
-        };
-        let note_id_for_task = note.id.clone();
-        let rendered = if has_note_blocks(raw) && !has_markdown_images(raw) {
-            Note::new(raw).key(&md_key).build(k)
-        } else {
-            Markdown::new(raw)
-                .key(&md_key)
-                .selectable(true)
-                .scroll_wide(true)
-                .images(move |src| images.get(src).cloned())
-                .image_frame(|img_el, frame| {
-                    let src = frame.src.to_owned();
-                    let alt = frame.alt.to_owned();
-                    let pic = frame.image.clone();
-                    img_el
-                        .image_menu(rune::ImageMenu::new(frame.image).address(frame.src))
-                        .on_press(move |s: &mut AppState| {
-                            s.scratchpad.open_zoom(&src, &alt, pic.clone());
-                        })
-                })
-                .on_link_tx(|_: &mut AppState, url, tx| open_safe_link(url, tx))
-                .on_task(move |s: &mut AppState, _block, offset, checked| {
-                    s.scratchpad
-                        .toggle_step_note_task(&note_id_for_task, offset, checked);
-                })
-                .build(k)
-        };
-
+    // Causal Part 2: Agent's full rendered Markdown reply (merging consecutive segments in one turn).
+    if !step.notes.is_empty() {
         let mut agent_meta = row().w_full().gap(6.).center_y().child(
             text(tr!(ui, "scratchpad.roleAgent"))
                 .font(label_font(11., 700.))
                 .color(ui.online),
         );
-        if !note.machine.is_empty() && note.host != "local" {
+        if step.notes.len() > 1 {
             agent_meta = agent_meta.child(
-                text(note.machine.clone())
+                text(tr!(ui, "scratchpad.stepSegments", count = step.notes.len()))
+                    .font(label_font(10.5, 600.))
+                    .color(ui.muted)
+                    .px(6.)
+                    .py(1.5)
+                    .radius(5.)
+                    .fill(ui.raised),
+            );
+        }
+        if let Some(machine) = step
+            .notes
+            .last()
+            .filter(|n| !n.machine.is_empty() && n.host != "local")
+            .map(|n| n.machine.clone())
+        {
+            agent_meta = agent_meta.child(
+                text(machine)
                     .font(label_font(10.5, 550.))
                     .color(ui.muted)
                     .px(6.)
@@ -903,32 +893,78 @@ fn step_detail_card(
             );
         }
         #[cfg(unix)]
-        if !note.images.is_empty() {
-            agent_meta = agent_meta.child(
-                row()
-                    .px(6.)
-                    .h(20.)
-                    .gap(4.)
-                    .center()
-                    .radius(5.)
-                    .fill(ui.accent.alpha(0.14))
-                    .child(symbol(&PHOTO, 11.5, ui.accent))
-                    .child(
-                        text(note.images.len().to_string())
-                            .font(label_font(10.5, 650.))
-                            .color(ui.accent),
-                    ),
-            );
+        {
+            let total_images: usize = step.notes.iter().map(|n| n.images.len()).sum();
+            if total_images > 0 {
+                agent_meta = agent_meta.child(
+                    row()
+                        .px(6.)
+                        .h(20.)
+                        .gap(4.)
+                        .center()
+                        .radius(5.)
+                        .fill(ui.accent.alpha(0.14))
+                        .child(symbol(&PHOTO, 11.5, ui.accent))
+                        .child(
+                            text(total_images.to_string())
+                                .font(label_font(10.5, 650.))
+                                .color(ui.accent),
+                        ),
+                );
+            }
         }
 
-        body = body.child(
-            col()
-                .key(format!("scratchpad-step-agent-{}", step.index))
-                .w_full()
-                .gap(6.)
-                .child(agent_meta)
-                .child(rendered),
-        );
+        let mut agent_col = col()
+            .key(format!("scratchpad-step-agent-{}", step.index))
+            .w_full()
+            .gap(8.)
+            .child(agent_meta);
+
+        for (seg_idx, note) in step.notes.iter().enumerate() {
+            if seg_idx > 0 {
+                agent_col = agent_col.child(el().w_full().h(1.).fill(ui.hairline));
+            }
+            let images = collect_note_images(state, note);
+            let raw = note.body.as_str();
+            let md_key = if primary_view && seg_idx == 0 {
+                "scratchpad-markdown".to_owned()
+            } else if primary_view {
+                format!("scratchpad-markdown-seg-{seg_idx}")
+            } else if seg_idx == 0 {
+                format!("scratchpad-markdown-{}", step.index)
+            } else {
+                format!("scratchpad-markdown-{}-{seg_idx}", step.index)
+            };
+            let note_id_for_task = note.id.clone();
+            let rendered = if has_note_blocks(raw) && !has_markdown_images(raw) {
+                Note::new(raw).key(&md_key).build(k)
+            } else {
+                Markdown::new(raw)
+                    .key(&md_key)
+                    .selectable(true)
+                    .scroll_wide(true)
+                    .images(move |src| images.get(src).cloned())
+                    .image_frame(|img_el, frame| {
+                        let src = frame.src.to_owned();
+                        let alt = frame.alt.to_owned();
+                        let pic = frame.image.clone();
+                        img_el
+                            .image_menu(rune::ImageMenu::new(frame.image).address(frame.src))
+                            .on_press(move |s: &mut AppState| {
+                                s.scratchpad.open_zoom(&src, &alt, pic.clone());
+                            })
+                    })
+                    .on_link_tx(|_: &mut AppState, url, tx| open_safe_link(url, tx))
+                    .on_task(move |s: &mut AppState, _block, offset, checked| {
+                        s.scratchpad
+                            .toggle_step_note_task(&note_id_for_task, offset, checked);
+                    })
+                    .build(k)
+            };
+            agent_col = agent_col.child(rendered);
+        }
+
+        body = body.child(agent_col);
     } else {
         body = body.child(
             row()
@@ -1251,6 +1287,19 @@ fn composer_panel(
                 .placeholder(tr!(ui, "scratchpad.placeholder"))
                 .on_edit(move |s: &mut AppState| {
                     &mut s.scratchpad.pad_mut(session_id).composer.edit
+                })
+                .on_key_preview(|s: &mut AppState, ev: &rune::KeyEvent, _| {
+                    if ev.mods.cmd
+                        && ev.mods.shift
+                        && !ev.mods.alt
+                        && ev.key == rune::Key::Enter
+                        && let Some(id) = s.focused_id()
+                        && s.scratchpad.can_shortcut_inject(id)
+                    {
+                        s.inject_scratchpad_only();
+                        return true;
+                    }
+                    false
                 })
                 .on_submit(|s: &mut AppState, _| s.inject_scratchpad())
                 .build(k)
