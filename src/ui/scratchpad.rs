@@ -1065,9 +1065,13 @@ fn composer_toolbar(
     )
     .fit()
     .on_pick(move |s: &mut AppState, idx, _| {
+        let preview = idx != 0;
         s.scratchpad.pad_mut(session_id).composer.mode =
-            if idx == 0 { Mode::Edit } else { Mode::Preview };
-        s.focus_requested = idx == 0;
+            if preview { Mode::Preview } else { Mode::Edit };
+        if preview {
+            s.scratchpad.prefetch_composer_images(session_id);
+        }
+        s.focus_requested = !preview;
     })
     .build(k)
     .key("scratchpad-mode-switch");

@@ -1546,4 +1546,34 @@ fn scratchpad_renders_text_inside_local_and_daemon_svg_images() {
         note_ink > 250,
         "daemon-bundled SVG <text> must render visible glyph ink, got {note_ink} px"
     );
+
+    // 3. Manually typed local SVG path in Composer Preview must also prefetch and render `<text>`.
+    let typed_svg = dir.path().join("typed-preview.svg");
+    std::fs::write(&typed_svg, svg_bytes).unwrap();
+    let typed_src = typed_svg.to_str().unwrap().to_owned();
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(tab_id).composer.edit =
+            rune::TextEdit::new(format!("![Typed]({typed_src})"));
+        s.scratchpad.pad_mut(tab_id).composer.mode = Mode::Preview;
+        s.scratchpad.prefetch_composer_images(tab_id);
+    });
+    let typed_img = rt
+        .state
+        .scratchpad
+        .resolve_composer_image(&rt.state.scratchpad.pad(tab_id).composer, &typed_src)
+        .expect("typed local SVG should resolve in Composer Preview");
+    assert_eq!(typed_img.wait().expect("typed SVG decode"), [360, 112]);
+    let (_, _, typed_rgba) = typed_img
+        .mip_to_rgba(0)
+        .expect("typed SVG mip 0 should be readable");
+    let typed_ink = typed_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] > 32 && px[0] > 180)
+        .count();
+    assert!(
+        typed_ink > 250,
+        "typed Composer SVG <text> must render visible glyph ink, got {typed_ink} px"
+    );
 }

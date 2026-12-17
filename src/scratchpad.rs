@@ -1953,6 +1953,34 @@ impl Scratchpad {
         self.decoded_images.insert(key, image);
     }
 
+    pub fn prefetch_composer_images(&mut self, session_id: usize) {
+        #[cfg(unix)]
+        {
+            let text = self.pad(session_id).composer.edit.text.clone();
+            for src in retty_daemon::notes::extract_local_images(&text) {
+                if self.decoded_images.contains_key(&src) {
+                    continue;
+                }
+                let raw = src.strip_prefix("file://").unwrap_or(&src);
+                let path = Path::new(raw);
+                if !path.is_absolute() {
+                    continue;
+                }
+                if let Ok(meta) = std::fs::metadata(path)
+                    && meta.is_file()
+                    && meta.len() > 0
+                    && meta.len() <= MAX_LOCAL_IMAGE_BYTES
+                    && let Ok(bytes) = std::fs::read(path)
+                {
+                    let img = self.load_image_bytes(bytes);
+                    self.insert_decoded_image(src, img);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = session_id;
+    }
+
     pub fn prefetch_note_images_for(&mut self, scope: &SessionScope) {
         #[cfg(unix)]
         {
