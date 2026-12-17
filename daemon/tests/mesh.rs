@@ -281,7 +281,9 @@ fn three_daemon_mesh_discovery_exec_policy_and_file_delivery_without_ssh() {
     let receipt = &deliveries[0];
     assert_eq!(receipt.node, "node-b");
     assert_eq!(receipt.name, "hello_mesh.sh");
-    assert!(receipt.remote_path.starts_with(node_b.dir.path()));
+    let expected_root =
+        fs::canonicalize(node_b.dir.path()).unwrap_or_else(|_| node_b.dir.path().to_path_buf());
+    assert!(receipt.remote_path.starts_with(&expected_root));
     assert_eq!(receipt.sha256.len(), 64);
 
     // Agent on `node-a` immediately executes the file it just sent to `node-b`.

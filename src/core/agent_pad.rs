@@ -535,7 +535,7 @@ impl AgentPadCore {
         ))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn delay_pending_submits_for_test(&mut self, until: f64) {
         for tx in self.deliveries.values_mut() {
             if let DeliveryTransaction::AwaitingEnter { fire_at, .. } = tx {

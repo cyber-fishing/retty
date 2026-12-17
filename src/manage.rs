@@ -720,12 +720,12 @@ impl AppState {
         self.deliver_scratchpad(false);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn has_pending_submits(&self) -> bool {
         self.scratchpad.core.pending_submit_count() > 0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn pending_submit_count(&self) -> usize {
         self.scratchpad.core.pending_submit_count()
     }
