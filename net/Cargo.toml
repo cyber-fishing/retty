@@ -7,5 +7,5 @@ description = "Link detection and on-demand SSH port forwarding for Retty"
 
 [dependencies]
 sha2 = "0.10"
-socket2 = "0.6"
+socket2 = { version = "0.6.7", features = ["all"] }
 uuid = { version = "1", features = ["v4"] }

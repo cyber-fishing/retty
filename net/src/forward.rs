@@ -1121,14 +1121,20 @@ fn reaper_loop(inner: Weak<Inner>, signal: Arc<ReaperSignal>, interval: Duration
 }
 
 /// Ask the OS for an exclusive bind. The std listener enables SO_REUSEADDR
-/// on Unix, which may shadow a BSD wildcard listener. Probing with connect
-/// would send unsolicited connections to unrelated services on this machine.
+/// on Unix, which may shadow a BSD wildcard listener; on Windows, binding a
+/// specific loopback address without SO_EXCLUSIVEADDRUSE shadows an existing
+/// wildcard (0.0.0.0) listener. Probing with connect would send unsolicited
+/// connections to unrelated services on this machine.
 fn bind_local(preferred: u16, try_preferred: bool) -> io::Result<TcpListener> {
     if try_preferred {
         use socket2::{Domain, Socket, Type};
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, preferred));
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-        if socket.bind(&addr.into()).is_ok() && socket.listen(128).is_ok() {
+        #[cfg(windows)]
+        let exclusive_ok = socket.set_exclusive_address(true).is_ok();
+        #[cfg(not(windows))]
+        let exclusive_ok = true;
+        if exclusive_ok && socket.bind(&addr.into()).is_ok() && socket.listen(128).is_ok() {
             return Ok(socket.into());
         }
     }
