@@ -5,6 +5,12 @@
 //! Timeline Spine with pinning and anchored by one clean advancing Composer.
 
 mod archive;
+#[cfg(unix)]
+use crate::core::agent_pad::TargetGuard;
+use crate::core::agent_pad::{
+    AgentLeaseSource, AgentPadCore, DeliveryPayload, Effect as CoreEffect, Event as CoreEvent,
+    PadKey,
+};
 use crate::terminal::{SharedWaker, wake};
 use rune::{Image, ImageCache, TextEdit};
 use rune_kit_core::ImageZoom;
@@ -232,20 +238,11 @@ impl Composer {
 }
 
 /// Payload prepared for terminal injection + Timeline step commit.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InjectionPayload {
-    pub wire_text: String,
-    pub display_text: String,
-    pub attachment_names: Vec<String>,
-}
+pub type InjectionPayload = DeliveryPayload;
 
-/// Independent Scratchpad Timeline state owned by one terminal session / tab.
+/// Independent Scratchpad Timeline state owned by one conversation or anonymous PTY.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SessionPad {
-    #[serde(skip)]
-    pub selection_quote: Option<String>,
-    #[serde(skip)]
-    pub open: bool,
     pub layout: TimelineLayout,
     pub spine_open: bool,
     pub pinned_only: bool,
@@ -270,8 +267,6 @@ impl Default for SessionPad {
 impl SessionPad {
     pub fn new() -> Self {
         Self {
-            selection_quote: None,
-            open: false,
             layout: TimelineLayout::Advance,
             spine_open: true,
             pinned_only: false,
@@ -360,6 +355,7 @@ pub struct ZoomTarget {
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct StagedInjection {
+    pub tx_id: u64,
     pub terminal: usize,
     pub session_instance: u64,
     pub input_version: u64,
@@ -369,13 +365,29 @@ pub(crate) struct StagedInjection {
     pub result: Result<String, String>,
 }
 
-pub(crate) struct PollResult {
+pub(crate) struct DrainedScratchpad {
     pub changed: bool,
-    pub arrived: Option<String>,
     #[cfg(unix)]
     pub deletion_error: Option<String>,
     #[cfg(unix)]
     pub staged: Vec<StagedInjection>,
+    #[cfg(unix)]
+    history: Vec<(usize, String, Vec<StoredNote>)>,
+    #[cfg(unix)]
+    notes: Vec<(String, String, Vec<retty_daemon::Note>)>,
+}
+
+impl DrainedScratchpad {
+    pub(crate) fn has_notes_or_history(&self) -> bool {
+        #[cfg(unix)]
+        {
+            !self.history.is_empty() || !self.notes.is_empty()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
 }
 
 /// Verification status of one diagnostic check self-reported by an Agent.
@@ -424,10 +436,6 @@ pub struct RegisteredAgent {
 }
 
 impl RegisteredAgent {
-    pub fn writer_id(&self) -> &str {
-        self.binding_id.as_deref().unwrap_or(&self.id)
-    }
-
     pub fn pass_count(&self) -> usize {
         self.checks
             .iter()
@@ -592,8 +600,9 @@ struct NoteSource {
 }
 
 pub struct Scratchpad {
+    pub(crate) core: AgentPadCore,
     archive: archive::Archive,
-    pads: HashMap<usize, SessionPad>,
+    pads: HashMap<PadKey, SessionPad>,
     default_pad: SessionPad,
     pub notes: Vec<StoredNote>,
     pub agents: Vec<RegisteredAgent>,
@@ -602,7 +611,6 @@ pub struct Scratchpad {
     pub split_width: f32,
     split_drag_start: Option<(usize, f32)>,
     pub drop_hover: bool,
-    pub injecting: bool,
     pub zoom: ImageZoom,
     pub zoom_target: Option<ZoomTarget>,
     image_cache: ImageCache,
@@ -626,6 +634,7 @@ impl Scratchpad {
         let wake_clone = waker.clone();
         let image_cache = ImageCache::new(std::sync::Arc::new(move || wake(&wake_clone)));
         Self {
+            core: AgentPadCore::new(),
             archive: archive::Archive::default(),
             pads: HashMap::new(),
             default_pad: SessionPad::new(),
@@ -635,7 +644,6 @@ impl Scratchpad {
             split_width: 0.0,
             split_drag_start: None,
             drop_hover: false,
-            injecting: false,
             zoom: ImageZoom::new(),
             zoom_target: None,
             image_cache,
@@ -662,22 +670,118 @@ impl Scratchpad {
     }
 
     pub fn pad(&self, session_id: usize) -> &SessionPad {
-        self.pads.get(&session_id).unwrap_or(&self.default_pad)
+        let key = self.core.pad_key(session_id);
+        self.pads.get(&key).unwrap_or(&self.default_pad)
     }
 
     pub fn pad_mut(&mut self, session_id: usize) -> &mut SessionPad {
-        self.archive.dirty.insert(session_id);
-        self.pads.entry(session_id).or_default()
+        let key = self.core.pad_key(session_id);
+        if let PadKey::Conversation(conv) = &key {
+            self.core.mark_dirty(conv.clone());
+        }
+        self.pads.entry(key).or_default()
     }
 
     pub fn is_open(&self, session_id: usize) -> bool {
-        self.pads.get(&session_id).is_some_and(|p| p.open)
+        self.core.is_open(session_id)
+    }
+
+    pub fn is_injecting(&self) -> bool {
+        self.core.is_staging_remote()
+    }
+
+    pub fn selection_quote(&self, session_id: usize) -> Option<&str> {
+        self.core.selection_quote(session_id)
+    }
+
+    pub fn take_selection_quote(&mut self, session_id: usize) -> Option<String> {
+        self.core.take_selection_quote(session_id)
+    }
+
+    pub(crate) fn agent_lease_sources(&self) -> Vec<AgentLeaseSource> {
+        self.agents
+            .iter()
+            .map(|a| AgentLeaseSource {
+                host: a.host.clone(),
+                machine: a.machine.clone(),
+                agent_id: a.id.clone(),
+                session_id: a.session_id.clone(),
+                conversation_key: a.conversation_key.clone(),
+                binding_id: a.binding_id.clone(),
+                healthy: a.fail_count() == 0,
+            })
+            .collect()
+    }
+
+    /// Executes Scratchpad-local effects (`LoadPad`, `SavePad`, `CancelPadUploads`,
+    /// `FetchHistory`, `ClearPadUiState`, `ArchiveError`) and returns remaining App effects.
+    pub(crate) fn apply_pad_effects(&mut self, effects: Vec<CoreEffect>) -> Vec<CoreEffect> {
+        let mut remaining = Vec::new();
+        for effect in effects {
+            match effect {
+                CoreEffect::LoadPad(key) => {
+                    let outcome = self.load_conversation_from_disk(&key);
+                    let follow = self.core.step(CoreEvent::PadLoaded {
+                        conversation: key,
+                        outcome,
+                    });
+                    for e in follow {
+                        if let CoreEffect::ArchiveError(msg) = e {
+                            self.record_archive_error(msg);
+                        } else {
+                            remaining.push(e);
+                        }
+                    }
+                }
+                CoreEffect::SavePad(key) => self.checkpoint_conversation(&key),
+                CoreEffect::CancelPadUploads(key) => self.cancel_pad_uploads(&key),
+                CoreEffect::FetchHistory {
+                    terminal,
+                    conversation,
+                    daemon_session_id,
+                    binding_id,
+                    writer_id,
+                    machine,
+                } => {
+                    #[cfg(unix)]
+                    self.spawn_history_fetch(
+                        terminal,
+                        &conversation,
+                        &daemon_session_id,
+                        &binding_id,
+                        &writer_id,
+                        &machine,
+                    );
+                    #[cfg(not(unix))]
+                    let _ = (
+                        terminal,
+                        conversation,
+                        daemon_session_id,
+                        binding_id,
+                        writer_id,
+                        machine,
+                    );
+                }
+                CoreEffect::ClearPadUiState => self.clear_pad_ui_state(),
+                CoreEffect::ArchiveError(msg) => self.record_archive_error(msg),
+                other => remaining.push(other),
+            }
+        }
+        remaining
+    }
+
+    fn clear_pad_ui_state(&mut self) {
+        self.zoom_target = None;
+        self.drop_hover = false;
+        self.split_drag_start = None;
     }
 
     pub fn remove_session(&mut self, session_id: usize) {
-        self.park_conversation(session_id);
-        self.archive.temporary.remove(&session_id);
-        if let Some(mut pad) = self.pads.remove(&session_id) {
+        let effects = self.core.step(CoreEvent::TerminalClosed {
+            terminal: session_id,
+        });
+        let _ = self.apply_pad_effects(effects);
+        if let Some(mut pad) = self.pads.remove(&PadKey::Pty(session_id)) {
             pad.composer.clear();
         }
         self.notes.retain(|n| n.target_session != Some(session_id));
@@ -831,7 +935,7 @@ impl Scratchpad {
 
     /// Opens the Scratchpad Timeline for `scope`, highlighting any unread Agent step while
     /// keeping the user's in-progress Composer untouched.
-    pub fn open_for(&mut self, scope: &SessionScope) {
+    pub fn open_for_with_quote(&mut self, scope: &SessionScope, selection_quote: Option<String>) {
         let steps = self.timeline_for(scope);
         let target_key = steps
             .iter()
@@ -840,8 +944,12 @@ impl Scratchpad {
             .or_else(|| steps.last())
             .map(|s| s.key.clone());
 
+        let effects = self.core.step(CoreEvent::OpenPad {
+            terminal: scope.session_id,
+            selection_quote,
+        });
+        let _ = self.apply_pad_effects(effects);
         let pad = self.pad_mut(scope.session_id);
-        pad.open = true;
         if let Some(key) = target_key
             && (pad.selected_step.is_none() || steps.iter().any(|s| s.unread && s.key == key))
         {
@@ -860,13 +968,10 @@ impl Scratchpad {
     }
 
     pub fn close_for(&mut self, session_id: usize) {
-        if let Some(pad) = self.pads.get_mut(&session_id) {
-            pad.open = false;
-            pad.selection_quote = None;
-        }
-        self.zoom_target = None;
-        self.drop_hover = false;
-        self.split_drag_start = None;
+        let effects = self.core.step(CoreEvent::ClosePad {
+            terminal: session_id,
+        });
+        let _ = self.apply_pad_effects(effects);
     }
 
     pub fn select_step(&mut self, scope: &SessionScope, key: &str) {
@@ -1071,8 +1176,8 @@ impl Scratchpad {
 
     /// Starts watching notes, reply prefs sync, and registered agents on a local or remote daemon.
     #[cfg(unix)]
-    pub fn watch(&mut self, host: &str, machine: &str, socket: PathBuf) {
-        if self.sources.get(host).is_some_and(|s| s.socket == socket) {
+    pub fn watch(&mut self, host: &str, machine: &str, socket: PathBuf, force_restart: bool) {
+        if !force_restart && self.sources.get(host).is_some_and(|s| s.socket == socket) {
             return;
         }
         self.disconnect(host);
@@ -1214,11 +1319,6 @@ impl Scratchpad {
         }
     }
 
-    #[cfg(unix)]
-    pub fn watching(&self, host: &str) -> bool {
-        self.sources.contains_key(host)
-    }
-
     /// Opens an existing local Markdown file (for example from the desktop Inbox) onto
     /// `scope`'s Timeline without touching the active Composer.
     #[cfg(unix)]
@@ -1283,7 +1383,7 @@ impl Scratchpad {
     }
 
     pub fn toggle_step_note_task(&mut self, note_id: &str, offset: usize, checked: bool) {
-        self.archive.dirty.extend(self.archive.bound.keys());
+        self.core.mark_all_bound_dirty();
         if let Some(note) = self.notes.iter_mut().find(|n| n.id == note_id)
             && let Some(updated) = toggle_task_checkbox(&note.body, offset, checked)
         {
@@ -1301,10 +1401,13 @@ impl Scratchpad {
     /// Removes one step (`sent:<id>` or `note:<id>`) from this Tab's Timeline (and deletes
     /// any paired daemon note).
     pub fn delete_step(&mut self, scope: &SessionScope, key: &str) {
-        if !self.current_scope(scope) {
+        if !self.core.matches_scope(
+            scope.session_id,
+            &scope.host,
+            scope.conversation_key.as_deref(),
+        ) {
             return;
         }
-        self.archive.dirty.insert(scope.session_id);
         let mut note_to_delete: Option<String> = None;
         if let Some(raw_id) = key.strip_prefix("sent:")
             && let Ok(step_id) = raw_id.parse::<u64>()
@@ -1361,10 +1464,13 @@ impl Scratchpad {
     /// Clears this Tab's entire Timeline (committed steps + notes belonging to `scope`) while
     /// keeping the user's in-progress Composer and all other Tabs untouched.
     pub fn clear_timeline_for(&mut self, scope: &SessionScope) {
-        if !self.current_scope(scope) {
+        if !self.core.matches_scope(
+            scope.session_id,
+            &scope.host,
+            scope.conversation_key.as_deref(),
+        ) {
             return;
         }
-        self.archive.dirty.insert(scope.session_id);
         #[cfg(unix)]
         let daemon_deletes: Vec<(PathBuf, retty_daemon::NoteId)> = self
             .notes
@@ -1383,7 +1489,11 @@ impl Scratchpad {
                 .map(|n| n.id.clone()),
         );
         self.notes.retain(|n| !n.belongs_to(scope));
-        if let Some(pad) = self.pads.get_mut(&scope.session_id) {
+        let pad_key = self.core.pad_key(scope.session_id);
+        if let PadKey::Conversation(conv) = &pad_key {
+            self.core.mark_dirty(conv.clone());
+        }
+        if let Some(pad) = self.pads.get_mut(&pad_key) {
             pad.sent_steps.clear();
             pad.pinned_keys.clear();
             pad.pinned_only = false;
@@ -1422,7 +1532,7 @@ impl Scratchpad {
     }
 
     pub fn remove_attachment(&mut self, id: u64) {
-        self.archive.dirty.extend(self.archive.bound.keys());
+        self.core.mark_all_bound_dirty();
         for pad in self.pads.values_mut() {
             if let Some(pos) = pad.composer.attachments.iter().position(|a| a.id == id) {
                 let removed = pad.composer.attachments.remove(pos);
@@ -1768,13 +1878,10 @@ impl Scratchpad {
     }
 
     #[cfg(unix)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn stage_remote_draft(
-        &mut self,
-        terminal: usize,
-        session_instance: u64,
-        input_version: u64,
-        agent_id: String,
+    pub(crate) fn spawn_remote_stage(
+        &self,
+        tx_id: u64,
+        guard: TargetGuard,
         payload: InjectionPayload,
         auto_submit: bool,
         target: crate::upload::Target,
@@ -1789,17 +1896,17 @@ impl Scratchpad {
                     .stage_bytes_cancellable(payload.wire_text.as_bytes(), "scratchpad.md", &cancel)
                     .map(|p| quote_path_for_shell(&p));
                 let _ = tx.send(Event::StagedDraftDone(StagedInjection {
-                    terminal,
-                    session_instance,
-                    input_version,
-                    agent_id,
+                    tx_id,
+                    terminal: guard.terminal,
+                    session_instance: guard.session_instance,
+                    input_version: guard.input_version,
+                    agent_id: guard.writer_id,
                     payload,
                     auto_submit,
                     result,
                 }));
                 wake(&waker);
             })?;
-        self.injecting = true;
         Ok(())
     }
 
@@ -1902,22 +2009,20 @@ impl Scratchpad {
         format!("note:{}", note.id)
     }
 
-    /// Polls background note streams, agent registrations, image downloads, uploads, and staged injections.
-    pub(crate) fn poll(
-        &mut self,
-        scopes: &[SessionScope],
-        active_scope: Option<&SessionScope>,
-        active_scratchpad_visible: bool,
-    ) -> PollResult {
-        #[cfg(not(unix))]
-        let _ = (scopes, active_scope, active_scratchpad_visible);
+    /// Drains background channels (`Agents`, `Notes`, `History`, images, uploads, staged drafts)
+    /// without running conversation pairing yet so `AgentPadCore::step(Event::Sync)` always
+    /// reconciles bindings and loads archives before pairing newly arrived notes/history.
+    pub(crate) fn drain_events(&mut self) -> DrainedScratchpad {
         let mut changed = false;
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut arrived: Option<String> = None;
         #[cfg(unix)]
         let mut staged = Vec::new();
         #[cfg(unix)]
         let mut deletion_error = None;
+        #[cfg(unix)]
+        let mut history = Vec::new();
+        #[cfg(unix)]
+        let mut notes = Vec::new();
+
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
             match event {
@@ -1925,97 +2030,14 @@ impl Scratchpad {
                 Event::History {
                     terminal,
                     writer,
-                    notes,
-                } => {
-                    // Do not pair a history replay with this terminal's pending question.
-                    if let Some(scope) = scopes.iter().find(|s| s.session_id == terminal)
-                        && let Some(agent) = self.agent_for_scope(scope)
-                        && agent.writer_id() == writer
-                    {
-                        let key = agent.conversation_key.clone();
-                        for note in notes {
-                            if note.host == scope.host
-                                && note.conversation_key == key
-                                && self.known_ids.insert(note.id.clone())
-                            {
-                                self.notes.push(note);
-                                self.archive.dirty.insert(terminal);
-                            }
-                        }
-                    }
-                }
+                    notes: batch,
+                } => history.push((terminal, writer, batch)),
                 #[cfg(unix)]
                 Event::Notes {
                     host,
                     machine,
-                    notes,
-                } => {
-                    let prev_read: HashMap<String, bool> = self
-                        .notes
-                        .iter()
-                        .filter(|n| n.host == host)
-                        .map(|n| (n.id.clone(), n.read))
-                        .collect();
-                    let mut newly_arrived: Vec<StoredNote> = Vec::new();
-                    // A daemon window is bounded. Keep already observed conversation
-                    // history locally even when a reply rolls off that window.
-                    let live: HashSet<_> = notes.iter().map(|n| n.id).collect();
-                    let mut merged: Vec<StoredNote> = self
-                        .notes
-                        .iter()
-                        .filter(|n| {
-                            n.host != host
-                                || n.daemon_note_id.is_none()
-                                || (n.conversation_key.is_some()
-                                    && n.daemon_note_id.is_some_and(|id| !live.contains(&id)))
-                        })
-                        .cloned()
-                        .collect();
-                    for note in notes {
-                        let key = format!("{host}:{}", note.id);
-                        if self.archive.removed.contains(&key) {
-                            continue;
-                        }
-                        let is_new = self.known_ids.insert(key.clone());
-                        let was_read = prev_read.get(&key).copied().unwrap_or(false);
-                        let stored = StoredNote::from_daemon(&host, &machine, note, was_read);
-                        if is_new {
-                            newly_arrived.push(stored.clone());
-                        }
-                        merged.push(stored);
-                    }
-                    merged.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-                    self.notes = merged;
-
-                    // Pair newly arrived notes chronologically onto any matching session's Timeline.
-                    for arrived_note in newly_arrived.iter().rev() {
-                        for scope in scopes {
-                            if arrived_note.belongs_to(scope) {
-                                let step_key = self.pair_new_note(scope.session_id, arrived_note);
-                                self.pad_mut(scope.session_id).selected_step = Some(step_key);
-                            }
-                        }
-                    }
-
-                    if let Some(scope) = active_scope
-                        && let Some(newest) =
-                            newly_arrived.iter().find(|note| note.belongs_to(scope))
-                    {
-                        if !active_scratchpad_visible {
-                            arrived = Some(newest.title.clone());
-                        }
-                        if active_scratchpad_visible
-                            && let Some(n) = self.notes.iter_mut().find(|n| n.id == newest.id)
-                        {
-                            n.read = true;
-                        }
-                        self.prefetch_note_images_for(scope);
-                    } else if let Some(scope) = active_scope
-                        && active_scratchpad_visible
-                    {
-                        self.prefetch_note_images_for(scope);
-                    }
-                }
+                    notes: batch,
+                } => notes.push((host, machine, batch)),
                 #[cfg(unix)]
                 Event::AgentDeleteFailed(error) => deletion_error = Some(error),
                 #[cfg(unix)]
@@ -2048,7 +2070,7 @@ impl Scratchpad {
                     }
                 }
                 Event::AttachmentDone { id, result } => {
-                    self.archive.dirty.extend(self.archive.bound.keys());
+                    self.core.mark_all_bound_dirty();
                     for pad in self.pads.values_mut() {
                         if let Some(att) = pad.composer.attachments.iter_mut().find(|a| a.id == id)
                         {
@@ -2062,19 +2084,125 @@ impl Scratchpad {
                 }
                 #[cfg(unix)]
                 Event::StagedDraftDone(done) => {
-                    self.injecting = false;
                     staged.push(done);
                 }
             }
         }
-        changed |= self.reconcile_conversations(scopes);
-        PollResult {
+        DrainedScratchpad {
             changed,
-            arrived,
+            #[cfg(unix)]
+            deletion_error,
             #[cfg(unix)]
             staged,
             #[cfg(unix)]
-            deletion_error,
+            history,
+            #[cfg(unix)]
+            notes,
+        }
+    }
+
+    /// Applies drained History and Notes batches AFTER `AgentPadCore::step(Event::Sync)` has
+    /// updated `TerminalAttachment` leases and loaded any persistent conversation archives.
+    pub(crate) fn apply_drained_notes(
+        &mut self,
+        drained: &mut DrainedScratchpad,
+        scopes: &[SessionScope],
+        active_scope: Option<&SessionScope>,
+        active_scratchpad_visible: bool,
+    ) -> Option<String> {
+        #[cfg(not(unix))]
+        {
+            let _ = (drained, scopes, active_scope, active_scratchpad_visible);
+            None
+        }
+        #[cfg(unix)]
+        {
+            let mut arrived: Option<String> = None;
+            for (terminal, writer, batch) in std::mem::take(&mut drained.history) {
+                if let Some(conv) = self.core.accepts_history(terminal, &writer).cloned() {
+                    let mut added = false;
+                    for note in batch {
+                        if note.host == conv.host
+                            && note.conversation_key.as_deref() == Some(conv.conversation.as_str())
+                            && self.known_ids.insert(note.id.clone())
+                        {
+                            self.notes.push(note);
+                            added = true;
+                        }
+                    }
+                    if added {
+                        self.core.mark_dirty(conv);
+                    }
+                }
+            }
+
+            for (host, machine, notes) in std::mem::take(&mut drained.notes) {
+                let prev_read: HashMap<String, bool> = self
+                    .notes
+                    .iter()
+                    .filter(|n| n.host == host)
+                    .map(|n| (n.id.clone(), n.read))
+                    .collect();
+                let mut newly_arrived: Vec<StoredNote> = Vec::new();
+                // A daemon window is bounded. Keep already observed conversation
+                // history locally even when a reply rolls off that window.
+                let live: HashSet<_> = notes.iter().map(|n| n.id).collect();
+                let mut merged: Vec<StoredNote> = self
+                    .notes
+                    .iter()
+                    .filter(|n| {
+                        n.host != host
+                            || n.daemon_note_id.is_none()
+                            || (n.conversation_key.is_some()
+                                && n.daemon_note_id.is_some_and(|id| !live.contains(&id)))
+                    })
+                    .cloned()
+                    .collect();
+                for note in notes {
+                    let key = format!("{host}:{}", note.id);
+                    if self.archive.removed.contains(&key) {
+                        continue;
+                    }
+                    let is_new = self.known_ids.insert(key.clone());
+                    let was_read = prev_read.get(&key).copied().unwrap_or(false);
+                    let stored = StoredNote::from_daemon(&host, &machine, note, was_read);
+                    if is_new {
+                        newly_arrived.push(stored.clone());
+                    }
+                    merged.push(stored);
+                }
+                merged.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+                self.notes = merged;
+
+                // Pair newly arrived notes chronologically onto any matching session's Timeline.
+                for arrived_note in newly_arrived.iter().rev() {
+                    for scope in scopes {
+                        if arrived_note.belongs_to(scope) {
+                            let step_key = self.pair_new_note(scope.session_id, arrived_note);
+                            self.pad_mut(scope.session_id).selected_step = Some(step_key);
+                        }
+                    }
+                }
+
+                if let Some(scope) = active_scope
+                    && let Some(newest) = newly_arrived.iter().find(|note| note.belongs_to(scope))
+                {
+                    if !active_scratchpad_visible {
+                        arrived = Some(newest.title.clone());
+                    }
+                    if active_scratchpad_visible
+                        && let Some(n) = self.notes.iter_mut().find(|n| n.id == newest.id)
+                    {
+                        n.read = true;
+                    }
+                    self.prefetch_note_images_for(scope);
+                } else if let Some(scope) = active_scope
+                    && active_scratchpad_visible
+                {
+                    self.prefetch_note_images_for(scope);
+                }
+            }
+            arrived
         }
     }
 
@@ -2302,7 +2430,7 @@ mod tests {
         // Tab B stays completely isolated.
         sp.push_test_note(2, "Agent B Report", "# B");
         assert_eq!(sp.timeline_for(&scope_b).len(), 1);
-        sp.open_for(&scope_a);
+        sp.open_for_with_quote(&scope_a, None);
         assert_eq!(sp.unread_for(&scope_b), 1);
 
         sp.clear_timeline_for(&scope_a);

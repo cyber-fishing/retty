@@ -416,13 +416,7 @@ impl AppState {
         self.cancel_recovery(id);
         self.parked.retain(|&tab| tab != id);
         #[cfg(unix)]
-        self.deferred.remove(&id);
-        #[cfg(unix)]
-        self.abandon_upload(id);
-        #[cfg(unix)]
-        if self.file_drop_hover == Some(id) {
-            self.file_drop_hover = None;
-        }
+        self.reset_terminal_paste(id);
         self.selections.remove(&id);
         if self.selection_scroll.is_some_and(|s| s.id == id) {
             self.selection_scroll = None;
@@ -472,7 +466,9 @@ impl AppState {
         self.config.active_page_id = page_id.to_owned();
         #[cfg(unix)]
         {
-            self.file_drop_hover = None;
+            let _ = self
+                .paste_core
+                .step(crate::core::paste_guard::PasteEvent::ClearDropHover);
         }
         self.mouse_report = None;
         self.selection_scroll = None;

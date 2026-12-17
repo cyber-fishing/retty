@@ -6,6 +6,7 @@ mod app;
 mod appearance;
 mod command_blocks;
 mod config;
+mod core;
 #[cfg(unix)]
 mod deploy;
 #[cfg(unix)]

@@ -991,10 +991,10 @@ fn loopback_ssh_desktop_sends_pastes_and_never_retargets_a_file() {
     std::fs::write(&source, b"verified bytes").unwrap();
     rt.paste_content(rune::ClipboardContent::new("").with_files([source.clone()]));
     rt.frame(2.3); // Dispatch the queued Rune clipboard event before switching.
-    assert!(rt.state.uploading.contains(&id));
+    assert!(rt.state.is_uploading(id));
     rt.state.connect_machine("local");
     assert_eq!(rt.state.focused_id(), Some(local_id));
-    assert!(wait(&mut rt, |s| s.uploading.is_empty()));
+    assert!(wait(&mut rt, |s| !s.paste_core.is_uploading_any()));
     assert!(!screen(&rt.state).contains(".retty/cache"));
     assert!(!rt.state.session(id).unwrap().contents().contains("quoted"));
 

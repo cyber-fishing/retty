@@ -1366,7 +1366,7 @@ fn composer_panel(
         .gap(8.)
         .center_y();
 
-    if state.scratchpad.pad(session_id).selection_quote.is_some() {
+    if state.scratchpad.selection_quote(session_id).is_some() {
         footer = footer.child(
             button(ui, row())
                 .key("scratchpad-quote-selection")
@@ -1387,7 +1387,7 @@ fn composer_panel(
     }
     footer = footer.child(el().grow(1.));
 
-    if state.scratchpad.injecting {
+    if state.scratchpad.is_injecting() {
         footer = footer.child(
             text(tr!(ui, "scratchpad.staging"))
                 .font(label_font(11., 550.))

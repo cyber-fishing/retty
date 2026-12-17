@@ -396,7 +396,7 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
     }));
     assert!(
         wait(&mut rt, |s| {
-            s.pending_submits.is_empty()
+            !s.has_pending_submits()
                 && s.session(tab_a)
                     .is_some_and(|sess| !sess.has_pending_input())
         }),
@@ -440,7 +440,7 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
     assert!(wait(&mut rt, |s| {
         s.session(tab_b)
             .is_some_and(|sess| sess.contents().contains("REPLY_ONLY_FOR_B"))
-            && s.pending_submits.is_empty()
+            && !s.has_pending_submits()
             && s.session(tab_b)
                 .is_some_and(|sess| !sess.has_pending_input())
     }));
@@ -514,7 +514,7 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
     assert!(
         wait(&mut rt, |s| {
             screen(s).contains("CHECK_PURE_INJECT")
-                && s.pending_submits.is_empty()
+                && !s.has_pending_submits()
                 && s.focused_session()
                     .is_some_and(|sess| !sess.has_pending_input())
         }),
@@ -560,7 +560,7 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
     assert!(
         wait(&mut rt, |s| {
             screen(s).contains("scratchpad.md")
-                && s.pending_submits.is_empty()
+                && !s.has_pending_submits()
                 && s.focused_session()
                     .is_some_and(|sess| !sess.has_pending_input())
         }),
@@ -1058,10 +1058,10 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
     });
     rt.frame(0.02);
     assert!(rt.state.scratchpad_open());
-    assert_eq!(rt.state.pending_submits.len(), 1);
+    assert_eq!(rt.state.pending_submit_count(), 1);
     assert!(rt.state.focused_session().unwrap().has_pending_input());
     assert!(wait(&mut rt, |s| {
-        s.pending_submits.is_empty()
+        !s.has_pending_submits()
             && s.focused_session()
                 .is_some_and(|sess| !sess.has_pending_input())
             && screen(s).contains("draft42!")
@@ -1083,7 +1083,7 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
     });
     rt.frame(0.2);
     assert!(rt.state.terminal_active());
-    assert!(rt.state.pending_submits.is_empty());
+    assert!(!rt.state.has_pending_submits());
     assert!(rt.state.focused_session().unwrap().has_pending_input());
     assert!(wait(&mut rt, |s| screen(s).contains("insert_only_99")));
 }
@@ -1104,15 +1104,15 @@ fn delayed_auto_submit_aborts_if_terminal_input_changes_or_agent_unregisters() {
         s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("echo CANCEL_BY_EDIT");
         s.inject_scratchpad();
     });
-    assert_eq!(rt.state.pending_submits.len(), 1);
+    assert_eq!(rt.state.pending_submit_count(), 1);
     rt.frame(0.01); // stamps fire_at = clock + 0.05
-    assert_eq!(rt.state.pending_submits.len(), 1);
+    assert_eq!(rt.state.pending_submit_count(), 1);
     rt.update(|s, _| {
         s.session(id).unwrap().send(b"x".to_vec());
     });
     rt.frame(0.1);
     assert!(
-        rt.state.pending_submits.is_empty(),
+        !rt.state.has_pending_submits(),
         "queued Enter must be discarded after manual input"
     );
     assert!(
@@ -1130,7 +1130,7 @@ fn delayed_auto_submit_aborts_if_terminal_input_changes_or_agent_unregisters() {
         s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("echo CANCEL_BY_REVOKE");
         s.inject_scratchpad();
     });
-    assert_eq!(rt.state.pending_submits.len(), 1);
+    assert_eq!(rt.state.pending_submit_count(), 1);
     rt.frame(0.01);
     retty_daemon::Client::connect(&daemon.sock)
         .unwrap()
@@ -1138,7 +1138,7 @@ fn delayed_auto_submit_aborts_if_terminal_input_changes_or_agent_unregisters() {
         .unwrap();
     assert!(wait(&mut rt, |s| s.registered_scope(id).is_none()));
     rt.frame(0.1);
-    assert!(rt.state.pending_submits.is_empty());
+    assert!(!rt.state.has_pending_submits());
     assert!(
         rt.state.session(id).unwrap().has_pending_input(),
         "Enter must not have fired after Agent unregistered"
@@ -1157,12 +1157,12 @@ fn delayed_auto_submit_is_cancelled_when_the_same_agent_switches_conversation() 
         s.open_scratchpad();
         s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("echo ONLY_A");
         s.inject_scratchpad();
-        assert_eq!(s.pending_submits.len(), 1);
+        assert_eq!(s.pending_submit_count(), 1);
         // Keep the timer from firing while the registry update is in flight.
-        s.pending_submits[0].fire_at = Some(1e6);
+        s.scratchpad.core.delay_pending_submits_for_test(1e6);
     });
     daemon.identify(&mut rt, id, Some("thread-B"));
-    assert!(rt.state.pending_submits.is_empty());
+    assert!(!rt.state.has_pending_submits());
     assert!(rt.state.session(id).unwrap().has_pending_input());
 }
 
@@ -1182,6 +1182,7 @@ fn delayed_remote_completion_cannot_overwrite_an_edit_or_paste_into_another_tab(
     let input_version = rt.state.session(a).unwrap().input_version();
     let payload = rt.state.scratchpad.build_injection_payload(a).unwrap();
     let completion = || crate::scratchpad::StagedInjection {
+        tx_id: 0,
         terminal: a,
         session_instance: instance,
         input_version,
@@ -1358,7 +1359,7 @@ fn restart_on_a_different_pty_keeps_an_archived_conversation_after_note_eviction
     let pad = rt.state.scratchpad.pad(b);
     assert_eq!(pad.composer.edit.text, "unsent");
     assert_eq!(pad.composer.attachments[0].source_path, path);
-    assert!(!pad.open);
+    assert!(!rt.state.scratchpad.is_open(b));
     let steps = rt
         .state
         .scratchpad

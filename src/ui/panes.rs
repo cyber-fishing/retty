@@ -789,7 +789,7 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
     // A fixed gutter keeps the first cell and caret clear of the divider.
     // The VT grid consumes all remaining space, including on wide screens.
     #[cfg(unix)]
-    if state.file_drop_hover == Some(id) {
+    if state.drop_hover_target() == Some(id) {
         let mut drop_ring = el()
             .key(format!("file-drop-{id}"))
             .motion(Spring::NONE)

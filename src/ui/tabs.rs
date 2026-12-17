@@ -556,12 +556,9 @@ pub(super) fn tab_bar(
         .child(el().grow(1.));
     #[cfg(unix)]
     if let Some(session) = state.focused_session() {
-        if state.uploading.contains(&session.id) {
+        if state.is_uploading(session.id) {
             let id = session.id;
-            let cancelling = state
-                .upload_jobs
-                .get(&id)
-                .is_some_and(|active| active.cancelled);
+            let cancelling = state.is_cancelling_upload(id);
             let help = if cancelling {
                 tr!(ui, "upload.cancelling")
             } else {
@@ -587,7 +584,7 @@ pub(super) fn tab_bar(
             }
             bar = bar.child(progress);
         }
-        if state.deferred.contains_key(&session.id) {
+        if state.has_deferred_paste(session.id) {
             let id = session.id;
             bar = bar.child(
                 glyph_button(
@@ -595,14 +592,7 @@ pub(super) fn tab_bar(
                     "insert-path",
                     tr!(ui, "paste.insert"),
                     &SEND,
-                    move |s, _| {
-                        if s.can_paste(id)
-                            && s.preedit.is_empty()
-                            && let Some(text) = s.deferred.remove(&id)
-                        {
-                            s.paste_for(id, &text);
-                        }
-                    },
+                    move |s, _| s.take_deferred_paste(id),
                 )
                 .size(24., 24.),
             );

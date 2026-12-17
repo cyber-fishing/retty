@@ -3,7 +3,6 @@
 use crate::paste::Payload;
 use crate::upload::{Cancellation, Target};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const MAX_FILES: usize = 256;
 
@@ -14,25 +13,6 @@ pub(crate) struct Completion {
     pub session: u64,
     pub job: u64,
     pub result: Result<String, String>,
-}
-
-pub(crate) struct Active {
-    pub id: u64,
-    pub session: u64,
-    pub cancelled: bool,
-    pub cancel: Cancellation,
-}
-
-impl Active {
-    pub fn new(session: u64) -> Self {
-        static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
-        Self {
-            id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
-            session,
-            cancelled: false,
-            cancel: Cancellation::default(),
-        }
-    }
 }
 
 /// Cheap enough for native hover filtering. Filesystem checks happen on the

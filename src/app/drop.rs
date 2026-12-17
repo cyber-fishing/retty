@@ -11,7 +11,7 @@ impl AppState {
             || self.renaming.is_some()
             || self.pending_paste.is_some()
             || self.pending_file_send.is_some()
-            || self.uploading.contains(&id)
+            || self.is_uploading(id)
             || !self.visible_ids().contains(&id)
             || !crate::file_drop::acceptable_paths(paths)
         {
@@ -35,17 +35,13 @@ impl AppState {
     }
 
     pub(crate) fn file_drop_hover(&mut self, id: usize, over: bool) {
-        if over {
-            self.file_drop_hover = Some(id);
-        } else if self.file_drop_hover == Some(id) {
-            self.file_drop_hover = None;
-        }
+        let _ = self
+            .paste_core
+            .step(crate::core::paste_guard::PasteEvent::SetDropHover { terminal: id, over });
     }
 
     pub(crate) fn drop_files(&mut self, id: usize, files: &[PathBuf]) {
-        if self.file_drop_hover == Some(id) {
-            self.file_drop_hover = None;
-        }
+        self.file_drop_hover(id, false);
         if !self.accepts_file_drop(id, files) {
             return;
         }

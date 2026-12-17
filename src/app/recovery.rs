@@ -219,13 +219,26 @@ impl AppState {
                             Ok(None) => slot.disconnect(SessionStatus::Missing),
                             Ok(Some((link, session))) => {
                                 slot.reattach(session);
+                                let identity = crate::core::host_lifecycle::HostIdentity {
+                                    socket: link.socket.clone(),
+                                    daemon_pid: link.info.as_ref().map(|i| i.pid),
+                                    daemon_protocol: link.info.as_ref().map(|i| i.protocol),
+                                    daemon_build: link.info.as_ref().map(|i| i.build.clone()),
+                                };
+                                self.daemon = Some(link);
                                 if let Some(local) =
                                     self.config.machines.iter().find(|m| m.is_local())
                                 {
-                                    self.inbox
-                                        .watch(&local.id, &local.name, link.socket.clone());
+                                    let host = local.id.clone();
+                                    let machine_name = local.name.clone();
+                                    self.apply_host_lifecycle(
+                                        crate::core::host_lifecycle::HostEvent::Connected {
+                                            host,
+                                            machine_name,
+                                            identity,
+                                        },
+                                    );
                                 }
-                                self.daemon = Some(link);
                             }
                             Err(e) => slot.disconnect(SessionStatus::Lost(e)),
                         }

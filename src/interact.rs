@@ -933,17 +933,16 @@ impl AppState {
                     ));
                 }
             } else {
-                let Some(socket) = self.local_daemon_socket() else {
+                let Some(identity) = self.local_daemon_identity() else {
                     self.warn(tr!("links.fileNeedsLocalDaemon"));
                     return;
                 };
-                if !self.inbox.watching(&machine.id) {
-                    self.inbox.watch(&machine.id, &machine_name, socket.clone());
-                }
-                if !self.scratchpad.watching(&machine.id) {
-                    self.scratchpad
-                        .watch(&machine.id, &machine_name, socket.clone());
-                }
+                let socket = identity.socket.clone();
+                self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Connected {
+                    host: machine.id.clone(),
+                    machine_name: machine_name.clone(),
+                    identity,
+                });
                 self.acknowledge(tr!("links.fileSending", name = file_name));
                 let spawn = std::thread::Builder::new()
                     .name("retty-file-send".into())

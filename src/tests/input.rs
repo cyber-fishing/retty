@@ -1526,10 +1526,9 @@ fn typing_during_upload_defers_the_path_for_explicit_insertion() {
     rt.frame(0.);
     let s = rt.state.focused_session().unwrap();
     let original = (s.id, s.input_version(), s.instance());
-    let active = crate::file_drop::Active::new(original.2);
-    let job = active.id;
-    rt.state.upload_jobs.insert(original.0, active);
-    rt.state.uploading.insert(original.0);
+    let job = rt
+        .state
+        .register_synthetic_upload(original.0, original.2, original.1);
     type_text(&mut rt, "echo typed_");
     rt.frame(0.06);
     assert_ne!(

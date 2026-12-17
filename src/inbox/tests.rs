@@ -97,7 +97,7 @@ impl Fixture {
 
     fn watch(&self) -> Inbox {
         let mut inbox = self.loaded();
-        inbox.watch("host", "训练机", self.socket.clone());
+        inbox.watch("host", "训练机", self.socket.clone(), false);
         inbox
     }
 }
@@ -391,7 +391,7 @@ fn reimported_server_keeps_an_identical_paused_transfer() {
     let inode = old.dir(&f.root).join("partial").metadata().unwrap().ino();
     disk::set_pause(&f.root, &old, true).unwrap();
     let mut inbox = Inbox::new(f.root.clone(), Default::default());
-    inbox.watch("reimported", "新别名", f.socket.clone());
+    inbox.watch("reimported", "新别名", f.socket.clone(), false);
     until(|| {
         inbox.poll(true, &mut None);
         matches!(
@@ -438,7 +438,7 @@ fn clearing_offline_progress_is_confirmed_and_keeps_both_originals() {
     assert_eq!(fs::read(&manual).unwrap(), b"keep");
     assert!(!dir.join("partial").exists());
     assert!(disk::list(&f.root).is_empty());
-    inbox.watch("host", "训练机", f.socket.clone());
+    inbox.watch("host", "训练机", f.socket.clone(), false);
     until(|| {
         inbox.poll(true, &mut None);
         inbox.unread() == 1 && f.outbox().is_empty()
@@ -513,7 +513,7 @@ fn a_reimported_server_can_replace_a_missing_receipt_after_startup() {
     fs::remove_file(saved.path(&f.root)).unwrap();
     let mut inbox = Inbox::new(f.root.clone(), Default::default());
     assert!(inbox.loading());
-    inbox.watch("new-id", "新别名", f.socket.clone());
+    inbox.watch("new-id", "新别名", f.socket.clone(), false);
     until(|| {
         inbox.poll(true, &mut None);
         inbox

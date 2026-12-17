@@ -467,9 +467,9 @@ impl Inbox {
         self.sources.contains_key(host)
     }
 
-    pub fn watch(&mut self, host: &str, machine: &str, socket: PathBuf) {
+    pub fn watch(&mut self, host: &str, machine: &str, socket: PathBuf, force_restart: bool) {
         if self.root.as_os_str().is_empty()
-            || self.sources.get(host).is_some_and(|s| s.socket == socket)
+            || (!force_restart && self.sources.get(host).is_some_and(|s| s.socket == socket))
         {
             return;
         }

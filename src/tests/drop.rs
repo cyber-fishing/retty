@@ -27,11 +27,11 @@ fn native_drop_targets_an_unfocused_split_and_clears_hover() {
 
     rt.drag_files(vec![file.clone()], Some(point));
     rt.frame(0.2);
-    assert_eq!(rt.state.file_drop_hover, Some(first));
+    assert_eq!(rt.state.drop_hover_target(), Some(first));
     assert!(rt.find(&format!("file-drop-{first}")).is_some());
     rt.drag_files_leave();
     rt.frame(0.3);
-    assert_eq!(rt.state.file_drop_hover, None);
+    assert_eq!(rt.state.drop_hover_target(), None);
     assert!(rt.find(&format!("file-drop-{first}")).is_none());
 
     rt.drag_files(vec![file.clone()], Some(point));
@@ -41,12 +41,12 @@ fn native_drop_targets_an_unfocused_split_and_clears_hover() {
     rt.frame(0.01);
     assert_eq!(rt.state.focused_id(), Some(first));
     assert!(wait(&mut rt, |state| {
-        !state.uploading.contains(&first)
+        !state.is_uploading(first)
             && state
                 .session(first)
                 .is_some_and(|session| session.contents().contains("drop me.png"))
     }));
-    assert_eq!(rt.state.file_drop_hover, None);
+    assert_eq!(rt.state.drop_hover_target(), None);
     assert_eq!(
         rt.state.session(right).unwrap().input_version(),
         right_version
@@ -78,10 +78,9 @@ fn cancelled_and_replaced_session_completions_never_insert_or_defer() {
     let instance = session.instance();
     let input_version = session.input_version();
 
-    let active = crate::file_drop::Active::new(instance);
-    let cancelled_job = active.id;
-    rt.state.upload_jobs.insert(id, active);
-    rt.state.uploading.insert(id);
+    let cancelled_job = rt
+        .state
+        .register_synthetic_upload(id, instance, input_version);
     rt.state.cancel_upload(id);
     rt.state
         .paste_tx
@@ -95,14 +94,13 @@ fn cancelled_and_replaced_session_completions_never_insert_or_defer() {
         .unwrap();
     rt.frame(0.1);
     rt.frame(0.5);
-    assert!(!rt.state.uploading.contains(&id));
-    assert!(!rt.state.deferred.contains_key(&id));
+    assert!(!rt.state.is_uploading(id));
+    assert!(!rt.state.has_deferred_paste(id));
     assert!(!screen(&rt.state).contains("cancelled_path"));
 
-    let active = crate::file_drop::Active::new(instance.wrapping_add(1));
-    let replaced_job = active.id;
-    rt.state.upload_jobs.insert(id, active);
-    rt.state.uploading.insert(id);
+    let replaced_job =
+        rt.state
+            .register_synthetic_upload(id, instance.wrapping_add(1), input_version);
     rt.state
         .paste_tx
         .send(crate::file_drop::Completion {
@@ -114,7 +112,7 @@ fn cancelled_and_replaced_session_completions_never_insert_or_defer() {
         })
         .unwrap();
     rt.frame(0.2);
-    assert!(!rt.state.uploading.contains(&id));
-    assert!(!rt.state.deferred.contains_key(&id));
+    assert!(!rt.state.is_uploading(id));
+    assert!(!rt.state.has_deferred_paste(id));
     assert!(!screen(&rt.state).contains("old_connection_path"));
 }

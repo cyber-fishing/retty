@@ -207,7 +207,7 @@ enum Event {
         ok: bool,
         message: String,
     },
-    DaemonUpgraded(Result<String, String>),
+    DaemonUpgraded(Result<(String, crate::core::host_lifecycle::HostIdentity), String>),
     Health {
         probe: u64,
         connection: u64,
@@ -1072,8 +1072,14 @@ impl AppState {
                         .as_mut()
                         .ok_or_else(|| tr!("session.disconnected").to_owned())?;
                     let info = conn.upgrade_daemon()?;
+                    let identity = crate::core::host_lifecycle::HostIdentity {
+                        socket: conn.link.socket.clone(),
+                        daemon_pid: Some(info.pid),
+                        daemon_protocol: Some(info.protocol),
+                        daemon_build: Some(info.build.clone()),
+                    };
                     *source.published.lock().unwrap() = Some(PublishedHost::from_connection(conn));
-                    Ok(retty_daemon::short_build_id(&info.build))
+                    Ok((retty_daemon::short_build_id(&info.build), identity))
                 })();
                 let _ = tx.send(Update {
                     host,
@@ -1086,9 +1092,28 @@ impl AppState {
             });
     }
 
+    fn remote_host_identity(
+        &self,
+        host: &str,
+        socket: PathBuf,
+    ) -> crate::core::host_lifecycle::HostIdentity {
+        let published = self
+            .hosts
+            .entries
+            .get(host)
+            .and_then(|entry| entry.published.lock().ok()?.clone());
+        crate::core::host_lifecycle::HostIdentity {
+            socket,
+            daemon_pid: published.as_ref().and_then(|p| p.daemon_pid),
+            daemon_protocol: published.as_ref().and_then(|p| p.daemon_protocol),
+            daemon_build: published.and_then(|p| p.daemon_build),
+        }
+    }
+
     pub fn disconnect_host(&mut self, host: &str) {
-        self.inbox.disconnect(host);
-        self.scratchpad.disconnect(host);
+        self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Disconnected {
+            host: host.to_owned(),
+        });
         self.cancel_host_recovery(host);
         self.hosts.discovery.remove(host);
         self.hosts.route_switches.remove(host);
@@ -1313,10 +1338,12 @@ impl AppState {
         else {
             return;
         };
-        self.inbox
-            .watch(host, &machine.name, discovered.socket.clone());
-        self.scratchpad
-            .watch(host, &machine.name, discovered.socket);
+        let identity = self.remote_host_identity(host, discovered.socket);
+        self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Connected {
+            host: host.to_owned(),
+            machine_name: machine.name.clone(),
+            identity,
+        });
         let mut attached: HashSet<SessionId> = self
             .sessions
             .iter()
@@ -1432,13 +1459,20 @@ impl AppState {
             if let Event::Inbox(result) = event {
                 source.syncing.store(false, Ordering::Release);
                 if let Some(machine) = self.config.machine(&host) {
+                    let machine_name = machine.name.clone();
                     match result {
                         Ok(socket) => {
-                            self.inbox.watch(&host, &machine.name, socket.clone());
-                            self.scratchpad.watch(&host, &machine.name, socket);
+                            let identity = self.remote_host_identity(&host, socket);
+                            self.apply_host_lifecycle(
+                                crate::core::host_lifecycle::HostEvent::Connected {
+                                    host: host.clone(),
+                                    machine_name,
+                                    identity,
+                                },
+                            );
                         }
                         Err(error) => {
-                            self.warn(tr!("host.inbox", name = machine.name, error = error))
+                            self.warn(tr!("host.inbox", name = machine_name, error = error))
                         }
                     }
                 }
@@ -1461,7 +1495,19 @@ impl AppState {
             if let Event::DaemonUpgraded(result) = event {
                 self.hosts.upgrading.remove(&host);
                 match result {
-                    Ok(version) => self.acknowledge(tr!("daemon.upgraded", version = version)),
+                    Ok((version, identity)) => {
+                        if let Some(machine) = self.config.machine(&host) {
+                            let machine_name = machine.name.clone();
+                            self.apply_host_lifecycle(
+                                crate::core::host_lifecycle::HostEvent::DaemonUpgraded {
+                                    host: host.clone(),
+                                    machine_name,
+                                    identity,
+                                },
+                            );
+                        }
+                        self.acknowledge(tr!("daemon.upgraded", version = version));
+                    }
                     Err(error) => self.warn(error),
                 }
                 continue;
@@ -1515,12 +1561,18 @@ impl AppState {
                         self.connect_remote(tab_id);
                     }
                     if let Some(machine) = self.config.machine(&host) {
-                        self.inbox
-                            .watch(&host, &machine.name, switched.socket.clone());
-                        self.scratchpad.watch(&host, &machine.name, switched.socket);
+                        let machine_name = machine.name.clone();
+                        let identity = self.remote_host_identity(&host, switched.socket);
+                        self.apply_host_lifecycle(
+                            crate::core::host_lifecycle::HostEvent::RouteSwitched {
+                                host: host.clone(),
+                                machine_name: machine_name.clone(),
+                                identity,
+                            },
+                        );
                         self.acknowledge(tr!(
                             "route.switched",
-                            name = machine.name,
+                            name = machine_name,
                             route = switched.route_label
                         ));
                     }
@@ -1607,7 +1659,7 @@ impl AppState {
                     slot.reattach(*opened.session.take().unwrap());
                     let socket = slot.daemon().map(|s| s.socket.clone());
                     if rebuilt {
-                        self.deferred.remove(&id);
+                        self.reset_terminal_paste(id);
                         self.selections.remove(&id);
                         self.bells_seen.remove(&id);
                         #[cfg(unix)]
@@ -1616,8 +1668,15 @@ impl AppState {
                     if let Some(socket) = socket
                         && let Some(machine) = self.config.machine(&host)
                     {
-                        self.inbox.watch(&host, &machine.name, socket.clone());
-                        self.scratchpad.watch(&host, &machine.name, socket);
+                        let machine_name = machine.name.clone();
+                        let identity = self.remote_host_identity(&host, socket);
+                        self.apply_host_lifecycle(
+                            crate::core::host_lifecycle::HostEvent::Connected {
+                                host: host.clone(),
+                                machine_name,
+                                identity,
+                            },
+                        );
                     }
                     if opened.run_init
                         && let Some(session) = self.session(id)

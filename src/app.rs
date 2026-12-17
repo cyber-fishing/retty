@@ -141,6 +141,8 @@ pub struct AppState {
     #[cfg(unix)]
     pub hosts: crate::hosts::Hosts,
     #[cfg(unix)]
+    pub(crate) host_lifecycle: crate::core::host_lifecycle::HostLifecycleCore,
+    #[cfg(unix)]
     pub history_job: Option<crate::history::Task>,
     #[cfg(unix)]
     pub inbox: crate::inbox::Inbox,
@@ -154,11 +156,9 @@ pub struct AppState {
     #[cfg(unix)]
     paste_rx: std::sync::mpsc::Receiver<crate::file_drop::Completion>,
     #[cfg(unix)]
-    pub(crate) uploading: HashSet<usize>,
+    pub(crate) paste_core: crate::core::paste_guard::PasteUploadCore,
     #[cfg(unix)]
-    pub(crate) upload_jobs: HashMap<usize, crate::file_drop::Active>,
-    #[cfg(unix)]
-    pub(crate) file_drop_hover: Option<usize>,
+    pub(crate) upload_cancels: HashMap<usize, crate::upload::Cancellation>,
     pub notice: Option<Toast>,
     /// Geometry belongs to the visible slots, never to an individual session.
     pub grid: Vec<(u16, u16)>,
@@ -191,8 +191,6 @@ pub struct AppState {
     pub(crate) closing: Option<crate::manage::CloseRequest>,
     #[cfg(unix)]
     pub(crate) close_probe: Option<(crate::manage::CloseRequest, std::sync::mpsc::Receiver<bool>)>,
-    #[cfg(unix)]
-    pub(crate) deferred: HashMap<usize, String>,
     pub sidebar_open: bool,
     pub collapsed: HashSet<String>,
     pub window_width: f32,
@@ -248,22 +246,8 @@ pub struct AppState {
     pub(crate) signals_seen: HashMap<usize, u64>,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
-    /// Delayed standalone Enter keys queued after pasting a Scratchpad message into a registered Agent.
-    pub(crate) pending_submits: Vec<PendingScratchpadSubmit>,
     pub updater: crate::update::Manager,
     last_tools_tick: f64,
-}
-
-/// Delay between bracketed paste end and standalone Enter so TUIs submit rather than insert a newline.
-pub(crate) const SCRATCHPAD_SUBMIT_DELAY: f64 = 0.05;
-
-#[derive(Clone, Debug)]
-pub(crate) struct PendingScratchpadSubmit {
-    pub terminal: usize,
-    pub session_instance: u64,
-    pub input_version: u64,
-    pub agent_id: String,
-    pub fire_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -499,12 +483,19 @@ impl AppState {
             && link.info.as_ref().is_some_and(|info| info.compatible())
             && let Some(local) = state.config.machines.iter().find(|m| m.is_local())
         {
-            state
-                .inbox
-                .watch(&local.id, &local.name, link.socket.clone());
-            state
-                .scratchpad
-                .watch(&local.id, &local.name, link.socket.clone());
+            let host = local.id.clone();
+            let machine_name = local.name.clone();
+            let identity = crate::core::host_lifecycle::HostIdentity {
+                socket: link.socket.clone(),
+                daemon_pid: link.info.as_ref().map(|i| i.pid),
+                daemon_protocol: link.info.as_ref().map(|i| i.protocol),
+                daemon_build: link.info.as_ref().map(|i| i.build.clone()),
+            };
+            state.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Connected {
+                host,
+                machine_name,
+                identity,
+            });
         }
         let startup_notice = state.notice.take();
         state.ensure_terminal();
@@ -551,6 +542,8 @@ impl AppState {
             #[cfg(unix)]
             hosts: Default::default(),
             #[cfg(unix)]
+            host_lifecycle: crate::core::host_lifecycle::HostLifecycleCore::new(),
+            #[cfg(unix)]
             history_job: None,
             #[cfg(unix)]
             inbox: crate::inbox::Inbox::new(PathBuf::new(), Default::default()),
@@ -564,11 +557,9 @@ impl AppState {
             #[cfg(unix)]
             paste_rx,
             #[cfg(unix)]
-            uploading: HashSet::new(),
+            paste_core: crate::core::paste_guard::PasteUploadCore::new(),
             #[cfg(unix)]
-            upload_jobs: HashMap::new(),
-            #[cfg(unix)]
-            file_drop_hover: None,
+            upload_cancels: HashMap::new(),
             notice: None,
             grid: vec![(INITIAL_ROWS, INITIAL_COLS); 2],
             pane_rects: vec![None; 2],
@@ -590,8 +581,6 @@ impl AppState {
             closing: None,
             #[cfg(unix)]
             close_probe: None,
-            #[cfg(unix)]
-            deferred: HashMap::new(),
             sidebar_open: true,
             collapsed: HashSet::new(),
             window_width: 1280.0,
@@ -631,7 +620,6 @@ impl AppState {
             #[cfg(unix)]
             signals_seen: HashMap::new(),
             scratch: TextEdit::new(""),
-            pending_submits: Vec::new(),
             updater: crate::update::Manager::new(false),
             last_tools_tick: -1.0,
         }
@@ -823,13 +811,23 @@ impl AppState {
                             .unwrap_or_else(|| {
                                 retty_daemon::short_build_id(retty_daemon::build_id())
                             });
-                        let sock = link.socket.clone();
+                        let identity = crate::core::host_lifecycle::HostIdentity {
+                            socket: link.socket.clone(),
+                            daemon_pid: link.info.as_ref().map(|i| i.pid),
+                            daemon_protocol: link.info.as_ref().map(|i| i.protocol),
+                            daemon_build: link.info.as_ref().map(|i| i.build.clone()),
+                        };
                         self.daemon = Some(link);
                         if let Some(local) = self.config.machines.iter().find(|m| m.is_local()) {
-                            let id = local.id.clone();
-                            let name = local.name.clone();
-                            self.inbox.watch(&id, &name, sock.clone());
-                            self.scratchpad.watch(&id, &name, sock);
+                            let host = local.id.clone();
+                            let machine_name = local.name.clone();
+                            self.apply_host_lifecycle(
+                                crate::core::host_lifecycle::HostEvent::DaemonUpgraded {
+                                    host,
+                                    machine_name,
+                                    identity,
+                                },
+                            );
                         }
                         self.acknowledge(tr!("daemon.upgraded", version = version));
                     }
@@ -848,6 +846,150 @@ impl AppState {
     #[cfg(unix)]
     pub(crate) fn local_daemon_socket(&self) -> Option<PathBuf> {
         self.daemon.as_ref().map(|link| link.socket.clone())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn local_daemon_identity(
+        &self,
+    ) -> Option<crate::core::host_lifecycle::HostIdentity> {
+        let link = self.daemon.as_ref()?;
+        Some(crate::core::host_lifecycle::HostIdentity {
+            socket: link.socket.clone(),
+            daemon_pid: link.info.as_ref().map(|i| i.pid),
+            daemon_protocol: link.info.as_ref().map(|i| i.protocol),
+            daemon_build: link.info.as_ref().map(|i| i.build.clone()),
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn apply_host_lifecycle(&mut self, event: crate::core::host_lifecycle::HostEvent) {
+        for effect in self.host_lifecycle.step(event) {
+            match effect {
+                crate::core::host_lifecycle::HostEffect::Watch {
+                    generation,
+                    force_restart,
+                } => {
+                    self.inbox.watch(
+                        &generation.host,
+                        &generation.machine_name,
+                        generation.identity.socket.clone(),
+                        force_restart,
+                    );
+                    self.scratchpad.watch(
+                        &generation.host,
+                        &generation.machine_name,
+                        generation.identity.socket,
+                        force_restart,
+                    );
+                }
+                crate::core::host_lifecycle::HostEffect::Disconnect { host } => {
+                    self.inbox.disconnect(&host);
+                    self.scratchpad.disconnect(&host);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn is_uploading(&self, id: usize) -> bool {
+        self.paste_core.is_uploading(id)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn is_cancelling_upload(&self, id: usize) -> bool {
+        self.paste_core.is_cancelling(id)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn has_deferred_paste(&self, id: usize) -> bool {
+        self.paste_core.has_deferred(id)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn drop_hover_target(&self) -> Option<usize> {
+        self.paste_core.drop_hover()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn take_deferred_paste(&mut self, id: usize) {
+        let can_paste = self.can_paste(id);
+        let preedit_active = !self.preedit.is_empty();
+        let effects = self
+            .paste_core
+            .step(crate::core::paste_guard::PasteEvent::TakeDeferred {
+                terminal: id,
+                can_paste,
+                preedit_active,
+            });
+        self.apply_paste_effects(effects);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn reset_terminal_paste(&mut self, id: usize) {
+        let effects = self
+            .paste_core
+            .step(crate::core::paste_guard::PasteEvent::TerminalReset { terminal: id });
+        self.apply_paste_effects(effects);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn register_synthetic_upload(
+        &mut self,
+        terminal: usize,
+        session_instance: u64,
+        input_version: u64,
+    ) -> u64 {
+        static NEXT_SYNTHETIC_JOB: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(100_000);
+        let job_id = NEXT_SYNTHETIC_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let guard = crate::core::paste_guard::PasteGuard {
+            terminal,
+            session_instance,
+            input_version,
+            job_id,
+        };
+        let _ = self
+            .paste_core
+            .step(crate::core::paste_guard::PasteEvent::RegisterSyntheticJob { guard });
+        self.upload_cancels
+            .insert(terminal, crate::upload::Cancellation::default());
+        job_id
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn apply_paste_effects(
+        &mut self,
+        effects: Vec<crate::core::paste_guard::PasteEffect>,
+    ) -> bool {
+        use crate::core::paste_guard::{PasteAck, PasteEffect};
+
+        let mut changed = false;
+        for effect in effects {
+            changed = true;
+            match effect {
+                PasteEffect::SpawnUpload { .. } => {}
+                PasteEffect::CancelToken { terminal } => {
+                    if let Some(cancel) = self.upload_cancels.remove(&terminal) {
+                        cancel.cancel();
+                    }
+                }
+                PasteEffect::PasteText { terminal, text } => self.paste_for(terminal, &text),
+                PasteEffect::Acknowledge(ack) => {
+                    let msg = match ack {
+                        PasteAck::Busy => tr!("paste.busy"),
+                        PasteAck::Cancelling => tr!("upload.cancelling"),
+                        PasteAck::Cancelled => tr!("upload.cancelled"),
+                        PasteAck::Skipped => tr!("paste.skipped"),
+                        PasteAck::Deferred => tr!("paste.deferred"),
+                    };
+                    self.acknowledge(msg);
+                }
+                PasteEffect::WarnCacheFailed(error) => {
+                    self.warn(tr!("paste.cacheFailed", error = error));
+                }
+            }
+        }
+        changed
     }
 
     // ---- lookups -------------------------------------------------------------------------
@@ -1067,77 +1209,70 @@ impl AppState {
         }
         #[cfg(unix)]
         while let Ok(done) = self.paste_rx.try_recv() {
-            let Some(active) = self.upload_jobs.get(&done.terminal) else {
-                continue;
+            let id = done.terminal;
+            let current_session =
+                self.session(id)
+                    .map(|s| crate::core::paste_guard::PasteSessionSnapshot {
+                        terminal: id,
+                        alive: s.alive(),
+                        visible: self.visible_ids().contains(&id),
+                        session_instance: s.instance(),
+                        input_version: s.input_version(),
+                    });
+            let guard = crate::core::paste_guard::PasteGuard {
+                terminal: id,
+                session_instance: done.session,
+                input_version: done.input_version,
+                job_id: done.job,
             };
-            if active.id != done.job {
-                continue;
+            let was_uploading = self.paste_core.is_uploading(id);
+            let effects =
+                self.paste_core
+                    .step(crate::core::paste_guard::PasteEvent::UploadCompleted {
+                        guard,
+                        result: done.result,
+                        current_session,
+                        can_paste: self.can_paste(id),
+                        preedit_active: !self.preedit.is_empty(),
+                    });
+            if was_uploading && !self.paste_core.is_uploading(id) {
+                self.upload_cancels.remove(&id);
+                changed = true;
             }
-            let cancelled = active.cancelled;
-            self.upload_jobs.remove(&done.terminal);
-            self.uploading.remove(&done.terminal);
-            changed = true;
-            if cancelled {
-                self.acknowledge(tr!("upload.cancelled"));
-                continue;
-            }
-            // A restarted/reconnected terminal can retain its numeric id. Its
-            // backend instance cannot: never defer an old path into that session.
-            if self
-                .session(done.terminal)
-                .is_none_or(|session| session.instance() != done.session)
-            {
-                continue;
-            }
-            if !self.can_paste(done.terminal) {
-                self.acknowledge(tr!("paste.skipped"));
-                continue;
-            }
-            match done.result {
-                Ok(text)
-                    if self
-                        .session(done.terminal)
-                        .is_some_and(|s| s.input_version() != done.input_version)
-                        || !self.preedit.is_empty() =>
-                {
-                    self.deferred.insert(done.terminal, text);
-                    self.acknowledge(tr!("paste.deferred"));
-                }
-                Ok(text) => self.paste_for(done.terminal, &text),
-                Err(error) => self.warn(tr!("paste.cacheFailed", error = error)),
-            }
+            changed |= self.apply_paste_effects(effects);
         }
         #[cfg(unix)]
-        {
-            let stale: Vec<usize> = self
-                .upload_jobs
+        if self.paste_core.needs_sync() {
+            let visible = self.visible_ids();
+            let sessions = self
+                .sessions
                 .iter()
-                .filter_map(|(&id, active)| {
-                    self.session(id)
-                        .is_none_or(|session| {
-                            !session.alive() || session.instance() != active.session
-                        })
-                        .then_some(id)
+                .map(|s| crate::core::paste_guard::PasteSessionSnapshot {
+                    terminal: s.id,
+                    alive: s.alive(),
+                    visible: visible.contains(&s.id),
+                    session_instance: s.instance(),
+                    input_version: s.input_version(),
                 })
                 .collect();
-            for id in stale {
-                self.abandon_upload(id);
+            let ui_blocks_hover = self.closing.is_some()
+                || !matches!(self.panel, Panel::None)
+                || self.tools_open
+                || self.search.is_some()
+                || self.renaming.is_some()
+                || self.pending_paste.is_some()
+                || self.pending_file_send.is_some();
+            let prev_hover = self.paste_core.drop_hover();
+            let effects =
+                self.paste_core
+                    .step(crate::core::paste_guard::PasteEvent::SyncSessions {
+                        sessions,
+                        ui_blocks_hover,
+                    });
+            if self.paste_core.drop_hover() != prev_hover {
                 changed = true;
             }
-            if self.file_drop_hover.is_some_and(|id| {
-                !self.visible_ids().contains(&id)
-                    || !self.session(id).is_some_and(TerminalSession::alive)
-                    || self.closing.is_some()
-                    || !matches!(self.panel, Panel::None)
-                    || self.tools_open
-                    || self.search.is_some()
-                    || self.renaming.is_some()
-                    || self.pending_paste.is_some()
-                    || self.pending_file_send.is_some()
-            }) {
-                self.file_drop_hover = None;
-                changed = true;
-            }
+            changed |= self.apply_paste_effects(effects);
         }
         let scheme = self.appearance().theme.scheme();
         if self.applied_scheme != Some(scheme) {
@@ -1192,53 +1327,50 @@ impl AppState {
         }
         {
             changed |= self.scratchpad.zoom.poll(clock, tx);
-            let scopes: Vec<crate::scratchpad::SessionScope> = self
-                .sessions
-                .iter()
-                .filter_map(|s| self.session_scope(s.id))
-                .collect();
-            let active_scope = self.focused_scratchpad_scope();
-            let active_visible =
-                self.scratchpad_open() && !self.tools_open && matches!(self.panel, Panel::None);
-            let poll = self
+            let mut drained = self.scratchpad.drain_events();
+            changed |= drained.changed;
+            if self
                 .scratchpad
-                .poll(&scopes, active_scope.as_ref(), active_visible);
-            changed |= poll.changed;
-            // A revoked registration must not restore a stale open view when it returns.
-            for scope in &scopes {
-                let id = scope.session_id;
-                if self.scratchpad.is_open(id) && self.registered_scope(id).is_none() {
-                    if Some(id) == self.focused_id() {
-                        self.scratchpad.close_for(id);
-                        if !self.tools_open && matches!(self.panel, Panel::None) {
-                            self.focus_requested = true;
-                        }
-                    } else {
-                        let pad = self.scratchpad.pad_mut(id);
-                        pad.open = false;
-                        pad.selection_quote = None;
-                    }
-                    changed = true;
+                .core
+                .needs_sync(!self.scratchpad.agents.is_empty())
+            {
+                changed |= self.sync_agent_pad_core(Some(tx));
+            }
+            if drained.has_notes_or_history() {
+                let scopes: Vec<crate::scratchpad::SessionScope> = self
+                    .sessions
+                    .iter()
+                    .filter_map(|s| self.session_scope(s.id))
+                    .collect();
+                let active_scope = self.focused_scratchpad_scope();
+                let active_visible =
+                    self.scratchpad_open() && !self.tools_open && matches!(self.panel, Panel::None);
+                let arrived = self.scratchpad.apply_drained_notes(
+                    &mut drained,
+                    &scopes,
+                    active_scope.as_ref(),
+                    active_visible,
+                );
+                if let Some(title) = arrived
+                    && self.scratchpad_available()
+                {
+                    self.acknowledge(tr!("scratchpad.arrived", title = title));
                 }
             }
-            self.scratchpad.schedule_save(clock, tx);
-            if let Some(error) = self.scratchpad.archive_error() {
-                self.warn(tr!("config.save", error = error));
-            }
-            if let Some(title) = poll.arrived
-                && self.scratchpad_available()
-            {
-                self.acknowledge(tr!("scratchpad.arrived", title = title));
-            }
             #[cfg(unix)]
-            if let Some(error) = poll.deletion_error {
+            if let Some(error) = drained.deletion_error {
                 self.warn(tr!("scratchpad.revokeFailed", error = error));
             }
             #[cfg(unix)]
-            for done in poll.staged {
+            for done in drained.staged {
                 self.finish_staged_injection(done);
             }
-            changed |= self.poll_pending_submits(clock, tx);
+            if self.scratchpad.core.needs_tick() {
+                changed |= self.tick_agent_pad_core(clock, tx);
+            }
+            if let Some(error) = self.scratchpad.archive_error() {
+                self.warn(tr!("config.save", error = error));
+            }
         }
         let focused = self.focused_id();
         if self

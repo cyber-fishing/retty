@@ -27,11 +27,8 @@ impl AppState {
         + Send
         + 'static,
     ) {
-        if !self.can_paste(id) {
-            return;
-        }
-        if self.uploading.contains(&id) {
-            self.acknowledge(tr!("paste.busy"));
+        let can_paste = self.can_paste(id);
+        if !can_paste {
             return;
         }
         let Some(session) = self.session(id) else {
@@ -61,55 +58,61 @@ impl AppState {
         };
         let version = session.input_version();
         let instance = session.instance();
-        self.deferred.remove(&id);
-        let active = crate::file_drop::Active::new(instance);
-        let job = active.id;
-        let cancel = active.cancel.clone();
+        let effects = self
+            .paste_core
+            .step(crate::core::paste_guard::PasteEvent::StartUpload {
+                terminal: id,
+                session_instance: instance,
+                input_version: version,
+                can_paste,
+            });
+        let mut spawn_guard = None;
+        for effect in effects {
+            if let crate::core::paste_guard::PasteEffect::SpawnUpload { guard } = effect {
+                spawn_guard = Some(guard);
+            } else {
+                self.apply_paste_effects(vec![effect]);
+            }
+        }
+        let Some(guard) = spawn_guard else {
+            return;
+        };
+        let cancel = crate::upload::Cancellation::default();
+        self.upload_cancels.insert(id, cancel.clone());
         let sender = self.paste_tx.clone();
         let wake = self.wake.clone();
-        self.upload_jobs.insert(id, active);
-        self.uploading.insert(id);
         if let Err(error) = std::thread::Builder::new()
             .name("retty-paste".into())
             .spawn(move || {
                 let result = prepare(target, &cancel);
                 let _ = sender.send(crate::file_drop::Completion {
-                    terminal: id,
-                    input_version: version,
-                    session: instance,
-                    job,
+                    terminal: guard.terminal,
+                    input_version: guard.input_version,
+                    session: guard.session_instance,
+                    job: guard.job_id,
                     result,
                 });
                 crate::terminal::wake(&wake);
             })
         {
-            if self
-                .upload_jobs
-                .get(&id)
-                .is_some_and(|active| active.id == job)
-            {
-                self.upload_jobs.remove(&id);
-                self.uploading.remove(&id);
-            }
-            self.warn(tr!("paste.cacheFailed", error = error));
+            self.upload_cancels.remove(&id);
+            let follow = self
+                .paste_core
+                .step(crate::core::paste_guard::PasteEvent::SpawnFailed {
+                    terminal: id,
+                    job_id: guard.job_id,
+                    error: error.to_string(),
+                });
+            self.apply_paste_effects(follow);
         }
     }
 
     #[cfg(unix)]
     pub(crate) fn cancel_upload(&mut self, id: usize) {
-        if let Some(active) = self.upload_jobs.get_mut(&id) {
-            active.cancelled = true;
-            active.cancel.cancel();
-            self.acknowledge(tr!("upload.cancelling"));
-        }
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn abandon_upload(&mut self, id: usize) {
-        if let Some(active) = self.upload_jobs.remove(&id) {
-            active.cancel.cancel();
-        }
-        self.uploading.remove(&id);
+        let effects = self
+            .paste_core
+            .step(crate::core::paste_guard::PasteEvent::CancelUpload { terminal: id });
+        self.apply_paste_effects(effects);
     }
 
     pub fn paste_clipboard(&mut self, id: usize, content: &ClipboardContent) {
