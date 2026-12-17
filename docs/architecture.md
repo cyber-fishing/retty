@@ -1,114 +1,55 @@
-# Retty 架构约束与状态收敛改造方案
+# Retty 架构与状态约束
 
-本文以架构变更提案（对应 GitHub Issue [#31](https://github.com/cyber-fishing/retty/issues/31)）的形式，定义 Retty 的节点边界、网络拓扑、持久化写权限与状态分层规则，并说明对应的定向改造与新功能扩展落点。产品对象定义见[产品设计](design.md)，当前实现清单见[实现与验证](progress.md)。
-
----
-
-## 1. 改造动机（Motivation）
-
-随着多机托管、分屏、收发箱、Agent 协议 16（会话绑定）和延迟自动提交逐步叠加，当前桌面端的核心问题已经不是「功能做不出来」，而是**状态分散 + 副作用耦合导致的测试成本高与隐性竞态 Bug**。
-
-### 1.1 当前最痛的 4 个工程问题
-
-1. **测纯状态逻辑必须背着整套真实运行时**
-   - [src/tests/scratchpad.rs](../src/tests/scratchpad.rs) 中为了验证两标签页切换、撤销关闭、切对话取消延迟提交，必须启动真实 `retty-daemon` 线程、Unix socket、真实 PTY、`thread::sleep` 轮询和 Rune 无窗口运行时。
-   - 为了制造并发交错窗口，测试甚至被迫手工篡改内部字段（如 `pending_submits[0].fire_at = Some(1e6)`）；且在 `randomized_session_transitions_match_the_two_tab_model` 里已经不得不在测试侧手写一套独立状态机来对照真实现。
-2. **同一事实维护了多份可变副本，靠「事后修补」维持一致**
-   - [src/scratchpad/archive.rs](../src/scratchpad/archive.rs) 同时维护按 Tab 索引的 `pads`、按绑定索引的 `archive.bound`、`archive.parked`、`archive.temporary` 四张可变 Map，每次 `poll` 都要跑 `reconcile_conversations` 来回搬运草稿；同时 [src/app.rs](../src/app.rs) 的 `poll()` 里还要额外补一段循环去关闭「已撤销但 `pad.open` 仍为 true」的视图。
-3. **跨异步步骤的目标守卫散落且重复**
-   - 草稿投递保护分散在 [src/manage.rs](../src/manage.rs) 的 `deliver_scratchpad`、`finish_staged_injection`、`poll_pending_submits`（以及 `scratchpad.injecting`、`pending_submits`）中；剪贴板/拖拽远端上传又在 `src/app.rs`（`paste_rx` / `upload_jobs` / `deferred`）里写了一套相似的守卫逻辑。任何一处漏掉某个失效条件（焦点切换、输入变更、会话切换、`binding_id` 失效），就会导致误发回车或串台。
-4. **连接与订阅状态缺少单一不可变代际**
-   - [src/hosts.rs](../src/hosts.rs) 的 `Host` 拆成 8 个独立 `Mutex`/`Atomic` 字段（`connection`、`published`、`share`、`shared_port`、`connection_revision`、`syncing`、`logout_risk`、`warn_logout`），各自独立更新。
-   - 结果之一是已知隐患：`Event::DaemonUpgraded` 升级远端 daemon 后没有触发 `scratchpad.watch` / `inbox.watch` 重连；如果桌面端早先连过旧协议（`< p15`），订阅线程会直接退出且不再恢复。
-
-### 1.2 借鉴的核心原则（Crux 理念，不引入 Crux 框架）
-
-我们借鉴 [redbadger/crux](https://github.com/redbadger/crux) 的架构纪律（Elm/TEA + Sans-IO：纯 Core 状态机产出显式 `Effect`，薄 Shell 执行 I/O 并回传不可变 `Event`），**但不引入 `crux_core` crate**——因为 Retty 是纯 Rust + Rune，没有跨 Swift/Kotlin/TS 的 FFI 序列化需求，且高频终端网格不能放进每次全量重建的 `ViewModel`。
-
-全项目收敛为 4 条硬原则：
-
-1. **不可变优先**：能用不可变事实（Fact Snapshot）或纯函数派生（Derived View）解释的行为，**绝不存成可变状态**。
-2. **单一写者（Single Writer）**：每一份持久化数据在全系统里只允许**一个节点**拥有写权限，其他节点只能读快照或发写意图。
-3. **状态转移与副作用分离**：业务状态转移必须同步、纯内存、零 I/O，只通过返回显式 `Effect` 请求外部动作（RPC、写盘、定时器、写 PTY）。
-4. **区分控制面与数据面**：终端的 PTY 字节流、VT 网格、帧预算与渲染缓存留在 Shell（数据面）；Core 只持有终端控制面事实（存活、会话 ID、实例号、输入版本号、括号粘贴模式）。
+本文定义 Retty（当前版本 `1.0.2`，Daemon 协议 `16`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
-## 2. 节点与网络关系：改造前 vs 改造后
+## 1. 设计原则
 
-### 2.1 改造前（现状）：状态、线程、磁盘与控制流交织
+Retty 桌面端采用纯 Rust + [Rune](https://github.com/anomalyco/rune) 渲染，借鉴 [Crux](https://github.com/redbadger/crux)（Elm/TEA + Sans-IO）的架构纪律将**业务控制面**与**外部 I/O / 渲染数据面**解耦，但不引入额外框架序列化层（高频终端网格与图片直接由渲染数据面零拷贝读取）。
 
-现状下，`AppState` 同时承担 UI 状态、业务状态机、跨模块协调器和副作用调度器；`Scratchpad`、`Hosts`、`Inbox` 各自私自起线程、持锁、碰盘并回写状态，`AppState::poll()` 必须按隐式先后顺序做多轮事后修补。
+全项目遵循 4 条硬约束：
 
-```mermaid
-flowchart TB
-  UI["Rune UI (view + on_key + 按钮回调直接 &mut AppState)"]
+1. **不可变优先**：能用不可变事实（Fact / Snapshot / Guard）或纯派生视图（Derived View）解释的行为，**绝不存成可变副本**。
+2. **单一写者（Single Writer）**：每一份持久化数据在全系统内只允许**唯一一个节点**执行写入，其余节点只能读快照或发写意图。
+3. **状态转移与副作用分离**：核心状态机（[`src/core/`](../src/core/mod.rs)）必须同步、纯内存、零 I/O、零墙钟调用；所有外部动作以显式 `Effect` 返回，由 Shell 统一执行并将结果以不可变 `Event` 回送。
+4. **控制面与数据面分离**：PTY 字节流、`retty-vt` 网格、`DrainBudget` 与 GPU 渲染缓存留在 Shell 数据面；Core 只消费不可变的终端控制面快照（存活、实例号、输入版本号、括号粘贴态等）。
 
-  subgraph App["Desktop 进程: AppState (100+ 字段混放)"]
-    Manage["manage.rs (投递校验 / pending_submits / 直接调 session.paste & send)"]
-    Poll["app.rs::poll() (拉取 6+ mpsc + 事后关视图补丁 + 轮询延迟提交)"]
-    Pad["Scratchpad (pads + archive.bound/parked/temporary + 直接 spawn 历史/存盘线程 + 同步读盘)"]
-    Hosts["Hosts (8 个独立 Mutex/Atomic + SSH 线程 + DaemonUpgraded 漏刷新订阅)"]
-    Inbox["Inbox (收发状态 + 磁盘读写 + 传输线程混在一起)"]
-    Term["TerminalSession (PTY/VT 网格 + input_version + 直接发字节)"]
-  end
+---
 
-  subgraph Disk["Desktop 磁盘 (多模块直写)"]
-    D1["config.json / state.json"]
-    D2["scratchpads/*.json"]
-    D3["inbox/ & sent.json"]
-  end
+## 2. 系统拓扑与五节点边界
 
-  subgraph Remote["本地 / 远端机器"]
-    Daemon["retty-daemon + pty-holder"]
-    DaemonDisk["agents.json / PREFS.md / daemon.sock.notes / outbox"]
-    Agent["第三方 Agent + retty-hook.sh"]
-  end
-
-  UI -- "直接改字段 / 触发 I/O" --> Manage
-  UI -- "直接改字段" --> Pad
-  Manage -- "直接写 PTY" --> Term
-  Manage -. "跨模块查 8 个条件" .-> Pad
-  Poll -- "事后修补 open 状态" --> Pad
-  Poll -- "定时发回车" --> Term
-  Pad -- "同步读盘 + 后台写盘" --> D2
-  Pad <-- "直连 socket 订阅" --> Daemon
-  Hosts <-- "SSH ControlMaster" --> Daemon
-  Inbox -- "直写" --> D3
-  Inbox <-- "直连 socket" --> Daemon
-  Poll -- "触发保存" --> D1
-  Daemon --> DaemonDisk
-  Agent -- "CLI (register/capture/note/send)" --> Daemon
-```
-
-### 2.2 改造后（目标）：五节点清晰边界与单向数据流
-
-改造后，整个系统收敛为 **5 个职责单一的逻辑节点**。跨节点只传递**不可变消息（Intent / Effect / Fact / Snapshot）**，彻底切断跨层直接修改与隐式副作用。
+整个系统划分为 **5 个职责单一的逻辑节点**，跨节点仅传递不可变消息（Intent / Effect / Fact / Snapshot）：
 
 ```mermaid
 flowchart TB
-  UI["1. Rune UI 层 (纯投影渲染 + 发出 UserIntent)"]
-  Core["2. Desktop Core (纯同步状态机: Model + Event -> Effects)"]
+  UI["1. Rune UI 层 (src/ui/ · 纯投影渲染 + 发出用户意图)"]
 
-  subgraph Shell["3. Desktop Shell (所有 I/O、定时器与渲染热路径)"]
-    TermRT["TerminalRuntime (PTY / retty-vt / DrainBudget / 渲染数据面)"]
-    HostRT["HostTransport (OpenSSH ControlMaster / Deploy / Route / Forward / Share)"]
+  subgraph Core["2. Desktop Core (src/core/ · 纯同步零 I/O 状态机)"]
+    AgentPad["AgentPadCore (agent_pad.rs · 租约 / 对话寻址 / 投递事务)"]
+    HostLife["HostLifecycleCore (host_lifecycle.rs · 主机连接代际 / 订阅派生)"]
+    PasteCore["PasteUploadCore (paste_guard.rs · 远端粘贴上传 / 延迟插入守卫)"]
+  end
+
+  subgraph Shell["3. Desktop Shell (src/app.rs · manage.rs · hosts.rs · storage.rs)"]
+    TermRT["TerminalRuntime (terminal.rs · retty-vt · DrainBudget · 渲染数据面)"]
+    HostRT["HostTransport (hosts.rs · deploy.rs · OpenSSH · retty-net 转发/共享)"]
     DaemonPort["DaemonClientPort (Notes / Agents / Outbox 订阅与 RPC)"]
-    DiskIO["DiskAdapters (Storage / ArchiveWriter / InboxDisk)"]
-    TimerRT["Timer & Uploader (延迟提交计时 / 远端草稿暂存)"]
+    DiskIO["DiskAdapters (storage.rs · scratchpad/archive.rs · inbox/)"]
+    TimerRT["Timer & Uploader (延迟回车计时 · 远端草稿暂存 · 剪贴板上传)"]
   end
 
-  DeskDB["Desktop 持久化存储 (config / state / scratchpads / inbox / sent)"]
+  DeskDB["Desktop 持久化目录 (~/.config/retty 或 %LOCALAPPDATA%\\Retty)"]
 
-  subgraph HostNet["网络与 IPC 边界 (本机 Unix Socket / SSH 转发隧道 / Mesh Relay)"]
-    Daemon["4. Retty Daemon (每机权威状态机 + pty-holder 进程池)"]
-    DaemonDB["Daemon 持久化存储 (agents.json / PREFS.md / daemon.sock.notes / outbox / cache)"]
+  subgraph Remote["本地 / 远端主机 (Unix Socket / SSH 转发隧道 / Mesh Relay)"]
+    Daemon["4. Retty Daemon (daemon/ · 协议 16 · pty-holder 进程池)"]
+    DaemonDB["Daemon 持久化目录 (~/.retty/remote/ · agents.json · PREFS.md · notes · outbox · cache)"]
   end
 
-  Agent["5. External Agent + Hook CLI (不可信外部输入 + 本地 binding-*.json 缓存)"]
+  Agent["5. External Agent + Hook CLI (retty CLI · 宿主私有 binding-*.json)"]
 
-  UI -- "UserIntent (不可变)" --> Core
-  Core -- "只读 State / View 投影" --> UI
+  UI -- "UserIntent" --> Core
+  Core -- "只读状态 / 派生视图" --> UI
   TermRT -. "只读屏幕句柄 (零拷贝渲染)" .-> UI
 
   Core -- "Effect 指令 (不可变)" --> Shell
@@ -123,152 +64,136 @@ flowchart TB
   Agent -- "CLI RPC (带 session_id + binding_id)" --> Daemon
 ```
 
-### 2.3 五节点权限契约（「能做什么 / 禁止做什么」）
+### 2.1 五节点权限契约
 
-| 节点 | 允许做的事 | 严格禁止的事 |
-| :--- | :--- | :--- |
-| **1. Rune UI** | 读取 Core 状态与只读派生视图；直接读取 `TerminalRuntime` 画面句柄渲染；把用户操作编码为 `UserIntent`；维护纯视觉临时态（弹簧、hover 像素、IME 组合态） | 禁止直接写磁盘、发 RPC、spawn 线程；禁止直接向 PTY 写字节；禁止把业务判断藏在按钮回调闭包里 |
-| **2. Desktop Core** | 纯同步执行 `step(event, now) -> Vec<Effect>`；维护权威内存模型（Workspace、Host 代际、Agent 租约、对话工作区、投递事务、Inbox 相位）；提供纯函数派生查询 | 禁止任何 I/O（`std::fs`、socket、SSH、线程）；禁止调用系统墙钟 `Instant::now()` / `SystemTime::now()`（时间由 `now` 参数注入）；禁止持有终端 VT 网格或 GPU 图片缓存 |
-| **3. Desktop Shell** | 执行 Core 下发的 `Effect`（SSH、Daemon RPC、订阅、写盘、上传、定时器、向 PTY 粘贴/发送字节）；管理 `retty-vt` 与 `DrainBudget`；把执行结果包装为不可变 `Fact Event` 回送 Core | 禁止自行修改业务状态（如擅自关闭草稿本、擅自决定取消投递或重试策略）；禁止绕过 Core 直接联动其他子系统 |
-| **4. Retty Daemon** | 单机权威管理 PTY 生命周期（`pty-holder`）、`AgentRegistry`（颁发 `binding_id` 与防串台校验）、`Notes` 窗口与历史分页、`PREFS.md`、`outbox`/`cache`、Mesh 转发 | 不做桌面 UI 偏好决策；不信任客户端自选的 `binding_id`；不修改第三方 Agent 配置文件 |
-| **5. External Agent / Hook** | 按协议 16 调用 `retty` CLI（`register --ensure`、`capture`、`note`、`send`、`inbox`、`agents --delete`）；在宿主私有目录缓存 `binding-*.json` | 禁止复用其他 PTY 或对话的 `binding_id`；禁止在接管失效后去掉 `--binding-id` 降级重试；禁止子代理覆盖主对话绑定 |
-
-### 2.4 持久化存储「唯一写者」矩阵
-
-| 持久化存储 | 所在位置 | 唯一写者 | 语义与约束 |
+| 节点 | 代码位置 | 允许做的事 | 严格禁止的事 |
 | :--- | :--- | :--- | :--- |
-| `config.json` / `state.json` | Desktop 配置目录 | Shell `Storage`（[src/storage.rs](../src/storage.rs)） | Core 变更后发 `Effect::PersistWorkspace(snapshot)`，后台合并原子替换 |
-| `scratchpads/<sha256>.json` | Desktop 配置目录 | Shell `ArchiveWriter`（[src/scratchpad/archive.rs](../src/scratchpad/archive.rs)） | 按 `(host, conversation_key)` 独立落盘；匿名 PTY 永不落盘；加载损坏时标记 `Blocked` 防止空稿覆盖 |
-| `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | Shell `InboxDisk`（[src/inbox/disk.rs](../src/inbox/disk.rs) / [changes.rs](../src/inbox/changes.rs)） | 仅响应 Core 下发的文件收发 Effect；不自动执行或预览收到文件 |
-| `agents.json`、`PREFS.md`、`daemon.sock.notes/`、`outbox`、`cache` | 各机器 Daemon 目录 | `retty-daemon`（[daemon/src/agents.rs](../daemon/src/agents.rs) / [notes.rs](../daemon/src/notes.rs) / [transfer.rs](../daemon/src/transfer.rs)） | 桌面端只能经由 RPC 读写与订阅快照，严禁直接读写文件 |
-| `retty-bindings/binding-*.json` | 宿主状态目录（`0600`） | 外部 Hook 脚本 | 仅为宿主侧凭证缓存；权威状态以 Daemon `agents.json` 为准 |
+| **1. Rune UI** | [`src/ui/`](../src/ui.rs) | 读取只读状态与派生视图；直读 `TerminalRuntime` 屏幕句柄渲染；将用户操作转为意图；维护纯视觉临时态（弹簧、hover 坐标、IME 组合态） | 禁止直接写磁盘、发 RPC、spawn 线程或直接写 PTY；禁止在 UI 闭包里塞业务修补逻辑 |
+| **2. Desktop Core** | [`src/core/`](../src/core/mod.rs) | 纯同步 `step(event, now) -> Vec<Effect>`；维护 Agent 租约、对话寻址、投递事务、主机连接代际、粘贴上传守卫；提供只读派生查询 | 禁止任何 I/O（`std::fs`、socket、SSH、线程）；禁止调用系统墙钟 `Instant::now()` / `SystemTime::now()`；禁止持有 VT 网格或 GPU 缓存 |
+| **3. Desktop Shell** | [`src/app.rs`](../src/app.rs)、[`src/manage.rs`](../src/manage.rs)、[`src/hosts.rs`](../src/hosts.rs)、[`src/terminal.rs`](../src/terminal.rs) | 执行 Core 下发的 `Effect`（SSH、Daemon RPC/订阅、落盘、上传、定时唤醒、向 PTY 粘贴/发送字节）；管理 `retty-vt` 与 `DrainBudget`；把结果封装为不可变 `Event` 回传 Core | 禁止绕过 Core 擅自关闭草稿本、取消投递或决策重试；禁止把状态机守卫条件重复散落在 `poll()` 或工作线程里 |
+| **4. Retty Daemon** | [`daemon/src/`](../daemon/src/lib.rs) | 单机权威管理 PTY 生命周期（`pty-holder`）、`AgentRegistry`（颁发与校验 `binding_id`）、`Notes` 窗口与历史分页、`PREFS.md`、`outbox`/`cache`、Mesh 转发 | 不做桌面 UI 偏好决策；不信任客户端自选 `binding_id`；不修改第三方 Agent 配置文件 |
+| **5. External Agent / Hook** | 外部 Agent + `retty` CLI | 按协议 16 调用 `register --ensure`、`capture`、`note`、`send`、`inbox`、`agents`；在宿主私有目录缓存 `binding-*.json` | 禁止复用其他 PTY 或对话的 `binding_id`；禁止接管失效后去掉 `--binding-id` 降级重试；禁止子代理覆盖主对话绑定 |
 
-### 2.5 状态四分类红线
+### 2.2 持久化存储「唯一写者」矩阵
 
-所有字段必须归入下列四类之一；**优先向更靠前的层级化简**：
+| 持久化文件 / 目录 | 位置 | 唯一写者 | 约束 |
+| :--- | :--- | :--- | :--- |
+| `config.json` / `state.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录临时文件原子替换；配置损坏时切临时工作区，不覆盖用户原文件 |
+| `scratchpads/<sha256>.json` | Desktop 配置目录 | [`src/scratchpad/archive.rs`](../src/scratchpad/archive.rs) | 主键为 `sha256(host \0 conversation)`；匿名 PTY 永不落盘；加载损坏时标记 `Blocked` 拒绝空稿覆写 |
+| `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | [`src/inbox/`](../src/inbox.rs) | 仅响应收发流程写入；收件后强制校验字节长度与 SHA-256，不自动执行文件 |
+| `agents.json`、`PREFS.md`、`daemon.sock.notes/`、`outbox/`、`cache/` | 各机 Daemon 目录 | [`daemon/src/`](../daemon/src/server.rs) | 桌面端只能通过协议 16 RPC 与订阅读写，严禁直接触碰文件 |
+| `retty-bindings/binding-*.json` | 宿主状态目录（`0600`） | 外部 Hook 脚本 | 仅为宿主侧凭证缓存；权威归属以 Daemon `agents.json` 为准 |
 
-| 优先级 | 状态类型 | 定义 | Retty 示例 | 约束 |
+### 2.3 状态四分类红线
+
+新增任何状态字段前，按优先级从高到低化简：
+
+| 优先级 | 类型 | 定义 | Retty 实例 | 约束 |
 | :---: | :--- | :--- | :--- | :--- |
-| 1 | **不可变事实（Immutable Fact）** | 外部产生的快照或一次性令牌 | Daemon 推送的 `AgentProfile`、`Note`、`Transfer`、`HostGeneration`、`TargetGuard` | 生成后永不就地修改，只整体替换或丢弃 |
-| 2 | **纯派生视图（Derived View）** | 由权威状态纯函数计算得到 | `SessionScope`、`scratchpad_available`、`registered_scope`、合并后的 `Timeline`、未读角标、期望订阅集合 | **严禁存成可变字段或手动同步副本** |
-| 3 | **持久化权威状态（Persistent）** | 需要跨重启保留的业务状态 | `AppConfig`、`RuntimeState`、`ConversationPad`、收发记录、Daemon 注册表与 Notes | 仅由唯一写者经原子替换落盘 |
-| 4 | **局部临时可变状态（Ephemeral）** | 为性能或视觉服务的局部状态 | `retty-vt` 网格、`DrainBudget`、光标弹簧、`image_cache`、拖拽/悬停坐标、IME 组合态 | 严格禁闭在 Shell/UI 局部，**绝不反向驱动业务决策** |
+| 1 | **不可变事实（Immutable Fact）** | 外部快照或一次性令牌 | `TerminalSnapshot`、`AgentLeaseSource`、`HostGeneration`、`TargetGuard`、`PasteGuard`、`StoredNote` | 创建后永不就地修改，只整体替换或丢弃 |
+| 2 | **纯派生视图（Derived View）** | 由权威状态纯函数计算 | `PadKey`、`scratchpad_available`、`TimelineStep`（同轮多段 AI 回复自动合并）、未读数、期望订阅集 | **严禁存成冗余可变 Map 或靠 `poll()` 事后修补** |
+| 3 | **持久化权威状态（Persistent）** | 跨重启保留的业务数据 | `AppConfig`、`RuntimeState`、`SessionPad` 归档、收发收据、Daemon 注册表与 Notes | 仅由唯一写者原子替换落盘 |
+| 4 | **局部临时可变状态（Ephemeral）** | 性能/渲染/交互缓冲 | `retty-vt` 网格、`DrainBudget`、光标弹簧、`image_cache`、拖拽坐标、IME 预编辑 | 严禁反向驱动业务状态决策 |
 
 ---
 
-## 3. 定向修改方案（Targeted Modifications）
+## 3. 已落地的三大零 I/O 核心状态机（`src/core/`）
 
-本次改造**不做推倒重写**，而是围绕最高 Bug 密度的 4 个切口做定向收敛。改造优先级遵循「80% 精力解决 80% 问题」，从 Agent/Scratchpad 试点切入。
+桌面端最易出现竞态与串台的 3 条链路已全部收敛到 [`src/core/`](../src/core/mod.rs)，所有模块均通过纯内存单元测试与虚拟时钟验证。
 
-### 3.1 改造项总览
+### 3.1 `AgentPadCore`（[`src/core/agent_pad.rs`](../src/core/agent_pad.rs)）
 
-| 编号 | 优先级 | 涉及模块 | 现状问题 | 定向改造动作 | 消除的冗余可变状态 |
-| :---: | :---: | :--- | :--- | :--- | :--- |
-| **M1** | **P0** | [src/scratchpad.rs](../src/scratchpad.rs)、[src/scratchpad/archive.rs](../src/scratchpad/archive.rs) | 4 张 Map 来回搬运草稿 + 同步读盘 + `poll()` 事后关视图 | 对话草稿直接以 `PadKey = (HostId, ConversationKey)` 为主键存储；匿名草稿用 `PadKey::Pty(TerminalId)`；归档读写改为 `Effect::LoadPad` / `Effect::SavePad`；视图可用性完全由当前绑定派生 | 删除 `archive.bound`、`archive.parked`、`archive.temporary`、`reconcile_conversations` 及 `app.rs` 的事后关视图补丁 |
-| **M2** | **P0** | [src/manage.rs](../src/manage.rs)、[src/scratchpad.rs](../src/scratchpad.rs)、[src/app.rs](../src/app.rs) | 无统一 Agent 租约模型；投递校验在 3 个函数里重复手写 | 在 Core 引入 **`TerminalAttachment`**（租约）+ **`DeliveryTransaction`** + 不可变 **`TargetGuard`**；把远端上传与延迟提交统一收进单一状态机 | 删除 `scratchpad.injecting`、散落的 `pending_submits` 轮询校验与 `finish_staged_injection` 重复判断 |
-| **M3** | **P1** | [src/hosts.rs](../src/hosts.rs) | `Host` 拆成 8 个独立锁/原子字段；`DaemonUpgraded` 漏重建订阅 | 引入不可变 **`HostGeneration`** 快照（含 `generation_id`、`socket`、`protocol`、`capabilities`）；订阅层按当前 `HostGeneration` 派生目标订阅集，代际号变化自动发 `Effect::RestartWatch` | 收拢分散的 `published`/`connection_revision`/订阅状态不一致隐患，根治升级后丢注册推送 Bug |
-| **M4** | **P1** | [src/app.rs](../src/app.rs)、[src/main.rs](../src/main.rs) | `AppState::poll()` 混杂状态迁移、业务修补与 I/O 执行 | 把核心状态机抽为纯模块（`src/core/`，零 I/O）；`AppState` 退化为 Shell 协调壳：收集外部通道事件 → 调用 `core.step(event, clock)` → 执行返回的 `Vec<Effect>` | 切断 UI/Poll 直接触发 I/O 与跨模块隐式联动 |
+Core **不猜测第三方 Agent 进程内部状态**，而是将终端上的 Agent 交互拆成两个正交状态机 + 对话主键寻址：
 
-### 3.2 核心新增抽象：如何定义 Agent（M1 + M2 详解）
+- **主键寻址（`PadKey`）**：具名对话草稿直接以 `PadKey::Conversation(ConversationId { host, conversation })` 存放，匿名终端以 `PadKey::Pty(terminal)` 存放。切换对话或新 PTY 接管（A → B → A）只切换引用指针，不再在多张 Map 间来回搬运草稿。
+- **同轮回复合并（`TimelineStep`）**：[`src/scratchpad.rs`](../src/scratchpad.rs) 以用户发送/捕获消息为轮次边界，将两次用户输入之间 AI 连续输出的多段 `note` 按单调时间轴合并到同一 `TimelineStep.notes: Vec<StoredNote>` 中展示。
 
-在 Core 里**不建模第三方 Agent 进程本身**（Retty 无法观测它是否卡死、思考中、还是停在空提示符），而是把 Agent 拆成两个正交状态机：
-
-#### (A) 终端上的 Agent 租约状态机（`TerminalAttachment`）
-
-每个托管终端只持有一个由 Daemon 快照驱动的封闭枚举；名称/版本/自检点颜色（`AgentMeta` / `AgentHealth`）只影响展示，不参与业务分支：
+#### (A) 终端 Agent 租约状态机（`TerminalAttachment`）
 
 ```mermaid
 stateDiagram-v2
   [*] --> Unbound
-  Unbound --> PtyOnly: AgentsSnapshot (有 session_id, 无 conversation_key, fail==0)
-  Unbound --> Conversation: AgentsSnapshot (有 session_id + conversation_key + binding_id, fail==0)
-  PtyOnly --> Conversation: AgentsSnapshot (升级为具名对话)
-  Conversation --> Conversation: AgentsSnapshot (切换对话或 binding_id 变更 -> 取消旧事务 + LoadPad + FetchHistory)
-  PtyOnly --> Unbound: 撤销 / fail>0 / 终端退出 / 订阅断开
-  Conversation --> Unbound: 撤销 / 被新 PTY 接管 / fail>0 / 终端退出 / 订阅断开
+  Unbound --> PtyOnly: Sync (有 session_id, 无 conversation_key, healthy)
+  Unbound --> Conversation: Sync (有 session_id + conversation_key + binding_id, healthy)
+  PtyOnly --> Conversation: Sync (升级为具名对话 -> LoadPad + FetchHistory)
+  Conversation --> Conversation: Sync (切换对话或 binding_id 变化 -> SavePad + CancelPadUploads + LoadPad + FetchHistory)
+  PtyOnly --> Unbound: 撤销 / unhealthy / 终端退出 / 订阅断开
+  Conversation --> Unbound: 撤销 / 被新 PTY 接管 / unhealthy / 终端退出 / 订阅断开
 ```
-
-约束效果：
-- `agy` 启动后、发第一条消息前没有 `AgentsSnapshot` 覆盖该 PTY，模型中明确处于 `Unbound`，行为与现实完全一致。
-- Tab 是否展示草稿本切换按钮（`scratchpad_available`）变为纯派生：`matches!(attachment, PtyOnly | Conversation) && terminal.alive`。
-- 「切换对话」或「新 PTY 接管原对话（A → B → A）」不再搬运任何 Map，只需切换当前 Tab 指向的 `PadKey`，并由新旧 `binding_id` 差异自动产出 `Effect::SavePad`、`Effect::FetchHistory { binding_id }` 与 `Effect::CancelDelivery`。
 
 #### (B) 投递与延迟提交事务状态机（`DeliveryTransaction` + `TargetGuard`）
 
-把所有防误发、防串台守卫封装成一个**不可变值对象**：
-
-```text
-TargetGuard (不可变) = {
-    terminal_id,
-    session_instance,
-    input_version,
-    writer_id,       // Conversation 用 binding_id，PtyOnly 用 agent_id
-    payload_hash,
-}
-```
-
-状态转移图：
+所有防误发、防串台守卫收敛为不可变令牌 `TargetGuard { terminal, session_instance, input_version, writer_id, payload_fingerprint }`：
 
 ```mermaid
 stateDiagram-v2
   [*] --> Idle
-  Idle --> StagingRemote: Deliver (需远端暂存) -> StageRemoteDraft
-  Idle --> AwaitingEnter: Deliver (本地直贴 + auto_submit) -> PasteToPty + StartTimer
-  Idle --> Idle: Deliver (仅插入) -> PasteToPty + ClosePad
+  Idle --> StagingRemote: DeliverDraft (需远端暂存) -> StageRemoteDraft
+  Idle --> AwaitingEnter: DeliverDraft (本地直贴/直插 + auto_submit) -> PasteAndCommit -> PasteCommitted -> WakeAfter(50ms)
+  Idle --> Idle: DeliverDraft (仅插入) -> PasteAndCommit / StageLocalAndPaste
 
-  StagingRemote --> AwaitingEnter: DraftStaged(Ok) 且 guard 匹配 (auto_submit) -> PasteToPty + StartTimer
-  StagingRemote --> Idle: DraftStaged(Ok) 且 guard 匹配 (仅插入) -> PasteToPty + ClosePad
-  StagingRemote --> Idle: guard 失效或 DraftStaged(Err) -> CancelUpload + Warn
+  StagingRemote --> AwaitingEnter: DraftStaged(Ok) 且 TargetGuard 匹配 (auto_submit) -> PasteAndCommit
+  StagingRemote --> Idle: DraftStaged(Ok) 且 TargetGuard 匹配 (仅插入) -> PasteAndCommit
+  StagingRemote --> Idle: TargetGuard 失效或 DraftStaged(Err) -> Warn(TargetChanged/Custom)
 
-  AwaitingEnter --> Idle: TimerFired 且 guard 匹配 -> SendEnter
-  AwaitingEnter --> Idle: guard 失效 (输入变更 / 退出 / 撤销 / 切换对话) -> CancelTimer
+  AwaitingEnter --> Idle: Tick(clock >= fire_at) 且 TargetGuard 匹配 -> SendEnter
+  AwaitingEnter --> Idle: TargetGuard 失效 (输入变更 / 退出 / 撤销 / 切换对话) -> 静默取消
 ```
 
-约束效果：
-- 原来分散在 3 处、8 个条件里的防误发校验，收敛为一条不可变等式 `current_guard(tx.terminal) == Some(tx.guard)`。
-- 后续剪贴板/拖拽远端粘贴（`paste_rx` / `upload_jobs`）可直接复用同一套 `TargetGuard` 机制。
+### 3.2 `HostLifecycleCore`（[`src/core/host_lifecycle.rs`](../src/core/host_lifecycle.rs)）
 
-### 3.3 测试策略变化（如何降低测试成本）
+为每台主机维护单调递增的不可变代际快照 `HostGeneration { host, machine_name, generation, identity: HostIdentity { socket, daemon_pid, daemon_protocol, daemon_build } }`：
 
-| 测试层 | 占比目标 | 运行方式 | 验证内容 |
-| :--- | :---: | :--- | :--- |
-| **Core 纯状态机测试**（新增主力） | ~80% | 零 I/O、零线程、零 sleep、虚拟时钟 `now: f64`；毫秒级跑上万步随机/属性测试 | Agent 绑定/接管/撤销、多 Tab 隔离、对话草稿归档指令、`TargetGuard` 全部竞态窗口、`HostGeneration` 升级后是否必发 `RestartWatch` |
-| **Daemon 协议与验收测试**（保留） | ~10% | `daemon/tests/acceptance.rs`、`retty verify --json` | `binding_id` 颁发与越权拦截、Hook 脚本协议、Notes 分页、文件校验 |
-| **薄端到端与原生层测试**（保留） | ~10% | `scripts/test-ssh.sh`、`scripts/test-keys.py`、多行听写/IME 回归测试、少量 Rune 布局/渲染冒烟 | 真实 OpenSSH 复用与部署、PTY 字节与括号粘贴、IME、真实窗口按键 |
+- `HostEvent::Connected` 在 `identity` 与 `machine_name` 不变时幂等无副作用；首次连接或身份变化时分配新代际并发出 `HostEffect::Watch`。
+- `HostEvent::DaemonUpgraded` 与 `HostEvent::RouteSwitched` **强制推进代际**并发出 `HostEffect::Watch { force_restart: true }`，彻底消除原地升级 daemon（复用同一 Unix socket 路径）后 `Inbox` / `Scratchpad` 订阅静默失联的隐患。
+- `HostEvent::Disconnected` 发出 `HostEffect::Disconnect`，释放所有关联订阅。
+
+### 3.3 `PasteUploadCore`（[`src/core/paste_guard.rs`](../src/core/paste_guard.rs)）
+
+使用不可变 `PasteGuard { terminal, session_instance, input_version, job_id }` 统一管理剪贴板截图/文件拖拽的远端上传与延迟插入：
+
+- 上传完成（`PasteEvent::UploadCompleted`）时严格比对目标终端仍存活且 `session_instance` 一致：若终端当前可接收且 `input_version` 未变化，直接发出 `PasteEffect::PasteText`；若用户期间继续打字、切到后台或正在 IME 组字，则暂存到 `deferred` 等待用户在标签栏手动点击插入；若终端已销毁或会话重置，直接丢弃，绝不串台。
 
 ---
 
-## 4. 扩展指南：后续新增功能加在哪里？
+## 4. Workspace 模块分层与平台边界
 
-以后任何新功能开发前，先按下方决策表确定唯一落点，再动手写代码：
+| Crate / 目录 | 职责 | 平台支持 |
+| :--- | :--- | :--- |
+| 根 crate [`src/`](../src/main.rs) | Rune 桌面客户端、[`src/core/`](../src/core/mod.rs) 纯状态机、Shell 协调器、终端渲染、草稿本、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH，不含托管 daemon / 收发箱 / 反向共享） |
+| [`vt/`](../vt/src/lib.rs) (`retty-vt`) | 零 UI 依赖的 VT100/ANSI/OSC 解析器、逻辑行软折行重排、DEC 2027 字素簇、DEC 2026 同步刷新 | 全平台 |
+| [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发（含 Windows `0.0.0.0` 独占探活）、反向 SOCKS 共享、Mesh Relay | 全平台 |
+| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `16` 会话守护进程、`pty-holder` 进程池、`AgentRegistry`、Notes 历史存储、`outbox`/`cache`、CLI 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
 
-| 新增功能类型 | 应该改哪里（唯一落点） | 严禁做什么 | 必须补的测试 |
+---
+
+## 5. 测试分层
+
+| 测试层 | 覆盖目标 | 运行命令 |
+| :--- | :--- | :--- |
+| **Core 纯状态机单测** | 零 I/O、零 sleep、虚拟时钟验证 `AgentPadCore`、`HostLifecycleCore`、`PasteUploadCore` 全部竞态与边界 | `cargo test --locked -p retty core::` |
+| **VT / Net / Daemon 协议与混沌测试** | 解析器 fuzz/兼容性、端口转发与 Relay 混沌、Daemon 协议 16 与 `pty-holder` 验收 | `cargo test --locked --workspace` |
+| **桌面无窗口与原生窗口端到端** | Rune 无窗口集成与随机 monkey、Linux Xvfb + XTest、回环 OpenSSH 部署与恢复、Windows ConPTY + Win32 `SendInput`、macOS 打包回归 | `scripts/test-ssh.sh`、`scripts/test-desktop.py`、`scripts/test-windows-desktop.ps1`、`docs/macos-testing.md` |
+
+---
+
+## 6. 扩展指南：新功能应该加在哪里？
+
+开发新功能或重构前，先按此表确定唯一落点：
+
+| 变更类型 | 唯一落点 | 禁止事项 | 必补测试 |
 | :--- | :--- | :--- | :--- |
-| **新的用户操作 / 业务规则**（如草稿本新模式、快捷键策略、新状态流转） | 1. 在 **Core** 加 `UserIntent` 变体与纯 `step()` 分支<br>2. 在 **UI** 只发该 `UserIntent` 并读取派生视图 | 禁止在 UI 按钮回调或 `app.rs::poll()` 里直接写状态修补或调 I/O | Core 纯内存单测（断言状态 + 返回的 `Effect`） |
-| **新的外部 I/O / 系统能力**（如新远端传输方式、新定时任务、新外部通知） | 1. 在 **Core** 定义新的 `Effect` 与对应的 `Fact Event`<br>2. 在 **Shell** 新增一个独立执行器实现该 `Effect` 并回传 `Fact` | 禁止在执行器线程里直接修改 Core 状态，或吞掉失败不回传 `Fact` | Core 测「发出正确 Effect + 处理成功/失败/乱序 Fact」；Shell 补最小契约测试 |
-| **新的 Agent 能力或生命周期状态**（如支持「预注册 `Prebound`」、新程序状态信号、新 Hook 事件） | 1. 先更新 **Daemon 协议**（`protocol.rs` / `agents.rs`）与 `retty verify`<br>2. 在 **Core** 显式扩展 `TerminalAttachment` 枚举变体或只读 `AgentMeta`<br>3. 在 **Shell `DaemonClientPort`** 做无状态透传 | 禁止在桌面端靠猜测终端文本或进程名推断 Agent 状态；禁止绕过 `binding_id` 写入具名对话 | Daemon 验收测试 + Core 枚举穷尽状态转移测试 |
-| **新的持久化数据** | 1. 先在本文 **2.4 唯一写者矩阵** 登记文件与唯一写者<br>2. Core 通过不可变 Snapshot + `Effect::Save*` 触发<br>3. Shell 写者原子替换落盘并在加载失败时回传 `Blocked` Fact | 禁止多个模块直写同一文件；禁止把可派生字段存进磁盘 | 原子写/损坏保护单测 + Core 加载/保存 Effect 测试 |
-| **纯视觉 / 高频交互优化**（如新动画、新渲染高亮、新 VT 转义序列） | 仅改 **UI** / **Shell `TerminalRuntime`** / **`retty-vt`** | 禁止把高频渲染/滚动/像素数据倒灌进 Core 的业务状态或 `ViewModel` | `vt/` 兼容与 fuzz 测试、或 `perf_render` / Rune 无窗口视觉回归 |
+| **新用户操作 / 状态流转** | 在 `src/core/` 新增事件与纯 `step()` 分支；UI 层只派发意图并读派生视图 | 禁止在 UI 闭包或 `app.rs::poll()` 写事后修补或直调 I/O | Core 零 I/O 单测（断言状态 + 返回 `Effect`） |
+| **新外部 I/O / 定时 / 传输能力** | Core 定义 `Effect` 与回传 `Event`；Shell 实现薄执行器并始终回传成功/失败 `Event` | 禁止在工作线程直接改业务状态，或吞掉错误不回传 | Core 成功/失败/乱序单测 + Shell 最小契约测试 |
+| **新 Agent 协议或生命周期态** | 先更新 `daemon/src/protocol.rs` / `agents.rs` 与 `retty verify`，再扩展 `TerminalAttachment` 或只读元数据 | 禁止靠扫终端文本或进程名猜 Agent 状态；禁止绕过 `binding_id` | Daemon 验收测试 + Core 穷尽状态转移单测 |
+| **新持久化文件** | 先登记到 **2.2 唯一写者矩阵**；Core 发不可变快照与保存 `Effect`，Shell 唯一写者原子替换 | 禁止多模块直写同一文件；禁止把可派生状态写入磁盘 | 原子写/损坏 `Blocked` 保护单测 |
+| **纯视觉 / 高频终端渲染优化** | 仅改 `src/ui/`、`src/terminal.rs` 或 `vt/` | 禁止把高频像素、滚动偏移或 VT 网格塞入 Core | `vt/` 测试、Rune 无窗口或 `perf_render` 基准 |
 
-### 新功能与重构 PR 自检清单（6 条红线）
+### PR 自检红线
 
-1. **是否新增了本可派生的可变字段？**（能从权威状态算出来的，一律写成只读方法。）
-2. **是否破坏了持久化唯一写者？**（是否有第二个模块直接调用了 `fs::write` / `write_json`？）
-3. **Core 模块是否保持零 I/O、零 `Instant::now()`、零 `std::thread::spawn`？**
-4. **跨异步步骤的目标校验是否封装进了不可变 Guard/Generation，而不是散落在 `if` 链里？**
-5. **所有外部异步失败、取消、晚到乱序事件是否都能在 Core 单测里零 sleep 复现？**
-6. **若涉及架构节点、持久化存储或核心状态机变化，是否同步更新了本文图表？**
-
----
-
-## 5. 实施阶段与验收标准
-
-1. **Phase 1（P0 试点：M1 + M2）**
-   - 建立零 I/O 的 `src/core/` 模块，先落地 `TerminalAttachment`、`ConversationWorkspace`、`DeliveryTransaction` + `TargetGuard`。
-   - 将 [src/scratchpad.rs](../src/scratchpad.rs)、[src/scratchpad/archive.rs](../src/scratchpad/archive.rs)、[src/manage.rs](../src/manage.rs) 中对应的状态搬运与守卫迁入 Core，保留原 Shell 线程作为薄执行器。
-   - 验收：核心竞态与随机状态机测试在 Core 层纯内存毫秒级通过；原有 `daemon/tests/acceptance.rs`、`tests/scratchpad.rs`、`scripts/test-keys.py` 全部保持绿灯。
-2. **Phase 2（P1：M3 + M4）**
-   - 为 [src/hosts.rs](../src/hosts.rs) 引入不可变 `HostGeneration` 快照，按代际驱动 `scratchpad.watch` / `inbox.watch`，根治 `DaemonUpgraded` 订阅漏刷新问题，并补齐纯内存回归测试。
-   - 将剪贴板/拖拽远端粘贴守卫统一复用到 `TargetGuard`，进一步压缩 [src/app.rs](../src/app.rs) `poll()` 里的手写状态修补逻辑。
-3. **Phase 3（按需扩展）**
-   - 评估 Phase 1–2 的测试收益后，再决定是否把 `Workspace`（页面/标签/分屏）与 `Inbox` 状态机也迁入同一 `src/core/` 模式。
+1. 是否新增了本可通过只读方法派生的可变字段？
+2. 是否破坏了持久化「唯一写者」约束？
+3. `src/core/` 是否仍保持零 I/O、零 `Instant::now()`、零线程？
+4. 跨异步步骤的目标校验是否封装为不可变 `Guard` / `Generation`？
+5. 外部失败、取消与乱序晚到事件是否都能在 Core 单测中零 sleep 复现？
+6. 若调整了节点拓扑、持久化表或核心状态机，是否同步更新本文？
