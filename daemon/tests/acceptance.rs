@@ -1538,13 +1538,13 @@ fn scrollback_snapshot_waits_for_synchronized_update_completion() {
     spec.args = vec![
         "-c".into(),
         format!(
-            r#"stty raw -echo
-i=1; while [ "$i" -le 10 ]; do printf 'HIST_%02d\r\n' "$i"; i=$((i+1)); done
-printf 'LIVE_OK\r\nBOTTOM_ROW'
-dd bs=1 count=1 >/dev/null 2>&1
+            r#"stty -echo
+i=1; while [ "$i" -le 10 ]; do printf 'HIST_%02d\n' "$i"; i=$((i+1)); done
+printf 'LIVE_OK\nBOTTOM_ROW'
+IFS= read -r _
 printf '\033[?2026h\033[1A\033[2K\rHALF_DRAWN'
 : > '{}'
-dd bs=1 count=1 >/dev/null 2>&1
+IFS= read -r _
 printf '\033[2K\rFINAL_SYNC\033[?2026l'
 sleep 15"#,
             opened.display()
@@ -1555,7 +1555,7 @@ sleep 15"#,
 
     // Trigger an active DEC 2026 synchronized redraw and wait until the shell has
     // written the half-erased state before requesting a scrolled snapshot.
-    client.input(id, b"g").unwrap();
+    client.input(id, b"g\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !opened.exists() {
         assert!(Instant::now() < deadline, "shell did not open sync update");
@@ -1567,7 +1567,7 @@ sleep 15"#,
     let mut snap_client = daemon.client();
     let snap = std::thread::spawn(move || snap_client.snapshot(id, 1).unwrap());
     std::thread::sleep(Duration::from_millis(15));
-    client.input(id, b"c").unwrap();
+    client.input(id, b"c\n").unwrap();
 
     let frame = snap.join().unwrap();
     let visible = text(&frame);
