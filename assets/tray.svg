@@ -1,4 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="360" height="360" viewBox="0 0 128 128" role="img" aria-label="Retty monochromatic tray icon">
-  <path d="M20 32L46 64L20 96" fill="none" stroke="#000000" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M66 88H108" fill="none" stroke="#000000" stroke-width="12" stroke-linecap="round"/>
+  <path d="M18 30L50 64L18 98" fill="none" stroke="#000000" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M90 33C95 51 103 59 121 64C103 69 95 77 90 95C85 77 77 69 59 64C77 59 85 51 90 33Z" fill="#000000"/>
 </svg>

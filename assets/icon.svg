@@ -1,7 +1,41 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
   <title id="title">Retty</title>
-  <desc id="desc">A violet terminal chevron and a warm-white cursor on a deep indigo tile.</desc>
-  <rect width="128" height="128" rx="28" fill="#171925"/>
-  <path d="M25 35L49 64L25 93" fill="none" stroke="#B5A2FF" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M65 86H103" fill="none" stroke="#F4F2F8" stroke-width="10.5" stroke-linecap="round"/>
+  <desc id="desc">Prompt Spark: a sculpted violet terminal chevron and a luminous warm-white four-point spark on a deep obsidian-indigo tile.</desc>
+  <defs>
+    <linearGradient id="bg" x1="64" y1="0" x2="64" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272B44"/>
+      <stop offset="55%" stop-color="#191C2D"/>
+      <stop offset="100%" stop-color="#111320"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="64" y1="0" x2="64" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="35%" stop-color="#B5A2FF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="chevron" x1="34" y1="30" x2="48" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CAB9FF"/>
+      <stop offset="50%" stop-color="#9A80FF"/>
+      <stop offset="100%" stop-color="#765BFF"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="88" y1="38" x2="88" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#F2EFFA"/>
+      <stop offset="100%" stop-color="#D9D4EA"/>
+    </linearGradient>
+    <radialGradient id="violetGlow" cx="44" cy="64" r="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B6EFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#8B6EFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sparkGlow" cx="89" cy="65" r="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="128" height="128" rx="29" fill="url(#bg)"/>
+  <rect x="1.25" y="1.25" width="125.5" height="125.5" rx="27.75" fill="none" stroke="url(#rim)" stroke-width="2.5"/>
+  <circle cx="44" cy="64" r="38" fill="url(#violetGlow)"/>
+  <circle cx="89" cy="65" r="32" fill="url(#sparkGlow)"/>
+  <path d="M27 33L55 64L27 95" fill="none" stroke="url(#chevron)" stroke-width="13.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M27 33L55 64L27 95" fill="none" stroke="#E4DBFF" stroke-opacity="0.42" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M89 37C93.2 53.5 100.5 60.8 117 65C100.5 69.2 93.2 76.5 89 93C84.8 76.5 77.5 69.2 61 65C77.5 60.8 84.8 53.5 89 37Z" fill="url(#spark)"/>
 </svg>

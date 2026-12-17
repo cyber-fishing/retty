@@ -2,38 +2,30 @@
 
 ## 设计概念
 
-**Prompt / 提示符。**
+**Prompt Spark（`> ✦`）。**
 
-主符号只保留终端的 `>_`：
+主标志由两个简洁高对比的几何符号组成：
 
-- 紫罗兰 `>` 是 Retty 的默认强调色，也是清晰的终端入口。
-- 暖白 `_` 是等待输入的光标，没有额外装饰。
-- 深靛蓝圆角底板与夜幕主题一致；不使用渐变、阴影、描边或文字。
-
-视觉语言与 Pica 的 `>#` 图标同属一个产品系列：深色底、少量圆角笔画和一个高对比符号。Retty 不再把 R、分屏切口和持续会话斜笔叠在同一个图标里。
+- 紫罗兰提示符 `>`：延续 Retty 默认强调色，一眼标识终端入口。
+- 暖白四角星芒 `✦`：替代传统单调下划线，象征现代终端与 Agent 协作的活跃信号。
+- 深空黑曜石圆角底板（macOS squircle 比例）：带微弱顶部高光倒角与克制环境泛光，兼顾大图质感与 16–32 px 小尺寸清晰度。
 
 ## 色彩
 
 | 名称 | 色值 | 用途 |
 | --- | --- | --- |
-| Night ink | `#171925` | 主底板 |
-| Prompt white | `#F4F2F8` | 光标 |
-| Rune violet | `#B5A2FF` | 提示符，对应默认强调色 |
-| Tray black | `#000000` | 单色透明托盘位图；macOS 作为模板图标 |
+| Night obsidian | `#141624` – `#272B44` | 主底板纵向渐变 |
+| Rune violet | `#B5A2FF` – `#765BFF` | 提示符 `>` 渐变与环境光晕 |
+| Prompt white | `#FAF8FF` – `#D9D4EA` | 四角星芒 `✦` |
+| Tray black | `#000000` | 单色透明托盘图标；macOS 作为模板图标自动适配明暗菜单栏 |
 
-## 文件
+## 资产清单
 
-- `icon.svg`：主图标的矢量母版。
-- `icon.png` 为 512 × 512 RGBA，供 Linux 等平台使用。
-- `icon-macos.png` 在 1024 × 1024 的透明画布中居中保留 824 × 824 的原始标志，用于独立程序和多尺寸 `.icns`。启用 `.app` 时由系统读取包内图标，启动时保持相同尺寸。
-- `tray.svg`：同一符号的单色、透明矢量版本。
-- `tray-18.png` / `tray-36.png`：托盘的 1× / 2× RGBA 位图。
-
-更新视觉时先修改 SVG，再同步生成 PNG。图标最小显示尺寸为 16 px；小尺寸仍只使用 `>_`，不添加产品名或其他装饰。
-
-
-可通过 librsvg 从相同母版导出 macOS 构建素材。
-
-```sh
-rsvg-convert --width 824 --height 824 --page-width 1024 --page-height 1024 --left 100 --top 100 assets/icon.svg -o assets/icon-macos.png
-```
+| 文件 | 尺寸 / 格式 | 用途 |
+| --- | --- | --- |
+| `assets/icon.png` | `512 × 512` RGBA PNG | Linux `hicolor/512x512`、运行时窗口图标、README 展示 |
+| `assets/icon-macos.png` | `1024 × 1024` RGBA PNG（居中 `824 × 824`） | macOS `.icns` 多尺寸生成（`scripts/bundle.sh`）与开发期 Dock 图标 |
+| `assets/retty.ico` | 多尺寸 RGBA ICO（`16/24/32/48/64/128/256`） | Windows 任务栏、`Retty.rc` 与 MSI 安装包 |
+| `assets/icon.svg` | 矢量 SVG（`128 × 128` viewBox） | Linux `hicolor/scalable/apps/retty.svg` 矢量图标 |
+| `assets/tray.svg` | 单色矢量 SVG | 托盘图标矢量母版（`> ✦`） |
+| `assets/tray-18.png` / `assets/tray-36.png` | `18 × 18` / `36 × 36` RGBA PNG | 托盘 1× / 2× 位图（`src/tray.rs` 内嵌） |
