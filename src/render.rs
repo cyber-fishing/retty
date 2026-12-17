@@ -702,12 +702,14 @@ mod tests {
         let mut previous_bottom = None;
         for op in &shape.ops {
             let rune::shape::Op::Rect {
-                rect, radii, color, ..
+                rect,
+                radius,
+                color,
             } = op
             else {
                 panic!("terminal backgrounds must be rectangle primitives");
             };
-            assert_eq!(*radii, [0.0; 4]);
+            assert_eq!(*radius, 0.0);
             assert_eq!(*color, Color::srgb(0x31313a));
             assert_eq!(rect[0], 0.0);
             assert_eq!(rect[2], 20.0 * 7.3);

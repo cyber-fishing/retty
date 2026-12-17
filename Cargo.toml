@@ -9,21 +9,24 @@ repository = "https://github.com/cyber-fishing/retty"
 [workspace]
 members = [".", "daemon", "net", "vt"]
 default-members = [".", "daemon"]
-exclude = ["fuzz", "vendor/winit"]
+exclude = ["fuzz"]
 
 [workspace.dependencies]
-rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "3260e36ccf464d105c5b099d1a7759d5a9e539da" }
 
 [build-dependencies]
-rune-i18n = { workspace = true, features = ["codegen"] }
+rune-i18n = { workspace = true, default-features = false, features = ["codegen"] }
 
 [dev-dependencies]
 ttf-parser = "0.25.1"
 
 [dependencies]
 rune-i18n.workspace = true
-rune-kit-core = { default-features = false, features = ["markdown", "syntax", "mermaid", "math"], git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
-rune = { features = ["tooling", "native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
+rune-kit-core = { default-features = false, features = ["markdown", "syntax", "mermaid", "math", "zoom-pan"], git = "https://github.com/anomalyco/rune", rev = "3260e36ccf464d105c5b099d1a7759d5a9e539da" }
+rune = { features = ["tooling", "native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "3260e36ccf464d105c5b099d1a7759d5a9e539da" }
+# Upstream rune-render asserts `size_of::<TiledCandidate>() <= 64` unless `test-hooks` is enabled
+# (Rune's own workspace unifies `test-hooks` via `rune`'s dev-dependencies, git consumers do not).
+rune-render = { default-features = false, features = ["test-hooks"], git = "https://github.com/anomalyco/rune", rev = "3260e36ccf464d105c5b099d1a7759d5a9e539da" }
 portable-pty = "0.9.0"
 retty-vt = { path = "vt" }
 serde = { version = "1", features = ["derive"] }
@@ -39,13 +42,3 @@ retty-daemon = { path = "daemon" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 wait-timeout = "0.2"
 nix = { version = "0.28", features = ["user", "fs"] }
-
-# Rune documents that crates.io patches do not flow through a git dependency.
-# Keep these pins at the same immutable revision as the Rune dependency.
-[patch.crates-io]
-# Rune's winit with the multiline macOS IME fix documented in vendor/winit/RETTY.md.
-winit = { path = "vendor/winit" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "a179576570a87998f7495d69272826991650bffe" }
