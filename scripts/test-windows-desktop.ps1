@@ -187,7 +187,14 @@ try {
     Wait-FileMatch -Path (Join-Path $work 'typed.txt') -Needle 'WIN_SENDINPUT_OK' -Seconds 20 -Proc $app
 
     # 4. Verify Unicode SendInput + UTF-8 codepage through ConPTY.
-    [Win32Driver]::SendText('chcp 65001>nul && echo WIN_UTF8_中文_OK>utf8.txt')
+    # Run `chcp 65001` as a separate command first so cmd.exe returns to its
+    # prompt loop and refreshes CurrentCP before redirecting UTF-8 to a file.
+    [Win32Driver]::SendText('chcp 65001>nul && echo CP_READY>cp.txt')
+    [Win32Driver]::SendVk(0x0D, $false)
+    Wait-FileMatch -Path (Join-Path $work 'cp.txt') -Needle 'CP_READY' -Seconds 15 -Proc $app
+    Start-Sleep -Milliseconds 250
+
+    [Win32Driver]::SendText('echo WIN_UTF8_中文_OK>utf8.txt')
     [Win32Driver]::SendVk(0x0D, $false)
     Wait-FileMatch -Path (Join-Path $work 'utf8.txt') -Needle 'WIN_UTF8_中文_OK' -Seconds 20 -Proc $app
 
