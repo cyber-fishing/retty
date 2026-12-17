@@ -167,13 +167,30 @@ stateDiagram-v2
 
 ---
 
-## 5. 测试分层
+## 5. 状态 × 命令 × 影响范围契约测试体系
 
-| 测试层 | 覆盖目标 | 运行命令 |
-| :--- | :--- | :--- |
-| **Core 纯状态机单测** | 零 I/O、零 sleep、虚拟时钟验证 `AgentPadCore`、`HostLifecycleCore`、`PasteUploadCore` 全部竞态与边界 | `cargo test --locked -p retty core::` |
-| **VT / Net / Daemon 协议与混沌测试** | 解析器 fuzz/兼容性、端口转发与 Relay 混沌、Daemon 协议 16 与 `pty-holder` 验收 | `cargo test --locked --workspace` |
-| **桌面无窗口与原生窗口端到端** | Rune 无窗口集成与随机 monkey、Linux Xvfb + XTest、回环 OpenSSH 部署与恢复、Windows ConPTY + Win32 `SendInput`、macOS 打包回归 | `scripts/test-ssh.sh`、`scripts/test-desktop.py`、`scripts/test-windows-desktop.ps1`、`docs/macos-testing.md` |
+仅靠零散示例测试很难拦截「非预期状态下收到合法命令」或「副作用泄漏到无关标签/主机」的隐性 Bug。Retty 利用无副作用核心与清晰节点边界，将核心测试升级为**三层可机检契约**：
+
+1. **状态 × 命令穷尽矩阵（State × Command Matrix）**：针对每个规范控制面状态与每一类命令/事件变体，显式断言处置方式（允许转移 / 幂等空转 / 守卫拒绝）、目标状态与精确 `Vec<Effect>`；并配合 12,000 步覆盖率门禁探索，强制覆盖所有可达 `(StateBucket, CommandKind)` 组合。
+2. **纵向影响半径分级（Blast Radius `L0`–`L3`）**：所有 `Effect` 在 [`src/core/contracts.rs`](../src/core/contracts.rs) 中通过**无通配符的穷尽 `match`** 归类——未来新增任何 `Effect` 时编译器会强制登记其影响级别与目标提取函数：
+
+| 级别 | 影响范围 | 对应 Effect / 动作 | 强制红线 |
+| :---: | :--- | :--- | :--- |
+| **L0** | 仅状态机内部内存 | 空 `Vec<Effect>`（纯内存更新或幂等忽略） | 重复同身份 `Connected`、重复 `Disconnected`、过期 `PasteCommitted`、`Unbound` 下 `OpenPad` |
+| **L1** | 仅本机 UI 反馈 / 调度 | `Acknowledge`、`Warn`、`ArchiveError`、`FocusTerminal`、`ClearPadUiState`、`WakeAfter` | 任何失效/失配的异步回调（`DraftStaged`、`UploadCompleted`、`Tick`）、弹窗/确认框期间按键、重复 `CancelUpload` 最高不得超过 L1 |
+| **L2** | 触及本机唯一写者持久化 | `LoadPad`、`SavePad`、`CancelPadUploads` | `ArchiveState::Blocked`（加载损坏）时严禁产出 `SavePad` |
+| **L3** | 触及 PTY 字节或远端主机/网络 | `PasteAndCommit`、`StageLocalAndPaste`、`StageRemoteDraft`、`SendEnter`、`FetchHistory`、`Watch`、`Disconnect`、`SpawnUpload`、`CancelToken`、`PasteText` | 必须通过不可变 `TargetGuard` / `PasteGuard` / `HostGeneration` 校验，且仅命中白名单目标 |
+
+3. **横向实体隔离（Frame Condition & Target Whitelist）**：每条命令都在多实体世界（同主机兄弟终端 `T2`、跨主机终端 `T3`、兄弟对话 `C2`/`C3`、兄弟主机 `H2`）中执行，操作前后对所有无关兄弟做全量快照比对（必须完全相等），同时校验所有 `Effect` 的目标 ID 严格落在白名单内。
+
+### 测试分层与运行命令
+
+| 测试层 | 文件 / 模块 | 覆盖内容 | 运行命令 |
+| :--- | :--- | :--- | :--- |
+| **1. Core 契约矩阵（主力，毫秒级）** | [`src/core/contracts.rs`](../src/core/contracts.rs) | `AgentPadCore`（10 状态 × 9 命令 + 12k 步覆盖率门禁）、`HostLifecycleCore`、`PasteUploadCore` 的矩阵、L0–L3 上限与兄弟快照隔离 | `cargo test --locked -p retty --bin retty core::` |
+| **2. Daemon 权威边界矩阵（毫秒级）** | [`daemon/src/agents.rs`](../daemon/src/agents.rs) | `AgentRegistry` 5 绑定态（未注册 / PTY / 具名对话 / 被接管失效 / 已删除）× 8 命令的放行/拒绝与跨会话隔离 | `cargo test --locked -p retty-daemon --lib agents::` |
+| **3. Shell 与 Workspace 边界契约（亚秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs) | 6 种模态/弹窗态按键零 PTY 泄漏、分屏拆组不杀进程、关非焦点标签不抢焦点、`HostLifecycle`/`PasteUpload` Shell 接线隔离 | `cargo test --locked -p retty --bin retty tests::contracts::` |
+| **4. 全量协议、混沌与端到端烟雾** | `vt/`、`net/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net 混沌、协议 16 验收、回环 OpenSSH 部署、Xvfb/Win32/macOS 原生窗口回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
 
 ---
 

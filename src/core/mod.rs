@@ -7,6 +7,8 @@
 //! - Derived views are computed on demand instead of stored as duplicated mutable state.
 
 pub mod agent_pad;
+#[cfg(test)]
+mod contracts;
 #[cfg(unix)]
 pub mod host_lifecycle;
 #[cfg(unix)]

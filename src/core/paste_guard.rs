@@ -96,6 +96,15 @@ pub enum PasteEffect {
     WarnCacheFailed(String),
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PasteTerminalSnapshot {
+    pub active_job_id: Option<u64>,
+    pub cancelling: bool,
+    pub deferred: Option<String>,
+    pub has_drop_hover: bool,
+}
+
 /// Pure coordinator for per-terminal clipboard/drop uploads, deferred paths, and drop hover.
 #[derive(Debug, Default)]
 pub struct PasteUploadCore {
@@ -117,6 +126,21 @@ impl PasteUploadCore {
     #[cfg(test)]
     pub fn is_uploading_any(&self) -> bool {
         !self.active.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_frame_snapshot(&self, terminal: usize) -> PasteTerminalSnapshot {
+        PasteTerminalSnapshot {
+            active_job_id: self.active.get(&terminal).map(|job| job.guard.job_id),
+            cancelling: self.is_cancelling(terminal),
+            deferred: self.deferred.get(&terminal).cloned(),
+            has_drop_hover: self.drop_hover == Some(terminal),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_guard(&self, terminal: usize) -> Option<PasteGuard> {
+        self.active.get(&terminal).map(|job| job.guard)
     }
 
     pub fn is_cancelling(&self, terminal: usize) -> bool {
@@ -197,11 +221,15 @@ impl PasteUploadCore {
             }
             PasteEvent::CancelUpload { terminal } => {
                 if let Some(job) = self.active.get_mut(&terminal) {
-                    job.cancelling = true;
-                    vec![
-                        PasteEffect::CancelToken { terminal },
-                        PasteEffect::Acknowledge(PasteAck::Cancelling),
-                    ]
+                    if job.cancelling {
+                        vec![PasteEffect::Acknowledge(PasteAck::Cancelling)]
+                    } else {
+                        job.cancelling = true;
+                        vec![
+                            PasteEffect::CancelToken { terminal },
+                            PasteEffect::Acknowledge(PasteAck::Cancelling),
+                        ]
+                    }
                 } else {
                     Vec::new()
                 }

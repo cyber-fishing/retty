@@ -135,8 +135,11 @@ impl HostLifecycleCore {
                 }]
             }
             HostEvent::Disconnected { host } => {
-                self.active.remove(&host);
-                vec![HostEffect::Disconnect { host }]
+                if self.active.remove(&host).is_some() {
+                    vec![HostEffect::Disconnect { host }]
+                } else {
+                    Vec::new()
+                }
             }
         }
     }

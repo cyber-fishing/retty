@@ -1146,4 +1146,234 @@ mod tests {
         reloaded.delete("claude-code", None).unwrap();
         assert!(reloaded.list().is_empty());
     }
+
+    #[test]
+    fn agent_registry_state_command_blast_radius_matrix() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum RegState {
+            Unregistered,
+            PtyBound,
+            ConversationBound,
+            SupersededByS3,
+            Deleted,
+        }
+
+        fn make_profile(
+            id: &str,
+            sid: SessionId,
+            conv: Option<&str>,
+            forged_binding: Option<SessionId>,
+            failing: bool,
+        ) -> AgentProfile {
+            AgentProfile {
+                id: id.into(),
+                name: id.into(),
+                version: Some("1.0".into()),
+                session_id: Some(sid),
+                agent_session_id: conv.map(str::to_owned),
+                binding_id: forged_binding,
+                hook_mode: "turn-end-hook".into(),
+                prefs_mode: "hook-inject".into(),
+                skill_path: None,
+                hook_path: None,
+                capabilities: vec!["capture".into()],
+                checks: vec![VerifyCheck {
+                    name: "hook_capture".into(),
+                    status: if failing {
+                        CheckStatus::Fail
+                    } else {
+                        CheckStatus::Pass
+                    },
+                    detail: "check".into(),
+                    fix_hint: None,
+                }],
+                updated_at: 0,
+            }
+        }
+
+        for state in [
+            RegState::Unregistered,
+            RegState::PtyBound,
+            RegState::ConversationBound,
+            RegState::SupersededByS3,
+            RegState::Deleted,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("daemon.sock");
+            let reg = AgentRegistry::open(&sock);
+
+            let s1 = SessionId::new_v4();
+            let s2 = SessionId::new_v4(); // Untouched sibling session
+            let s3 = SessionId::new_v4(); // Takeover session in SupersededByS3
+            let dead = SessionId::new_v4();
+            let live = [s1, s2, s3];
+
+            // Establish sibling S2 ("sibling-agent", "conv-sibling") that must NEVER be affected.
+            let sib_initial = reg
+                .upsert(
+                    make_profile("sibling-agent", s2, Some("conv-sibling"), None, false),
+                    false,
+                    &live,
+                )
+                .unwrap();
+            let sib_bid = sib_initial.binding_id.unwrap();
+            let sib_key = sib_initial.conversation_key();
+
+            // Establish subject S1's canonical state.
+            let mut b1_token = SessionId::new_v4(); // fallback unknown token for Unregistered/PtyBound
+            let mut c1_key = None;
+            let mut s3_profile = None;
+            match state {
+                RegState::Unregistered => {}
+                RegState::PtyBound => {
+                    let p = reg
+                        .upsert(make_profile("codex", s1, None, None, false), false, &live)
+                        .unwrap();
+                    assert!(p.binding_id.is_none());
+                }
+                RegState::ConversationBound => {
+                    let forged = SessionId::new_v4();
+                    let p = reg
+                        .upsert(
+                            make_profile("codex", s1, Some("conv-1"), Some(forged), false),
+                            false,
+                            &live,
+                        )
+                        .unwrap();
+                    b1_token = p.binding_id.expect("daemon must mint binding_id");
+                    c1_key = p.conversation_key();
+                    assert_ne!(
+                        b1_token, forged,
+                        "daemon must never trust client binding_id"
+                    );
+                }
+                RegState::SupersededByS3 => {
+                    let p1 = reg
+                        .upsert(
+                            make_profile("codex", s1, Some("conv-1"), None, false),
+                            false,
+                            &live,
+                        )
+                        .unwrap();
+                    b1_token = p1.binding_id.unwrap();
+                    let p3 = reg
+                        .upsert(
+                            make_profile("codex", s3, Some("conv-1"), None, false),
+                            false,
+                            &live,
+                        )
+                        .unwrap();
+                    assert_ne!(p3.binding_id, Some(b1_token));
+                    s3_profile = Some(p3);
+                }
+                RegState::Deleted => {
+                    let p1 = reg
+                        .upsert(
+                            make_profile("codex", s1, Some("conv-1"), None, false),
+                            false,
+                            &live,
+                        )
+                        .unwrap();
+                    b1_token = p1.binding_id.unwrap();
+                    reg.delete_bound("codex", Some(s1), Some(b1_token)).unwrap();
+                }
+            }
+
+            let assert_sibling_intact = |ctx: &str| {
+                let list = reg.list();
+                let sib_now = list
+                    .iter()
+                    .find(|a| a.session_id == Some(s2))
+                    .unwrap_or_else(|| panic!("[{state:?}::{ctx}] sibling S2 disappeared!"));
+                assert_eq!(
+                    sib_now, &sib_initial,
+                    "[{state:?}::{ctx}] sibling S2 mutated"
+                );
+                let key = reg
+                    .with_binding(Some(s2), Some(sib_bid), Ok)
+                    .unwrap_or_else(|e| panic!("[{state:?}::{ctx}] sibling S2 binding broke: {e}"));
+                assert_eq!(key, sib_key);
+            };
+
+            // 1. Dead session registration -> ALWAYS rejected, zero blast radius.
+            let before = reg.list();
+            assert!(
+                reg.upsert(
+                    make_profile("codex", dead, Some("conv-1"), None, false),
+                    true,
+                    &live,
+                )
+                .is_err()
+            );
+            assert_eq!(reg.list(), before);
+            assert_sibling_intact("upsert_dead_session");
+
+            // 2. Failing verification check -> ALWAYS rejected, zero blast radius.
+            assert!(
+                reg.upsert(
+                    make_profile("codex", s1, Some("conv-1"), None, true),
+                    true,
+                    &live,
+                )
+                .is_err()
+            );
+            assert_eq!(reg.list(), before);
+            assert_sibling_intact("upsert_failed_check");
+
+            // 3. Authorized conversation write with (s1, b1_token):
+            //    Allowed ONLY in ConversationBound; rejected in all other 4 states.
+            let write_res = reg.with_binding(Some(s1), Some(b1_token), Ok);
+            match state {
+                RegState::ConversationBound => {
+                    assert_eq!(write_res.unwrap(), c1_key);
+                }
+                _ => {
+                    assert!(
+                        write_res.is_err(),
+                        "[{state:?}] stale/missing binding must be rejected"
+                    );
+                }
+            }
+            assert_sibling_intact("with_binding_s1");
+
+            // 4. Cross-session replay (s2 using s1's token) -> ALWAYS rejected.
+            assert!(reg.with_binding(Some(s2), Some(b1_token), Ok).is_err());
+            assert_sibling_intact("cross_session_replay");
+
+            // 5. Unscoped write (token = None) -> NEVER enters any named conversation.
+            assert_eq!(reg.with_binding(Some(s1), None, Ok).unwrap(), None);
+            assert_sibling_intact("unscoped_write");
+
+            // 6. delete_bound with wrong token -> No-Op (never deletes active S1 or S3 or S2).
+            let wrong = SessionId::new_v4();
+            reg.delete_bound("codex", Some(s1), Some(wrong)).unwrap();
+            assert_eq!(reg.list(), before);
+            assert_sibling_intact("delete_bound_wrong_token");
+
+            // 7. Scoped delete_bound for S1 affects ONLY S1 (never S2 or S3).
+            let token_arg = match state {
+                RegState::PtyBound => None,
+                _ => Some(b1_token),
+            };
+            reg.delete_bound("codex", Some(s1), token_arg).unwrap();
+            assert!(
+                !reg.list().iter().any(|a| a.session_id == Some(s1)),
+                "[{state:?}] S1 entry should be absent after scoped delete"
+            );
+            if let Some(ref expected_s3) = s3_profile {
+                assert!(
+                    reg.list().iter().any(|a| a == expected_s3),
+                    "[{state:?}] S1 delete must never touch S3's active takeover binding"
+                );
+            }
+            assert_sibling_intact("delete_bound_s1");
+
+            // 8. forget_session(s1) is idempotent and leaves S2 & S3 intact.
+            reg.forget_session(s1).unwrap();
+            assert_sibling_intact("forget_session_s1");
+            if let Some(ref expected_s3) = s3_profile {
+                assert!(reg.list().iter().any(|a| a == expected_s3));
+            }
+        }
+    }
 }

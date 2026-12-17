@@ -358,6 +358,24 @@ pub enum Effect {
     ArchiveError(String),
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TerminalFrameSnapshot {
+    pub attachment: TerminalAttachment,
+    pub pad_key: PadKey,
+    pub is_open: bool,
+    pub selection_quote: Option<String>,
+    pub delivery: Option<DeliveryTransaction>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConversationFrameSnapshot {
+    pub loaded: bool,
+    pub blocked: bool,
+    pub dirty: bool,
+}
+
 /// Pure, zero-I/O state machine governing Agent bindings, pad addressing, and delivery.
 #[derive(Debug, Default)]
 pub struct AgentPadCore {
@@ -449,6 +467,54 @@ impl AgentPadCore {
             .values()
             .filter(|tx| matches!(tx, DeliveryTransaction::AwaitingEnter { .. }))
             .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_frame_snapshot(&self, terminal: usize) -> TerminalFrameSnapshot {
+        TerminalFrameSnapshot {
+            attachment: self.attachment(terminal).clone(),
+            pad_key: self.pad_key(terminal),
+            is_open: self.is_open(terminal),
+            selection_quote: self.selection_quote(terminal).map(str::to_owned),
+            delivery: self.deliveries.get(&terminal).cloned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conversation_frame_snapshot(
+        &self,
+        conversation: &ConversationId,
+    ) -> ConversationFrameSnapshot {
+        ConversationFrameSnapshot {
+            loaded: self.loaded_conversations.contains(conversation),
+            blocked: self.blocked_conversations.contains(conversation),
+            dirty: self.dirty_conversations.contains(conversation),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delivery(&self, terminal: usize) -> Option<&DeliveryTransaction> {
+        self.deliveries.get(&terminal)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_attachments(&self) -> &HashMap<usize, TerminalAttachment> {
+        &self.attachments
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_tabs(&self) -> &HashSet<usize> {
+        &self.open_tabs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_deliveries(&self) -> &HashMap<usize, DeliveryTransaction> {
+        &self.deliveries
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self, conversation: &ConversationId) -> bool {
+        self.dirty_conversations.contains(conversation)
     }
 
     pub fn mark_dirty(&mut self, conversation: ConversationId) {
@@ -885,6 +951,9 @@ impl AgentPadCore {
         as_file: bool,
         auto_submit: bool,
     ) -> Vec<Effect> {
+        if self.attachment(terminal).writer_id() != Some(writer_id.as_str()) {
+            return Vec::new();
+        }
         if let Some(conv) = self.attachment(terminal).conversation().cloned() {
             self.mark_dirty(conv);
         }
