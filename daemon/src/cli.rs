@@ -12,6 +12,8 @@ pub const FILE_HELP: &str = "  retty sessions                   list hosted term
                                    push Markdown (+ LaTeX math & auto-bundled images) to Scratchpad
   retty capture [--binding-id UUID] [--cwd DIR] [--title TITLE] [--dry-run] [JSON]
                                    turn-end hook sink: zero-token auto-capture into this tab's Scratchpad
+  retty hook <start|turn|stop|end> --id ID|--name NAME [--prefs-format FORMAT] [--state STATE] [JSON]
+                                   agent-agnostic lifecycle hook runtime (binding, subagent guard, prefs, capture, state)
   retty prefs [--hook] [--format auto|plain|inject-steps|additional-context] [--json]
                                    read live user Reply Preferences synced from Retty Settings
   retty verify [--json] [--hook-cmd CMD] [--prefs-hook-cmd CMD] [--transcript PATH]
@@ -641,6 +643,10 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             crate::capture::run(args, explicit.as_deref())?;
             return Ok(true);
         }
+        Some("hook") => {
+            crate::hook::run(args, explicit.as_deref())?;
+            return Ok(true);
+        }
         Some("prefs") => {
             crate::agents::prefs_cli(args, explicit.as_deref())?;
             return Ok(true);
@@ -1130,6 +1136,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         let payload = serde_json::json!({
             "agent_session_id": current.and_then(|a| a.agent_session_id.as_deref()),
             "binding_id": current.and_then(|a| a.binding_id),
+            "run_state": current.and_then(|a| a.run_state),
             "in_retty": in_retty,
             "term_program": term_program,
             "version": env!("CARGO_PKG_VERSION"),

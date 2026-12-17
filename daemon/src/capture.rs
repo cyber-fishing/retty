@@ -172,7 +172,7 @@ pub fn run(
     Ok(())
 }
 
-fn post_if_new(
+pub(crate) fn post_if_new(
     socket: &Path,
     title: String,
     session_id: Option<SessionId>,
@@ -220,7 +220,7 @@ fn post_if_new(
     Ok(())
 }
 
-fn read_hook_input(positional: Option<&str>) -> Option<String> {
+pub(crate) fn read_hook_input(positional: Option<&str>) -> Option<String> {
     if !io::stdin().is_terminal() {
         let mut buf = Vec::new();
         if io::stdin()
@@ -378,9 +378,49 @@ fn should_skip_event(obj: &serde_json::Map<String, Value>) -> bool {
     false
 }
 
+/// Extracts an optional canonical agent runtime state (`idle` / `working` / `blocked` / `done`)
+/// from a hook JSON object without hardcoding vendor names.
+pub(crate) fn extract_hook_run_state(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<crate::agents::AgentRunState> {
+    for key in [
+        "state",
+        "run_state",
+        "runState",
+        "agent_state",
+        "agentState",
+    ] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str)
+            && let Some(parsed) = crate::agents::AgentRunState::parse(raw)
+        {
+            return Some(parsed);
+        }
+    }
+    for key in [
+        "blocked",
+        "needs_input",
+        "needsInput",
+        "awaiting_approval",
+        "awaitingApproval",
+    ] {
+        if obj.get(key).and_then(Value::as_bool) == Some(true) {
+            return Some(crate::agents::AgentRunState::Blocked);
+        }
+    }
+    None
+}
+
 /// Extracts the native harness conversation/session ID from a hook JSON object.
 pub(crate) fn extract_conversation_id(obj: &serde_json::Map<String, Value>) -> Option<String> {
-    for key in ["conversationId", "sessionId", "session_id"] {
+    for key in [
+        "conversation_id",
+        "conversationId",
+        "session_id",
+        "sessionId",
+        "thread_id",
+        "thread-id",
+        "threadId",
+    ] {
         if let Some(id) = obj
             .get(key)
             .and_then(Value::as_str)
@@ -748,7 +788,7 @@ fn is_user_boundary(obj: &serde_json::Map<String, Value>) -> bool {
     false
 }
 
-fn clamp_body(body: &str) -> String {
+pub(crate) fn clamp_body(body: &str) -> String {
     if body.len() <= MAX_NOTE_BODY_BYTES {
         return body.to_owned();
     }
@@ -763,7 +803,7 @@ fn clamp_body(body: &str) -> String {
     out
 }
 
-fn clamp_prompt(prompt: &str) -> Option<String> {
+pub(crate) fn clamp_prompt(prompt: &str) -> Option<String> {
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
         return None;

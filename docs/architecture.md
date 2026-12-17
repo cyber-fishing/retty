@@ -1,6 +1,6 @@
 # Retty 架构与状态约束
 
-本文定义 Retty（当前版本 `1.0.2`，Daemon 协议 `16`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
+本文定义 Retty（当前版本 `1.0.4`，Daemon 协议 `16`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
@@ -46,7 +46,7 @@ flowchart TB
     DaemonDB["Daemon 持久化目录 (~/.retty/remote/ · agents.json · PREFS.md · notes · outbox · cache)"]
   end
 
-  Agent["5. External Agent + Hook CLI (retty CLI · 宿主私有 binding-*.json)"]
+  Agent["5. External Agent (Agent Trait 轻适配 · retty hook CLI · 零本地凭证缓存)"]
 
   UI -- "UserIntent" --> Core
   Core -- "只读状态 / 派生视图" --> UI
@@ -71,8 +71,8 @@ flowchart TB
 | **1. Rune UI** | [`src/ui/`](../src/ui.rs) | 读取只读状态与派生视图；直读 `TerminalRuntime` 屏幕句柄渲染；将用户操作转为意图；维护纯视觉临时态（弹簧、hover 坐标、IME 组合态） | 禁止直接写磁盘、发 RPC、spawn 线程或直接写 PTY；禁止在 UI 闭包里塞业务修补逻辑 |
 | **2. Desktop Core** | [`src/core/`](../src/core/mod.rs) | 纯同步 `step(event, now) -> Vec<Effect>`；维护 Agent 租约、对话寻址、投递事务、主机连接代际、粘贴上传守卫；提供只读派生查询 | 禁止任何 I/O（`std::fs`、socket、SSH、线程）；禁止调用系统墙钟 `Instant::now()` / `SystemTime::now()`；禁止持有 VT 网格或 GPU 缓存 |
 | **3. Desktop Shell** | [`src/app.rs`](../src/app.rs)、[`src/manage.rs`](../src/manage.rs)、[`src/hosts.rs`](../src/hosts.rs)、[`src/terminal.rs`](../src/terminal.rs) | 执行 Core 下发的 `Effect`（SSH、Daemon RPC/订阅、落盘、上传、定时唤醒、向 PTY 粘贴/发送字节）；管理 `retty-vt` 与 `DrainBudget`；把结果封装为不可变 `Event` 回传 Core | 禁止绕过 Core 擅自关闭草稿本、取消投递或决策重试；禁止把状态机守卫条件重复散落在 `poll()` 或工作线程里 |
-| **4. Retty Daemon** | [`daemon/src/`](../daemon/src/lib.rs) | 单机权威管理 PTY 生命周期（`pty-holder`）、`AgentRegistry`（颁发与校验 `binding_id`）、`Notes` 窗口与历史分页、`PREFS.md`、`outbox`/`cache`、Mesh 转发 | 不做桌面 UI 偏好决策；不信任客户端自选 `binding_id`；不修改第三方 Agent 配置文件 |
-| **5. External Agent / Hook** | 外部 Agent + `retty` CLI | 按协议 16 调用 `register --ensure`、`capture`、`note`、`send`、`inbox`、`agents`；在宿主私有目录缓存 `binding-*.json` | 禁止复用其他 PTY 或对话的 `binding_id`；禁止接管失效后去掉 `--binding-id` 降级重试；禁止子代理覆盖主对话绑定 |
+| **4. Retty Daemon** | [`daemon/src/`](../daemon/src/lib.rs) | 单机权威管理 PTY 生命周期（`pty-holder`）、`AgentRegistry`（颁发与校验 `binding_id`、维护 `AgentRunState`）、`retty hook` 公共生命周期运行时、`Notes` 窗口与历史分页、`PREFS.md`、`outbox`/`cache`、Mesh 转发 | 不做桌面 UI 偏好决策；不信任客户端自选 `binding_id`；**零厂商硬编码**，不修改第三方 Agent 配置文件 |
+| **5. External Agent (Trait Impl)** | 外部 Agent + `retty hook` CLI | 自查自身文档与配置规范，将宿主支持的生命周期事件映射到 `retty hook <start\|turn\|stop\|end>`（不支持的项按 Skill 显式降级）；必要时做极薄 JSON 字段归一化 | 禁止维护易漂移的本地 `.owner` / `binding-*.json` 缓存；禁止跨 PTY 借用上下文；禁止绕过 `retty hook` / `binding_id` 降级写具名对话 |
 
 ### 2.2 持久化存储「唯一写者」矩阵
 
@@ -81,8 +81,7 @@ flowchart TB
 | `config.json` / `state.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录临时文件原子替换；配置损坏时切临时工作区，不覆盖用户原文件 |
 | `scratchpads/<sha256>.json` | Desktop 配置目录 | [`src/scratchpad/archive.rs`](../src/scratchpad/archive.rs) | 主键为 `sha256(host \0 conversation)`；匿名 PTY 永不落盘；加载损坏时标记 `Blocked` 拒绝空稿覆写 |
 | `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | [`src/inbox/`](../src/inbox.rs) | 仅响应收发流程写入；收件后强制校验字节长度与 SHA-256，不自动执行文件 |
-| `agents.json`、`PREFS.md`、`daemon.sock.notes/`、`outbox/`、`cache/` | 各机 Daemon 目录 | [`daemon/src/`](../daemon/src/server.rs) | 桌面端只能通过协议 16 RPC 与订阅读写，严禁直接触碰文件 |
-| `retty-bindings/binding-*.json` | 宿主状态目录（`0600`） | 外部 Hook 脚本 | 仅为宿主侧凭证缓存；权威归属以 Daemon `agents.json` 为准 |
+| `agents.json`、`PREFS.md`、`daemon.sock.notes/`、`outbox/`、`cache/` | 各机 Daemon 目录 | [`daemon/src/`](../daemon/src/server.rs) | 桌面端只能通过协议 16 RPC 与订阅读写，严禁直接触碰文件；`retty hook` 直接向 Daemon 查询权威 `binding_id`，不再需要客户端本地缓存文件 |
 
 ### 2.3 状态四分类红线
 
@@ -154,6 +153,17 @@ stateDiagram-v2
 
 - 上传完成（`PasteEvent::UploadCompleted`）时严格比对目标终端仍存活且 `session_instance` 一致：若终端当前可接收且 `input_version` 未变化，直接发出 `PasteEffect::PasteText`；若用户期间继续打字、切到后台或正在 IME 组字，则暂存到 `deferred` 等待用户在标签栏手动点击插入；若终端已销毁或会话重置，直接丢弃，绝不串台。
 
+### 3.4 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
+
+Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon 内硬编码任何特定 Agent 名称或私有路径：
+
+1. **Agent 侧（Trait 实现）**：由 `retty skill --setup`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）要求 Agent 先自查自身官方文档与配置格式，决定哪些生命周期事件可原生接入 `retty hook <start|turn|stop|end>`，不支持的事件按契约显式降级（如 `manual-note` / `skill-read`）。
+2. **Daemon 侧（公共 Hook 运行时）**：[`daemon/src/hook.rs`](../daemon/src/hook.rs) 通过零 I/O 纯规划器 `plan_hook_action` + 薄执行器 `execute_hook`，把所有跨 Agent 共性不变量收口为单一真源：
+   - **Retty 外 `<1 ms` fail-open 空转**与 **`retty-verify` 合成探针隔离**（零脏写 `AgentRegistry`）。
+   - **子代理四阶段全拦截**（显式载荷字段、环境变量与 `transcript_path` 首行 `SYSTEM_MESSAGE` 结构校验，以及未验证 `start` 的 `if_unbound` 保护）。
+   - **权威 `binding_id` 实时查表**（彻底消除易漂移的宿主本地绑定缓存文件），在 `turn` 时自动自愈，在 `stop` / `end` 时拒绝过期或被接管对话。
+   - **权威 `AgentRunState`**（`Idle` / `Working` / `Blocked` / `Done`）随协议 16 `AgentProfile` 向桌面端实时广播，并在 `ensure` 状态更新时完整保留既有 `binding_id` 与验证 `checks`。
+
 ---
 
 ## 4. Workspace 模块分层与平台边界
@@ -188,7 +198,7 @@ stateDiagram-v2
 | 测试层 | 文件 / 模块 | 覆盖内容 | 运行命令 |
 | :--- | :--- | :--- | :--- |
 | **1. Core 契约矩阵（主力，毫秒级）** | [`src/core/contracts.rs`](../src/core/contracts.rs) | `AgentPadCore`（10 状态 × 9 命令 + 12k 步覆盖率门禁）、`HostLifecycleCore`、`PasteUploadCore` 的矩阵、L0–L3 上限与兄弟快照隔离 | `cargo test --locked -p retty --bin retty core::` |
-| **2. Daemon 权威边界矩阵（毫秒级）** | [`daemon/src/agents.rs`](../daemon/src/agents.rs) | `AgentRegistry` 5 绑定态（未注册 / PTY / 具名对话 / 被接管失效 / 已删除）× 8 命令的放行/拒绝与跨会话隔离 | `cargo test --locked -p retty-daemon --lib agents::` |
+| **2. Daemon 权威边界与 Hook 矩阵（毫秒级）** | [`daemon/src/agents.rs`](../daemon/src/agents.rs)、[`daemon/src/hook.rs`](../daemon/src/hook.rs) | `AgentRegistry` 5 绑定态 × 8 命令跨会话隔离；`plan_hook_action` 4 阶段纯规划矩阵 + 真实 Daemon 12 场景全生命周期/子代理/状态转移/探针隔离 | `cargo test --locked -p retty-daemon --lib agents::`、`hook::` |
 | **3. Shell 与 Workspace 边界契约（亚秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs) | 6 种模态/弹窗态按键零 PTY 泄漏、分屏拆组不杀进程、关非焦点标签不抢焦点、`HostLifecycle`/`PasteUpload` Shell 接线隔离 | `cargo test --locked -p retty --bin retty tests::contracts::` |
 | **4. 全量协议、混沌与端到端烟雾** | `vt/`、`net/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net 混沌、协议 16 验收、回环 OpenSSH 部署、Xvfb/Win32/macOS 原生窗口回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
 

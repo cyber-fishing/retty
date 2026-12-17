@@ -1,10 +1,11 @@
 //! Built-in Retty Agent Skill, live bootstrap playbook, and environment contract.
 //!
-//! Retty never hardcodes per-agent adapters or edits third-party agent config
-//! directories. Instead, the daemon exposes:
+//! Retty follows a two-layer **Agent Trait + Daemon Common Hook Runtime** design with zero
+//! per-agent hardcoding and never writes into third-party agent config directories:
 //! - an ultra-slim runtime `SKILL.md` (`$RETTY_SKILL`, `retty skill`)
 //! - live user Reply Preferences (`$RETTY_PREFS`, `retty prefs [--hook]`)
-//! - a full one-time Self-Bootstrap guide (`retty skill --setup`)
+//! - an agent-agnostic lifecycle hook runtime (`retty hook <start|turn|stop|end>`)
+//! - a Trait-based one-time Self-Bootstrap guide (`retty skill --setup`)
 //! - an end-to-end diagnostic verifier (`retty verify --json`)
 //! - a self-registration table (`retty register` / `retty agents`)
 
@@ -14,15 +15,15 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Comma-separated capability tokens advertised in `RETTY_CAPABILITIES`.
-pub const CAPABILITIES: &str = "note,note-images,capture,prefs,verify,register,conversation-binding,math,mermaid,send,inbox,mesh";
+pub const CAPABILITIES: &str = "note,note-images,capture,hook,prefs,verify,register,conversation-binding,math,mermaid,send,inbox,mesh";
 
 /// Slim, low-token runtime Skill document synced to `$RETTY_SKILL` and `retty skill`.
 pub const SKILL_MD: &str = r#"---
 name: retty
 description: >
   Retty terminal workspace protocol (`TERM_PROGRAM=Retty` or `RETTY_SOCKET` set).
-  Register this Agent for each managed terminal before the first reply.
-  Follow live user Reply Preferences (`$RETTY_PREFS`), deliver rich Markdown
+  Implements Retty's Agent Trait via `retty hook` (or manual `register`/`note` fallback):
+  follow live user Reply Preferences (`$RETTY_PREFS`), deliver rich Markdown
   (+ LaTeX math, Mermaid, local images) into this tab's Scratchpad, plus file
   delivery (`retty send`/`inbox`) and cross-machine mesh (`retty peers`/`exec`).
   Skip completely outside Retty.
@@ -32,157 +33,176 @@ description: >
 
 **Gate**: Active ONLY when `TERM_PROGRAM=Retty` or `RETTY_SOCKET` is non-empty. Outside Retty, ignore completely.
 
-## On every new terminal session
+## Session Binding & Lifecycle
 
-- Require the inherited RETTY_SOCKET, executable RETTY_CLI and RETTY_SESSION_ID together. Never invent or borrow a session ID, socket, or executable. Without a complete context, continue normally in chat without posting to a Scratchpad.
-- Check the current registration first. On protocol 16 with a stable native conversation ID add `--agent-session-id "$THREAD"` to both registration commands (or pass `--hook-stdin` from lifecycle hooks so Retty skips subagent payloads/transcripts natively and protects existing live PTY bindings on unverified `SessionStart`). Match both IDs. Keep the returned `binding_id` for capture, manual notes and cleanup. Never replace a named binding with a bare `--ensure`, and on turn start (`PreInvocation` with `invocationNum == 0`) re-ensure against the daemon rather than blindly trusting a stale local cache file.
-- Once per session, run `"$RETTY_CLI" register --ensure --name "YOUR_AGENT_NAME" --json` with your actual stable name and the same ID and hook modes used at setup. Check that the returned session_id matches RETTY_SESSION_ID. Repeating --ensure preserves existing checks. A different terminal needs its own registration, even on the same host.
-- If registration fails, keep the answer in chat. Inspect `"$RETTY_CLI" context --json` in this terminal. Never claim delivery or silently edit harness configuration. Use `"$RETTY_CLI" skill --setup` only for installation or repair.
-- For conversation bindings, append `--binding-id "$BINDING"` to capture, note and agents --delete. Reject late events for another conversation. Without a stable native ID keep the pad local to this PTY.
-- When an agent-end hook is supported, release this binding with `"$RETTY_CLI" agents --delete YOUR_AGENT_ID` in the same session, never on each turn.
+- Require inherited `RETTY_SOCKET`, executable `RETTY_CLI`, and `RETTY_SESSION_ID` together. Never invent or borrow IDs, sockets, or executables across shells. Without a complete context, continue normally in chat without posting to a Scratchpad.
+- **With lifecycle hooks wired (`"$RETTY_CLI" hook <start|turn|stop|end>`)**: `retty-daemon` automatically owns binding, subagent filtering, live run state (`idle`/`working`/`blocked`/`done`), Reply Preferences injection, turn-end capture, and cleanup—**zero client-side binding cache files** and zero extra tokens.
+- **Without lifecycle hooks (manual fallback)**: once per terminal session, run `"$RETTY_CLI" register --ensure --name "YOUR_AGENT_NAME" --json` (adding `--agent-session-id "$THREAD"` on protocol 16 when you have a stable native conversation ID, and reusing the returned `--binding-id "$BINDING"` on manual `note` and `agents --delete`). Verify `session_id` matches `RETTY_SESSION_ID`. Repeating `--ensure` preserves existing checks.
+- If registration fails, keep the answer in chat and inspect `"$RETTY_CLI" context --json`. Never claim delivery or silently edit harness configuration. Use `"$RETTY_CLI" skill --setup` only for one-time setup or repair.
 
 ## Live Reply Preferences & Pre-Reply Self-Review
 
-- If `$RETTY_PREFS` exists and is non-empty (or via `"$RETTY_CLI" prefs`), treat it as the user's live reply style and structure contract. If no context-injection hook already injected it for this session, read it once at session start.
-- Before finalizing any substantive reply, organize your answer to match the user's preferences and run a quick self-review (cut fluff/flattery, keep conclusions crystal clear and easy to scan).
+- If `$RETTY_PREFS` exists and is non-empty (or via `"$RETTY_CLI" prefs`), treat it as the user's live reply style and structure contract. If no context-injection hook (`retty hook turn` / `retty prefs --hook`) injected it for this turn, read it once at session start.
+- Before finalizing any substantive reply, organize your answer to match the user's preferences and run a quick self-review (cut fluff/flattery, keep conclusions clear and scannable).
 
 ## Output & Scratchpad Delivery
 
 - Write concise, conclusion-first Markdown directly: GFM tables, LaTeX math (`$...$` / `$$...$$`), Mermaid (` ```mermaid `), and real local image paths (`![caption](./plot.png)`). Avoid throwaway HTML pages unless true custom interactivity is required.
-- **With turn-end capture hook active (`"$RETTY_CLI" capture`)**: write your final Markdown reply **once** in your normal response. The hook automatically syncs it (with bundled images, scoped to `RETTY_SESSION_ID`) into this tab's Scratchpad at **0 extra tokens**—do **not** duplicate your final reply with manual `retty note`.
+- **With turn-end hook active (`retty hook stop` or `retty capture`)**: write your final Markdown reply **once** in your normal response. The hook syncs it (with bundled images, scoped to this conversation/PTY) into this tab's Scratchpad at **0 extra tokens**—do **not** duplicate your final reply with manual `retty note`.
 - **Fallback (no turn-end hook configured)**: for structured reports, math, diagrams, or images (>15 lines), push via `"$RETTY_CLI" note --title "Title" <<'EOF' ... EOF`, then print a 2–3 line summary in the terminal.
 
 ## Workspace Commands (On-Demand)
 
 - Read live reply preferences: `"$RETTY_CLI" prefs`
-- Manual / mid-turn note: `"$RETTY_CLI" note --title "Title" [--file ./doc.md]`
+- Manual / mid-turn note: `"$RETTY_CLI" note [--binding-id "$BINDING"] --title "Title" [--file ./doc.md]`
 - Deliver downloadable files to desktop Inbox: `"$RETTY_CLI" send -- ./file1 ./file2` (list received: `"$RETTY_CLI" inbox --json`)
 - Cross-machine peer mesh: `"$RETTY_CLI" peers --json` · `"$RETTY_CLI" exec <node> -- <cmd>` · `"$RETTY_CLI" send --to <node> -- <file>`
 - Inspect / re-verify / re-bootstrap: `"$RETTY_CLI" context --json` · `"$RETTY_CLI" verify --json` · `"$RETTY_CLI" skill --setup`
 "#;
 
-/// One-time Self-Bootstrap, Verification, and Registration playbook (`retty skill --setup`).
-pub const SETUP_MD: &str = r####"# Retty Self-Bootstrap, Verification & Registration Protocol
+/// One-time Self-Bootstrap, Agent Trait Contract, Verification, and Registration playbook (`retty skill --setup`).
+pub const SETUP_MD: &str = r####"# Retty Self-Bootstrap: Agent Trait & Common Hook Runtime
 
-Retty does **not** hardcode per-agent adapters or edit your config files. Instead, complete this one-time bootstrap using **your own harness's native configuration conventions** (prefer global user config so it works across workspaces, and **merge cleanly**—never overwrite existing user hooks or rules).
+Retty does **not** hardcode per-agent adapters and never edits third-party config files. Instead, integration follows a clean two-layer **Trait** boundary:
+
+- **Your responsibility (Agent Trait implementation)**: inspect your own official documentation/config schema, decide which lifecycle capabilities your harness supports, wire them using your native config conventions (prefer global user config and **merge cleanly**—never overwrite existing hooks or rules), and degrade gracefully for unsupported hooks.
+- **Retty Daemon's responsibility (`retty hook <start|turn|stop|end>`)**: centralizes every cross-agent invariant—`<1 ms` outside-Retty fail-open no-op, subagent filtering (payload flags, env, and transcript step-0 inspection), synthetic `retty verify` probe isolation, daemon-authoritative `binding_id` resolution (**no local `.owner` or `binding-*.json` cache files!**), live `run_state` (`idle`/`working`/`blocked`/`done`), Reply Preferences formatting, turn-end Markdown + image capture + deduplication, and safe binding release.
+
+---
+
+## Step 0: Inspect Your Own Harness Docs & Capabilities
+
+Before writing any configuration, inspect **your own harness's official docs, CLI help, and existing config files** to determine:
+1. Where global skills and hook definitions live on this machine.
+2. Which of the 4 Trait lifecycle methods your harness natively supports, their exact native event names, how payloads are delivered (**stdin JSON** vs **trailing CLI argument JSON**), and what stdout JSON schema your harness requires:
+   - `on_session_start` *(optional)* → `retty hook start`
+   - `on_turn_start` *(recommended)* → `retty hook turn`
+   - `on_turn_end` *(recommended)* → `retty hook stop`
+   - `on_session_end` *(optional)* → `retty hook end`
+   - `on_blocked` *(optional, e.g. approval/permission wait)* → `retty hook turn --state blocked`
+3. Whether your harness provides a **stable native conversation/session ID** across resume, and what native subagent fields or environment variables it emits.
+
+Do **not** guess hook names or output schemas—verify them against your own docs/config first.
 
 ---
 
 ## Step 1: Install the Slim Persistent Skill
 
-Install the runtime skill from `"$RETTY_SKILL"` (or `"$RETTY_CLI" skill`) into your harness's native skill directory under the name `retty`.
+Install the runtime skill from `"$RETTY_SKILL"` (or `"$RETTY_CLI" skill`) into your harness's native global skill directory under the name `retty`.
 - Keep it slim so ongoing turns pay minimal tokens.
 - Keep the environment gate: active ONLY when `TERM_PROGRAM=Retty` or `RETTY_SOCKET` is set.
 
 ---
 
-## Session lifecycle
+## Step 2: Implement Supported Trait Hooks via `retty hook`
 
-Installing a skill and binding a terminal are separate operations. Prefer a native session-start hook that runs this command with the actual Agent name, ID and supported modes. Without such a hook follow the runtime skill at the beginning of each session. For a JSON hook, suppress CLI output and emit the response your harness requires.
+Wire every lifecycle event your harness supports directly to `"$RETTY_CLI" hook <start|turn|stop|end>` (recommended timeout `10` s). Replace `<slug>` (stable lowercase ID) and `<Display Name>` with your own identity, and pick `--prefs-format` to match your harness's strict stdout schema:
+- `auto` — auto-detect schema from stdin JSON
+- `inject-steps` — protojson `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}`
+- `additional-context` — `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`
+- `plain` — plain stdout text
+- `none` — suppress prefs output and print `{}`
+
+### Standard One-Line Wiring (Stdin JSON Hooks)
+
+- **Session start** *(binds empty PTY with `if_unbound` protection, sets `run_state=idle`; add `--prefs-format ...` only if your harness injects context at session start)*:
+  ```sh
+  [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook start --id "<slug>" --name "<Display Name>" || printf '{}\n'
+  ```
+- **Turn start** *(self-heals binding on daemon restart or resume, auto-debounces intra-turn `invocationNum > 0`, sets `run_state=working`, injects live `$RETTY_PREFS`)*:
+  ```sh
+  [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook turn --id "<slug>" --name "<Display Name>" --prefs-format "<auto|inject-steps|additional-context|plain|none>" || printf '{}\n'
+  ```
+- **Turn end / Stop** *(resolves daemon-authoritative `binding_id`, rejects subagents & superseded threads, captures reply + bundled images, deduplicates, sets `run_state=done` or `blocked`)*:
+  ```sh
+  [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook stop --id "<slug>" --name "<Display Name>" || printf '{}\n'
+  ```
+- **Session end** *(releases exact `(session_id, id, conversation_id)` binding without disturbing newer threads)*:
+  ```sh
+  [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook end --id "<slug>" --name "<Display Name>" || printf '{}\n'
+  ```
+- **Optional approval / waiting-for-input hook** *(signals `run_state=blocked` live to Retty)*:
+  ```sh
+  [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook turn --id "<slug>" --name "<Display Name>" --prefs-format none --state blocked || printf '{}\n'
+  ```
+
+### Trailing CLI Argument JSON Hooks (e.g. `notify` argv transport)
 
 ```sh
-if [ -n "$RETTY_SESSION_ID" ] && [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ]; then
-  "$RETTY_CLI" register --ensure --name "YOUR_AGENT_NAME" --json >/dev/null
-fi
+sh -c '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook stop --id "<slug>" --name "<Display Name>" "$@" || printf "{}\n"' _
 ```
 
-The command checks membership in a running PTY. Never copy identifiers from another shell. Verify that the response from a manual run matches RETTY_SESSION_ID. Run the full verification below on installation and after changing hooks. Do not run diagnostic probes on each turn.
+### Canonical Input JSON Schema (Optional Thin Mapper)
 
-### Protocol 16: resume the correct Scratchpad
+`retty hook` natively understands common field names across harnesses—if your harness already emits any of these keys, wire `retty hook` directly with **zero wrapper scripts**:
 
-Use the main harness conversation ID only when stable across resume. Check the native hook payload for `session_id`, `sessionId` or `conversationId`. Never infer it from a directory, PTY, timestamp, user prompt or turn. **Never rely solely on `*_ROOT_CONVERSATION_ID` environment variables to filter subagents**—harnesses such as Antigravity omit them from hook subprocesses. Instead, pass `--hook-stdin` to `register --ensure` (and `--if-unbound` on `SessionStart`) so Retty inspects both hook payload markers and `transcriptPath` step 0 (skipping subagent `SYSTEM_MESSAGE` transcripts) and refuses to steal an active PTY binding during an unverified `SessionStart`. Without a stable ID or on protocol 15 use the PTY-only examples below.
+| Canonical key | Accepted aliases | Purpose |
+|---|---|---|
+| `conversation_id` | `conversationId`, `session_id`, `sessionId`, `thread_id`, `thread-id`, `threadId` | Stable Protocol 16 conversation binding (never infer from cwd/PTY/timestamp) |
+| `is_subagent` | `isSubagent`, `subagent`, `parent_conversation_id`, `parentConversationId`, `root_conversation_id`, `rootConversationId` | Guaranteed subagent skip across all 4 phases (also inspects `transcript_path` step 0) |
+| `state` | `run_state`, `runState`, `blocked`, `needs_input`, `awaiting_approval` | Optional runtime state override (`idle`, `working`, `blocked`, `done`) |
+| `last_user_input` | `lastUserInput`, `prompt`, `user_prompt`, `input-messages` | Causal timeline prompt pairing |
+| `last_assistant_message` | `last-assistant-message`, `prompt_response`, `response`, `message`, `content` | Direct turn-end reply capture |
+| `transcript_path` | `transcriptPath` | Fallback JSONL transcript extractor (auto-prefers sibling `transcript_full.jsonl`) |
+| `cwd` | `workspace_paths`, `workspacePaths` | Base directory for resolving relative Markdown image paths |
+| `invocation_num` | `invocationNum` | Intra-turn re-invocation counter (`> 0` debounces automatically unless `state` is set) |
 
-For a named conversation adapt the examples in steps 2 and 5 as follows.
+Only if your harness uses proprietary key names or private subagent env/markers not listed above, write a minimal stdin→stdout JSON translator that maps those fields to the canonical keys above and pipes straight into `"$RETTY_CLI" hook <phase> ...`. **Never maintain client-side binding cache files**—`retty-daemon` is the sole authority for `binding_id`.
 
-1. At startup and turn start (`PreInvocation` with `invocationNum == 0` / resume), pipe hook stdin to `register --ensure --hook-stdin` (or pass `--agent-session-id "$THREAD"`, plus `--if-unbound` on `SessionStart`). Read the JSON response instead of discarding it (an empty `{}` means a subagent or protected PTY was skipped). Verify `session_id` against `RETTY_SESSION_ID` and `agent_session_id` against the native conversation. Save the returned `binding_id` privately per host, PTY, harness and conversation. Do **not** skip `PreInvocation` (`invocationNum == 0`) solely because a local cache file exists: `register --ensure` is an O(1) idempotent no-op when already bound and automatically self-heals if the daemon restarted or a binding was displaced. A new PTY taking over invalidates the earlier binding.
-2. On a real Stop check the event belongs to the same conversation (not a subagent) and use `"$RETTY_CLI" capture --binding-id "$BINDING"`. `retty capture` and `retty prefs --hook` also skip subagent payloads and subagent transcripts natively. Use the same `--binding-id` flag on manual `note` commands. Never retrieve an arbitrary current writer for a late event. Verification sends a synthetic Stop without a conversation ID, which uses unbound capture and must not appear in a named pad.
-3. On session end call `"$RETTY_CLI" agents --delete "$AGENT_ID" --binding-id "$BINDING"` from the original terminal. Discard the cached token. Never retry a stale write without its token.
+### Graceful Fallbacks When a Trait Method Is Unsupported
 
-## Step 2: Wire the Turn-End Auto-Capture Hook (`retty capture`)
-
-If your harness supports a **turn-end / stop lifecycle hook** (runs when you finish replying and wait for user input — e.g. `Stop`, `AfterAgent`, `notify`), wire one of these exact one-line commands (recommended timeout `10` s):
-
-1. **Stdin JSON hooks** (Antigravity `Stop`, Claude Code `Stop`, Gemini CLI `AfterAgent`, etc.):
-   ```sh
-   [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" capture || printf '{}\n'
-   ```
-2. **Trailing CLI argument JSON hooks** (e.g. Codex `notify`):
-   ```sh
-   sh -c '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" capture "$@" || printf "{}\n"' _
-   ```
-
-Why this works with zero parsing glue: `retty capture` natively reads direct reply fields (`last_assistant_message`, `last-assistant-message`, `prompt_response`, `response`, `message`, `content`) OR JSONL transcripts (`transcriptPath`/`transcript_path`, automatically preferring sibling `transcript_full.jsonl`), skips aborted turns, bundles local images, deduplicates repeat fires, routes to this tab via `RETTY_SESSION_ID`, always outputs `{}` with exit `0`, and no-ops in `<1 ms` outside Retty.
-- If your harness has no turn-end hook system, skip Step 2 (`hook_mode=manual-note`).
+- **No session-start or turn-start hook**: follow the slim `SKILL.md` to run `"$RETTY_CLI" register --ensure --name "<Display Name>" --json` once per terminal session (add `--agent-session-id "$THREAD"` only if a stable ID exists; low-level helpers `--hook-stdin`, `--if-unbound`, `--binding-id`, `retty capture`, and `retty prefs --hook` remain available for custom wrappers).
+- **No context-injection hook**: set `--prefs-mode skill-read`; read `"$RETTY_PREFS"` once at session start.
+- **No turn-end hook**: set `--hook-mode manual-note`; use `"$RETTY_CLI" note` for rich structured outputs (>15 lines).
 
 ---
 
-## Step 3: Wire Live Reply Preferences (`retty prefs --hook`)
+## Step 3: Run Full Diagnostic Verification (`retty verify`) & Self-Heal Loop
 
-Retty syncs the user's live Reply Preferences from Settings directly to `"$RETTY_PREFS"` on local and remote hosts.
-
-- **Preferred (strongest)**: If your harness supports a `SessionStart`, `PreInvocation`, `UserPromptSubmit`, or `BeforeAgent` context-injection hook, wire it to `"$RETTY_CLI" prefs --hook` using the output format matching your harness's strict schema:
-  - Auto-detect stdin schema:
-    ```sh
-    [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook || printf '{}\n'
-    ```
-  - Explicit Antigravity (`SessionStart` / `PreInvocation` protojson `injectSteps`, auto-debounced to `invocationNum == 0`):
-    ```sh
-    [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook --format inject-steps || printf '{}\n'
-    ```
-  - Explicit Claude Code / Gemini CLI (`hookSpecificOutput.additionalContext`):
-    ```sh
-    [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook --format additional-context || printf '{}\n'
-    ```
-  - Plain stdout context injection:
-    ```sh
-    [ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook --format plain || true
-    ```
-- **Universal fallback**: If your harness has no context-injection hook, skip Step 3 (`prefs_mode=skill-read`); the slim Skill already instructs you to read `"$RETTY_PREFS"` at session start and self-review before replying.
-
----
-
-## Step 4: Run Full Diagnostic Verification (`retty verify`) & Self-Heal Loop
-
-Run Retty's built-in end-to-end diagnostic suite, passing the **exact** hook commands (and transcript path if applicable) you configured, and save the JSON output to a temporary file. Use the same shell for steps 4 and 5:
+Run Retty's end-to-end diagnostic suite, passing the **exact** turn-end and prefs hook commands you configured (use the same shell for Steps 3 and 4):
 
 ```sh
 report=$(mktemp) || exit 1
 trap 'rm -f "$report"' EXIT
 "$RETTY_CLI" verify --json \
-  --hook-cmd '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" capture || printf "{}\n"' \
-  --prefs-hook-cmd '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" prefs --hook || printf "{}\n"' \
+  --hook-cmd '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook stop --id "<slug>" --name "<Display Name>" || printf "{}\n"' \
+  --prefs-hook-cmd '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook turn --id "<slug>" --name "<Display Name>" --prefs-format "<format>" || printf "{}\n"' \
   > "$report"
 ```
 
-(Adjust flags to match what you actually configured: use `--hook-argv-cmd` for argv-based hooks, omit `--hook-cmd` / `--prefs-hook-cmd` if unsupported, and add `--transcript /path/to/transcript.jsonl` if your harness passes a transcript path.)
+(Adjust flags to match what you actually configured: use `--hook-argv-cmd` for argv-based hooks, omit `--hook-cmd` or `--prefs-hook-cmd` if unsupported, and add `--transcript /path/to/transcript.jsonl` if your harness uses transcript extraction.)
+
+Note: `retty verify` sends synthetic probes (`conversationId: "retty-verify"` for prefs and nameless `Stop` for capture). `retty hook` isolates both probes automatically so verification never pollutes named conversations or mutates live bindings.
 
 **Inspect `"$report"` carefully**:
 - Every check returns `{ "name", "status": "pass|warn|fail|skip", "detail", "fix_hint" }`.
-- If **any** check reports `"fail"` (or an unexpected `"warn"`), read its `detail` and `fix_hint`, fix your configuration or hook command, and **re-run `retty verify --json`** until all supported features pass cleanly.
+- If **any** check reports `"fail"` (or an unexpected `"warn"`), read its `detail` and `fix_hint`, fix your configuration, and **re-run `retty verify --json`** until all supported features pass cleanly.
 
 ---
 
-## Step 5: Self-Register Your Verified Agent Profile (`retty register`)
+## Step 4: Self-Register Your Verified Agent Profile (`retty register`)
 
-Once verification finishes, register your own identity, paths, modes, and the exact verification report into Retty Daemon so Retty can collaborate natively with you (and show your live health badge in UI) without any hardcoded per-agent logic:
+Publish your identity, modes, config paths, capabilities, and the exact verification report into Retty Daemon so Retty UI reflects your live health and run state with zero hardcoded per-agent logic:
 
 ```sh
 "$RETTY_CLI" register \
-  --name "<Your Agent Name>" \
+  --id "<slug>" \
+  --name "<Display Name>" \
   --hook-mode "<turn-end-hook|manual-note|none>" \
   --prefs-mode "<hook-inject|skill-read|none>" \
   --skill-path "<installed SKILL.md path>" \
   --hook-path "<installed hook config path, if any>" \
-  --capabilities "skill,note,capture,prefs,send,mesh" \
+  --capabilities "skill,note,hook,capture,prefs,conversation-binding,send,mesh" \
   --verify-json "$report" \
   --json
 rm -f "$report"
 ```
 
 Finally, report concisely to the user (following `"$RETTY_PREFS"` if set):
-1. Installed Skill & Hook paths,
-2. Full `retty verify` pass/warn/fail/skip breakdown,
-3. Confirmation that `retty register` succeeded.
+1. Which Trait lifecycle hooks your harness supports (and any intentional fallbacks),
+2. Installed Skill & Hook config paths,
+3. Full `retty verify` pass/warn/fail/skip breakdown,
+4. Confirmation that `retty register` succeeded.
 "####;
 
 /// Atomically writes Retty's authoritative `SKILL.md` beside `socket` and returns its path.
@@ -229,11 +249,19 @@ mod tests {
         // Second call is an idempotent no-op.
         let again = sync_skill_file(&sock).unwrap();
         assert_eq!(again, path);
+        assert!(CAPABILITIES.contains("hook"));
         assert!(SKILL_MD.contains("TERM_PROGRAM=Retty"));
         assert!(SKILL_MD.contains("RETTY_PREFS"));
+        assert!(SKILL_MD.contains("retty hook"));
         assert!(SKILL_MD.contains("register --ensure"));
         assert!(SKILL_MD.contains("RETTY_SESSION_ID"));
-        assert!(SETUP_MD.contains("session-start hook"));
+        assert!(SETUP_MD.contains("Agent Trait"));
+        assert!(SETUP_MD.contains("Step 0: Inspect Your Own Harness Docs"));
+        assert!(SETUP_MD.contains("retty hook start"));
+        assert!(SETUP_MD.contains("retty hook turn"));
+        assert!(SETUP_MD.contains("retty hook stop"));
+        assert!(SETUP_MD.contains("retty hook end"));
+        assert!(SETUP_MD.contains("--state blocked"));
         for flag in [
             "--agent-session-id",
             "--binding-id",
@@ -244,7 +272,7 @@ mod tests {
         }
         assert!(SKILL_MD.contains("--agent-session-id") && SETUP_MD.contains("--agent-session-id"));
         assert!(SKILL_MD.contains("--binding-id") && SETUP_MD.contains("--binding-id"));
-        assert!(SKILL_MD.contains("--hook-stdin") && SETUP_MD.contains("--hook-stdin"));
+        assert!(SETUP_MD.contains("--hook-stdin"));
         assert!(SETUP_MD.contains("--if-unbound"));
         assert!(SKILL_MD.contains("retty note"));
         assert!(SKILL_MD.contains("capture"));

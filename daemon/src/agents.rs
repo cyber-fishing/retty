@@ -37,6 +37,39 @@ pub enum CheckStatus {
     Skip,
 }
 
+/// Authoritative lifecycle runtime state of a registered Agent session, updated by
+/// `retty hook <start|turn|stop|end>` (or `retty register --state`) and streamed live.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+}
+
+impl AgentRunState {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "idle" | "ready" | "waiting" => Some(Self::Idle),
+            "working" | "running" | "busy" | "thinking" => Some(Self::Working),
+            "blocked" | "needs_input" | "needs-input" | "awaiting_approval"
+            | "awaiting-approval" => Some(Self::Blocked),
+            "done" | "completed" | "complete" | "finished" => Some(Self::Done),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VerifyCheck {
     pub name: String,
@@ -93,6 +126,9 @@ pub struct AgentProfile {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<VerifyCheck>,
+    /// Live lifecycle runtime state (`idle` / `working` / `blocked` / `done`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_state: Option<AgentRunState>,
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -321,7 +357,26 @@ impl AgentRegistry {
                 && a.fail_count() == 0
         });
         if ensure && let Some(current) = existing {
-            return Ok(current.clone());
+            if clean.run_state.is_none() || clean.run_state == current.run_state {
+                return Ok(current.clone());
+            }
+            let mut updated = current.clone();
+            updated.run_state = clean.run_state;
+            updated.updated_at = now_secs();
+            let mut next = items.clone();
+            if let Some(slot) = next.iter_mut().find(|a| {
+                a.session_id == Some(sid)
+                    && a.id == clean.id
+                    && a.agent_session_id == clean.agent_session_id
+                    && a.fail_count() == 0
+            }) {
+                *slot = updated.clone();
+            }
+            self.commit(&mut items, next)?;
+            return Ok(updated);
+        }
+        if clean.run_state.is_none() {
+            clean.run_state = existing.and_then(|a| a.run_state);
         }
         // Never accept a binding token chosen by the registering client.
         clean.binding_id = clean.agent_session_id.as_ref().map(|_| {
@@ -640,7 +695,7 @@ fn detect_hook_format(stdin_json: Option<&Value>) -> PrefsHookFormat {
     }
 }
 
-fn parse_prefs_format(raw: &str) -> io::Result<PrefsHookFormat> {
+pub(crate) fn parse_prefs_format(raw: &str) -> io::Result<PrefsHookFormat> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(PrefsHookFormat::Auto),
         "plain" | "text" => Ok(PrefsHookFormat::Plain),
@@ -702,7 +757,7 @@ fn evaluate_register_hook_stdin(raw: &str) -> HookRegisterDecision {
     }
 }
 
-fn register_session_with_guard(
+pub(crate) fn register_session_with_guard(
     client: &mut Client,
     profile: AgentProfile,
     ensure: bool,
@@ -740,6 +795,7 @@ pub fn register_cli(
     let mut hook_stdin = false;
     let mut if_unbound = false;
     let mut agent_session_id = None;
+    let mut run_state: Option<AgentRunState> = None;
     let mut verify_source: Option<String> = None;
     let mut json_mode = false;
 
@@ -806,6 +862,19 @@ pub fn register_cli(
             verify_source = Some(next_utf8(&mut args, "--verify-json")?);
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--verify-json=")) {
             verify_source = Some(v.to_owned());
+        } else if arg == "--state" {
+            let raw = next_utf8(&mut args, "--state")?;
+            run_state = Some(AgentRunState::parse(&raw).ok_or_else(|| {
+                invalid_input(&format!(
+                    "unknown --state '{raw}' (expected idle|working|blocked|done)"
+                ))
+            })?);
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--state=")) {
+            run_state = Some(AgentRunState::parse(v).ok_or_else(|| {
+                invalid_input(&format!(
+                    "unknown --state '{v}' (expected idle|working|blocked|done)"
+                ))
+            })?);
         } else if arg == "-h" || arg == "--help" {
             println!("{usage}");
             return Ok(());
@@ -893,6 +962,7 @@ pub fn register_cli(
         hook_path,
         capabilities,
         checks,
+        run_state,
         updated_at: now_secs(),
     }
     .sanitize_and_validate()?;
@@ -1154,7 +1224,7 @@ fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1247,6 +1317,7 @@ mod tests {
                         detail: "verified".into(),
                         fix_hint: None,
                     }],
+                    run_state: None,
                     updated_at: 0,
                 },
                 false,
@@ -1305,6 +1376,7 @@ mod tests {
                     detail: "check".into(),
                     fix_hint: None,
                 }],
+                run_state: None,
                 updated_at: 0,
             }
         }
@@ -1614,6 +1686,7 @@ mod tests {
             hook_path: None,
             capabilities: vec!["conversation-binding".into()],
             checks: vec![],
+            run_state: None,
             updated_at: 1,
         };
 

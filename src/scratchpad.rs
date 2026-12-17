@@ -466,6 +466,16 @@ pub enum AgentCheckStatus {
     Skip,
 }
 
+/// Live lifecycle state of a registered Agent session pushed from the daemon.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgentRunState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+}
+
 /// One diagnostic check item from `retty verify` stored on a registered Agent profile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentCheck {
@@ -497,6 +507,8 @@ pub struct RegisteredAgent {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub capabilities: Vec<String>,
     pub checks: Vec<AgentCheck>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub run_state: Option<AgentRunState>,
     #[cfg_attr(not(unix), allow(dead_code))]
     pub updated_at: u64,
 }
@@ -570,6 +582,12 @@ fn convert_agent(
                 fix_hint: c.fix_hint,
             })
             .collect(),
+        run_state: profile.run_state.map(|s| match s {
+            retty_daemon::AgentRunState::Idle => AgentRunState::Idle,
+            retty_daemon::AgentRunState::Working => AgentRunState::Working,
+            retty_daemon::AgentRunState::Blocked => AgentRunState::Blocked,
+            retty_daemon::AgentRunState::Done => AgentRunState::Done,
+        }),
         updated_at: profile.updated_at,
     }
 }

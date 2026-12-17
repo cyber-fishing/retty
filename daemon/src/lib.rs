@@ -13,6 +13,7 @@ mod events;
 mod flow_control;
 pub mod graphics;
 mod holder;
+pub mod hook;
 pub mod hyperlinks;
 pub mod locale;
 mod mesh;
@@ -28,7 +29,7 @@ pub mod skill;
 mod transfer;
 pub mod verify;
 
-pub use agents::{AgentProfile, CheckStatus, MAX_PREFS_BYTES, VerifyCheck};
+pub use agents::{AgentProfile, AgentRunState, CheckStatus, MAX_PREFS_BYTES, VerifyCheck};
 
 pub use notes::{
     MAX_NOTE_BODY_BYTES, MAX_NOTE_IMAGE_BYTES, MAX_NOTE_IMAGES, MAX_NOTE_TOTAL_IMAGE_BYTES, Note,

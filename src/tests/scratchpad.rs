@@ -47,6 +47,7 @@ impl PadDaemon {
                 hook_path: None,
                 capabilities: vec![],
                 checks: vec![],
+                run_state: None,
                 updated_at: 0,
             })
             .unwrap();
@@ -716,6 +717,7 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
                 detail: "verified".into(),
                 fix_hint: None,
             }],
+            run_state: None,
             updated_at: 0,
         })
         .unwrap();
@@ -799,6 +801,7 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
                     fix_hint: Some("wrap extractor".into()),
                 },
             ],
+            run_state: None,
             updated_at: 1,
         });
     let mut rt = runtime(state);
