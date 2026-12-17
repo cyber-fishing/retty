@@ -1450,3 +1450,100 @@ fn resume_fetches_offline_conversation_beyond_the_live_daemon_window() {
             .all(|n| n.body == "older")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_renders_text_inside_local_and_daemon_svg_images() {
+    let (daemon, state) = managed_state();
+    let sock = daemon.sock.clone();
+    let tab_id = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    daemon.bind(&mut rt, tab_id);
+
+    let svg_bytes =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="180" height="56" viewBox="0 0 180 56">
+        <text x="10" y="38" font-family="sans-serif" font-size="28" fill="#ff3366">Retty SVG</text>
+    </svg>"##;
+
+    let dir = tempfile::tempdir().unwrap();
+    let local_svg = dir.path().join("dropped-label.svg");
+    std::fs::write(&local_svg, svg_bytes).unwrap();
+
+    // 1. Local dropped SVG in Composer must rasterize `<text>` into visible pixels.
+    rt.update(|s, _| s.open_scratchpad());
+    rt.frame(0.2);
+    rt.update(|s, _| s.drop_scratchpad_files(vec![local_svg.clone()]));
+    rt.frame(0.2);
+
+    let scope = rt.state.session_scope(tab_id).unwrap();
+    let dropped_img = rt
+        .state
+        .scratchpad
+        .resolve_image(&scope, local_svg.to_str().unwrap())
+        .expect("dropped local SVG should resolve in Scratchpad");
+    assert_eq!(dropped_img.wait().expect("dropped SVG decode"), [360, 112]);
+    let (_, _, dropped_rgba) = dropped_img
+        .mip_to_rgba(0)
+        .expect("dropped SVG mip 0 should be readable");
+    let dropped_ink = dropped_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] > 32 && px[0] > 180)
+        .count();
+    assert!(
+        dropped_ink > 250,
+        "dropped local SVG <text> must render visible glyph ink, got {dropped_ink} px"
+    );
+
+    // 2. Daemon-bundled SVG note image fetched off-thread must also rasterize `<text>`.
+    let note_svg = dir.path().join("diagram.svg");
+    std::fs::write(&note_svg, svg_bytes).unwrap();
+    let file = std::fs::File::open(&note_svg).unwrap();
+    let offer = retty_daemon::NoteImageOffer {
+        src: "./diagram.svg".into(),
+        name: "diagram.svg".into(),
+        bytes: svg_bytes.len() as u64,
+    };
+    retty_daemon::Client::post_note(
+        &sock,
+        "SVG Diagram".into(),
+        rt.state.session(tab_id).unwrap().daemon_id(),
+        "# Diagram\n\n![Architecture](./diagram.svg)\n",
+        &mut [(offer, file)],
+    )
+    .unwrap();
+
+    assert!(
+        wait(&mut rt, |s| s.scratchpad.notes.len() == 1),
+        "daemon SVG note did not arrive"
+    );
+    rt.update(|s, _| s.scratchpad.prefetch_note_images_for(&scope));
+    assert!(
+        wait(&mut rt, |s| s
+            .scratchpad
+            .resolve_image(&scope, "./diagram.svg")
+            .is_some()),
+        "daemon SVG note image did not finish loading"
+    );
+    let note_img = rt
+        .state
+        .scratchpad
+        .resolve_image(&scope, "./diagram.svg")
+        .unwrap();
+    assert_eq!(note_img.wait().expect("daemon SVG decode"), [360, 112]);
+    let (_, _, note_rgba) = note_img
+        .mip_to_rgba(0)
+        .expect("daemon SVG mip 0 should be readable");
+    let note_ink = note_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] > 32 && px[0] > 180)
+        .count();
+    assert!(
+        note_ink > 250,
+        "daemon-bundled SVG <text> must render visible glyph ink, got {note_ink} px"
+    );
+}

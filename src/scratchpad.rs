@@ -5,6 +5,7 @@
 //! Timeline Spine with pinning and anchored by one clean advancing Composer.
 
 mod archive;
+mod svg;
 #[cfg(unix)]
 use crate::core::agent_pad::TargetGuard;
 use crate::core::agent_pad::{
@@ -573,6 +574,30 @@ fn convert_agent(
     }
 }
 
+#[cfg(unix)]
+enum FetchedImage {
+    Raw(Vec<u8>),
+    Rgba {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    },
+}
+
+#[cfg(unix)]
+fn prepare_fetched_image(raw: Vec<u8>) -> FetchedImage {
+    if svg::is_svg_bytes(&raw)
+        && let Ok((width, height, bytes)) = svg::rasterize_svg(&raw)
+    {
+        return FetchedImage::Rgba {
+            width,
+            height,
+            bytes,
+        };
+    }
+    FetchedImage::Raw(raw)
+}
+
 enum Event {
     #[cfg(unix)]
     History {
@@ -596,7 +621,7 @@ enum Event {
     #[cfg(unix)]
     ImageLoaded {
         key: String,
-        bytes: Result<Vec<u8>, String>,
+        image: Result<FetchedImage, String>,
     },
     #[cfg_attr(not(unix), allow(dead_code))]
     AttachmentDone {
@@ -1895,6 +1920,15 @@ impl Scratchpad {
         }
     }
 
+    fn load_image_bytes(&self, bytes: Vec<u8>) -> Image {
+        if svg::is_svg_bytes(&bytes)
+            && let Ok((width, height, rgba)) = svg::rasterize_svg(&bytes)
+        {
+            return self.image_cache.rgba(width, height, rgba);
+        }
+        self.image_cache.load(bytes)
+    }
+
     fn load_local_image_into_cache(&mut self, path: &Path) {
         let Ok(meta) = std::fs::metadata(path) else {
             return;
@@ -1906,7 +1940,7 @@ impl Scratchpad {
             return;
         };
         let key = path.to_string_lossy().into_owned();
-        let img = self.image_cache.load(bytes);
+        let img = self.load_image_bytes(bytes);
         self.insert_decoded_image(key, img);
     }
 
@@ -1957,7 +1991,7 @@ impl Scratchpad {
                         && meta.len() <= MAX_LOCAL_IMAGE_BYTES
                         && let Ok(bytes) = std::fs::read(&resolved)
                     {
-                        let img = self.image_cache.load(bytes);
+                        let img = self.load_image_bytes(bytes);
                         self.insert_decoded_image(src, img);
                     }
                 }
@@ -1987,8 +2021,9 @@ impl Scratchpad {
                         &sha256,
                         bytes,
                     )
+                    .map(prepare_fetched_image)
                     .map_err(|e| e.to_string());
-                    let _ = tx.send(Event::ImageLoaded { key, bytes: res });
+                    let _ = tx.send(Event::ImageLoaded { key, image: res });
                     wake(&waker);
                 })
                 .ok();
@@ -2270,10 +2305,17 @@ impl Scratchpad {
                     });
                 }
                 #[cfg(unix)]
-                Event::ImageLoaded { key, bytes } => {
+                Event::ImageLoaded { key, image } => {
                     self.fetching_images.remove(&key);
-                    if let Ok(raw) = bytes {
-                        let img = self.image_cache.load(raw);
+                    if let Ok(fetched) = image {
+                        let img = match fetched {
+                            FetchedImage::Raw(raw) => self.image_cache.load(raw),
+                            FetchedImage::Rgba {
+                                width,
+                                height,
+                                bytes,
+                            } => self.image_cache.rgba(width, height, bytes),
+                        };
                         self.insert_decoded_image(key, img);
                     }
                 }
@@ -2504,7 +2546,18 @@ pub(crate) fn is_image_path(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif" | "ico" | "svg"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "avif"
+            | "ico"
+            | "svg"
+            | "svgz"
     )
 }
 
