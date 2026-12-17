@@ -702,7 +702,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "retty"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "glob",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "retty-daemon"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64",
  "flate2",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "retty-net"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "sha2",
  "socket2",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "retty-vt"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "alacritty_terminal",
  "itoa",
