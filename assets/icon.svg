@@ -1,41 +1,56 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
   <title id="title">Retty</title>
-  <desc id="desc">Prompt Spark: a sculpted violet terminal chevron and a luminous warm-white four-point spark on a deep obsidian-indigo tile.</desc>
+  <desc id="desc">Symmetrical Prompt Spark (&lt; ✦ &gt;): mirrored sculpted violet chevrons framing a luminous faceted warm-white four-point spark on a deep obsidian-indigo tile.</desc>
   <defs>
     <linearGradient id="bg" x1="64" y1="0" x2="64" y2="128" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#272B44"/>
-      <stop offset="55%" stop-color="#191C2D"/>
-      <stop offset="100%" stop-color="#111320"/>
+      <stop offset="0%" stop-color="#2B2E48"/>
+      <stop offset="52%" stop-color="#1A1D30"/>
+      <stop offset="100%" stop-color="#111321"/>
     </linearGradient>
     <linearGradient id="rim" x1="64" y1="0" x2="64" y2="128" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
-      <stop offset="35%" stop-color="#B5A2FF" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="32%" stop-color="#B8A6FF" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.10"/>
     </linearGradient>
-    <linearGradient id="chevron" x1="34" y1="30" x2="48" y2="98" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#CAB9FF"/>
-      <stop offset="50%" stop-color="#9A80FF"/>
+    <linearGradient id="bracket" x1="64" y1="36" x2="64" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D2C2FF"/>
+      <stop offset="48%" stop-color="#A188FF"/>
       <stop offset="100%" stop-color="#765BFF"/>
     </linearGradient>
-    <linearGradient id="spark" x1="88" y1="38" x2="88" y2="92" gradientUnits="userSpaceOnUse">
+    <linearGradient id="sparkLight" x1="64" y1="34" x2="64" y2="94" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="65%" stop-color="#F2EFFA"/>
-      <stop offset="100%" stop-color="#D9D4EA"/>
+      <stop offset="55%" stop-color="#F2EFFB"/>
+      <stop offset="100%" stop-color="#D2CCE6"/>
     </linearGradient>
-    <radialGradient id="violetGlow" cx="44" cy="64" r="38" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#8B6EFF" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#8B6EFF" stop-opacity="0"/>
+    <linearGradient id="sparkShade" x1="64" y1="34" x2="64" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EFEBF8"/>
+      <stop offset="100%" stop-color="#C6BFE0"/>
+    </linearGradient>
+    <radialGradient id="glowL" cx="30" cy="64" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8A6CFF" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#8A6CFF" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="sparkGlow" cx="89" cy="65" r="32" gradientUnits="userSpaceOnUse">
+    <radialGradient id="glowR" cx="98" cy="64" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8A6CFF" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#8A6CFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowC" cx="64" cy="64" r="30" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
       <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
     </radialGradient>
   </defs>
   <rect width="128" height="128" rx="29" fill="url(#bg)"/>
-  <rect x="1.25" y="1.25" width="125.5" height="125.5" rx="27.75" fill="none" stroke="url(#rim)" stroke-width="2.5"/>
-  <circle cx="44" cy="64" r="38" fill="url(#violetGlow)"/>
-  <circle cx="89" cy="65" r="32" fill="url(#sparkGlow)"/>
-  <path d="M27 33L55 64L27 95" fill="none" stroke="url(#chevron)" stroke-width="13.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M27 33L55 64L27 95" fill="none" stroke="#E4DBFF" stroke-opacity="0.42" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M89 37C93.2 53.5 100.5 60.8 117 65C100.5 69.2 93.2 76.5 89 93C84.8 76.5 77.5 69.2 61 65C77.5 60.8 84.8 53.5 89 37Z" fill="url(#spark)"/>
+  <rect x="1.5" y="1.5" width="125" height="125" rx="27.5" fill="none" stroke="url(#rim)" stroke-width="2.2"/>
+  <circle cx="30" cy="64" r="28" fill="url(#glowL)"/>
+  <circle cx="98" cy="64" r="28" fill="url(#glowR)"/>
+  <circle cx="64" cy="64" r="30" fill="url(#glowC)"/>
+  <!-- Left & right mirrored brackets -->
+  <path d="M40 41L19 64L40 87" fill="none" stroke="url(#bracket)" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M40 41L19 64L40 87" fill="none" stroke="#EAE3FF" stroke-opacity="0.45" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M88 41L109 64L88 87" fill="none" stroke="url(#bracket)" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M88 41L109 64L88 87" fill="none" stroke="#EAE3FF" stroke-opacity="0.45" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Centered faceted 4-point spark -->
+  <path d="M64 36C67.4 52.8 75.2 60.6 92 64C75.2 67.4 67.4 75.2 64 92C60.6 75.2 52.8 67.4 36 64C52.8 60.6 60.6 52.8 64 36Z" fill="url(#sparkLight)"/>
+  <path d="M64 64L92 64C75.2 67.4 67.4 75.2 64 92Z" fill="url(#sparkShade)" fill-opacity="0.55"/>
+  <path d="M64 36C67.4 52.8 75.2 60.6 92 64L64 64Z" fill="#FFFFFF" fill-opacity="0.35"/>
 </svg>
