@@ -78,12 +78,15 @@ fn app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
         .chrome(ui::CHROME)
         .on_ime(AppState::on_ime)
+        .on_modifiers(|state, mods, _| state.pane_modifiers(mods))
         .on_focus(|state, focused, _| {
             #[cfg(unix)]
             let regained = focused && !state.window_focused;
             state.window_focused = focused;
             if !focused {
                 state.selection_scroll = None;
+                state.pointer_cell = None;
+                state.pane_modifiers(rune::Mods::NONE);
             }
             #[cfg(unix)]
             if regained {

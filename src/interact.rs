@@ -45,6 +45,8 @@ pub(crate) struct LinkHover {
     pub flash_until: Option<f64>,
     /// Normalized HTTP(S) authority or resolved file path for the status bar.
     pub preview: Option<String>,
+    /// File links require the shortcut modifier (`⌘`/`Ctrl`) to stay highlighted.
+    pub is_file: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +57,7 @@ pub(crate) enum LinkTarget {
 
 impl LinkHover {
     fn new(id: usize, row: u16, hit: &LinkHit, file_preview: Option<String>) -> Self {
+        let is_file = matches!(hit.target, LinkTarget::File(_));
         let preview = match &hit.target {
             LinkTarget::Url(url) => http_host_preview(url),
             LinkTarget::File(file) => file_preview.or_else(|| Some(file.path.clone())),
@@ -65,6 +68,7 @@ impl LinkHover {
             cols: hit.cols.clone(),
             flash_until: None,
             preview,
+            is_file,
         }
     }
 }
@@ -258,12 +262,23 @@ fn queue_local_file(socket: &std::path::Path, path: &str, name: &str) -> Result<
 
 /// Explicit OSC 8 destinations survive hard-wrapped TUI labels. Never infer a
 /// target by joining separate lines when the program did not supply one.
-fn link_hit(session: &crate::terminal::TerminalSession, row: u16, col: u16) -> Option<LinkHit> {
+/// File links (both OSC 8 `file://` and highlighted deliverable artifacts) are
+/// only exposed when `allow_files` (`⌘`/`Ctrl`) is held so passive pointer
+/// motion never flashes status-bar previews or accidentally triggers downloads.
+fn link_hit(
+    session: &crate::terminal::TerminalSession,
+    row: u16,
+    col: u16,
+    allow_files: bool,
+) -> Option<LinkHit> {
     if let Some((url, cols)) = session.hyperlink(row, col) {
         if url
             .get(..7)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
         {
+            if !allow_files {
+                return None;
+            }
             let label = osc8_label(session.screen(), row, &cols);
             return crate::file_links::parse_file_url(url, &label).map(|file| LinkHit {
                 target: LinkTarget::File(file),
@@ -276,12 +291,13 @@ fn link_hit(session: &crate::terminal::TerminalSession, row: u16, col: u16) -> O
         });
     }
     link_at_cell(session.screen(), row, col).or_else(|| {
-        crate::file_links::styled_file_at_cell(session.screen(), row, col).map(|(file, cols)| {
-            LinkHit {
+        allow_files
+            .then(|| crate::file_links::styled_file_at_cell(session.screen(), row, col))
+            .flatten()
+            .map(|(file, cols)| LinkHit {
                 target: LinkTarget::File(file),
                 cols,
-            }
-        })
+            })
     })
 }
 
@@ -311,9 +327,15 @@ impl AppState {
         }
         let miss_hidden = self
             .link_miss
-            .is_some_and(|(id, _, _)| !self.visible_ids().contains(&id));
+            .is_some_and(|(id, _, _, _)| !self.visible_ids().contains(&id));
         if miss_hidden {
             self.link_miss = None;
+        }
+        let pointer_hidden = self
+            .pointer_cell
+            .is_some_and(|(id, _, _)| !self.visible_ids().contains(&id));
+        if pointer_hidden {
+            self.pointer_cell = None;
         }
         let press_hidden = self
             .pressed_link
@@ -336,13 +358,55 @@ impl AppState {
         (row as u16, col as u16)
     }
 
+    fn update_link_hover(&mut self, id: usize, row: u16, col: u16, mods: rune::Mods) {
+        if mods.shift {
+            self.link_hover = None;
+            self.link_miss = None;
+            return;
+        }
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let allow_files = shortcut(mods);
+        let active = allow_files
+            || (mods == rune::Mods::NONE
+                && session.screen().mouse_protocol_mode() == retty_vt::MouseProtocolMode::None);
+        let key = (id, row, col, allow_files);
+        if !active {
+            self.link_hover = None;
+            self.link_miss = None;
+            return;
+        }
+        let keep_existing = self.link_hover.as_ref().is_some_and(|h| {
+            h.id == id && h.row == row && h.cols.contains(&col) && (!h.is_file || allow_files)
+        });
+        if !keep_existing && self.link_miss != Some(key) {
+            self.link_hover = self
+                .link_hover_at(id, row, col, allow_files)
+                .map(|(hover, _)| hover);
+            self.link_miss = self.link_hover.is_none().then_some(key);
+        }
+    }
+
+    /// Re-evaluates link hover when modifier keys (`⌘` / `Ctrl` / `Shift`) change while the
+    /// pointer rests inside a pane, so file-link previews appear only while the modifier is held.
+    pub fn pane_modifiers(&mut self, mods: rune::Mods) {
+        if let Some((id, row, col)) = self.pointer_cell {
+            self.update_link_hover(id, row, col, mods);
+        } else if !shortcut(mods) && self.link_hover.as_ref().is_some_and(|h| h.is_file) {
+            self.link_hover = None;
+            self.link_miss = None;
+        }
+    }
+
     /// Only highlight a link when a click would actually open it.
     pub fn pane_hover(&mut self, slot: usize, event: &PointerEvent, mods: rune::Mods) {
         // Shift retains terminal selection, and held buttons are handled by pane_drag.
         if event.pressing {
             return;
         }
-        if event.touch() || mods.shift {
+        if event.touch() {
+            self.pointer_cell = None;
             self.link_hover = None;
             self.link_miss = None;
             return;
@@ -351,25 +415,13 @@ impl AppState {
             return;
         };
         let (row, col) = self.cell_at(slot, event.x, event.y);
-        let Some(session) = self.session(id) else {
-            return;
-        };
-        let active = shortcut(mods)
-            || (mods == rune::Mods::NONE
-                && session.screen().mouse_protocol_mode() == retty_vt::MouseProtocolMode::None);
-        let key = (id, row, col);
-        if !active {
+        self.pointer_cell = Some((id, row, col));
+        if mods.shift {
             self.link_hover = None;
             self.link_miss = None;
-        } else if self.link_miss != Some(key)
-            && !self
-                .link_hover
-                .as_ref()
-                .is_some_and(|h| h.id == id && h.row == row && h.cols.contains(&col))
-        {
-            self.link_hover = self.link_hover_at(id, row, col).map(|(hover, _)| hover);
-            self.link_miss = self.link_hover.is_none().then_some(key);
+            return;
         }
+        self.update_link_hover(id, row, col, mods);
         if self.mouse_hover == Some((id, row, col)) {
             return;
         }
@@ -386,6 +438,13 @@ impl AppState {
     pub fn pane_hover_leave(&mut self, slot: usize) {
         let id = self.pane_terminal(slot);
         self.link_miss = None;
+        if id.is_none()
+            || self
+                .pointer_cell
+                .is_some_and(|(hover_id, _, _)| Some(hover_id) == id)
+        {
+            self.pointer_cell = None;
+        }
         if self.link_hover.as_ref().is_some_and(|h| Some(h.id) == id) {
             self.link_hover = None;
         }
@@ -439,10 +498,11 @@ impl AppState {
                     self.mouse_report = Some((slot, 0));
                     return;
                 }
+                let allow_files = shortcut && !mods.shift;
                 if drag.clicks == 1
                     && !mods.shift
                     && (mods == rune::Mods::NONE || shortcut)
-                    && let Some((hover, target)) = self.link_hover_at(id, row, col)
+                    && let Some((hover, target)) = self.link_hover_at(id, row, col, allow_files)
                 {
                     self.pressed_link = Some((id, target));
                     self.link_hover = Some(hover);
@@ -490,7 +550,8 @@ impl AppState {
                 // Output can scroll or change between press and release.
                 if let Some((pressed_id, target)) = self.pressed_link.take()
                     && pressed_id == id
-                    && let Some((mut hover, current)) = self.link_hover_at(id, row, col)
+                    && let Some((mut hover, current)) =
+                        self.link_hover_at(id, row, col, matches!(target, LinkTarget::File(_)))
                     && current == target
                 {
                     hover.flash_until = Some(tx.clock() + 0.32);
@@ -769,9 +830,15 @@ impl AppState {
 
     // ---- links ---------------------------------------------------------------------------
 
-    fn link_hover_at(&self, id: usize, row: u16, col: u16) -> Option<(LinkHover, LinkTarget)> {
+    fn link_hover_at(
+        &self,
+        id: usize,
+        row: u16,
+        col: u16,
+        allow_files: bool,
+    ) -> Option<(LinkHover, LinkTarget)> {
         let session = self.session(id)?;
-        let hit = link_hit(session, row, col)?;
+        let hit = link_hit(session, row, col, allow_files)?;
         let file_preview = match &hit.target {
             LinkTarget::Url(_) => None,
             LinkTarget::File(file) => {

@@ -212,8 +212,10 @@ pub struct AppState {
     /// Active edge auto-scroll while drag-selecting past a pane's top or bottom.
     pub(crate) selection_scroll: Option<SelectionAutoScroll>,
     pub(crate) link_hover: Option<crate::interact::LinkHover>,
-    /// Avoid rescanning a long line for every pixel within an ordinary cell.
-    pub(crate) link_miss: Option<(usize, u16, u16)>,
+    /// Avoid rescanning a long line for every pixel within an ordinary cell, keyed by `(id, row, col, allow_files)`.
+    pub(crate) link_miss: Option<(usize, u16, u16, bool)>,
+    /// Last hovered terminal cell while the pointer is inside a pane, so modifier presses/releases update link hover live.
+    pub(crate) pointer_cell: Option<(usize, u16, u16)>,
     pub(crate) probes: crate::latency::Probes,
     pub(crate) probe_hover: Option<String>,
     /// Terminal and cell of the last no-button motion report, used to deduplicate pixels.
@@ -598,6 +600,7 @@ impl AppState {
             selection_scroll: None,
             link_hover: None,
             link_miss: None,
+            pointer_cell: None,
             probes: Default::default(),
             probe_hover: None,
             mouse_hover: None,
@@ -1411,7 +1414,7 @@ impl AppState {
             if session_changed && self.link_hover.as_ref().is_some_and(|h| h.id == session.id) {
                 self.link_hover = None;
             }
-            if session_changed && self.link_miss.is_some_and(|(id, _, _)| id == session.id) {
+            if session_changed && self.link_miss.is_some_and(|(id, _, _, _)| id == session.id) {
                 self.link_miss = None;
             }
             if session_changed

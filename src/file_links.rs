@@ -1,6 +1,6 @@
 //! Detect and resolve clickable file references in terminal output:
-//! explicit OSC 8 `file://` destinations and syntax-highlighted file paths
-//! emitted by coding agents.
+//! explicit OSC 8 `file://` destinations and syntax-highlighted deliverable
+//! artifact paths (excluding source code, config files, and `:line` locators).
 
 use std::ops::Range;
 use std::path::Path;
@@ -184,43 +184,12 @@ pub(crate) fn parse_file_url(url: &str, label: &str) -> Option<FileLink> {
     })
 }
 
-fn has_alphabetic_extension(name: &str) -> bool {
-    let Some((stem, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    !stem.is_empty()
-        && !ext.is_empty()
-        && ext.len() <= 12
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-        && ext.bytes().any(|b| b.is_ascii_alphabetic())
-}
-
-fn is_known_extensionless_file(name: &str) -> bool {
-    matches!(
-        name,
-        "Makefile"
-            | "GNUmakefile"
-            | "Dockerfile"
-            | "Containerfile"
-            | "Justfile"
-            | "Rakefile"
-            | "Gemfile"
-            | "Podfile"
-            | "Procfile"
-            | "Vagrantfile"
-            | "LICENSE"
-            | "README"
-            | "CHANGELOG"
-            | "NOTICE"
-            | "AUTHORS"
-            | "CODEOWNERS"
-    )
-}
-
-/// Curated extensions for single-segment highlighted filenames (without `/`).
-/// Excludes common TLDs (`.com`, `.org`, `.net`, `.io`, `.ai`, `.dev`, `.app`)
-/// and arbitrary struct field names so code identifiers do not false-positive.
-fn is_known_bare_extension(name: &str) -> bool {
+/// Curated deliverable / artifact extensions for syntax-highlighted file paths.
+/// Intentionally excludes source code, config files, logs, and extensionless
+/// repo files (e.g. `.rs`, `.py`, `.ts`, `.toml`, `Makefile`) so agent edit
+/// reports do not masquerade as file downloads. Explicit OSC 8 `file://` links
+/// are parsed separately via [`parse_file_url`].
+fn is_deliverable_extension(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
     };
@@ -230,18 +199,36 @@ fn is_known_bare_extension(name: &str) -> bool {
     let ext = ext.to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "rs" | "py"
-            | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "tex"
-            | "bib"
-            | "sty"
-            | "cls"
-            | "pdf"
+        // Documents, spreadsheets, and slides
+        "pdf"
+            | "doc"
+            | "docx"
+            | "ppt"
+            | "pptx"
+            | "xls"
+            | "xlsx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "csv"
+            | "tsv"
+            | "epub"
+            // Images and vector graphics
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "svg"
+            | "svgz"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "avif"
+            | "eps"
+            | "ps"
+            // Archives, installers, and packages
             | "zip"
             | "tar"
             | "gz"
@@ -251,68 +238,25 @@ fn is_known_bare_extension(name: &str) -> bool {
             | "zst"
             | "7z"
             | "rar"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "webp"
-            | "gif"
-            | "svg"
-            | "bmp"
-            | "ico"
-            | "tiff"
-            | "csv"
-            | "tsv"
-            | "json"
-            | "jsonl"
-            | "ndjson"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "xml"
-            | "html"
-            | "htm"
-            | "css"
-            | "scss"
-            | "less"
-            | "md"
-            | "mdx"
-            | "rst"
-            | "txt"
-            | "log"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "fish"
-            | "ps1"
-            | "c"
-            | "h"
-            | "cc"
-            | "cpp"
-            | "cxx"
-            | "hpp"
-            | "hh"
-            | "go"
-            | "java"
-            | "kt"
-            | "swift"
-            | "rb"
-            | "php"
-            | "lua"
-            | "zig"
-            | "nim"
-            | "sql"
-            | "r"
-            | "rmd"
-            | "jl"
-            | "ipynb"
-            | "xlsx"
-            | "xls"
-            | "docx"
-            | "doc"
-            | "pptx"
-            | "ppt"
-            | "odt"
-            | "ods"
+            | "deb"
+            | "rpm"
+            | "dmg"
+            | "pkg"
+            | "apk"
+            | "exe"
+            | "msi"
+            | "appimage"
+            | "whl"
+            // Audio and video
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "ogg"
+            // Data tables, notebooks, ML weights, and binaries
             | "parquet"
             | "feather"
             | "arrow"
@@ -327,42 +271,13 @@ fn is_known_bare_extension(name: &str) -> bool {
             | "onnx"
             | "pkl"
             | "pickle"
+            | "ipynb"
             | "bin"
             | "dat"
-            | "whl"
-            | "deb"
-            | "rpm"
-            | "dmg"
-            | "pkg"
-            | "apk"
-            | "exe"
-            | "msi"
-            | "appimage"
-            | "mp4"
-            | "mov"
-            | "mkv"
-            | "webm"
-            | "mp3"
-            | "wav"
-            | "flac"
-            | "ogg"
-            | "eps"
-            | "ps"
-            | "fig"
-            | "dot"
-            | "lock"
-            | "cfg"
-            | "conf"
-            | "ini"
-            | "env"
-            | "diff"
-            | "patch"
-            | "pem"
-            | "crt"
     )
 }
 
-fn is_plausible_file_path(path: &str, has_location: bool) -> bool {
+fn is_plausible_deliverable_path(path: &str) -> bool {
     if path.is_empty()
         || path.len() > 4096
         || path.ends_with('/')
@@ -374,7 +289,7 @@ fn is_plausible_file_path(path: &str, has_location: bool) -> bool {
         return false;
     }
     let basename = path.rsplit('/').next().unwrap_or(path);
-    if !valid_file_name(basename) {
+    if !valid_file_name(basename) || !is_deliverable_extension(basename) {
         return false;
     }
     if path.starts_with('/')
@@ -402,11 +317,8 @@ fn is_plausible_file_path(path: &str, has_location: bool) -> bool {
         {
             return false;
         }
-        return has_location
-            || has_alphabetic_extension(basename)
-            || is_known_extensionless_file(basename);
     }
-    is_known_bare_extension(basename)
+    true
 }
 
 /// Finds a syntax-highlighted file link covering `(row, col)` on `screen`.
@@ -526,19 +438,16 @@ pub(crate) fn styled_file_at_cell(
     }
 
     let raw_token = &line[tok_start..tok_end];
-    let file = if raw_token
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
-    {
-        parse_file_url(raw_token, raw_token)?
-    } else {
+    let file = {
         let (path_part, location) = split_location(raw_token);
-        if !is_plausible_file_path(path_part, location.is_some()) {
+        // Any `:line` / `#L...` locator indicates a source-code jump target,
+        // not a deliverable file download.
+        if location.is_some() || !is_plausible_deliverable_path(path_part) {
             return None;
         }
         FileLink {
             path: path_part.to_owned(),
-            location,
+            location: None,
             label: raw_token.to_owned(),
         }
     };
@@ -649,44 +558,56 @@ mod tests {
     }
 
     #[test]
-    fn styled_agent_file_paths_match_across_cjk_punctuation_and_line_numbers() {
-        let mut p = parser(4, 120);
+    fn styled_file_links_match_deliverables_and_reject_source_or_line_locators() {
+        let mut p = parser(5, 120);
         p.process(
             concat!(
-                "• 终端内部（\x1b[34msrc/ui/panes.rs\x1b[0m、\x1b[34msrc/render.rs\x1b[0m）\r\n",
-                "\x1b[36;4mcogsci2027/main.tex:8\x1b[0m 以及 \x1b[48;5;236mCargo.toml\x1b[0m。\r\n",
-                "plain src/ui/panes.rs and file:///tmp/x\r\n",
+                "• 产物（\x1b[34mreports/summary.pdf\x1b[0m、\x1b[48;5;236mchart.png\x1b[0m）。\r\n",
+                "源码 \x1b[34msrc/ui/panes.rs\x1b[0m \x1b[36;4mcogsci2027/main.tex:8\x1b[0m \x1b[48;5;236mCargo.toml\x1b[0m \x1b[34m/tmp/app.py\x1b[0m\r\n",
+                "带行号 \x1b[34mreports/summary.pdf:8\x1b[0m \x1b[34mreports/summary.pdf#L12\x1b[0m\r\n",
+                "plain reports/summary.pdf and file:///tmp/report.pdf\r\n",
                 "\x1b[34mread/write\x1b[0m \x1b[34m0/24\x1b[0m \x1b[34mv1.0.0\x1b[0m ",
                 "\x1b[34mself.link_hover\x1b[0m \x1b[34mcogsci2027/backup_6story/\x1b[0m",
             )
             .as_bytes(),
         );
 
-        // Row 0: blue `src/ui/panes.rs` starts after `• 终端内部（` (1 + 1 + 8 + 2 = 12 cols).
-        let (file, cols) = styled_file_at_cell(p.screen(), 0, 14).unwrap();
-        assert_eq!(file.path, "src/ui/panes.rs");
+        // Row 0: blue deliverable `reports/summary.pdf` and highlighted bare `chart.png` match.
+        // `• 产物（` = 1 + 1 + 4 + 2 = 8 cols.
+        let (file, cols) = styled_file_at_cell(p.screen(), 0, 10).unwrap();
+        assert_eq!(file.path, "reports/summary.pdf");
         assert_eq!(file.location, None);
-        assert_eq!(cols, 12..27);
+        assert_eq!(cols, 8..27);
 
-        // Row 1: underlined blue `cogsci2027/main.tex:8` strips `:8` but highlights full token.
-        let (file, cols) = styled_file_at_cell(p.screen(), 1, 5).unwrap();
-        assert_eq!(file.path, "cogsci2027/main.tex");
-        assert_eq!(file.location.as_deref(), Some(":8"));
-        assert_eq!(cols, 0..21);
+        let (file, cols) = styled_file_at_cell(p.screen(), 0, 31).unwrap();
+        assert_eq!(file.path, "chart.png");
+        assert_eq!(cols, 29..38);
 
-        // Row 1: background-highlighted bare filename `Cargo.toml` excludes trailing `。`.
-        let (file, _) = styled_file_at_cell(p.screen(), 1, 29).unwrap();
-        assert_eq!(file.path, "Cargo.toml");
+        // Row 1: source code, LaTeX, config, and absolute `.py` files must NOT match.
+        for col in [7, 25, 48, 60] {
+            assert!(
+                styled_file_at_cell(p.screen(), 1, col).is_none(),
+                "row 1 col {col} (source/config) must not match"
+            );
+        }
 
-        // Row 2: unstyled plain paths never match.
-        assert!(styled_file_at_cell(p.screen(), 2, 8).is_none());
-        assert!(styled_file_at_cell(p.screen(), 2, 30).is_none());
+        // Row 2: `:line` and `#L...` locators must NOT match even on deliverable extensions.
+        for col in [10, 34] {
+            assert!(
+                styled_file_at_cell(p.screen(), 2, col).is_none(),
+                "row 2 col {col} (locator suffix) must not match"
+            );
+        }
 
-        // Row 3: highlighted prose ratios, versions, struct fields, and directories are rejected.
+        // Row 3: unstyled plain paths never match.
+        assert!(styled_file_at_cell(p.screen(), 3, 10).is_none());
+        assert!(styled_file_at_cell(p.screen(), 3, 35).is_none());
+
+        // Row 4: highlighted prose ratios, versions, struct fields, and directories are rejected.
         for col in [2, 12, 18, 28, 45] {
             assert!(
-                styled_file_at_cell(p.screen(), 3, col).is_none(),
-                "col {col} should not match"
+                styled_file_at_cell(p.screen(), 4, col).is_none(),
+                "row 4 col {col} should not match"
             );
         }
     }

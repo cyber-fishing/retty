@@ -1998,45 +1998,87 @@ fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
     let mut rt = runtime(state);
     rt.frame(0.0);
 
+    let shortcut = if cfg!(target_os = "macos") {
+        rune::Mods::CMD
+    } else {
+        rune::Mods::CTRL
+    };
+
     let first_tab = rt.state.focused_id().unwrap();
     let abs_path = target_file.canonicalize().unwrap();
     let abs_str = abs_path.to_string_lossy().into_owned();
     type_text(
         &mut rt,
         &format!(
-            "printf 'PLAIN notes/report.pdf\\nHL (\\033[34mnotes/report.pdf:8\\033[0m)\\nOSC \\033]8;;file://{abs_str}\\007doc\\033]8;;\\007\\n'"
+            "printf 'PLAIN notes/report.pdf\\nCODE (\\033[34msrc/app.rs\\033[0m) LOC (\\033[34mnotes/report.pdf:8\\033[0m)\\nHL (\\033[34mnotes/report.pdf\\033[0m)\\nOSC \\033]8;;file://{abs_str}\\007doc\\033]8;;\\007\\n'"
         ),
     );
     rt.key(KeyEvent::from(Key::Enter));
     assert!(wait(&mut rt, |s| {
         row_of(s, "PLAIN notes/report.pdf").is_some()
-            && row_of(s, "HL (notes/report.pdf:8)").is_some()
+            && row_of(s, "CODE (src/app.rs) LOC (notes/report.pdf:8)").is_some()
+            && row_of(s, "HL (notes/report.pdf)").is_some()
             && row_of(s, "OSC doc").is_some()
     }));
 
-    // 1. Plain unstyled path is ignored.
+    // 1. Plain unstyled path, highlighted source code, and `:line` locators are ignored even with Cmd/Ctrl.
+    rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
     let plain_row = row_of(&rt.state, "PLAIN notes/report.pdf").unwrap();
     let (px, py) = cell_point(&rt, plain_row, 8);
     rt.pointer_move(px, py);
     rt.frame(1.0);
     assert!(rt.state.link_hover.is_none());
 
-    // 2. Syntax-highlighted relative path with `:8` opens confirmation, never open_url.
-    let hl_row = row_of(&rt.state, "HL (notes/report.pdf:8)").unwrap();
+    let code_row = row_of(&rt.state, "CODE (src/app.rs) LOC (notes/report.pdf:8)").unwrap();
+    let (cx, cy) = cell_point(&rt, code_row, 8);
+    rt.pointer_move(cx, cy);
+    rt.frame(1.1);
+    assert!(
+        rt.state.link_hover.is_none(),
+        "highlighted source file must not appear as downloadable file link"
+    );
+    let (lx, ly) = cell_point(&rt, code_row, 25);
+    rt.pointer_move(lx, ly);
+    rt.frame(1.2);
+    assert!(
+        rt.state.link_hover.is_none(),
+        "highlighted `:line` locator must not appear as downloadable file link"
+    );
+
+    // 2. Passive hover & bare click on deliverable file or OSC 8 file:// never flash preview or trigger download.
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
+    let hl_row = row_of(&rt.state, "HL (notes/report.pdf)").unwrap();
     let (hx, hy) = cell_point(&rt, hl_row, 6);
     rt.pointer_move(hx, hy);
+    rt.frame(1.4);
+    assert!(rt.state.link_hover.is_none());
+    assert!(rt.find("link-preview").is_none());
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
     rt.frame(1.5);
+    assert!(rt.state.pending_file_send.is_none());
+
+    // Pressing Cmd/Ctrl while resting on the deliverable reveals preview; releasing clears it.
+    rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
+    rt.frame(1.6);
     assert!(rt.find("link-feedback-0").is_some());
-    assert_eq!(rt.state.link_hover.as_ref().unwrap().cols, 4..22);
+    assert_eq!(rt.state.link_hover.as_ref().unwrap().cols, 4..20);
     assert!(
         rt.state
             .link_preview()
             .is_some_and(|preview| preview.ends_with("/notes/report.pdf"))
     );
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
+    rt.frame(1.7);
+    assert!(rt.state.link_hover.is_none());
+    assert!(rt.find("link-preview").is_none());
 
+    // Cmd/Ctrl + click on deliverable opens confirmation, never open_url.
+    rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
+    rt.frame(2.0);
     rt.pointer_down(hx, hy);
     rt.pointer_up(hx, hy);
-    rt.frame(2.0);
+    rt.frame(2.1);
     assert!(rt.take_url_requests().is_empty());
     assert!(rt.state.pending_file_send.is_some());
     assert!(rt.find("file-send-prompt").is_some());
@@ -2045,6 +2087,7 @@ fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
     assert_eq!(focused_key(&rt).as_deref(), Some("file-send-cancel"));
 
     // Plain Enter must not accidentally send; Escape cancels cleanly.
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
     rt.key(KeyEvent::from(Key::Enter));
     rt.frame(2.2);
     assert!(rt.state.pending_file_send.is_some());
@@ -2053,30 +2096,49 @@ fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
     assert!(rt.state.pending_file_send.is_none());
     assert!(rt.state.inbox.entries.is_empty());
 
-    // 3. Explicit OSC 8 file:// link opens confirmation, cleared by tab switch.
+    // 3. Explicit OSC 8 file:// link stays silent on bare hover/click, opens confirmation on Cmd/Ctrl+Click.
     let osc_row = row_of(&rt.state, "OSC doc").unwrap();
     let (ox, oy) = cell_point(&rt, osc_row, 5);
+    rt.pointer_move(ox, oy);
+    rt.frame(2.8);
+    assert!(rt.state.link_hover.is_none());
     rt.pointer_down(ox, oy);
     rt.pointer_up(ox, oy);
-    rt.frame(3.0);
+    rt.frame(2.9);
+    assert!(rt.state.pending_file_send.is_none());
+
+    rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
+    rt.frame(3.5);
+    assert!(
+        rt.state
+            .link_preview()
+            .is_some_and(|preview| preview == abs_str)
+    );
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(3.6);
     assert!(rt.take_url_requests().is_empty());
     assert_eq!(
         rt.state.pending_file_send.as_ref().map(|p| p.path.as_str()),
         Some(abs_str.as_str())
     );
     rt.state.add_terminal();
-    rt.frame(3.2);
+    rt.frame(3.8);
     assert!(rt.state.pending_file_send.is_none());
     rt.state.activate_terminal(first_tab);
-    rt.frame(3.4);
+    rt.frame(4.0);
 
     // 4. Confirming sends the file through Retty into the inbox with intact contents.
+    rt.physical_input(rune::PhysicalInput::Modifiers(shortcut));
+    rt.pointer_move(hx, hy);
+    rt.frame(4.5);
     rt.pointer_down(hx, hy);
     rt.pointer_up(hx, hy);
-    rt.frame(4.0);
+    rt.frame(4.6);
     assert!(rt.state.pending_file_send.is_some());
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
     press_button(&mut rt, "file-send-confirm");
-    rt.frame(4.1);
+    rt.frame(4.7);
     assert!(rt.state.pending_file_send.is_none());
     assert!(
         wait(&mut rt, |s| {
