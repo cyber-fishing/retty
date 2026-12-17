@@ -273,5 +273,6 @@ RETTY_TEST_COMPRESSION=1 scripts/test-ssh.sh
 更多设计与内部协议说明
 
 - [产品设计](docs/design.md)
+- [架构与状态约束](docs/architecture.md)
 - [daemon 协议与生命周期](daemon/README.md)
 - [网络通道](net/README.md)
