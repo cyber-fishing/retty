@@ -387,7 +387,7 @@ fn remote_links_create_forwards_and_render_in_tools_panel() {
             .find(&format!("forward-close-{}", mapping.id))
             .is_some()
     );
-    assert!(window.find("toggle-share").is_some());
+    assert_eq!(window.find("toggle-share").is_some(), cfg!(unix));
 
     let mappings = window.state.forwards.list();
     for (index, mapping) in mappings.iter().enumerate() {
@@ -424,7 +424,11 @@ fn bad_config_and_unavailable_daemon_do_not_silently_reset_the_user() {
         assert_eq!(std::fs::read(&path).unwrap(), b"broken");
         std::fs::remove_file(path).unwrap();
     }
-    AppConfig::default().save(&file).unwrap();
+    let cfg = AppConfig {
+        persist_sessions: true,
+        ..AppConfig::default()
+    };
+    cfg.save(&file).unwrap();
     let state = AppState::open(dir.path().into(), || Err("不可用".into()));
     assert!(
         state

@@ -1382,6 +1382,7 @@ impl AppState {
             changed = true;
         }
         let mut more = false;
+        let mut active_tab_titles_changed = false;
         let terminal_active = self.terminal_active();
         let colors = self.terminal_colors();
         let session_count = self.sessions.len();
@@ -1395,7 +1396,14 @@ impl AppState {
             let index = (self.drain_cursor + offset) % session_count;
             let session = &mut self.sessions[index];
             session.set_palette(colors);
+            let title_rev_before = (session.page_id == self.config.active_page_id)
+                .then(|| session.tab_title_revision());
             let (session_changed, session_more) = session.drain_output_within(&mut drain_budget);
+            if let Some(before) = title_rev_before
+                && session.tab_title_revision() != before
+            {
+                active_tab_titles_changed = true;
+            }
             session.report_focus(terminal_active && Some(session.id) == focused);
             if let Some(delay) = session.sync_delay() {
                 tx.wake_after(delay);
@@ -1616,6 +1624,13 @@ impl AppState {
                 });
                 changed = true;
             }
+        } else if active_tab_titles_changed
+            && self.renaming.is_none()
+            && matches!(self.panel, Panel::None)
+            && let Some(id) = self.focused_id()
+        {
+            // Keep the active tab revealed if an earlier tab widens on a late OSC title/cwd update.
+            tx.scroll_into_view(format!("terminal-tab-{id}"));
         }
         changed
     }

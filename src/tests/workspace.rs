@@ -407,6 +407,47 @@ fn a_single_tab_stays_compact_and_new_tabs_scroll_into_view() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn late_osc_title_growth_on_earlier_tab_keeps_focused_tab_in_view() {
+    let mut rt = runtime(state_with_terminal());
+    rt.set_viewport((620.0, 400.0), 1.0);
+    rt.frame(0.0);
+    rt.frame(0.5);
+    let first = rt.state.focused_id().unwrap();
+    for _ in 0..8 {
+        rt.state.add_terminal();
+        rt.frame(0.2);
+    }
+    rt.frame(0.5);
+    let last = rt.state.focused_id().unwrap();
+    // Simulate an earlier tab emitting a long OSC 0 title after the newest tab
+    // has already been scrolled into view.
+    let session = rt
+        .state
+        .sessions
+        .iter_mut()
+        .find(|s| s.id == first)
+        .unwrap();
+    session.send(b"printf '\\033]0;very-long-program-title-that-widens-first-tab\\007'\r");
+    assert!(
+        wait(&mut rt, |s| {
+            s.session(first)
+                .and_then(|s| s.program_title())
+                .is_some_and(|t| t.contains("very-long-program-title"))
+        }),
+        "earlier tab never received OSC 0 title"
+    );
+    rt.frame(0.5);
+    let (center, _) = rt.find(&format!("terminal-tab-{last}")).unwrap();
+    let (close, _) = rt.find(&format!("close-tab-{last}")).unwrap();
+    let (plus, _) = rt.find("add-terminal").unwrap();
+    assert!(
+        0.0 < center && center < close && close < plus && plus < 620.0,
+        "focused tab pushed out of strip: center {center} close {close} plus {plus}"
+    );
+}
+
 #[test]
 fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     let mut config = local_config();

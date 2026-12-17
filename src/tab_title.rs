@@ -86,9 +86,15 @@ fn shell_name(shell: &str) -> String {
 }
 
 fn looks_like_context(title: &str, cwd: &Path, home: &Path) -> bool {
-    let first = title.split_whitespace().next().unwrap_or_default();
-    if first.starts_with(['/', '~', '\\']) || first.contains(":\\") {
-        return true;
+    let candidate = title.strip_prefix("Select ").unwrap_or(title);
+    let after_label = candidate
+        .split_once(": ")
+        .map_or(candidate, |(_, rest)| rest.trim_start());
+    for probe in [candidate, after_label] {
+        let first = probe.split_whitespace().next().unwrap_or_default();
+        if first.starts_with(['/', '~', '\\']) || first.contains(":\\") {
+            return true;
+        }
     }
     // The widespread `user@host: ~/directory` shell title identifies a place,
     // not the foreground program. Keep the host from the launch target instead.
@@ -389,5 +395,38 @@ mod tests {
         assert_eq!(titles[&5], "审查讲稿 · docs");
         assert_eq!(titles[&6], "vite · web");
         assert_eq!(titles[&7], "zsh · retty");
+    }
+
+    #[test]
+    fn windows_console_prefix_paths_are_treated_as_context() {
+        let titles = titles(&[
+            make(
+                1,
+                r"C:\Windows\system32\cmd.exe",
+                Some(r"Administrator: C:\Windows\system32\cmd.exe"),
+                "/work/alpha",
+                None,
+            ),
+            make(
+                2,
+                r"C:\Windows\system32\cmd.exe",
+                Some(r"Select C:\Windows\system32\cmd.exe"),
+                "/work/beta",
+                None,
+            ),
+            make(
+                3,
+                r"C:\Windows\system32\cmd.exe",
+                Some(r"管理员: C:\Windows\system32\cmd.exe"),
+                "/work/gamma",
+                None,
+            ),
+        ]);
+        assert!(!titles[&1].starts_with("Administrator"));
+        assert!(!titles[&2].starts_with("Select"));
+        assert!(!titles[&3].starts_with("管理员"));
+        assert!(titles[&1].contains("alpha"));
+        assert!(titles[&2].contains("beta"));
+        assert!(titles[&3].contains("gamma"));
     }
 }

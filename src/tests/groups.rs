@@ -181,6 +181,10 @@ fn multiple_groups_can_be_edited_and_closed_without_stealing_members() {
     rt.frame(1.);
     rt.key(Key::Command('w').into());
     rt.frame(1.5);
+    if rt.state.closing.is_some() {
+        rt.state.confirm_removal();
+        rt.frame(0.2);
+    }
     assert_eq!(rt.state.visible_ids(), [d]);
     assert_eq!(rt.state.active_view().units(), [a, d, e]);
     assert!(rt.state.session(b).is_none());

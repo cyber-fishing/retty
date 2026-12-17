@@ -843,7 +843,7 @@ mod tests {
         assert_eq!(config.pages.len(), 1);
         assert_eq!(config.pages[0].machine_id, "local");
         assert!(config.pages[0].is_root());
-        assert!(config.persist_sessions);
+        assert_eq!(config.persist_sessions, cfg!(unix));
     }
 
     #[test]
@@ -1017,7 +1017,7 @@ mod tests {
                 ..Machine::local()
             }
         );
-        assert!(config.persist_sessions);
+        assert_eq!(config.persist_sessions, cfg!(unix));
     }
 
     #[test]

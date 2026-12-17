@@ -270,6 +270,8 @@ pub struct Tracker {
     title: Option<String>,
     /// Directory reported by the shell with OSC 7.
     cwd: Option<PathBuf>,
+    /// Incremented whenever OSC 0/2 title or OSC 7 cwd changes.
+    title_revision: u64,
     /// Most recent OSC 52 clipboard write and its sequence number.
     clipboard: Option<(u64, String)>,
     bell: u64,
@@ -283,7 +285,11 @@ pub struct Tracker {
 impl retty_vt::Callbacks for Tracker {
     fn set_window_title(&mut self, _: &mut retty_vt::Screen, title: &[u8]) {
         let title = String::from_utf8_lossy(title).trim().to_owned();
-        self.title = (!title.is_empty()).then_some(title);
+        let next = (!title.is_empty()).then_some(title);
+        if self.title != next {
+            self.title = next;
+            self.title_revision = self.title_revision.wrapping_add(1);
+        }
     }
 
     fn unhandled_csi(
@@ -339,8 +345,10 @@ impl retty_vt::Callbacks for Tracker {
         }
         if let [b"7", url, ..] = params
             && let Some(path) = osc7_path(&String::from_utf8_lossy(url))
+            && self.cwd.as_ref() != Some(&path)
         {
             self.cwd = Some(path);
+            self.title_revision = self.title_revision.wrapping_add(1);
         }
     }
 
@@ -1266,6 +1274,9 @@ impl TerminalSession {
             next.process(b"\x1b[?1049h");
         }
         next.process(frame.vt.as_bytes());
+        let prev_title = self.parser.callbacks().title.as_deref();
+        let prev_cwd = self.parser.callbacks().cwd.as_deref();
+        let prev_title_rev = self.parser.callbacks().title_revision;
         let (screen, tracker) = next.screen_and_callbacks_mut();
         tracker.links.restore_on(screen, &frame.links);
         self.pictures.remote.clone_from(&frame.pictures);
@@ -1275,6 +1286,12 @@ impl TerminalSession {
         } else {
             frame.cwd.clone().or_else(|| frame.session.cwd.clone())
         };
+        tracker.title_revision =
+            if tracker.title.as_deref() != prev_title || tracker.cwd.as_deref() != prev_cwd {
+                prev_title_rev.wrapping_add(1)
+            } else {
+                prev_title_rev
+            };
         tracker.clipboard = frame.clipboard.clone();
         tracker.bell = frame.bell;
         tracker.program = frame.program;
@@ -1481,6 +1498,11 @@ impl TerminalSession {
     /// The title the program set (OSC 0/2), if any.
     pub fn program_title(&self) -> Option<&str> {
         self.parser.callbacks().title.as_deref()
+    }
+
+    /// Monotonic counter bumped when OSC 0/2 title or OSC 7 cwd changes.
+    pub fn tab_title_revision(&self) -> u64 {
+        self.parser.callbacks().title_revision
     }
 
     #[cfg(unix)]
@@ -2700,11 +2722,15 @@ mod tests {
                 .args
                 .contains(&retty_net::compression_option().to_string())
         );
-        assert!(launch.args.contains(&"ControlMaster=auto".to_owned()));
-        assert!(
+        assert_eq!(
+            launch.args.contains(&"ControlMaster=auto".to_owned()),
+            cfg!(unix)
+        );
+        assert_eq!(
             launch
                 .args
-                .contains(&"ControlPath=/tmp/retty-x/abc".to_owned())
+                .contains(&"ControlPath=/tmp/retty-x/abc".to_owned()),
+            cfg!(unix)
         );
         assert!(launch.args.windows(2).any(|pair| pair == ["-p", "2222"]));
         assert!(

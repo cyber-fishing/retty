@@ -73,7 +73,7 @@ pub(super) fn signal(
     }
 }
 
-fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
+fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let view = state.current_view()?;
     let session = state.session(id)?;
     let group = view.group_of(id);
@@ -179,7 +179,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize) -> Option<El> {
         .label(help.clone())
         .h(32.)
         .min_w(88.)
-        .max_w(260.)
+        .max_w(max_w)
         .pl(10.)
         .pr(5.)
         .gap(6.)
@@ -521,11 +521,12 @@ pub(super) fn tab_bar(
         .h(36.)
         .gap(2.)
         .center_y();
+    let tab_max_w = (width - chrome.leading - chrome.trailing - 170.).clamp(112., 260.);
     if let Some(view) = state.current_view() {
         let units = view.units();
         let focused = state.focused_id();
         for (idx, id) in units.iter().copied().enumerate() {
-            if let Some(item) = tab(ui, state, id) {
+            if let Some(item) = tab(ui, state, id, tab_max_w) {
                 strip = strip.child(item);
                 let current_active = focused == Some(id);
                 let next_active = units

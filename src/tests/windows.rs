@@ -17,7 +17,8 @@ fn windows_conpty_cmd_runs_commands_resizes_and_exits_cleanly() {
     rt.frame(0.0);
 
     // Execute computed arithmetic through cmd.exe so echoed input cannot match.
-    send_line(&mut rt, "set /a R=19+23 && call echo WIN_SUM_%R%");
+    // Redirect `set /a` stdout to `nul` because cmd.exe prints the numeric result without a newline.
+    send_line(&mut rt, "set /a R=19+23 >nul && call echo WIN_SUM_%R%");
     assert!(
         wait(&mut rt, |s| has_result_line(&screen(s), "WIN_SUM_42")),
         "cmd.exe ConPTY output missing:\n{}",
@@ -91,13 +92,34 @@ fn windows_conpty_powershell_utf8_and_ctrl_c_work() {
 
     // Verify Ctrl+C interrupts a long sleep and returns control to PowerShell.
     send_line(&mut rt, "Start-Sleep -Seconds 30");
-    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        wait(&mut rt, |s| screen(s).contains("Start-Sleep")),
+        "Start-Sleep command was not echoed:\n{}",
+        screen(&rt.state)
+    );
+    std::thread::sleep(Duration::from_millis(250));
     rt.frame(0.1);
     rt.key(KeyEvent {
         key: Key::Text("c".into()),
         mods: rune::Mods::CTRL,
     });
     rt.frame(0.1);
+    // Wait for PowerShell's prompt to return after Ctrl+C before sending the next command;
+    // Windows ConPTY flushes type-ahead input while processing CTRL_C_EVENT.
+    assert!(
+        wait(&mut rt, |s| {
+            let text = screen(s);
+            text.lines()
+                .skip_while(|line| !line.contains("Start-Sleep"))
+                .skip(1)
+                .any(|line| {
+                    let trimmed = line.trim();
+                    trimmed.starts_with("PS ") && trimmed.ends_with('>')
+                })
+        }),
+        "PowerShell prompt did not return after Ctrl+C:\n{}",
+        screen(&rt.state)
+    );
     send_line(&mut rt, "'PS_RECOVERED_' + (1+1)");
     assert!(
         wait(&mut rt, |s| has_result_line(&screen(s), "PS_RECOVERED_2")),

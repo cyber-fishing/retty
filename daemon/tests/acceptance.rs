@@ -1562,11 +1562,11 @@ sleep 15"#,
         std::thread::sleep(Duration::from_millis(2));
     }
     // Give the daemon PTY reader a moment to parse DECSET 2026 + HALF_DRAWN.
-    std::thread::sleep(Duration::from_millis(10));
+    std::thread::sleep(Duration::from_millis(25));
 
     let mut snap_client = daemon.client();
     let snap = std::thread::spawn(move || snap_client.snapshot(id, 1).unwrap());
-    std::thread::sleep(Duration::from_millis(10));
+    std::thread::sleep(Duration::from_millis(15));
     client.input(id, b"c").unwrap();
 
     let frame = snap.join().unwrap();

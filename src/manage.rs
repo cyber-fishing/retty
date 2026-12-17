@@ -2163,7 +2163,15 @@ mod tests {
             persist_sessions: false,
             ..AppConfig::default()
         };
-        config.machines[0].shell = Some("/bin/sh".into());
+        #[cfg(unix)]
+        {
+            config.machines[0].shell = Some("/bin/sh".into());
+        }
+        #[cfg(windows)]
+        {
+            config.machines[0].shell =
+                Some(std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into()));
+        }
         config.pages[0].cwd = std::env::temp_dir();
         AppState::with_config(config)
     }

@@ -901,7 +901,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        assert_eq!(tcp("127.0.0.1", port), Reading::Unreachable);
+        let refused = tcp("127.0.0.1", port);
+        if cfg!(windows) {
+            // Windows loopback TCP SYN retries take ~1–2s before returning WSAECONNREFUSED,
+            // which exceeds CONNECT_TIMEOUT (700ms).
+            assert!(
+                matches!(refused, Reading::Unreachable | Reading::TimedOut),
+                "unexpected reading for closed loopback port: {refused:?}"
+            );
+        } else {
+            assert_eq!(refused, Reading::Unreachable);
+        }
     }
 
     #[test]

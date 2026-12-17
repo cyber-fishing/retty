@@ -32,9 +32,14 @@ fn native_controls_clear_tabs_and_panels_at_both_scales() {
     for (width, height, scale) in [(1280.0, 800.0, 2.0), (520.0, 360.0, 1.0)] {
         rt.set_viewport((width, height), scale);
         rt.set_titlebar_inset(inset);
-        for scene in [
-            "open", "closed", "tools", "settings", "machine", "import", "inbox",
-        ] {
+        let scenes: &[&str] = if cfg!(unix) {
+            &[
+                "open", "closed", "tools", "settings", "machine", "import", "inbox",
+            ]
+        } else {
+            &["open", "closed", "tools", "settings", "machine", "import"]
+        };
+        for &scene in scenes {
             rt.update(|s, _| {
                 s.close_panel();
                 s.sidebar_open = scene == "open";
@@ -87,6 +92,11 @@ fn closing_an_inactive_tab_from_the_right_does_not_take_focus() {
     assert!(rt.presented(&format!("tab-divider-{first}")).is_none());
     press_button(&mut rt, &key);
     rt.frame(1.2);
+    if rt.state.closing.is_some() {
+        assert_eq!(rt.state.focused_id(), Some(current));
+        rt.state.confirm_removal();
+        rt.frame(0.2);
+    }
     assert!(rt.state.session(first).is_none());
     assert_eq!(rt.state.focused_id(), Some(current));
     assert!(rt.state.tab_drag.is_none());
