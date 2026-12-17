@@ -559,6 +559,15 @@ pub fn format_prefs_hook_output(
         };
     }
 
+    if let Some(obj) = stdin_json.and_then(Value::as_object)
+        && crate::capture::is_subagent_hook_event(obj)
+    {
+        return match format {
+            PrefsHookFormat::Plain => String::new(),
+            _ => "{}".to_owned(),
+        };
+    }
+
     // For Antigravity `PreInvocation`, debounce to `invocationNum == 0` so we inject once per turn.
     if let Some(obj) = stdin_json.and_then(Value::as_object)
         && obj.get("hookEventName").and_then(Value::as_str) == Some("PreInvocation")
@@ -651,11 +660,74 @@ fn current_session() -> io::Result<SessionId> {
         .ok_or_else(||invalid_input("missing or malformed RETTY_SESSION_ID; start the Agent in a managed Retty terminal"))
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum HookRegisterDecision {
+    SkipSubagent,
+    Proceed {
+        conversation_id: Option<String>,
+        protect_existing_binding: bool,
+    },
+}
+
+fn evaluate_register_hook_stdin(raw: &str) -> HookRegisterDecision {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return HookRegisterDecision::Proceed {
+            conversation_id: None,
+            protect_existing_binding: false,
+        };
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        return HookRegisterDecision::Proceed {
+            conversation_id: None,
+            protect_existing_binding: false,
+        };
+    };
+    if crate::capture::is_subagent_hook_event(&obj) {
+        return HookRegisterDecision::SkipSubagent;
+    }
+    let conversation_id = crate::capture::extract_conversation_id(&obj);
+    let is_session_start = obj
+        .get("hookEventName")
+        .or_else(|| obj.get("hook_event_name"))
+        .and_then(Value::as_str)
+        .is_some_and(|ev| ev.eq_ignore_ascii_case("SessionStart"));
+    let protect_existing_binding = is_session_start
+        && !crate::capture::has_explicit_user_input(&obj)
+        && crate::capture::transcript_role_from_hook(&obj)
+            != crate::capture::TranscriptRole::MainUser;
+    HookRegisterDecision::Proceed {
+        conversation_id,
+        protect_existing_binding,
+    }
+}
+
+fn register_session_with_guard(
+    client: &mut Client,
+    profile: AgentProfile,
+    ensure: bool,
+    if_unbound: bool,
+) -> io::Result<Option<AgentProfile>> {
+    if if_unbound {
+        let existing_other = client.agents()?.into_iter().any(|a| {
+            a.session_id == profile.session_id
+                && a.id == profile.id
+                && a.fail_count() == 0
+                && a.agent_session_id.is_some()
+                && a.agent_session_id != profile.agent_session_id
+        });
+        if existing_other {
+            return Ok(None);
+        }
+    }
+    client.register_session_agent(profile, ensure).map(Some)
+}
+
 pub fn register_cli(
     mut args: impl Iterator<Item = OsString>,
     explicit_socket: Option<&Path>,
 ) -> io::Result<()> {
-    let usage = "usage: retty register --name NAME [--id ID] [--agent-session-id ID] [--ensure] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
+    let usage = "usage: retty register --name NAME [--id ID] [--agent-session-id ID] [--ensure] [--hook-stdin] [--if-unbound] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
     let mut id = String::new();
     let mut name = String::new();
     let mut version: Option<String> = None;
@@ -665,6 +737,8 @@ pub fn register_cli(
     let mut hook_path: Option<String> = None;
     let mut capabilities: Vec<String> = Vec::new();
     let mut ensure = false;
+    let mut hook_stdin = false;
+    let mut if_unbound = false;
     let mut agent_session_id = None;
     let mut verify_source: Option<String> = None;
     let mut json_mode = false;
@@ -681,6 +755,10 @@ pub fn register_cli(
             agent_session_id = Some(v.to_owned());
         } else if arg == "--ensure" {
             ensure = true;
+        } else if arg == "--hook-stdin" {
+            hook_stdin = true;
+        } else if arg == "--if-unbound" {
+            if_unbound = true;
         } else if arg == "--name" {
             name = next_utf8(&mut args, "--name")?;
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--name=")) {
@@ -742,6 +820,40 @@ pub fn register_cli(
         return Err(invalid_input(&format!("--name is required\n{usage}")));
     }
 
+    if hook_stdin && verify_source.as_deref() == Some("-") {
+        return Err(invalid_input(
+            "--hook-stdin cannot be combined with --verify-json -",
+        ));
+    }
+
+    if hook_stdin {
+        let mut raw = String::new();
+        if !io::stdin().is_terminal() {
+            let _ = io::stdin()
+                .take(MAX_HOOK_STDIN_BYTES)
+                .read_to_string(&mut raw);
+        }
+        match evaluate_register_hook_stdin(&raw) {
+            HookRegisterDecision::SkipSubagent => {
+                if json_mode {
+                    println!("{{}}");
+                }
+                return Ok(());
+            }
+            HookRegisterDecision::Proceed {
+                conversation_id,
+                protect_existing_binding,
+            } => {
+                if agent_session_id.is_none() {
+                    agent_session_id = conversation_id;
+                }
+                if protect_existing_binding {
+                    if_unbound = true;
+                }
+            }
+        }
+    }
+
     let session = current_session()?;
     let checks = match verify_source.as_deref() {
         Some("-") => {
@@ -797,7 +909,13 @@ pub fn register_cli(
             "session registration requires Retty daemon protocol 15 or later; reconnect to upgrade",
         ));
     }
-    let registered = client.register_session_agent(profile, ensure)?;
+    let Some(registered) = register_session_with_guard(&mut client, profile, ensure, if_unbound)?
+    else {
+        if json_mode {
+            println!("{{}}");
+        }
+        return Ok(());
+    };
     if registered.session_id != session_id
         || registered.agent_session_id != agent_session_id
         || registered.binding_id.is_some() != agent_session_id.is_some()
@@ -1375,5 +1493,161 @@ mod tests {
                 assert!(reg.list().iter().any(|a| a == expected_s3));
             }
         }
+    }
+
+    #[test]
+    fn subagent_hooks_skip_prefs_and_never_hijack_bound_pty() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub_transcript = dir.path().join("sub_transcript.jsonl");
+        let mut f = fs::File::create(&sub_transcript).unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=main-conv content=Investigate"}}"#
+        )
+        .unwrap();
+
+        let main_transcript = dir.path().join("main_transcript.jsonl");
+        let mut f2 = fs::File::create(&main_transcript).unwrap();
+        writeln!(
+            f2,
+            r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFix bug\n</USER_REQUEST>"}}"#
+        )
+        .unwrap();
+
+        // 1. Subagent hook payload with Antigravity transcript skips prefs & register.
+        let sub_payload = serde_json::json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "sub-conv-1",
+            "transcriptPath": sub_transcript.display().to_string(),
+            "lastUserInput": "",
+        });
+        assert_eq!(
+            format_prefs_hook_output(
+                "Be concise",
+                PrefsHookFormat::InjectSteps,
+                None,
+                Some(&sub_payload),
+            ),
+            "{}"
+        );
+        assert_eq!(
+            evaluate_register_hook_stdin(&sub_payload.to_string()),
+            HookRegisterDecision::SkipSubagent
+        );
+
+        // 2. Unverified SessionStart (transcript not written yet & empty lastUserInput)
+        //    sets `protect_existing_binding = true` so a subagent launching before step 0
+        //    hits disk still cannot steal an active PTY binding.
+        let unverified_start = serde_json::json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "sub-conv-2",
+            "transcriptPath": dir.path().join("missing.jsonl").display().to_string(),
+            "lastUserInput": "",
+        });
+        assert_eq!(
+            evaluate_register_hook_stdin(&unverified_start.to_string()),
+            HookRegisterDecision::Proceed {
+                conversation_id: Some("sub-conv-2".into()),
+                protect_existing_binding: true,
+            }
+        );
+
+        // 3. Genuine PreInvocation with real user input proceeds WITHOUT `protect_existing_binding`,
+        //    allowing main conversation resume/takeover and self-healing.
+        let main_pre = serde_json::json!({
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "conversationId": "main-conv-2",
+            "transcriptPath": main_transcript.display().to_string(),
+            "lastUserInput": "Fix bug",
+        });
+        assert_eq!(
+            evaluate_register_hook_stdin(&main_pre.to_string()),
+            HookRegisterDecision::Proceed {
+                conversation_id: Some("main-conv-2".into()),
+                protect_existing_binding: false,
+            }
+        );
+        assert!(
+            format_prefs_hook_output(
+                "Be concise",
+                PrefsHookFormat::InjectSteps,
+                None,
+                Some(&main_pre),
+            )
+            .contains("Be concise")
+        );
+
+        // 4. End-to-end daemon guard: `if_unbound` binds an empty PTY, refuses to hijack a PTY
+        //    already bound to another conversation, and allows explicit main takeover when false.
+        let sock = dir.path().join("daemon.sock");
+        let sock_bg = sock.clone();
+        std::thread::spawn(move || crate::run_blocking(&sock_bg));
+        let mut client = loop {
+            if let Ok(c) = Client::connect(&sock) {
+                break c;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let pty = client
+            .create(crate::CreateSpec {
+                cwd: Some(dir.path().to_path_buf()),
+                size: crate::Size { rows: 24, cols: 80 },
+                shell: Some(PathBuf::from("/bin/sh")),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+
+        let make = |conv: &str| AgentProfile {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            version: Some("1.5.32".into()),
+            session_id: Some(pty),
+            agent_session_id: Some(conv.into()),
+            binding_id: None,
+            hook_mode: "turn-end-hook".into(),
+            prefs_mode: "hook-inject".into(),
+            skill_path: None,
+            hook_path: None,
+            capabilities: vec!["conversation-binding".into()],
+            checks: vec![],
+            updated_at: 1,
+        };
+
+        // Main binds empty PTY even with `if_unbound = true`.
+        let main1 = register_session_with_guard(&mut client, make("main-1"), true, true)
+            .unwrap()
+            .expect("empty PTY must accept initial SessionStart binding");
+        let main1_bid = main1.binding_id.unwrap();
+
+        // Unverified subagent `SessionStart` (`if_unbound = true`) MUST NOT hijack `main-1`.
+        let hijacked = register_session_with_guard(&mut client, make("sub-2"), true, true).unwrap();
+        assert!(
+            hijacked.is_none(),
+            "unverified SessionStart must not steal active PTY binding"
+        );
+        let active = client.agents().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].agent_session_id.as_deref(), Some("main-1"));
+        assert_eq!(active[0].binding_id, Some(main1_bid));
+
+        // Same main conversation re-ensuring on `PreInvocation (invocationNum == 0)` is idempotent
+        // and preserves the exact `binding_id`.
+        let re_ensured = register_session_with_guard(&mut client, make("main-1"), true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(re_ensured.binding_id, Some(main1_bid));
+
+        // Explicit new main conversation on `PreInvocation` (`if_unbound = false`) cleanly takes over.
+        let main2 = register_session_with_guard(&mut client, make("main-2"), true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(main2.agent_session_id.as_deref(), Some("main-2"));
+        assert_ne!(main2.binding_id, Some(main1_bid));
+
+        let _ = client.shutdown(true);
     }
 }

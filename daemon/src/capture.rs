@@ -20,8 +20,16 @@ use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const MAX_HOOK_STDIN_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
 const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 const TRUNCATED_SUFFIX: &str = "\n\n…(truncated at 256 KiB)";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TranscriptRole {
+    MainUser,
+    Subagent,
+    Unknown,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExtractedReply {
@@ -345,6 +353,9 @@ fn clean_user_prompt(raw: &str) -> Option<String> {
 }
 
 fn should_skip_event(obj: &serde_json::Map<String, Value>) -> bool {
+    if is_subagent_hook_event(obj) {
+        return true;
+    }
     if let Some(reason) = obj
         .get("terminationReason")
         .or_else(|| obj.get("termination_reason"))
@@ -365,6 +376,159 @@ fn should_skip_event(obj: &serde_json::Map<String, Value>) -> bool {
         return true;
     }
     false
+}
+
+/// Extracts the native harness conversation/session ID from a hook JSON object.
+pub(crate) fn extract_conversation_id(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["conversationId", "sessionId", "session_id"] {
+        if let Some(id) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+/// Returns `true` when the hook payload carries a non-empty user prompt.
+pub(crate) fn has_explicit_user_input(obj: &serde_json::Map<String, Value>) -> bool {
+    extract_prompt_from_object(obj).is_some()
+}
+
+/// Inspects the first non-empty JSONL line of a transcript file (bounded to 64 KiB) to classify
+/// whether the conversation was started by a real user or spawned as a subagent.
+pub(crate) fn inspect_transcript_role(path: &Path) -> TranscriptRole {
+    let candidate = sibling_full_transcript(path)
+        .filter(|full| full.is_file())
+        .unwrap_or_else(|| path.to_path_buf());
+    let Ok(file) = File::open(&candidate) else {
+        return TranscriptRole::Unknown;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_TRANSCRIPT_HEAD_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return TranscriptRole::Unknown;
+    }
+    let head = String::from_utf8_lossy(&buf);
+    for line in head.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(first)) = serde_json::from_str::<Value>(trimmed) else {
+            return TranscriptRole::Unknown;
+        };
+        if is_user_boundary(&first) {
+            return TranscriptRole::MainUser;
+        }
+        if is_subagent_transcript_step0(&first) {
+            return TranscriptRole::Subagent;
+        }
+        return TranscriptRole::Unknown;
+    }
+    TranscriptRole::Unknown
+}
+
+pub(crate) fn transcript_role_from_hook(obj: &serde_json::Map<String, Value>) -> TranscriptRole {
+    let Some(path) = obj
+        .get("transcriptPath")
+        .or_else(|| obj.get("transcript_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return TranscriptRole::Unknown;
+    };
+    inspect_transcript_role(Path::new(path))
+}
+
+fn is_subagent_transcript_step0(obj: &serde_json::Map<String, Value>) -> bool {
+    let source = obj.get("source").and_then(Value::as_str);
+    let kind = obj.get("type").and_then(Value::as_str);
+    if source != Some("SYSTEM") || kind != Some("SYSTEM_MESSAGE") {
+        return false;
+    }
+    let step_zero = obj.get("step_index").and_then(Value::as_u64) == Some(0);
+    let content = obj
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    step_zero || content.contains("sender=") || content.contains("[Message]")
+}
+
+fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_truthy_subagent_value(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("false") && t != "0"
+        }
+        _ => false,
+    }
+}
+
+/// Detects whether a lifecycle hook event belongs to a spawned subagent rather than the user's
+/// primary conversation. Never relies solely on environment variables, because harnesses such as
+/// Antigravity omit `ANTIGRAVITY_ROOT_CONVERSATION_ID` from hook subprocesses.
+pub(crate) fn is_subagent_hook_event(obj: &serde_json::Map<String, Value>) -> bool {
+    let conv_id = extract_conversation_id(obj);
+
+    // 1. Explicit payload markers across harnesses (Antigravity, Claude Code, generic).
+    if non_empty_str(obj.get("parentConversationId")).is_some()
+        || non_empty_str(obj.get("parent_conversation_id")).is_some()
+        || is_truthy_subagent_value(obj.get("isSubagent"))
+        || is_truthy_subagent_value(obj.get("is_subagent"))
+        || is_truthy_subagent_value(obj.get("subagent"))
+    {
+        return true;
+    }
+    if let Some(root) = non_empty_str(obj.get("rootConversationId"))
+        .or_else(|| non_empty_str(obj.get("root_conversation_id")))
+        && conv_id.as_deref().is_some_and(|cid| cid != root)
+    {
+        return true;
+    }
+    if let Some(ev) = non_empty_str(obj.get("hookEventName"))
+        .or_else(|| non_empty_str(obj.get("hook_event_name")))
+        && ev.to_ascii_lowercase().contains("subagent")
+    {
+        return true;
+    }
+
+    // 2. Environment markers when present (compare env-to-env only, never cross-comparing an
+    //    inherited tool-shell `ANTIGRAVITY_ROOT_CONVERSATION_ID` against synthetic payloads).
+    if std::env::var("ANTIGRAVITY_PARENT_CONVERSATION_ID")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    if let (Ok(root), Ok(env_conv)) = (
+        std::env::var("ANTIGRAVITY_ROOT_CONVERSATION_ID"),
+        std::env::var("ANTIGRAVITY_CONVERSATION_ID"),
+    ) {
+        let root = root.trim();
+        let env_conv = env_conv.trim();
+        if !root.is_empty() && !env_conv.is_empty() && env_conv != root {
+            return true;
+        }
+    }
+
+    // 3. Structural transcript check: Antigravity subagents start with a SYSTEM_MESSAGE
+    //    (e.g. `[Message] ... sender=<parent>`) and have no explicit user input.
+    !has_explicit_user_input(obj) && transcript_role_from_hook(obj) == TranscriptRole::Subagent
 }
 
 fn extract_cwd(obj: &serde_json::Map<String, Value>) -> Option<PathBuf> {
@@ -471,6 +635,7 @@ fn read_file_tail(path: &Path, max_bytes: u64) -> io::Result<String> {
 
 fn extract_last_turn_from_jsonl(jsonl: &str) -> Option<(String, Option<String>)> {
     let mut found_reply: Option<String> = None;
+    let mut saw_subagent_step0 = false;
     for line in jsonl.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -489,6 +654,9 @@ fn extract_last_turn_from_jsonl(jsonl: &str) -> Option<(String, Option<String>)>
                 .or_else(|| obj.get("text").and_then(value_to_markdown))
                 .and_then(|raw| clean_user_prompt(&raw));
             return Some((reply, user_text));
+        }
+        if is_subagent_transcript_step0(&obj) {
+            saw_subagent_step0 = true;
         }
 
         if found_reply.is_some() {
@@ -540,6 +708,9 @@ fn extract_last_turn_from_jsonl(jsonl: &str) -> Option<(String, Option<String>)>
                 found_reply = Some(text);
             }
         }
+    }
+    if saw_subagent_step0 {
+        return None;
     }
     found_reply.map(|reply| (reply, None))
 }
@@ -776,6 +947,84 @@ mod tests {
         )
         .unwrap();
         assert!(extract_from_transcript(&path).is_none());
+    }
+
+    #[test]
+    fn skips_subagent_hook_payloads_and_antigravity_subagent_transcripts() {
+        // Explicit payload markers across harnesses.
+        for payload in [
+            r#"{"conversationId":"sub-1","parentConversationId":"main-1","last_assistant_message":"internal"}"#,
+            r#"{"conversationId":"sub-1","isSubagent":true,"last_assistant_message":"internal"}"#,
+            r#"{"conversationId":"sub-1","rootConversationId":"main-1","last_assistant_message":"internal"}"#,
+            r#"{"hookEventName":"SubagentStop","last_assistant_message":"internal"}"#,
+        ] {
+            assert!(
+                parse_hook_payload(payload).is_none(),
+                "subagent payload must be skipped: {payload}"
+            );
+        }
+
+        // Antigravity subagent transcript (no env vars, no isSubagent field — only step 0 SYSTEM_MESSAGE).
+        let dir = tempfile::tempdir().unwrap();
+        let sub_path = dir.path().join("sub_transcript.jsonl");
+        let mut sub_file = File::create(&sub_path).unwrap();
+        writeln!(
+            sub_file,
+            r#"{{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"The following is a <SYSTEM_MESSAGE>...\n[Message] timestamp=2026-12-17T14:33:33Z sender=3eefa792-0000-0000-0000-000000000001 priority=MESSAGE_PRIORITY_HIGH content=Research codebase"}}"#
+        )
+        .unwrap();
+        writeln!(
+            sub_file,
+            r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Internal subagent findings"}}"#
+        )
+        .unwrap();
+
+        let sub_hook = serde_json::json!({
+            "hookEventName": "Stop",
+            "conversationId": "cccb13ac-0000-0000-0000-000000000002",
+            "transcriptPath": sub_path.display().to_string(),
+            "lastUserInput": "",
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        .to_string();
+        assert_eq!(inspect_transcript_role(&sub_path), TranscriptRole::Subagent);
+        assert!(parse_hook_payload(&sub_hook).is_none());
+        assert!(extract_from_transcript(&sub_path).is_none());
+
+        // Real Antigravity main conversation (step 0 USER_EXPLICIT + step 1 SYSTEM_SDK prefs).
+        let main_path = dir.path().join("main_transcript.jsonl");
+        let mut main_file = File::create(&main_path).unwrap();
+        writeln!(
+            main_file,
+            r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nSummarize results\n</USER_REQUEST>"}}"#
+        )
+        .unwrap();
+        writeln!(
+            main_file,
+            r#"{{"step_index":1,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","content":"[Retty Live User Reply Preferences]"}}"#
+        )
+        .unwrap();
+        writeln!(
+            main_file,
+            r###"{{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"## Final Main Answer"}}"###
+        )
+        .unwrap();
+
+        let main_hook = serde_json::json!({
+            "hookEventName": "Stop",
+            "conversationId": "3eefa792-0000-0000-0000-000000000001",
+            "transcriptPath": main_path.display().to_string(),
+            "lastUserInput": "Summarize results",
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        .to_string();
+        assert_eq!(
+            inspect_transcript_role(&main_path),
+            TranscriptRole::MainUser
+        );
+        let parsed = parse_hook_payload(&main_hook).expect("main conversation must capture");
+        assert_eq!(parsed.body, "## Final Main Answer");
+        assert_eq!(parsed.prompt.as_deref(), Some("Summarize results"));
     }
 
     #[test]
