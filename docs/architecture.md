@@ -221,9 +221,10 @@ Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon �
 | 测试层 | 文件 / 模块 | 覆盖内容 | 运行命令 |
 | :--- | :--- | :--- | :--- |
 | **1. Core 契约矩阵（主力，毫秒级）** | [`src/core/contracts.rs`](../src/core/contracts.rs) | `AgentPadCore`（10 状态 × 9 命令 + 12k 步覆盖率门禁）、`HostLifecycleCore`、`PasteUploadCore`、`NotifyCore`（L1 封顶 + 去重/聚焦抑制/兄弟隔离） | `cargo test --locked -p retty --bin retty core::` |
-| **2. Daemon 权威边界与 Hook 矩阵（毫秒级）** | [`daemon/src/agents.rs`](../daemon/src/agents.rs)、[`daemon/src/hook.rs`](../daemon/src/hook.rs) | `AgentRegistry` 5 绑定态 × 8 命令跨会话隔离；`plan_hook_action` 4 阶段纯规划矩阵 + 真实 Daemon 12 场景全生命周期/子代理/状态转移/探针隔离 | `cargo test --locked -p retty-daemon --lib agents::`、`hook::` |
+| **2. Daemon 权威边界与 Hook 矩阵（毫秒级）** | [`daemon/src/agents.rs`](../daemon/src/agents.rs)、[`daemon/src/hook.rs`](../daemon/src/hook.rs)、[`daemon/tests/contracts.rs`](../daemon/tests/contracts.rs) | `AgentRegistry` 5 绑定态 × 8 命令跨会话隔离；`plan_hook_action` 4 阶段规划矩阵；真实协议 16 跨 `binding_id` 拒写、`Close(S1)` 兄弟隔离、Outbox 路径穿越防御、`retty verify` 合成探针零污染 | `cargo test --locked -p retty-daemon --lib agents::`、`hook::`；`cargo test --locked -p retty-daemon --test contracts` |
 | **3. Shell 与 Workspace 边界契约（亚秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs) | 6 种模态/弹窗态按键零 PTY 泄漏、分屏拆组不杀进程、关非焦点标签不抢焦点、`HostLifecycle`/`PasteUpload` Shell 接线隔离 | `cargo test --locked -p retty --bin retty tests::contracts::` |
-| **4. 全量协议、混沌与端到端烟雾** | `vt/`、`net/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net 混沌、协议 16 验收、回环 OpenSSH 部署、Xvfb/Win32/macOS 原生窗口回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
+| **4. 五节点拓扑与节点间边契约（秒级）** | [`src/tests/topology_contracts.rs`](../src/tests/topology_contracts.rs) | 架构纯度/唯一写者/零厂商硬编码源码门禁；Core↔Shell↔DeskDB 损坏 `config.json`/`scratchpads/` 零覆写保护；UI↔`NotifyCore`↔Shell 设置联动与跨页跳转；Shell↔Daemon 真 PTY `OSC 9;4+BEL` 去重、不可信 OSC 文本隔离与同 Socket 升级代际；**Node 5→4→3→2→1 五节点全闭环契约（含子代理围攻、同轮合并、图片打包与兄弟零污染）** | `cargo test --locked -p retty --bin retty topology_contracts::` |
+| **5. 全量协议、混沌与端到端烟雾** | `vt/`、`net/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net 混沌、Mesh 三节点无 SSH 路由、协议 16 验收、回环 OpenSSH 部署、Xvfb/Win32/macOS 原生窗口回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
 
 ---
 

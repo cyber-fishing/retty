@@ -1811,6 +1811,14 @@ impl AppState {
         self.apply_notify_effects(effects, Some(tx));
     }
 
+    #[cfg(test)]
+    pub(crate) fn apply_notify_effects_for_test(
+        &mut self,
+        effects: Vec<crate::core::notify::NotifyEffect>,
+    ) {
+        self.apply_notify_effects(effects, None);
+    }
+
     fn apply_notify_effects(
         &mut self,
         effects: Vec<crate::core::notify::NotifyEffect>,

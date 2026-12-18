@@ -422,6 +422,21 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = OsString>) -> io::Result
     }))
 }
 
+/// Executes `retty hook <phase> ...` with explicit `(socket, session_id, raw_input)` instead of
+/// reading process-global environment variables or stdin. Used by integration contract tests to
+/// drive the real Agent CLI -> Daemon edge deterministically without cross-test env contention.
+pub fn execute_cli_args(
+    args: impl IntoIterator<Item = OsString>,
+    socket: Option<&Path>,
+    session_id: Option<SessionId>,
+    raw_input: Option<&str>,
+) -> io::Result<String> {
+    let Some(parsed) = parse_args(args.into_iter())? else {
+        return Ok(USAGE.to_owned());
+    };
+    Ok(execute_hook(&parsed, socket, session_id, raw_input))
+}
+
 /// Core side-effect executor: always fails open and returns the exact stdout string to print.
 pub(crate) fn execute_hook(
     args: &HookArgs,
