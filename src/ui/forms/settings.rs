@@ -303,6 +303,21 @@ fn agent_prefs_label(ui: &Ui, mode: &str) -> Option<&'static str> {
     }
 }
 
+fn agent_notify_label(ui: &Ui, caps: &[String]) -> Option<&'static str> {
+    let has = |token: &str| caps.iter().any(|c| c == token);
+    if has("notify-hook") {
+        Some(tr!(ui, "scratchpad.agentsNotifyHook"))
+    } else if has("notify-osc94") {
+        Some(tr!(ui, "scratchpad.agentsNotifyOsc94"))
+    } else if has("notify-osc") {
+        Some(tr!(ui, "scratchpad.agentsNotifyOsc"))
+    } else if has("notify-bell") {
+        Some(tr!(ui, "scratchpad.agentsNotifyBell"))
+    } else {
+        None
+    }
+}
+
 fn agent_health_color(ui: &Ui, agent: &RegisteredAgent) -> rune::Color {
     if agent.checks.is_empty() {
         ui.faint
@@ -371,6 +386,9 @@ fn registered_agents_card(ui: &Ui, state: &AppState) -> El {
         let mut subtitle_parts = vec![agent_hook_label(ui, &agent.hook_mode).to_owned()];
         if let Some(prefs_tag) = agent_prefs_label(ui, &agent.prefs_mode) {
             subtitle_parts.push(prefs_tag.to_owned());
+        }
+        if let Some(notify_tag) = agent_notify_label(ui, &agent.capabilities) {
+            subtitle_parts.push(notify_tag.to_owned());
         }
         subtitle_parts.push(if agent.checks.is_empty() {
             tr!(ui, "scratchpad.agentsUnchecked").to_owned()

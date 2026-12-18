@@ -15,7 +15,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Comma-separated capability tokens advertised in `RETTY_CAPABILITIES`.
-pub const CAPABILITIES: &str = "note,note-images,capture,hook,prefs,verify,register,conversation-binding,math,mermaid,send,inbox,mesh";
+pub const CAPABILITIES: &str = "note,note-images,capture,hook,prefs,verify,register,conversation-binding,osc-7501,osc-9-4,osc-notify,notify,math,mermaid,send,inbox,mesh";
 
 /// Slim, low-token runtime Skill document synced to `$RETTY_SKILL` and `retty skill`.
 pub const SKILL_MD: &str = r#"---
@@ -81,8 +81,11 @@ Before writing any configuration, inspect **your own harness's official docs, CL
    - `on_session_end` *(optional)* → `retty hook end`
    - `on_blocked` *(optional, e.g. approval/permission wait)* → `retty hook turn --state blocked`
 3. Whether your harness provides a **stable native conversation/session ID** across resume, and what native subagent fields or environment variables it emits.
+4. How your harness signals **waiting for approval / blocked / user attention** so Retty's floating HUD and chimes can alert the user in unfocused tabs:
+   - **Native permission / notification hook** → wire to `retty hook turn --prefs-format none --state blocked` (fast `<50 ms`, empty `{}` stdout so the native approval prompt proceeds normally with zero timeout risk).
+   - **Native terminal status / notification sequences** — Retty natively understands **`OSC 7501`**, **`OSC 9;4`** (`1/3=working`, `4=blocked/paused`, `2=error`, `0=idle`), **`OSC 9`**, **`OSC 777`**, **`OSC 99`**, and **`BEL`** (automatically deduplicating simultaneous `OSC 9;4 + BEL` alerts). Check your own docs for native notification settings (or any opt-in config/env flag needed when `TERM_PROGRAM=Retty` is not in your harness's default terminal whitelist) and enable the strongest supported option via your harness's own config conventions.
 
-Do **not** guess hook names or output schemas—verify them against your own docs/config first.
+Do **not** guess hook names, settings keys, or output schemas—verify them against your own docs/config first.
 
 ---
 
@@ -152,6 +155,9 @@ Only if your harness uses proprietary key names or private subagent env/markers 
 ### Graceful Fallbacks When a Trait Method Is Unsupported
 
 - **No session-start or turn-start hook**: follow the slim `SKILL.md` to run `"$RETTY_CLI" register --ensure --name "<Display Name>" --json` once per terminal session (add `--agent-session-id "$THREAD"` only if a stable ID exists; low-level helpers `--hook-stdin`, `--if-unbound`, `--binding-id`, `retty capture`, and `retty prefs --hook` remain available for custom wrappers).
+- **Approval / waiting-for-input alerts (pick the strongest channel(s) your harness natively supports)**:
+  - **If your harness has a permission-prompt or notification hook**: wire it to `retty hook turn --id "<slug>" --name "<Display Name>" --prefs-format none --state blocked || printf '{}\n'` (registers `notify-hook`).
+  - **If your harness supports native terminal `OSC 9;4`, `OSC 7501`, `OSC 9`/`777`/`99`, or `BEL` notifications**: enable them in your harness's own native settings (and note/configure any opt-in flag required for `TERM_PROGRAM=Retty`) so Retty receives exact `Blocked` / attention signals directly over the PTY (registers `notify-osc94`, `notify-osc`, and/or `notify-bell`).
 - **No context-injection hook**: set `--prefs-mode skill-read`; read `"$RETTY_PREFS"` once at session start.
 - **No turn-end hook**: set `--hook-mode manual-note`; use `"$RETTY_CLI" note` for rich structured outputs (>15 lines).
 
@@ -192,15 +198,17 @@ Publish your identity, modes, config paths, capabilities, and the exact verifica
   --prefs-mode "<hook-inject|skill-read|none>" \
   --skill-path "<installed SKILL.md path>" \
   --hook-path "<installed hook config path, if any>" \
-  --capabilities "skill,note,hook,capture,prefs,conversation-binding,send,mesh" \
+  --capabilities "skill,note,hook,capture,prefs,conversation-binding,notify-hook,send,mesh" \
   --verify-json "$report" \
   --json
 rm -f "$report"
 ```
 
+Include whichever notification capability tokens you actually configured (`notify-hook`, `notify-osc94`, `notify-osc`, `notify-bell`; omit if unsupported) so Retty Settings displays your verified alert channels transparently.
+
 Finally, report concisely to the user (following `"$RETTY_PREFS"` if set):
-1. Which Trait lifecycle hooks your harness supports (and any intentional fallbacks),
-2. Installed Skill & Hook config paths,
+1. Which Trait lifecycle hooks and notification channels (`notify-hook` / `notify-osc94` / `notify-osc` / `notify-bell`) your harness supports (and any intentional fallbacks),
+2. Installed Skill, Hook, and notification config paths,
 3. Full `retty verify` pass/warn/fail/skip breakdown,
 4. Confirmation that `retty register` succeeded.
 "####;
@@ -250,6 +258,8 @@ mod tests {
         let again = sync_skill_file(&sock).unwrap();
         assert_eq!(again, path);
         assert!(CAPABILITIES.contains("hook"));
+        assert!(CAPABILITIES.contains("osc-9-4"));
+        assert!(CAPABILITIES.contains("osc-notify"));
         assert!(SKILL_MD.contains("TERM_PROGRAM=Retty"));
         assert!(SKILL_MD.contains("RETTY_PREFS"));
         assert!(SKILL_MD.contains("retty hook"));
@@ -257,6 +267,9 @@ mod tests {
         assert!(SKILL_MD.contains("RETTY_SESSION_ID"));
         assert!(SETUP_MD.contains("Agent Trait"));
         assert!(SETUP_MD.contains("Step 0: Inspect Your Own Harness Docs"));
+        assert!(SETUP_MD.contains("OSC 9;4"));
+        assert!(SETUP_MD.contains("notify-osc94"));
+        assert!(SETUP_MD.contains("notify-hook"));
         assert!(SETUP_MD.contains("retty hook start"));
         assert!(SETUP_MD.contains("retty hook turn"));
         assert!(SETUP_MD.contains("retty hook stop"));

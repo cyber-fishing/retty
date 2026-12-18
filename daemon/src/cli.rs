@@ -1147,6 +1147,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "prefs": retty_prefs,
             "prefs_bytes": prefs_bytes,
             "capabilities": capabilities,
+            "terminal_signals": ["osc-7501", "osc-9-4", "osc-9", "osc-777", "osc-99", "bel"],
             "scratchpad_formats": ["gfm", "latex-math", "embedded-images", "mermaid", "rune-note"],
             "daemon_connected": daemon_connected,
             "daemon_protocol": daemon_protocol,
