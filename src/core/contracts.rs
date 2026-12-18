@@ -19,6 +19,11 @@ use super::agent_pad::{
 };
 #[cfg(unix)]
 use super::host_lifecycle::{HostEffect, HostEvent, HostIdentity, HostLifecycleCore};
+use super::notify::{
+    AlertKind, BELL_COOLDOWN_SECS, CHIME_MIN_GAP_SECS, MAX_VISIBLE_ALERTS, NotifyCore,
+    NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
+    merge_activity,
+};
 #[cfg(unix)]
 use super::paste_guard::{
     PasteAck, PasteEffect, PasteEvent, PasteGuard, PasteSessionSnapshot, PasteUploadCore,
@@ -1791,4 +1796,263 @@ fn paste_upload_state_command_blast_radius_matrix() {
             }
         }
     }
+}
+
+/// Exhaustive blast-radius classification for `NotifyCore` effects.
+/// `NotifyCore` is strictly bounded to `L1LocalUi` (never disk, never PTY, never network).
+fn notify_effect_radius(effect: &NotifyEffect) -> BlastRadius {
+    match effect {
+        NotifyEffect::SyncHud(_)
+        | NotifyEffect::PlayChime(_)
+        | NotifyEffect::FocusSession { .. }
+        | NotifyEffect::WakeAfter(_) => BlastRadius::L1LocalUi,
+    }
+}
+
+fn max_notify_radius(effects: &[NotifyEffect]) -> BlastRadius {
+    effects
+        .iter()
+        .map(notify_effect_radius)
+        .max()
+        .unwrap_or(BlastRadius::L0MemoryOnly)
+}
+
+#[test]
+fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
+    const T1: usize = 1;
+    const T2: usize = 2; // Untouched sibling session
+
+    let snap = |sid: usize, activity: SessionActivity, bell: u64| SessionSignalSnapshot {
+        session_id: sid,
+        page_id: format!("page-{sid}"),
+        machine_name: format!("Host-{sid}"),
+        tab_title: format!("tab-{sid}"),
+        agent_name: Some("Antigravity".into()),
+        activity,
+        bell_count: bell,
+    };
+
+    // 1. merge_activity priority: Blocked > Error > Working > Done > Idle.
+    assert_eq!(
+        merge_activity(
+            Some(SessionActivity::Blocked),
+            Some(SessionActivity::Working)
+        ),
+        SessionActivity::Blocked
+    );
+    assert_eq!(
+        merge_activity(
+            Some(SessionActivity::Working),
+            Some(SessionActivity::Blocked)
+        ),
+        SessionActivity::Blocked
+    );
+    assert_eq!(
+        merge_activity(Some(SessionActivity::Error), Some(SessionActivity::Done)),
+        SessionActivity::Error
+    );
+    assert_eq!(
+        merge_activity(Some(SessionActivity::Idle), Some(SessionActivity::Done)),
+        SessionActivity::Done
+    );
+
+    // 2. Startup baseline seeding MUST be L0 no-op (never spams on attach/restore).
+    let mut core = NotifyCore::new(NotifyPolicy::default());
+    let fx_seed_t1 = core.step(
+        NotifyEvent::SessionObserved(snap(T1, SessionActivity::Blocked, 5)),
+        10.0,
+    );
+    let fx_seed_t2 = core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Working, 2)),
+        10.0,
+    );
+    assert_eq!(max_notify_radius(&fx_seed_t1), BlastRadius::L0MemoryOnly);
+    assert_eq!(max_notify_radius(&fx_seed_t2), BlastRadius::L0MemoryOnly);
+    assert!(core.active_alerts().is_empty());
+
+    // Focus T2 in foreground so T1 is backgrounded (unfocused).
+    let fx_focus = core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: true,
+            focused_session: Some(T2),
+        },
+        10.1,
+    );
+    assert_eq!(max_notify_radius(&fx_focus), BlastRadius::L0MemoryOnly);
+
+    // Snapshot T2's tracking state before running T1's entire transition lifecycle.
+    let sib_before = core.tracked_session(T2);
+
+    // 3. Focused session (T2) transitions Working -> Blocked while window focused: suppressed (L0).
+    let fx_suppressed = core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Blocked, 2)),
+        11.0,
+    );
+    assert_eq!(max_notify_radius(&fx_suppressed), BlastRadius::L0MemoryOnly);
+    assert!(core.active_alerts().is_empty());
+    // Restore T2 to Working for subsequent sibling checks.
+    core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Working, 2)),
+        11.1,
+    );
+    assert_eq!(core.tracked_session(T2), sib_before);
+
+    // 4. Unfocused T1 transitions Working -> Blocked AND rings BEL in same frame:
+    //    emits exactly ONE Blocked card + ONE Blocked chime (dedups simultaneous BEL).
+    core.step(
+        NotifyEvent::SessionObserved(snap(T1, SessionActivity::Working, 5)),
+        12.0,
+    );
+    let fx_blocked = core.step(
+        NotifyEvent::SessionObserved(snap(T1, SessionActivity::Blocked, 6)),
+        13.0,
+    );
+    assert_eq!(max_notify_radius(&fx_blocked), BlastRadius::L1LocalUi);
+    assert!(fx_blocked.contains(&NotifyEffect::PlayChime(AlertKind::Blocked)));
+    assert_eq!(core.active_alerts().len(), 1);
+    assert_eq!(core.active_alerts()[0].kind, AlertKind::Blocked);
+    assert_eq!(core.active_alerts()[0].session_id, T1);
+    assert_eq!(core.tracked_session(T2), sib_before);
+
+    // 5. Trailing BEL within BELL_COOLDOWN_SECS (e.g. `agy` notifications + OSC 9;4;4) is L0 no-op.
+    let fx_dedup_bell = core.step(
+        NotifyEvent::SessionObserved(snap(T1, SessionActivity::Blocked, 7)),
+        13.0 + BELL_COOLDOWN_SECS - 0.5,
+    );
+    assert_eq!(max_notify_radius(&fx_dedup_bell), BlastRadius::L0MemoryOnly);
+    assert_eq!(core.active_alerts().len(), 1);
+    assert_eq!(core.active_alerts()[0].kind, AlertKind::Blocked);
+
+    // 6. Repeated Blocked -> Blocked is L0 no-op.
+    let fx_repeat = core.step(
+        NotifyEvent::SessionObserved(snap(T1, SessionActivity::Blocked, 7)),
+        16.0,
+    );
+    assert_eq!(max_notify_radius(&fx_repeat), BlastRadius::L0MemoryOnly);
+
+    // 7. Activating the HUD card dismisses it and emits FocusSession(T1).
+    let alert_id = core.active_alerts()[0].id;
+    let fx_act = core.step(NotifyEvent::Activate(alert_id), 16.5);
+    assert_eq!(max_notify_radius(&fx_act), BlastRadius::L1LocalUi);
+    assert!(fx_act.contains(&NotifyEffect::FocusSession {
+        session_id: T1,
+        page_id: "page-1".into(),
+    }));
+    assert!(core.active_alerts().is_empty());
+    // Stale activation of an already dismissed card is L0 no-op.
+    assert!(core.step(NotifyEvent::Activate(alert_id), 16.6).is_empty());
+
+    // 8. Window loses focus -> even focused session T2 triggers Done chime + HUD card,
+    //    and auto-dismisses when window regains focus on T2.
+    core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: false,
+            focused_session: Some(T2),
+        },
+        17.0,
+    );
+    let fx_done = core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Done, 2)),
+        18.0,
+    );
+    assert!(fx_done.contains(&NotifyEffect::PlayChime(AlertKind::Done)));
+    assert_eq!(core.active_alerts().len(), 1);
+    assert_eq!(core.active_alerts()[0].kind, AlertKind::Done);
+
+    let fx_regain = core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: true,
+            focused_session: Some(T2),
+        },
+        18.5,
+    );
+    assert!(fx_regain.contains(&NotifyEffect::SyncHud(Vec::new())));
+    assert!(core.active_alerts().is_empty());
+
+    // 9. Stack cap (MAX_VISIBLE_ALERTS = 3) preserves Blocked cards over older Done/Bell cards,
+    //    global chime rate limit suppresses rapid overlapping chimes, and Tick expires cards cleanly.
+    core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: false,
+            focused_session: None,
+        },
+        20.0,
+    );
+    for sid in [10, 11, 12, 13] {
+        core.step(
+            NotifyEvent::SessionObserved(snap(sid, SessionActivity::Working, 0)),
+            20.0,
+        );
+    }
+    let fx_b = core.step(
+        NotifyEvent::SessionObserved(snap(10, SessionActivity::Blocked, 0)),
+        21.0,
+    );
+    assert!(fx_b.contains(&NotifyEffect::PlayChime(AlertKind::Blocked)));
+    // Second alert inside CHIME_MIN_GAP_SECS shows HUD card but suppresses overlapping chime.
+    let fx_d1 = core.step(
+        NotifyEvent::SessionObserved(snap(11, SessionActivity::Done, 0)),
+        21.0 + CHIME_MIN_GAP_SECS * 0.5,
+    );
+    assert!(
+        !fx_d1
+            .iter()
+            .any(|e| matches!(e, NotifyEffect::PlayChime(_)))
+    );
+    core.step(
+        NotifyEvent::SessionObserved(snap(12, SessionActivity::Done, 0)),
+        22.0,
+    );
+    core.step(
+        NotifyEvent::SessionObserved(snap(13, SessionActivity::Done, 0)),
+        23.0,
+    );
+    assert_eq!(core.active_alerts().len(), MAX_VISIBLE_ALERTS);
+    assert!(
+        core.active_alerts()
+            .iter()
+            .any(|a| a.session_id == 10 && a.kind == AlertKind::Blocked),
+        "Blocked card must survive eviction ahead of older Done cards"
+    );
+
+    // Tick past Done TTL (6s) expires Done cards while Blocked card (15s TTL) remains.
+    let fx_tick_mid = core.step(NotifyEvent::Tick, 30.0);
+    assert!(
+        fx_tick_mid
+            .iter()
+            .any(|e| matches!(e, NotifyEffect::SyncHud(_)))
+    );
+    assert_eq!(core.active_alerts().len(), 1);
+    assert_eq!(core.active_alerts()[0].session_id, 10);
+
+    // Resuming session 10 to Working auto-dismisses its Blocked card immediately.
+    let fx_resume = core.step(
+        NotifyEvent::SessionObserved(snap(10, SessionActivity::Working, 0)),
+        31.0,
+    );
+    assert!(fx_resume.contains(&NotifyEffect::SyncHud(Vec::new())));
+    assert!(core.active_alerts().is_empty());
+
+    // 10. Policy disabling HUD immediately clears active cards; disabling sound suppresses chimes.
+    core.step(
+        NotifyEvent::SessionObserved(snap(10, SessionActivity::Blocked, 0)),
+        32.0,
+    );
+    assert_eq!(core.active_alerts().len(), 1);
+    let fx_off = core.step(
+        NotifyEvent::PolicyUpdated(NotifyPolicy {
+            hud_enabled: false,
+            sound_enabled: false,
+            only_when_unfocused: true,
+        }),
+        32.5,
+    );
+    assert!(!core.policy().hud_enabled);
+    assert!(fx_off.contains(&NotifyEffect::SyncHud(Vec::new())));
+    assert!(core.active_alerts().is_empty());
+    let fx_muted = core.step(
+        NotifyEvent::SessionObserved(snap(11, SessionActivity::Blocked, 0)),
+        34.0,
+    );
+    assert_eq!(max_notify_radius(&fx_muted), BlastRadius::L0MemoryOnly);
 }

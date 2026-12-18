@@ -1,5 +1,6 @@
-//! The small part of OSC 7501 needed for a tab badge. No terminal-provided
-//! label, message, command or URL crosses into application chrome.
+//! Standard terminal program status protocols (`OSC 7501` and `OSC 9;4`) needed
+//! for tab badges and edge-triggered notifications. No terminal-provided label,
+//! message, command or URL crosses into application chrome.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -51,6 +52,31 @@ impl Reports {
             [b"133", b"A", ..] => {
                 self.records
                     .retain(|_, (_, s)| matches!(s, State::Done | State::Error));
+                return;
+            }
+            // ConEmu / Ghostty / iTerm2 / Windows Terminal / Antigravity / Claude Code
+            // progress & waiting-state protocol: `OSC 9;4;<state>[;<progress>]`.
+            [b"9", b"4"] | [b"9", b"4", b"0", ..] => {
+                self.records.remove("_osc94");
+                return;
+            }
+            [b"9", b"4", state, ..] => {
+                let next = match state.trim_ascii() {
+                    b"0" | b"" => {
+                        self.records.remove("_osc94");
+                        return;
+                    }
+                    b"1" | b"3" => State::Working,
+                    b"2" => State::Error,
+                    b"4" => State::Blocked,
+                    _ => return,
+                };
+                if self.records.len() >= 64 && !self.records.contains_key("_osc94") {
+                    return;
+                }
+                self.sequence = self.sequence.wrapping_add(1);
+                self.records
+                    .insert("_osc94".to_owned(), (self.sequence, next));
                 return;
             }
             [b"7501", b"?"] => {
@@ -153,5 +179,35 @@ mod tests {
         assert!(reports.take_query());
         reports.osc(&[b"7501", b"?"]);
         assert!(!reports.take_query());
+    }
+
+    #[test]
+    fn osc94_progress_maps_working_blocked_error_and_clear() {
+        let mut reports = Reports::default();
+        // Indeterminate / normal progress -> Working
+        reports.osc(&[b"9", b"4", b"3"]);
+        assert_eq!(reports.current(), Some((1, State::Working)));
+        reports.osc(&[b"9", b"4", b"1", b"42"]);
+        assert_eq!(reports.current(), Some((2, State::Working)));
+        // Paused / waiting for approval or user input -> Blocked
+        reports.osc(&[b"9", b"4", b"4", b"0"]);
+        assert_eq!(reports.current(), Some((3, State::Blocked)));
+        // Error state -> Error
+        reports.osc(&[b"9", b"4", b"2", b"100"]);
+        assert_eq!(reports.current(), Some((4, State::Error)));
+        // Clear -> Idle (removed)
+        reports.osc(&[b"9", b"4", b"0"]);
+        assert_eq!(reports.current(), None);
+        // iTerm2 desktop notification `OSC 9;<message>` must not be misread as OSC 9;4.
+        reports.osc(&[b"9", b"Task complete"]);
+        assert_eq!(reports.current(), None);
+        // Unknown state digit ignored.
+        reports.osc(&[b"9", b"4", b"9"]);
+        assert_eq!(reports.current(), None);
+        // OSC 133;A shell prompt clears lingering OSC 9;4 Blocked/Working.
+        reports.osc(&[b"9", b"4", b"4"]);
+        assert_eq!(reports.current(), Some((5, State::Blocked)));
+        reports.osc(&[b"133", b"A"]);
+        assert_eq!(reports.current(), None);
     }
 }

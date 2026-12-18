@@ -101,6 +101,30 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             },
         ))
         .child(update_card(ui, state))
+        .child(switch(
+            ui,
+            "setting-notify-hud",
+            tr!(ui, "settings.notifyHud"),
+            tr!(ui, "settings.notifyHudHelp"),
+            form.notify_hud,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.notify_hud = !f.notify_hud;
+                }
+            },
+        ))
+        .child(switch(
+            ui,
+            "setting-notify-sound",
+            tr!(ui, "settings.notifySound"),
+            tr!(ui, "settings.notifySoundHelp"),
+            form.notify_sound,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.notify_sound = !f.notify_sound;
+                }
+            },
+        ))
         .child(agent_skill_card(ui))
         .child(reply_prefs_card(ui, form))
         .child(registered_agents_card(ui, state))

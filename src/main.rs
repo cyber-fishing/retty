@@ -29,6 +29,7 @@ mod inbox;
 mod interact;
 mod latency;
 mod manage;
+mod notify;
 mod paste;
 #[cfg(unix)]
 mod pictures;
@@ -267,15 +268,24 @@ fn main() {
     {
         eprintln!("Retty could not set its application icon: {error}");
     }
-    let application = app(spec());
-    // Test runtimes and screenshot scenes must never register a system icon.
+    let mut application = app(spec());
+    // Test runtimes and screenshot scenes must never register a system icon, overlay, or audio.
     if rune::tooling::headless_run().is_none()
         && !std::env::args_os().any(|a| a == "--scene" || a == "--snap")
     {
         let handle = application.handle();
-        application
-            .handle()
-            .update(move |s, _| s.tray.handle = Some(handle));
+        let hud_handle = application.overlay(
+            notify::hud::overlay_spec(),
+            notify::hud::HudState {
+                app: Some(handle.clone()),
+                ..Default::default()
+            },
+        );
+        application.handle().update(move |s, _| {
+            s.tray.handle = Some(handle);
+            s.notify_hud.handle = Some(hud_handle);
+            s.chime_player.enabled = true;
+        });
     }
     application.run();
 }

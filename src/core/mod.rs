@@ -11,5 +11,6 @@ pub mod agent_pad;
 mod contracts;
 #[cfg(unix)]
 pub mod host_lifecycle;
+pub mod notify;
 #[cfg(unix)]
 pub mod paste_guard;

@@ -29,6 +29,7 @@ flowchart TB
     AgentPad["AgentPadCore (agent_pad.rs · 租约 / 对话寻址 / 投递事务)"]
     HostLife["HostLifecycleCore (host_lifecycle.rs · 主机连接代际 / 订阅派生)"]
     PasteCore["PasteUploadCore (paste_guard.rs · 远端粘贴上传 / 延迟插入守卫)"]
+    NotifyCore["NotifyCore (notify.rs · 多源状态汇流 / 边沿去噪通知)"]
   end
 
   subgraph Shell["3. Desktop Shell (src/app.rs · manage.rs · hosts.rs · storage.rs)"]
@@ -96,9 +97,9 @@ flowchart TB
 
 ---
 
-## 3. 已落地的三大零 I/O 核心状态机（`src/core/`）
+## 3. 已落地的四大零 I/O 核心状态机（`src/core/`）
 
-桌面端最易出现竞态与串台的 3 条链路已全部收敛到 [`src/core/`](../src/core/mod.rs)，所有模块均通过纯内存单元测试与虚拟时钟验证。
+桌面端最易出现竞态、串台与通知轰炸的 4 条链路已全部收敛到 [`src/core/`](../src/core/mod.rs)，所有模块均通过纯内存单元测试与虚拟时钟验证。
 
 ### 3.1 `AgentPadCore`（[`src/core/agent_pad.rs`](../src/core/agent_pad.rs)）
 
@@ -153,7 +154,15 @@ stateDiagram-v2
 
 - 上传完成（`PasteEvent::UploadCompleted`）时严格比对目标终端仍存活且 `session_instance` 一致：若终端当前可接收且 `input_version` 未变化，直接发出 `PasteEffect::PasteText`；若用户期间继续打字、切到后台或正在 IME 组字，则暂存到 `deferred` 等待用户在标签栏手动点击插入；若终端已销毁或会话重置，直接丢弃，绝不串台。
 
-### 3.4 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
+### 3.4 `NotifyCore`（[`src/core/notify.rs`](../src/core/notify.rs)）
+
+汇流多源状态信号（Daemon Hook `AgentRunState` + 终端标准 `OSC 7501` / `OSC 9;4` 状态序列 + 终端标准 `OSC 9` / `OSC 777` / `OSC 99` / `BEL` 关注信号），以纯零 I/O 状态机执行边沿去噪通知：
+
+- **不信任终端任意文本**：终端序列仅产出类型化状态或计数，绝不将不可信终端文本直接渲染进桌面悬浮窗（HUD 仅展示受信任的机器名、标签名、已注册 Agent 名与状态徽章）。
+- **边沿触发与多源去重**：仅在非聚焦/后台会话发生 `Working → Blocked/Done/Error` 或新增关注信号时触发；同会话 `2 s` 内若已触发结构化 `Blocked`/`Done`/`Error`，自动吞掉伴随 `BEL` 防双响；全局提示音 `0.8 s` 限频；最多叠放 3 张悬浮卡（优先保留 `Blocked` 卡）；点击悬浮卡唤醒主窗口并直达目标 `(page_id, session_id)`，聚焦或恢复 `Working` 时自动消卡。
+- **影响半径硬上限 `L1`**：只返回 `SyncHud`、`PlayChime`、`FocusSession`、`WakeAfter`，永不触及磁盘或 PTY/网络，由 [`src/notify/`](../src/notify/mod.rs) 薄适配器驱动 Rune 原生悬浮 Overlay（`OverlayInput::Regions` + `KeyPolicy::None`）与纯 Rust 合成轻柔提示音（`rune::AudioOutput`）。
+
+### 3.5 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
 
 Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon 内硬编码任何特定 Agent 名称或私有路径：
 
@@ -197,7 +206,7 @@ Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon �
 
 | 测试层 | 文件 / 模块 | 覆盖内容 | 运行命令 |
 | :--- | :--- | :--- | :--- |
-| **1. Core 契约矩阵（主力，毫秒级）** | [`src/core/contracts.rs`](../src/core/contracts.rs) | `AgentPadCore`（10 状态 × 9 命令 + 12k 步覆盖率门禁）、`HostLifecycleCore`、`PasteUploadCore` 的矩阵、L0–L3 上限与兄弟快照隔离 | `cargo test --locked -p retty --bin retty core::` |
+| **1. Core 契约矩阵（主力，毫秒级）** | [`src/core/contracts.rs`](../src/core/contracts.rs) | `AgentPadCore`（10 状态 × 9 命令 + 12k 步覆盖率门禁）、`HostLifecycleCore`、`PasteUploadCore`、`NotifyCore`（L1 封顶 + 去重/聚焦抑制/兄弟隔离） | `cargo test --locked -p retty --bin retty core::` |
 | **2. Daemon 权威边界与 Hook 矩阵（毫秒级）** | [`daemon/src/agents.rs`](../daemon/src/agents.rs)、[`daemon/src/hook.rs`](../daemon/src/hook.rs) | `AgentRegistry` 5 绑定态 × 8 命令跨会话隔离；`plan_hook_action` 4 阶段纯规划矩阵 + 真实 Daemon 12 场景全生命周期/子代理/状态转移/探针隔离 | `cargo test --locked -p retty-daemon --lib agents::`、`hook::` |
 | **3. Shell 与 Workspace 边界契约（亚秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs) | 6 种模态/弹窗态按键零 PTY 泄漏、分屏拆组不杀进程、关非焦点标签不抢焦点、`HostLifecycle`/`PasteUpload` Shell 接线隔离 | `cargo test --locked -p retty --bin retty tests::contracts::` |
 | **4. 全量协议、混沌与端到端烟雾** | `vt/`、`net/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net 混沌、协议 16 验收、回环 OpenSSH 部署、Xvfb/Win32/macOS 原生窗口回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |

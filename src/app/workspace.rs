@@ -427,6 +427,7 @@ impl AppState {
         self.bell_flash.remove(&id);
         #[cfg(unix)]
         self.signals_seen.remove(&id);
+        self.notify_session_removed(id);
         let mut session = self.sessions.remove(position);
         session.terminate();
         let page_id = session.page_id.clone();

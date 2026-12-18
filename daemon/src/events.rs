@@ -92,11 +92,33 @@ impl retty_vt::Callbacks for Events {
         self.replies.osc(params);
         self.program.osc(params);
         self.shell.osc(screen, params);
+        if is_osc_notification(params) {
+            self.bell += 1;
+        }
         if let [b"7", rest @ ..] = params
             && let Some(path) = osc7_path(&rest.join(&b';'))
         {
             self.cwd = Some(path);
         }
+    }
+}
+
+/// Recognizes standard terminal desktop-notification sequences (`OSC 9`, `OSC 777`, `OSC 99`)
+/// as typed attention events without allowing untrusted terminal text into UI chrome.
+pub(crate) fn is_osc_notification(params: &[&[u8]]) -> bool {
+    match params {
+        // iTerm2 / Codex / Claude Code / Gemini CLI / OpenCode `OSC 9;<msg>` (excluding `OSC 9;4;...` progress).
+        [b"9", first, ..] => *first != b"4" && !first.is_empty(),
+        // urxvt / Ghostty / Claude Code / Gemini CLI `OSC 777;notify;<title>;<body>`.
+        [b"777", kind, ..] => kind.eq_ignore_ascii_case(b"notify"),
+        // Kitty notification protocol `OSC 99;<meta>;<body>` (ignore capability queries and intermediate chunks).
+        [b"99", meta, ..] => {
+            !meta.is_empty()
+                && !meta
+                    .split(|&b| b == b':')
+                    .any(|kv| kv == b"d=0" || kv == b"p=?")
+        }
+        _ => false,
     }
 }
 
@@ -212,6 +234,23 @@ mod tests {
         assert_eq!(events.clipboard, Some((2, "world".into())));
         assert_eq!(events.bell, 2, "BEL that ends an OSC is not a bell");
         assert_eq!(events.title, "T");
+
+        // OSC 9;4 progress updates `program` state without incrementing `bell`.
+        parser.process(b"\x1b]9;4;4;0\x1b\\");
+        assert_eq!(
+            parser.callbacks().program.current().map(|(_, s)| s),
+            Some(crate::program::State::Blocked)
+        );
+        assert_eq!(parser.callbacks().bell, 2);
+
+        // Standard terminal notification sequences (`OSC 9`, `OSC 777`, `OSC 99`) count as attention.
+        parser.process(b"\x1b]9;Approval needed\x07");
+        parser.process(b"\x1b]777;notify;Agent;Done\x1b\\");
+        // Kitty intermediate chunk (`d=0`) and capability query (`p=?`) do not ring; final chunk does.
+        parser.process(b"\x1b]99;i=1:p=?;\x1b\\");
+        parser.process(b"\x1b]99;i=1:d=0:p=title;Title\x1b\\");
+        parser.process(b"\x1b]99;i=1:d=1:p=body;Body\x1b\\");
+        assert_eq!(parser.callbacks().bell, 5);
     }
 
     #[test]

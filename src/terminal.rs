@@ -343,6 +343,9 @@ impl retty_vt::Callbacks for Tracker {
             self.reports.osc(params);
             self.program = self.reports.current();
         }
+        if is_osc_notification(params) {
+            self.bell += 1;
+        }
         if let [b"7", url, ..] = params
             && let Some(path) = osc7_path(&String::from_utf8_lossy(url))
             && self.cwd.as_ref() != Some(&path)
@@ -365,6 +368,22 @@ impl retty_vt::Callbacks for Tracker {
 
     fn audible_bell(&mut self, _: &mut retty_vt::Screen) {
         self.bell += 1;
+    }
+}
+
+/// Recognizes standard terminal desktop-notification sequences (`OSC 9`, `OSC 777`, `OSC 99`)
+/// as typed attention events without letting untrusted terminal strings cross into UI chrome.
+fn is_osc_notification(params: &[&[u8]]) -> bool {
+    match params {
+        [b"9", first, ..] => *first != b"4" && !first.is_empty(),
+        [b"777", kind, ..] => kind.eq_ignore_ascii_case(b"notify"),
+        [b"99", meta, ..] => {
+            !meta.is_empty()
+                && !meta
+                    .split(|&b| b == b':')
+                    .any(|kv| kv == b"d=0" || kv == b"p=?")
+        }
+        _ => false,
     }
 }
 
@@ -2570,6 +2589,14 @@ mod tests {
         assert_eq!(tracker.clipboard, Some((1, "hello".to_owned())));
         assert_eq!(tracker.bell, 1);
         assert_eq!(base64_decode(b"5Lit5paH"), Some("中文".as_bytes().to_vec()));
+
+        parser.process(b"\x1b]9;4;4\x1b\\");
+        assert_eq!(parser.callbacks().bell, 1, "OSC 9;4 is state, not a bell");
+        parser.process(b"\x1b]9;Waiting for approval\x07");
+        parser.process(b"\x1b]777;notify;Agent;Ready\x1b\\");
+        parser.process(b"\x1b]99;i=7:d=0:p=title;Wait\x1b\\");
+        parser.process(b"\x1b]99;i=7:d=1:p=body;Body\x1b\\");
+        assert_eq!(parser.callbacks().bell, 4);
     }
 
     #[test]

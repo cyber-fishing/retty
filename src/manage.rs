@@ -27,6 +27,8 @@ pub struct SettingsForm {
     pub persist: bool,
     pub reduce_motion: bool,
     pub show_tray: bool,
+    pub notify_hud: bool,
+    pub notify_sound: bool,
     pub allow_clipboard: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
@@ -1128,6 +1130,8 @@ impl AppState {
             persist: self.config.persist_sessions,
             reduce_motion: self.config.reduce_motion,
             show_tray: self.config.show_tray,
+            notify_hud: self.config.notify_hud,
+            notify_sound: self.config.notify_sound,
             allow_clipboard: self.config.allow_clipboard,
             confirm_paste: self.config.confirm_paste,
             auto_receive: self.config.auto_receive,
@@ -1172,6 +1176,8 @@ impl AppState {
             || form.persist != self.config.persist_sessions
             || form.reduce_motion != self.config.reduce_motion
             || form.show_tray != self.config.show_tray
+            || form.notify_hud != self.config.notify_hud
+            || form.notify_sound != self.config.notify_sound
             || form.allow_clipboard != self.config.allow_clipboard
             || form.confirm_paste != self.config.confirm_paste
             || form.auto_receive != self.config.auto_receive
@@ -1229,6 +1235,8 @@ impl AppState {
         self.config.persist_sessions = form.persist;
         self.config.reduce_motion = form.reduce_motion;
         self.config.show_tray = form.show_tray;
+        self.config.notify_hud = form.notify_hud;
+        self.config.notify_sound = form.notify_sound;
         self.config.allow_clipboard = form.allow_clipboard;
         self.config.confirm_paste = form.confirm_paste;
         self.config.auto_receive = form.auto_receive;
@@ -1247,6 +1255,7 @@ impl AppState {
         self.scratchpad.set_reply_prefs(effective_prefs);
         self.forwards
             .set_idle_lease(std::time::Duration::from_secs(lease * 60));
+        self.sync_notify_policy();
         self.dismiss_panel();
         self.save();
         if restart {
@@ -2137,6 +2146,7 @@ impl AppState {
         self.bells_seen.remove(&id);
         #[cfg(unix)]
         self.signals_seen.remove(&id);
+        self.notify_session_removed(id);
         if let Some(position) = self.sessions.iter().position(|session| session.id == id) {
             let mut old = self.sessions.remove(position);
             old.terminate();

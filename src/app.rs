@@ -246,6 +246,10 @@ pub struct AppState {
     pub(crate) bells_seen: HashMap<usize, u64>,
     #[cfg(unix)]
     pub(crate) signals_seen: HashMap<usize, u64>,
+    pub(crate) notify_core: crate::core::notify::NotifyCore,
+    pub(crate) notify_hud: crate::notify::hud::NotificationHud,
+    pub(crate) chime_player: crate::notify::sound::ChimePlayer,
+    last_clock: f64,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
     pub updater: crate::update::Manager,
@@ -513,6 +517,8 @@ impl AppState {
         let mut config = config;
         config.repair();
         let forward_idle = config.forward_idle_minutes;
+        let notify_hud_enabled = config.notify_hud;
+        let notify_sound_enabled = config.notify_sound;
         let reply_prefs = config.effective_reply_prefs(config.appearance.language.messages());
         let mut scratchpad = crate::scratchpad::Scratchpad::new(Default::default());
         scratchpad.set_reply_prefs(reply_prefs);
@@ -622,6 +628,14 @@ impl AppState {
             bells_seen: HashMap::new(),
             #[cfg(unix)]
             signals_seen: HashMap::new(),
+            notify_core: crate::core::notify::NotifyCore::new(crate::core::notify::NotifyPolicy {
+                hud_enabled: notify_hud_enabled,
+                sound_enabled: notify_sound_enabled,
+                only_when_unfocused: true,
+            }),
+            notify_hud: crate::notify::hud::NotificationHud::default(),
+            chime_player: crate::notify::sound::ChimePlayer::new(false),
+            last_clock: 0.0,
             scratch: TextEdit::new(""),
             updater: crate::update::Manager::new(false),
             last_tools_tick: -1.0,
@@ -1565,6 +1579,8 @@ impl AppState {
             }
         }
         changed |= self.update_tray(clock, tx);
+        self.last_clock = clock;
+        self.poll_notifications(clock, tx);
         if let Some((id, deadline)) = self.resize_hint {
             let until = deadline.unwrap_or(clock + 0.7);
             if clock >= until || self.focused_id() != Some(id) || !self.terminal_active() {
@@ -1650,6 +1666,185 @@ impl AppState {
             SessionStatus::Exited(None) => Some(tr!("session.exited").into()),
             SessionStatus::Missing => Some(tr!("host.missing").into()),
             SessionStatus::Lost(reason) => Some(reason.clone()),
+        }
+    }
+
+    pub(crate) fn agent_run_state(&self, id: usize) -> Option<crate::scratchpad::AgentRunState> {
+        let scope = self.session_scope(id)?;
+        self.scratchpad
+            .agent_for_scope(&scope)
+            .and_then(|agent| agent.run_state)
+    }
+
+    pub(crate) fn session_activity(&self, id: usize) -> crate::core::notify::SessionActivity {
+        use crate::core::notify::{SessionActivity, merge_activity};
+        #[cfg(unix)]
+        let terminal = self
+            .session(id)
+            .and_then(TerminalSession::program_signal)
+            .map(|(_, state)| match state {
+                retty_daemon::program::State::Working => SessionActivity::Working,
+                retty_daemon::program::State::Done => SessionActivity::Done,
+                retty_daemon::program::State::Error => SessionActivity::Error,
+                retty_daemon::program::State::Blocked => SessionActivity::Blocked,
+            });
+        #[cfg(not(unix))]
+        let terminal = None;
+
+        let agent = self.agent_run_state(id).map(|state| match state {
+            crate::scratchpad::AgentRunState::Idle => SessionActivity::Idle,
+            crate::scratchpad::AgentRunState::Working => SessionActivity::Working,
+            crate::scratchpad::AgentRunState::Blocked => SessionActivity::Blocked,
+            crate::scratchpad::AgentRunState::Done => SessionActivity::Done,
+        });
+        merge_activity(terminal, agent)
+    }
+
+    pub(crate) fn sync_notify_policy(&mut self) {
+        let policy = crate::core::notify::NotifyPolicy {
+            hud_enabled: self.config.notify_hud,
+            sound_enabled: self.config.notify_sound,
+            only_when_unfocused: true,
+        };
+        let effects = self.notify_core.step(
+            crate::core::notify::NotifyEvent::PolicyUpdated(policy),
+            self.last_clock,
+        );
+        self.apply_notify_effects(effects, None);
+    }
+
+    pub(crate) fn notify_session_removed(&mut self, id: usize) {
+        let effects = self.notify_core.step(
+            crate::core::notify::NotifyEvent::SessionRemoved(id),
+            self.last_clock,
+        );
+        self.apply_notify_effects(effects, None);
+    }
+
+    pub fn dismiss_notification(&mut self, alert_id: u64) {
+        let effects = self.notify_core.step(
+            crate::core::notify::NotifyEvent::Dismiss(alert_id),
+            self.last_clock,
+        );
+        self.apply_notify_effects(effects, None);
+    }
+
+    pub fn activate_notification(&mut self, alert_id: u64) {
+        let effects = self.notify_core.step(
+            crate::core::notify::NotifyEvent::Activate(alert_id),
+            self.last_clock,
+        );
+        self.apply_notify_effects(effects, None);
+    }
+
+    fn poll_notifications(&mut self, clock: f64, tx: &mut Tx) {
+        use crate::core::notify::{NotifyEvent, SessionSignalSnapshot};
+        let mut effects = self.notify_core.step(
+            NotifyEvent::FocusChanged {
+                window_focused: self.window_focused,
+                focused_session: self.focused_id(),
+            },
+            clock,
+        );
+
+        let ids_and_bells: Vec<(usize, u64)> = self
+            .sessions
+            .iter()
+            .map(|s| (s.id, s.bell_count()))
+            .collect();
+        let lang = self.config.appearance.language.messages();
+        let home = crate::config::home_dir();
+
+        for (id, bell_count) in ids_and_bells {
+            let activity = self.session_activity(id);
+            if !self.notify_core.needs_observe(id, activity, bell_count) {
+                continue;
+            }
+            let Some(session) = self.session(id) else {
+                continue;
+            };
+            let page_id = session.page_id.clone();
+            let machine_name = self
+                .config
+                .page(&page_id)
+                .and_then(|p| self.config.machine(&p.machine_id))
+                .map(|m| m.display_name(lang).to_owned())
+                .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
+            let custom = self
+                .pages
+                .get(&page_id)
+                .and_then(|view| view.tab_meta.get(&id))
+                .and_then(|meta| meta.title.as_deref());
+            let tab_title = crate::tab_title::full_title(crate::tab_title::TitleInput {
+                shell: &session.shell_name,
+                program: session.program_title(),
+                cwd: session.display_cwd(),
+                home: &home,
+            });
+            let tab_title = custom
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or(tab_title);
+            let agent_name = self
+                .session_scope(id)
+                .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
+                .map(|agent| agent.name.clone());
+            let snap = SessionSignalSnapshot {
+                session_id: id,
+                page_id,
+                machine_name,
+                tab_title,
+                agent_name,
+                activity,
+                bell_count,
+            };
+            effects.extend(
+                self.notify_core
+                    .step(NotifyEvent::SessionObserved(snap), clock),
+            );
+        }
+
+        if !self.notify_core.active_alerts().is_empty() {
+            effects.extend(self.notify_core.step(NotifyEvent::Tick, clock));
+        }
+        self.apply_notify_effects(effects, Some(tx));
+    }
+
+    fn apply_notify_effects(
+        &mut self,
+        effects: Vec<crate::core::notify::NotifyEffect>,
+        mut tx: Option<&mut Tx>,
+    ) {
+        use crate::core::notify::NotifyEffect;
+        let dark =
+            crate::render::Palette::from_appearance(self.appearance(), self.system_dark.get()).0;
+        for effect in effects {
+            match effect {
+                NotifyEffect::SyncHud(alerts) => {
+                    let lang = self.config.appearance.language.messages();
+                    self.notify_hud.sync(&alerts, dark, lang);
+                }
+                NotifyEffect::PlayChime(kind) => {
+                    self.chime_player.play(kind);
+                }
+                NotifyEffect::FocusSession {
+                    session_id,
+                    page_id,
+                } => {
+                    if self.config.page(&page_id).is_some() {
+                        self.select_page(&page_id);
+                    }
+                    if self.session(session_id).is_some() {
+                        self.activate_terminal(session_id);
+                    }
+                }
+                NotifyEffect::WakeAfter(duration) => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.wake_after(duration);
+                    }
+                }
+            }
         }
     }
 

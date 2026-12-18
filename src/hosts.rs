@@ -1664,6 +1664,7 @@ impl AppState {
                         self.bells_seen.remove(&id);
                         #[cfg(unix)]
                         self.signals_seen.remove(&id);
+                        self.notify_session_removed(id);
                     }
                     if let Some(socket) = socket
                         && let Some(machine) = self.config.machine(&host)

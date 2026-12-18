@@ -36,41 +36,70 @@ pub(super) fn signal(
     ids: impl Iterator<Item = usize>,
     key: String,
 ) -> Option<El> {
-    #[cfg(unix)]
-    {
-        use retty_daemon::program::State;
-        let status = ids
-            .filter_map(|id| {
-                let (seq, status) = state.session(id)?.program_signal()?;
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Badge {
+        Working,
+        Done,
+        Error,
+        Blocked,
+    }
+    let status = ids
+        .filter_map(|id| {
+            let mut best: Option<Badge> = None;
+            #[cfg(unix)]
+            if let Some((seq, status)) = state.session(id)?.program_signal() {
+                use retty_daemon::program::State;
                 let seen = state.signals_seen.get(&id) == Some(&seq);
-                match status {
-                    State::Done | State::Error if seen => None,
+                let badge = match status {
+                    State::Done if seen => None,
+                    State::Error if seen => None,
                     State::Working if state.focused_id() == Some(id) => None,
-                    _ => Some(status),
-                }
-            })
-            .max()?;
-        if status == State::Working {
-            return Some(
-                spinner(ui, 13., ui.accent)
-                    .key(key)
-                    .label(tr!(ui, "program.working"))
-                    .help(tr!(ui, "program.working")),
-            );
-        }
-        let (icon, color, label) = match status {
-            State::Blocked => (&INFO, ui.warning, tr!(ui, "program.blocked")),
-            State::Error => (&ALERT, ui.warning, tr!(ui, "program.error")),
-            State::Done => (&CHECK, ui.online, tr!(ui, "program.done")),
-            State::Working => unreachable!(),
-        };
-        Some(symbol(icon, 13., color).key(key).label(label).help(label))
+                    State::Working => Some(Badge::Working),
+                    State::Done => Some(Badge::Done),
+                    State::Error => Some(Badge::Error),
+                    State::Blocked => Some(Badge::Blocked),
+                };
+                best = best.max(badge);
+            }
+            if let Some(run_state) = state.agent_run_state(id) {
+                use crate::scratchpad::AgentRunState;
+                let badge = match run_state {
+                    AgentRunState::Blocked => Some(Badge::Blocked),
+                    AgentRunState::Working if state.focused_id() != Some(id) => {
+                        Some(Badge::Working)
+                    }
+                    AgentRunState::Done
+                        if state.focused_id() != Some(id)
+                            && state
+                                .notify_core
+                                .active_alerts()
+                                .iter()
+                                .any(|a| a.session_id == id) =>
+                    {
+                        Some(Badge::Done)
+                    }
+                    _ => None,
+                };
+                best = best.max(badge);
+            }
+            best
+        })
+        .max()?;
+    if status == Badge::Working {
+        return Some(
+            spinner(ui, 13., ui.accent)
+                .key(key)
+                .label(tr!(ui, "program.working"))
+                .help(tr!(ui, "program.working")),
+        );
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (ui, state, ids, key);
-        None
-    }
+    let (icon, color, label) = match status {
+        Badge::Blocked => (&INFO, ui.warning, tr!(ui, "program.blocked")),
+        Badge::Error => (&ALERT, ui.warning, tr!(ui, "program.error")),
+        Badge::Done => (&CHECK, ui.online, tr!(ui, "program.done")),
+        Badge::Working => unreachable!(),
+    };
+    Some(symbol(icon, 13., color).key(key).label(label).help(label))
 }
 
 fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
