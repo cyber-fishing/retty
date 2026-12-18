@@ -66,7 +66,7 @@ pub const SETUP_MD: &str = r####"# Retty Self-Bootstrap: Agent Trait & Common Ho
 Retty does **not** hardcode per-agent adapters and never edits third-party config files. Instead, integration follows a clean two-layer **Trait** boundary:
 
 - **Your responsibility (Agent Trait implementation)**: inspect your own official documentation/config schema, decide which lifecycle capabilities your harness supports, wire them using your native config conventions (prefer global user config and **merge cleanly**—never overwrite existing hooks or rules), and degrade gracefully for unsupported hooks.
-- **Retty Daemon's responsibility (`retty hook <start|turn|stop|end>`)**: centralizes every cross-agent invariant—`<1 ms` outside-Retty fail-open no-op, subagent filtering (payload flags, env, and transcript step-0 inspection), synthetic `retty verify` probe isolation, daemon-authoritative `binding_id` resolution (**no local `.owner` or `binding-*.json` cache files!**), live `run_state` (`idle`/`working`/`blocked`/`done`), Reply Preferences formatting, turn-end Markdown + image capture + deduplication, and safe binding release.
+- **Retty Daemon's responsibility (`retty hook <start|turn|stop|end>`)**: centralizes every cross-agent invariant—`<1 ms` outside-Retty fail-open no-op, canonical subagent filtering (`is_subagent` / `parent_conversation_id` / `root_conversation_id` + `if_unbound` protection on unverified `start`), synthetic `retty verify` probe isolation, daemon-authoritative `binding_id` resolution (**no local `.owner` or `binding-*.json` cache files!**), live `run_state` (`idle`/`working`/`blocked`/`done`), Reply Preferences formatting, turn-end Markdown + image capture + deduplication, and safe binding release.
 
 ---
 
@@ -142,7 +142,7 @@ sh -c '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook stop -
 | Canonical key | Accepted aliases | Purpose |
 |---|---|---|
 | `conversation_id` | `conversationId`, `session_id`, `sessionId`, `thread_id`, `thread-id`, `threadId` | Stable Protocol 16 conversation binding (never infer from cwd/PTY/timestamp) |
-| `is_subagent` | `isSubagent`, `subagent`, `parent_conversation_id`, `parentConversationId`, `root_conversation_id`, `rootConversationId` | Guaranteed subagent skip across all 4 phases (also inspects `transcript_path` step 0) |
+| `is_subagent` | `isSubagent`, `subagent`, `parent_conversation_id`, `parentConversationId`, `root_conversation_id`, `rootConversationId` | Guaranteed subagent skip across all 4 phases (harnesses with proprietary subagent env/transcript headers normalize to `"is_subagent": true` or skip invoking `retty hook`) |
 | `state` | `run_state`, `runState`, `blocked`, `needs_input`, `awaiting_approval` | Optional runtime state override (`idle`, `working`, `blocked`, `done`) |
 | `last_user_input` | `lastUserInput`, `prompt`, `user_prompt`, `input-messages` | Causal timeline prompt pairing |
 | `last_assistant_message` | `last-assistant-message`, `prompt_response`, `response`, `message`, `content` | Direct turn-end reply capture |
@@ -150,7 +150,7 @@ sh -c '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook stop -
 | `cwd` | `workspace_paths`, `workspacePaths` | Base directory for resolving relative Markdown image paths |
 | `invocation_num` | `invocationNum` | Intra-turn re-invocation counter (`> 0` debounces automatically unless `state` is set) |
 
-Only if your harness uses proprietary key names or private subagent env/markers not listed above, write a minimal stdin→stdout JSON translator that maps those fields to the canonical keys above and pipes straight into `"$RETTY_CLI" hook <phase> ...`. **Never maintain client-side binding cache files**—`retty-daemon` is the sole authority for `binding_id`.
+Only if your harness uses proprietary key names or private subagent env/transcript markers not listed above, write a minimal stdin→stdout JSON translator (or pre-check) that detects your harness's private subagent signal and either skips invoking `retty hook` or sets `"is_subagent": true` before piping into `"$RETTY_CLI" hook <phase> ...`. **Never maintain client-side binding cache files**—`retty-daemon` is the sole authority for `binding_id`.
 
 ### Graceful Fallbacks When a Trait Method Is Unsupported
 

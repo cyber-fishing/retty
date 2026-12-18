@@ -882,7 +882,7 @@ async fn stream_frames(
 
 async fn wait_for_history(session: &Session) {
     let mut changes = session.subscribe();
-    let cap = std::time::Instant::now() + Duration::from_millis(150);
+    let cap = std::time::Instant::now() + Duration::from_millis(250);
     loop {
         changes.mark_unchanged();
         let Some(until) = session.sync_deadline() else {

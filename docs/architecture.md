@@ -15,6 +15,20 @@ Retty 桌面端采用纯 Rust + [Rune](https://github.com/anomalyco/rune) 渲染
 3. **状态转移与副作用分离**：核心状态机（[`src/core/`](../src/core/mod.rs)）必须同步、纯内存、零 I/O、零墙钟调用；所有外部动作以显式 `Effect` 返回，由 Shell 统一执行并将结果以不可变 `Event` 回送。
 4. **控制面与数据面分离**：PTY 字节流、`retty-vt` 网格、`DrainBudget` 与 GPU 渲染缓存留在 Shell 数据面；Core 只消费不可变的终端控制面快照（存活、实例号、输入版本号、括号粘贴态等）。
 
+### 1.1 核心立意与坚决不做清单（Core Thesis & Non-Goals）
+
+**核心立意**：Retty 是一个**跨机器、持久化、专为「人 + 任意 CLI Agent」协作设计的原生终端工作区**。所有演进必须服务于三根不可替代的支柱：
+1. **跨机持久传输与零配置部署**：原生低开销终端渲染 + SSH 自动部署单文件静态 `retty-daemon` + 多节点探测/跳板/镜面反射。
+2. **人机友好展示与表达层**：标签归属的因果时间线草稿本（Markdown / LaTeX / Mermaid / SVG / 多媒体）、本地与远端收发箱、非抢焦悬浮通知与快捷切换。
+3. **零厂商硬编码的开放 Agent 协议**：通过两层 Agent Trait（`retty hook` + 标准 `OSC 7501` / `OSC 9;4` / `OSC 9`/`777`/`99`/`BEL`）沉淀跨 Agent 共性机制，让任何 CLI Agent 都能自查文档、自助接入。
+
+**坚决不做清单（防腐烂红线）**：
+- **不做代码编辑器 / Diff Review / PR 审查面板**：不维护第二套 IDE、语法树或行级审阅系统，专注终端与结构化阅读/表达。
+- **不做 Git Worktree 管理器**：分支与工作树隔离交给 Agent 自身或原生 Git 工具，Retty 只忠实承载 PTY 进程与目录上下文。
+- **不做重型多 Agent 编排器 CLI**：不演化为带任务队列、调度树或私有代理池的编排框架；Agent 自治编排，Retty 只提供终端与协议基座。
+- **不做内置浏览器 / 内嵌 WebView**：保持纯 Rust + Rune 的原生启动速度与极低内存占用。
+- **绝不做厂商特定硬编码，绝不修改第三方 Agent 私有配置**：Daemon 仅提供通用机制（规范载荷字段 `is_subagent` / `parent_conversation_id` / `root_conversation_id`、`if_unbound` 保护、权威 `binding_id` 租约），绝不内置某家 Agent 的私有环境变量名、私有路径或私有 transcript 格式启发式规则。
+
 ---
 
 ## 2. 系统拓扑与五节点边界
@@ -169,7 +183,7 @@ Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon �
 1. **Agent 侧（Trait 实现）**：由 `retty skill --setup`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）要求 Agent 先自查自身官方文档与配置格式，决定哪些生命周期事件可原生接入 `retty hook <start|turn|stop|end>`，不支持的事件按契约显式降级（如 `manual-note` / `skill-read`）。
 2. **Daemon 侧（公共 Hook 运行时）**：[`daemon/src/hook.rs`](../daemon/src/hook.rs) 通过零 I/O 纯规划器 `plan_hook_action` + 薄执行器 `execute_hook`，把所有跨 Agent 共性不变量收口为单一真源：
    - **Retty 外 `<1 ms` fail-open 空转**与 **`retty-verify` 合成探针隔离**（零脏写 `AgentRegistry`）。
-   - **子代理四阶段全拦截**（显式载荷字段、环境变量与 `transcript_path` 首行 `SYSTEM_MESSAGE` 结构校验，以及未验证 `start` 的 `if_unbound` 保护）。
+   - **通用机制级子代理防抢占**（仅消费规范载荷字段 `is_subagent` / `parent_conversation_id` / `root_conversation_id` / `subagent` 事件名，辅以未验证 `start` 的 `if_unbound` 保护与 Daemon 权威 `binding_id` 租约；各厂商私有子代理信号由 Agent 自身薄适配归一化，Daemon 零硬编码）。
    - **权威 `binding_id` 实时查表**（彻底消除易漂移的宿主本地绑定缓存文件），在 `turn` 时自动自愈，在 `stop` / `end` 时拒绝过期或被接管对话。
    - **权威 `AgentRunState`**（`Idle` / `Working` / `Blocked` / `Done`）随协议 16 `AgentProfile` 向桌面端实时广播，并在 `ensure` 状态更新时完整保留既有 `binding_id` 与验证 `checks`。
 

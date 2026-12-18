@@ -1553,6 +1553,18 @@ sleep 15"#,
     let id = client.create(spec).unwrap().id;
     wait_snapshot(&mut client, id, "BOTTOM_ROW");
 
+    // Pre-connect the snapshot client and warm up its thread before opening the DEC 2026
+    // window so socket setup and thread spawn do not eat into the 250 ms sync deadline.
+    let mut snap_client = daemon.client();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let snap = std::thread::spawn(move || {
+        let _ = ready_tx.send(());
+        let _ = go_rx.recv();
+        snap_client.snapshot(id, 1).unwrap()
+    });
+    ready_rx.recv().unwrap();
+
     // Trigger an active DEC 2026 synchronized redraw and wait until the shell has
     // written the half-erased state before requesting a scrolled snapshot.
     client.input(id, b"g\n").unwrap();
@@ -1562,11 +1574,10 @@ sleep 15"#,
         std::thread::sleep(Duration::from_millis(2));
     }
     // Give the daemon PTY reader a moment to parse DECSET 2026 + HALF_DRAWN.
-    std::thread::sleep(Duration::from_millis(25));
+    std::thread::sleep(Duration::from_millis(20));
 
-    let mut snap_client = daemon.client();
-    let snap = std::thread::spawn(move || snap_client.snapshot(id, 1).unwrap());
-    std::thread::sleep(Duration::from_millis(15));
+    let _ = go_tx.send(());
+    std::thread::sleep(Duration::from_millis(10));
     client.input(id, b"c\n").unwrap();
 
     let frame = snap.join().unwrap();

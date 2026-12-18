@@ -7,7 +7,8 @@
 //!   `state`, `last_user_input`, `last_assistant_message`, `transcript_path`, `cwd`).
 //! - **Daemon side (this module)**: centralizes every cross-agent invariant in one place:
 //!   - `<1 ms` fail-open no-op outside Retty (`RETTY_SOCKET` or `RETTY_SESSION_ID` unset)
-//!   - subagent detection (explicit flags, env-to-env, and transcript step-0 inspection)
+//!   - canonical subagent filtering (`is_subagent`, `parent_conversation_id`, `root_conversation_id`,
+//!     `subagent` event names) plus `if_unbound` protection on unverified `Start`
 //!   - synthetic `retty verify` probe isolation (`conversationId == "retty-verify"` / nameless `Stop`)
 //!   - daemon-authoritative `binding_id` resolution (eliminating fragile client-side cache files)
 //!   - live `AgentRunState` transitions (`Idle -> Working -> Blocked / Done`)
@@ -18,9 +19,9 @@ use crate::agents::{
     now_secs, parse_prefs_format, register_session_with_guard, resolve_optional_socket, slugify_id,
 };
 use crate::capture::{
-    TranscriptRole, clamp_body, clamp_prompt, extract_conversation_id, extract_hook_run_state,
+    clamp_body, clamp_prompt, extract_conversation_id, extract_hook_run_state,
     has_explicit_user_input, infer_capture_title, is_subagent_hook_event, parse_hook_payload,
-    post_if_new, read_hook_input, transcript_role_from_hook,
+    post_if_new, read_hook_input,
 };
 use crate::client::Client;
 use crate::notes::sanitize_title;
@@ -139,7 +140,6 @@ pub(crate) enum HookPlan {
 }
 
 /// Pure, zero-I/O planner mapping `(phase, options, parsed payload traits)` to an exact action.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_hook_action(
     phase: HookPhase,
     prefs_mode: HookPrefsMode,
@@ -147,7 +147,6 @@ pub(crate) fn plan_hook_action(
     payload_obj: Option<&serde_json::Map<String, Value>>,
     is_subagent: bool,
     has_user_input: bool,
-    transcript_role: TranscriptRole,
 ) -> HookPlan {
     // 1. Subagent events NEVER bind, inject prefs, capture notes, update run_state, or release.
     if is_subagent {
@@ -171,9 +170,9 @@ pub(crate) fn plan_hook_action(
 
     match phase {
         HookPhase::Start => {
-            // An unverified `Start` (no explicit user prompt and transcript not proven MainUser)
-            // protects any existing live conversation binding on this PTY from silent hijacking.
-            let if_unbound = !has_user_input && transcript_role != TranscriptRole::MainUser;
+            // An unverified `Start` (no explicit user prompt) protects any existing live
+            // conversation binding on this PTY from silent hijacking.
+            let if_unbound = !has_user_input;
             let emit_prefs = match prefs_mode {
                 HookPrefsMode::Format(format) => Some(format),
                 HookPrefsMode::None => None,
@@ -220,9 +219,6 @@ fn plan_from_payload(args: &HookArgs, payload_val: Option<&Value>) -> HookPlan {
     let payload_obj = payload_val.and_then(Value::as_object);
     let is_subagent = payload_obj.is_some_and(is_subagent_hook_event);
     let has_user_input = payload_obj.is_some_and(has_explicit_user_input);
-    let transcript_role = payload_obj
-        .map(transcript_role_from_hook)
-        .unwrap_or(TranscriptRole::Unknown);
     plan_hook_action(
         args.phase,
         args.prefs_format,
@@ -230,7 +226,6 @@ fn plan_from_payload(args: &HookArgs, payload_val: Option<&Value>) -> HookPlan {
         payload_obj,
         is_subagent,
         has_user_input,
-        transcript_role,
     )
 }
 
@@ -772,7 +767,6 @@ mod tests {
                     Some(obj(&sub_payload)),
                     true,
                     false,
-                    TranscriptRole::Subagent,
                 ),
                 HookPlan::NoOp,
                 "subagent must be NoOp in phase {phase:?}"
@@ -788,7 +782,6 @@ mod tests {
                 Some(obj(&verify_payload)),
                 false,
                 false,
-                TranscriptRole::Unknown,
             ),
             HookPlan::EmitPrefsOnly {
                 format: PrefsHookFormat::InjectSteps
@@ -802,7 +795,6 @@ mod tests {
                 Some(obj(&verify_payload)),
                 false,
                 false,
-                TranscriptRole::Unknown,
             ),
             HookPlan::NoOp
         );
@@ -814,12 +806,11 @@ mod tests {
                 Some(obj(&verify_payload)),
                 false,
                 false,
-                TranscriptRole::Unknown,
             ),
             HookPlan::NoOp
         );
 
-        // 3. `Start` without user input / proven MainUser transcript sets `if_unbound = true`.
+        // 3. `Start` without explicit user input sets `if_unbound = true`.
         assert_eq!(
             plan_hook_action(
                 HookPhase::Start,
@@ -828,7 +819,6 @@ mod tests {
                 Some(obj(&empty_start)),
                 false,
                 false,
-                TranscriptRole::Unknown,
             ),
             HookPlan::EnsureRegistration {
                 conversation_id: Some("conv-new".into()),
@@ -838,7 +828,7 @@ mod tests {
             }
         );
 
-        // 4. `Start` WITH MainUser transcript allows explicit takeover (`if_unbound = false`).
+        // 4. `Start` WITH explicit user input allows explicit takeover (`if_unbound = false`).
         assert_eq!(
             plan_hook_action(
                 HookPhase::Start,
@@ -847,7 +837,6 @@ mod tests {
                 Some(obj(&main_payload)),
                 false,
                 true,
-                TranscriptRole::MainUser,
             ),
             HookPlan::EnsureRegistration {
                 conversation_id: Some("conv-main".into()),
@@ -867,7 +856,6 @@ mod tests {
                 Some(obj(&main_payload)),
                 false,
                 true,
-                TranscriptRole::MainUser,
             ),
             HookPlan::EnsureRegistration {
                 conversation_id: Some("conv-main".into()),
@@ -884,7 +872,6 @@ mod tests {
                 Some(obj(&second_inv)),
                 false,
                 false,
-                TranscriptRole::Unknown,
             ),
             HookPlan::NoOp
         );
@@ -896,7 +883,6 @@ mod tests {
                 Some(obj(&second_inv)),
                 false,
                 false,
-                TranscriptRole::Unknown,
             ),
             HookPlan::EnsureRegistration {
                 conversation_id: Some("conv-main".into()),
@@ -915,7 +901,6 @@ mod tests {
                 Some(obj(&blocked_payload)),
                 false,
                 false,
-                TranscriptRole::Unknown,
             ),
             HookPlan::CaptureAndUpdateState {
                 conversation_id: Some("conv-main".into()),
@@ -932,7 +917,6 @@ mod tests {
                 Some(obj(&main_payload)),
                 false,
                 false,
-                TranscriptRole::Unknown,
             ),
             HookPlan::ReleaseBinding {
                 conversation_id: Some("conv-main".into()),
@@ -1057,19 +1041,13 @@ mod tests {
         assert_eq!(agents[0].agent_session_id.as_deref(), Some("conv-main"));
         assert_eq!(agents[0].binding_id, Some(main_bid));
 
-        // 3. Explicit subagent `hook turn` (transcript step 0 = SYSTEM_MESSAGE) MUST NOT hijack
-        //    or emit Reply Preferences.
-        let sub_transcript = dir.path().join("sub_transcript.jsonl");
-        std::fs::write(
-            &sub_transcript,
-            "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] sender=conv-main\"}\n",
-        )
-        .unwrap();
+        // 3. Explicit canonical subagent `hook turn` MUST NOT hijack or emit Reply Preferences.
         let sub_turn_payload = json!({
             "hookEventName": "PreInvocation",
             "invocationNum": 0,
             "conversationId": "conv-sub-2",
-            "transcriptPath": sub_transcript,
+            "parentConversationId": "conv-main",
+            "is_subagent": true,
         })
         .to_string();
         let sub_turn_out = execute_hook(

@@ -747,10 +747,8 @@ fn evaluate_register_hook_stdin(raw: &str) -> HookRegisterDecision {
         .or_else(|| obj.get("hook_event_name"))
         .and_then(Value::as_str)
         .is_some_and(|ev| ev.eq_ignore_ascii_case("SessionStart"));
-    let protect_existing_binding = is_session_start
-        && !crate::capture::has_explicit_user_input(&obj)
-        && crate::capture::transcript_role_from_hook(&obj)
-            != crate::capture::TranscriptRole::MainUser;
+    let protect_existing_binding =
+        is_session_start && !crate::capture::has_explicit_user_input(&obj);
     HookRegisterDecision::Proceed {
         conversation_id,
         protect_existing_binding,
@@ -1569,30 +1567,14 @@ mod tests {
 
     #[test]
     fn subagent_hooks_skip_prefs_and_never_hijack_bound_pty() {
-        use std::io::Write as _;
-
         let dir = tempfile::tempdir().unwrap();
-        let sub_transcript = dir.path().join("sub_transcript.jsonl");
-        let mut f = fs::File::create(&sub_transcript).unwrap();
-        writeln!(
-            f,
-            r#"{{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=main-conv content=Investigate"}}"#
-        )
-        .unwrap();
 
-        let main_transcript = dir.path().join("main_transcript.jsonl");
-        let mut f2 = fs::File::create(&main_transcript).unwrap();
-        writeln!(
-            f2,
-            r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFix bug\n</USER_REQUEST>"}}"#
-        )
-        .unwrap();
-
-        // 1. Subagent hook payload with Antigravity transcript skips prefs & register.
+        // 1. Canonical subagent hook payload skips prefs & register.
         let sub_payload = serde_json::json!({
             "hookEventName": "SessionStart",
             "conversationId": "sub-conv-1",
-            "transcriptPath": sub_transcript.display().to_string(),
+            "parent_conversation_id": "main-conv",
+            "is_subagent": true,
             "lastUserInput": "",
         });
         assert_eq!(
@@ -1609,13 +1591,11 @@ mod tests {
             HookRegisterDecision::SkipSubagent
         );
 
-        // 2. Unverified SessionStart (transcript not written yet & empty lastUserInput)
-        //    sets `protect_existing_binding = true` so a subagent launching before step 0
-        //    hits disk still cannot steal an active PTY binding.
+        // 2. Unverified SessionStart (empty lastUserInput) sets `protect_existing_binding = true`
+        //    so a background/subagent startup still cannot steal an active PTY binding.
         let unverified_start = serde_json::json!({
             "hookEventName": "SessionStart",
             "conversationId": "sub-conv-2",
-            "transcriptPath": dir.path().join("missing.jsonl").display().to_string(),
             "lastUserInput": "",
         });
         assert_eq!(
@@ -1632,7 +1612,6 @@ mod tests {
             "hookEventName": "PreInvocation",
             "invocationNum": 0,
             "conversationId": "main-conv-2",
-            "transcriptPath": main_transcript.display().to_string(),
             "lastUserInput": "Fix bug",
         });
         assert_eq!(
