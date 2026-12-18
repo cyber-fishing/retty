@@ -1,6 +1,6 @@
 [package]
 name = "retty-vt"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2024"
 publish = false
 description = "Retty terminal emulation layer powered by alacritty_terminal"
