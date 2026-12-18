@@ -148,7 +148,11 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
     let mut src_files = Vec::new();
     collect_rs_files(&root.join("src"), &mut src_files);
     for file in &src_files {
-        let rel = file.strip_prefix(root).unwrap().to_string_lossy();
+        let rel = file
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         if rel.starts_with("src/tests/") || rel == "src/tests.rs" {
             continue;
         }
