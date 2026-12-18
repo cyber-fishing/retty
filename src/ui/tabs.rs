@@ -82,6 +82,15 @@ pub(super) fn signal(
                 };
                 best = best.max(badge);
             }
+            if state.focused_id() != Some(id)
+                && state
+                    .notify_core
+                    .active_alerts()
+                    .iter()
+                    .any(|a| a.session_id == id && a.kind == crate::core::notify::AlertKind::Error)
+            {
+                best = best.max(Some(Badge::Error));
+            }
             best
         })
         .max()?;
