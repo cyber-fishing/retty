@@ -156,7 +156,7 @@ int retty_connect4(struct bpf_sock_addr *ctx) {
     return 1;
 }
 
-SEC("cgroup/sock_ops")
+SEC("sockops")
 int retty_sock_ops(struct bpf_sock_ops *skops) {
     if (skops->op != BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB) {
         return 1;
