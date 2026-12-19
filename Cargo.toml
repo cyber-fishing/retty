@@ -12,7 +12,7 @@ default-members = [".", "daemon"]
 exclude = ["fuzz"]
 
 [workspace.dependencies]
-rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "959f2f0f07448ce17909e0764108e4d03262babb" }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "959f2f0f07448ce17909e0764108e4d03262babb", default-features = false }
 
 [build-dependencies]
 rune-i18n = { workspace = true, default-features = false, features = ["codegen"] }
