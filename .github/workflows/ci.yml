@@ -42,10 +42,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev \
+            pkg-config clang binutils linux-libc-dev \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev \
             libx11-dev libx11-xcb-dev libxkbcommon-x11-dev \
             openssh-server openssh-client xvfb x11-utils libxtst6 xclip \
             vim tmux libgl1-mesa-dri libegl1 mesa-vulkan-drivers
+
+      - name: Verify clean workspace metadata and standalone helper build (#34)
+        run: |
+          cargo metadata --locked --format-version 1 >/dev/null
+          cargo build --release -p retty-net-helper --locked
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -58,8 +64,8 @@ jobs:
       - name: Run Clippy across workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Check static musl daemon build
-        run: cargo check -p retty-daemon --locked --target x86_64-unknown-linux-musl
+      - name: Check static musl daemon and net-helper builds
+        run: cargo check -p retty-daemon -p retty-net-helper --locked --target x86_64-unknown-linux-musl
 
       - name: Run workspace unit, integration, TUI transcript, and randomized stateful tests
         run: cargo test --workspace --locked -- --test-threads=1

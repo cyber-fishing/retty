@@ -372,12 +372,16 @@ def run(mode, harness, build, timeout):
         probe = tmp / "probe"
         probe.write_text(Path(__file__).read_text())
         probe.chmod(0o700)
+        cfg_dir = tmp / "cfg"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        # Keep auto-open disabled so this test explicitly exercises Ctrl+Shift+E opening the Scratchpad.
+        (cfg_dir / "config.json").write_text(json.dumps({"auto_open_scratchpad": False}))
         socket_path = tmp / "retty/daemon.sock"
         env = dict(
             os.environ,
             HOME=directory,
             XDG_RUNTIME_DIR=directory,
-            RETTY_CONFIG_DIR=str(tmp / "cfg"),
+            RETTY_CONFIG_DIR=str(cfg_dir),
             XDG_SESSION_TYPE="x11",
             SHELL=str(probe),
             RETTY_KEYS_PROBE_CHILD="1",

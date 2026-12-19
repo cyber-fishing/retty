@@ -2,9 +2,10 @@
 //!
 //! Commands:
 //! - `retty-net-helper serve [--socket PATH] [--cgroup-root PATH] [--bpf-obj PATH] [--mock-bpf]`
-//! - `retty-net-helper install` (requires root; compiles & enables scoped systemd helper)
+//! - `retty-net-helper install` (requires root; compiles, restarts & health-checks systemd helper)
 //! - `retty-net-helper uninstall` (requires root; removes systemd unit & pinned BPF state)
 //! - `retty-net-helper status [--json] [--socket PATH]`
+//! - `retty-net-helper --version`
 
 #[cfg(any(target_os = "linux", test))]
 mod protocol;
@@ -39,13 +40,14 @@ fn run_linux() -> std::io::Result<()> {
     use bpf_maps::{BpfBackend, KernelBpfBackend, MockBpfBackend};
     use protocol::{
         DEFAULT_BPF_OBJ_PATH, DEFAULT_BPF_PIN_DIR, DEFAULT_CGROUP_ROOT, DEFAULT_HELPER_SOCKET,
+        build_id,
     };
     use server::HelperServer;
 
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!(
-            "usage: retty-net-helper <serve|install|uninstall|status> [options]\n\
+            "usage: retty-net-helper <serve|install|uninstall|status|--version> [options]\n\
              \n\
              Optional Linux cgroup v2 eBPF transparent network driver for Retty.\n\
              Never changes global iptables or /etc/resolv.conf; scoped to {DEFAULT_CGROUP_ROOT}."
@@ -54,6 +56,14 @@ fn run_linux() -> std::io::Result<()> {
     };
 
     match cmd.as_str() {
+        "--version" | "-V" | "version" => {
+            println!(
+                "retty-net-helper {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                build_id()
+            );
+            Ok(())
+        }
         "install" => install::install(),
         "uninstall" => install::uninstall(),
         "status" => {
@@ -85,7 +95,16 @@ fn run_linux() -> std::io::Result<()> {
                     serde_json::to_string(&st).map_err(std::io::Error::other)?
                 );
             } else {
+                println!("version: {}", st.version);
+                println!("build: {}", st.build);
+                if let Some(rv) = &st.running_version {
+                    println!("running_version: {rv}");
+                }
+                if let Some(rb) = &st.running_build {
+                    println!("running_build: {rb}");
+                }
                 println!("ebpf_ready: {}", st.ebpf_ready);
+                println!("ipv6_ready: {}", st.ipv6_ready);
                 println!("helper_running: {}", st.helper_running);
                 println!("cgroup_v2: {}", st.cgroup_v2);
                 println!("bpf_fs: {}", st.bpf_fs);
@@ -161,7 +180,9 @@ fn run_linux() -> std::io::Result<()> {
         }
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("unknown subcommand '{other}' (expected serve|install|uninstall|status)"),
+            format!(
+                "unknown subcommand '{other}' (expected serve|install|uninstall|status|--version)"
+            ),
         )),
     }
 }

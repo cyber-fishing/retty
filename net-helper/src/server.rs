@@ -19,8 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::bpf_maps::{BpfBackend, CgroupCfg};
-use crate::protocol::{HelperRequest, HelperResponse, MAX_RPC_LINE_BYTES, valid_session_id};
+use crate::bpf_maps::{BpfBackend, CgroupCfg, RETTY_CG_FLAG_BLOCK_IPV6};
+use crate::protocol::{
+    HelperRequest, HelperResponse, MAX_RPC_LINE_BYTES, build_id, valid_session_id,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct PeerCred {
@@ -162,7 +164,9 @@ impl HelperServer {
         match req {
             HelperRequest::Ping => HelperResponse::Pong {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
+                build: build_id().to_owned(),
                 ebpf_ready: self.backend.is_ready(),
+                ipv6_ready: self.backend.is_ipv6_ready(),
                 cgroup_root: self.cgroup_root.display().to_string(),
             },
             HelperRequest::AttachSession {
@@ -170,25 +174,40 @@ impl HelperServer {
                 pid,
                 bridge_port,
                 dns_port,
-            } => self.attach_session(cred, session_id, pid, bridge_port, dns_port),
+                bridge6_port,
+                dns6_port,
+                block_ipv6,
+            } => self.attach_session(
+                cred,
+                session_id,
+                pid,
+                bridge_port,
+                dns_port,
+                bridge6_port,
+                dns6_port,
+                block_ipv6,
+            ),
             HelperRequest::DetachSession { session_id } => self.detach_session(cred, session_id),
-            HelperRequest::LookupOrigDst { client_port } => {
-                match self.backend.take_orig_dst(client_port) {
-                    Ok(Some(addr)) => HelperResponse::OrigDst {
-                        ip: addr.ip().to_string(),
-                        port: addr.port(),
-                    },
-                    Ok(None) => HelperResponse::Error {
-                        message: format!("no original destination for port {client_port}"),
-                    },
-                    Err(err) => HelperResponse::Error {
-                        message: err.to_string(),
-                    },
-                }
-            }
+            HelperRequest::LookupOrigDst {
+                client_port,
+                family,
+            } => match self.backend.take_orig_dst(family, client_port) {
+                Ok(Some((addr, cgroup_id))) => HelperResponse::OrigDst {
+                    ip: addr.ip().to_string(),
+                    port: addr.port(),
+                    cgroup_id,
+                },
+                Ok(None) => HelperResponse::Error {
+                    message: format!("no original destination for port {client_port}"),
+                },
+                Err(err) => HelperResponse::Error {
+                    message: err.to_string(),
+                },
+            },
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attach_session(
         &self,
         cred: PeerCred,
@@ -196,6 +215,9 @@ impl HelperServer {
         pid: u32,
         bridge_port: u16,
         dns_port: u16,
+        bridge6_port: u16,
+        dns6_port: u16,
+        block_ipv6: bool,
     ) -> HelperResponse {
         if !valid_session_id(&session_id) || pid == 0 || bridge_port == 0 {
             return HelperResponse::Error {
@@ -235,10 +257,19 @@ impl HelperServer {
             }
         };
 
+        let ipv6_active = self.backend.is_ipv6_ready() && bridge6_port != 0;
+        let flags = if block_ipv6 && !ipv6_active {
+            RETTY_CG_FLAG_BLOCK_IPV6
+        } else {
+            0
+        };
         let cfg = CgroupCfg {
             bridge_port,
             dns_port,
-            flags: 0,
+            bridge6_port: if ipv6_active { bridge6_port } else { 0 },
+            dns6_port: if ipv6_active { dns6_port } else { 0 },
+            flags,
+            _pad: 0,
         };
         if let Err(err) = self.backend.upsert_cgroup(cgroup_id, cfg) {
             let _ = fs::remove_dir(&dir);
@@ -264,7 +295,10 @@ impl HelperServer {
                 cgroup_id,
             },
         );
-        HelperResponse::Attached { cgroup_id }
+        HelperResponse::Attached {
+            cgroup_id,
+            ipv6_active,
+        }
     }
 
     fn detach_session(&self, cred: PeerCred, session_id: String) -> HelperResponse {
@@ -319,19 +353,29 @@ pub fn rpc_call(socket_path: &Path, req: &HelperRequest) -> io::Result<HelperRes
 mod tests {
     use super::*;
     use crate::bpf_maps::MockBpfBackend;
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     #[test]
-    fn unix_socket_rpc_enforces_peercred_and_manages_session_cgroups() {
+    fn unix_socket_rpc_enforces_peercred_dual_stack_and_manages_session_cgroups() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("helper.sock");
         let cg_root = dir.path().join("retty.slice");
         let backend = Arc::new(MockBpfBackend::default());
-        backend
-            .orig_dsts
-            .lock()
-            .unwrap()
-            .insert(54321, SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 7), 443));
+        backend.insert_orig_dst(
+            54321,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 18, 0, 7), 443)),
+            101,
+        );
+        backend.insert_orig_dst(
+            54321,
+            SocketAddr::V6(SocketAddrV6::new(
+                "2001:2:0:7e77::7".parse::<Ipv6Addr>().unwrap(),
+                443,
+                0,
+                0,
+            )),
+            202,
+        );
 
         let stop = Arc::new(AtomicBool::new(false));
         let server = Arc::new(HelperServer::new(
@@ -353,17 +397,20 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        // 1. Ping succeeds and reports ebpf_ready.
+        // 1. Ping reports build fingerprint, ebpf_ready, and ipv6_ready.
         let pong = rpc_call(&sock, &HelperRequest::Ping).unwrap();
-        assert!(matches!(
+        assert_eq!(
             pong,
             HelperResponse::Pong {
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                build: build_id().to_owned(),
                 ebpf_ready: true,
-                ..
+                ipv6_ready: true,
+                cgroup_root: cg_root.display().to_string(),
             }
-        ));
+        );
 
-        // 2. Attach our own process succeeds and populates cgroup_cfg.
+        // 2. Attach our own process succeeds and populates dual-stack cgroup_cfg.
         let my_pid = std::process::id();
         let att = rpc_call(
             &sock,
@@ -372,19 +419,29 @@ mod tests {
                 pid: my_pid,
                 bridge_port: 41000,
                 dns_port: 41001,
+                bridge6_port: 41002,
+                dns6_port: 41003,
+                block_ipv6: true,
             },
         )
         .unwrap();
-        let cg_id = match att {
-            HelperResponse::Attached { cgroup_id } => cgroup_id,
+        let (cg_id, ipv6_active) = match att {
+            HelperResponse::Attached {
+                cgroup_id,
+                ipv6_active,
+            } => (cgroup_id, ipv6_active),
             other => panic!("expected Attached, got {other:?}"),
         };
+        assert!(ipv6_active);
         assert_eq!(
             backend.cgroups.lock().unwrap().get(&cg_id),
             Some(&CgroupCfg {
                 bridge_port: 41000,
                 dns_port: 41001,
+                bridge6_port: 41002,
+                dns6_port: 41003,
                 flags: 0,
+                _pad: 0,
             })
         );
 
@@ -398,6 +455,9 @@ mod tests {
                     pid: 1,
                     bridge_port: 41000,
                     dns_port: 41001,
+                    bridge6_port: 0,
+                    dns6_port: 0,
+                    block_ipv6: false,
                 },
             )
             .unwrap();
@@ -410,21 +470,55 @@ mod tests {
                 pid: u32::MAX,
                 bridge_port: 41000,
                 dns_port: 41001,
+                bridge6_port: 0,
+                dns6_port: 0,
+                block_ipv6: false,
             },
         )
         .unwrap();
         assert!(matches!(missing, HelperResponse::Error { .. }));
 
-        // 4. LookupOrigDst returns & removes mapping once.
-        let dst = rpc_call(&sock, &HelperRequest::LookupOrigDst { client_port: 54321 }).unwrap();
+        // 4. LookupOrigDst distinguishes IPv4 and IPv6 on identical ephemeral port.
+        let dst4 = rpc_call(
+            &sock,
+            &HelperRequest::LookupOrigDst {
+                client_port: 54321,
+                family: Some(4),
+            },
+        )
+        .unwrap();
         assert_eq!(
-            dst,
+            dst4,
             HelperResponse::OrigDst {
                 ip: "198.18.0.7".into(),
-                port: 443
+                port: 443,
+                cgroup_id: 101,
             }
         );
-        let second = rpc_call(&sock, &HelperRequest::LookupOrigDst { client_port: 54321 }).unwrap();
+        let dst6 = rpc_call(
+            &sock,
+            &HelperRequest::LookupOrigDst {
+                client_port: 54321,
+                family: Some(6),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            dst6,
+            HelperResponse::OrigDst {
+                ip: "2001:2:0:7e77::7".into(),
+                port: 443,
+                cgroup_id: 202,
+            }
+        );
+        let second = rpc_call(
+            &sock,
+            &HelperRequest::LookupOrigDst {
+                client_port: 54321,
+                family: None,
+            },
+        )
+        .unwrap();
         assert!(matches!(second, HelperResponse::Error { .. }));
 
         // 5. Detach cleans up cgroup_cfg entry and session directory.

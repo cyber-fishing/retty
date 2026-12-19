@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,51 +20,129 @@ const BPF_OBJ_GET: libc::c_long = 7;
 
 const BPF_ANY: u64 = 0;
 
+pub const AF_INET_VAL: u16 = 2;
+pub const AF_INET6_VAL: u16 = 10;
+pub const RETTY_CG_FLAG_BLOCK_IPV6: u32 = 1;
+
+const REQUIRED_IPV4_HOOKS: [(&str, &str); 4] = [
+    ("connect4", "retty_connect4"),
+    ("sock_ops", "retty_sock_ops"),
+    ("sendmsg4", "retty_sendmsg4"),
+    ("recvmsg4", "retty_recvmsg4"),
+];
+
+const IPV6_HOOKS: [(&str, &str); 3] = [
+    ("connect6", "retty_connect6"),
+    ("sendmsg6", "retty_sendmsg6"),
+    ("recvmsg6", "retty_recvmsg6"),
+];
+
 /// Matches `struct retty_cg_cfg` in `bpf/retty_cgroup_redirect.c`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CgroupCfg {
     pub bridge_port: u16,
     pub dns_port: u16,
+    pub bridge6_port: u16,
+    pub dns6_port: u16,
     pub flags: u32,
+    pub _pad: u32,
 }
 
-/// Matches `struct retty_orig_dst` in `bpf/retty_cgroup_redirect.c`.
+/// Matches `struct retty_orig_dst` in `bpf/retty_cgroup_redirect.c` (32 bytes, zero implicit padding).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OrigDstRecord {
-    pub ipv4_be: u32,
+    pub addr: [u32; 4],
     pub port_be: u16,
     pub family: u16,
+    pub _pad: u32,
+    pub cgroup_id: u64,
 }
 
 impl OrigDstRecord {
-    pub fn to_socket_addr_v4(self) -> SocketAddrV4 {
-        SocketAddrV4::new(
-            Ipv4Addr::from(u32::from_be(self.ipv4_be)),
-            u16::from_be(self.port_be),
-        )
+    pub fn to_socket_addr(self) -> Option<SocketAddr> {
+        let port = u16::from_be(self.port_be);
+        match self.family {
+            AF_INET_VAL => Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(self.addr[0])),
+                port,
+            ))),
+            AF_INET6_VAL => {
+                let mut octets = [0u8; 16];
+                for (idx, word) in self.addr.iter().enumerate() {
+                    // Kernel stores the IPv6 address words in network byte order in memory.
+                    octets[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+                }
+                let v6 = Ipv6Addr::from(octets);
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    Some(SocketAddr::V4(SocketAddrV4::new(mapped, port)))
+                } else {
+                    Some(SocketAddr::V6(SocketAddrV6::new(v6, port, 0, 0)))
+                }
+            }
+            _ => None,
+        }
     }
+}
+
+pub fn sport_map_key(family: u16, client_port: u16) -> u64 {
+    (u64::from(family) << 32) | u64::from(client_port)
 }
 
 /// Abstract BPF map + cgroup backend so unit/integration tests run without root.
 pub trait BpfBackend: Send + Sync {
     fn is_ready(&self) -> bool;
+    fn is_ipv6_ready(&self) -> bool;
     fn upsert_cgroup(&self, cgroup_id: u64, cfg: CgroupCfg) -> io::Result<()>;
     fn delete_cgroup(&self, cgroup_id: u64) -> io::Result<()>;
-    fn take_orig_dst(&self, client_port: u16) -> io::Result<Option<SocketAddrV4>>;
+    fn take_orig_dst(
+        &self,
+        family: Option<u8>,
+        client_port: u16,
+    ) -> io::Result<Option<(SocketAddr, u64)>>;
 }
 
 /// Pure in-memory mock backend for unprivileged RPC / daemon integration testing.
-#[derive(Default)]
 pub struct MockBpfBackend {
+    pub ready: bool,
+    pub ipv6_ready: bool,
     pub cgroups: Mutex<HashMap<u64, CgroupCfg>>,
-    pub orig_dsts: Mutex<HashMap<u16, SocketAddrV4>>,
+    pub orig_dsts: Mutex<HashMap<(u16, u16), (SocketAddr, u64)>>,
+}
+
+impl Default for MockBpfBackend {
+    fn default() -> Self {
+        Self {
+            ready: true,
+            ipv6_ready: true,
+            cgroups: Mutex::new(HashMap::new()),
+            orig_dsts: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl MockBpfBackend {
+    pub fn insert_orig_dst(&self, client_port: u16, dst: SocketAddr, cgroup_id: u64) {
+        let family = match dst.ip() {
+            std::net::IpAddr::V4(_) => AF_INET_VAL,
+            std::net::IpAddr::V6(_) => AF_INET6_VAL,
+        };
+        self.orig_dsts
+            .lock()
+            .unwrap()
+            .insert((family, client_port), (dst, cgroup_id));
+    }
 }
 
 impl BpfBackend for MockBpfBackend {
     fn is_ready(&self) -> bool {
-        true
+        self.ready
+    }
+
+    fn is_ipv6_ready(&self) -> bool {
+        self.ready && self.ipv6_ready
     }
 
     fn upsert_cgroup(&self, cgroup_id: u64, cfg: CgroupCfg) -> io::Result<()> {
@@ -77,8 +155,19 @@ impl BpfBackend for MockBpfBackend {
         Ok(())
     }
 
-    fn take_orig_dst(&self, client_port: u16) -> io::Result<Option<SocketAddrV4>> {
-        Ok(self.orig_dsts.lock().unwrap().remove(&client_port))
+    fn take_orig_dst(
+        &self,
+        family: Option<u8>,
+        client_port: u16,
+    ) -> io::Result<Option<(SocketAddr, u64)>> {
+        let mut guard = self.orig_dsts.lock().unwrap();
+        match family {
+            Some(4) => Ok(guard.remove(&(AF_INET_VAL, client_port))),
+            Some(6) => Ok(guard.remove(&(AF_INET6_VAL, client_port))),
+            _ => Ok(guard
+                .remove(&(AF_INET_VAL, client_port))
+                .or_else(|| guard.remove(&(AF_INET6_VAL, client_port)))),
+        }
     }
 }
 
@@ -89,11 +178,12 @@ pub struct KernelBpfBackend {
     cgroup_root: PathBuf,
     cgroup_cfg_fd: RawFd,
     sport_orig_dst_fd: RawFd,
+    ipv6_ready: bool,
 }
 
 impl KernelBpfBackend {
-    /// Loads `obj_path`, pins maps under `pin_dir`, attaches the 4 cgroup hooks strictly
-    /// to `cgroup_root`, and opens pinned map FDs via `bpf(BPF_OBJ_GET)`.
+    /// Loads `obj_path`, pins maps under `pin_dir`, attaches cgroup hooks strictly to
+    /// `cgroup_root`, and opens pinned map FDs via `bpf(BPF_OBJ_GET)`.
     pub fn load_and_attach(
         obj_path: &Path,
         pin_dir: &Path,
@@ -122,30 +212,35 @@ impl KernelBpfBackend {
             "bpftool prog loadall",
         )?;
 
-        for (hook, prog_name) in [
-            ("connect4", "retty_connect4"),
-            ("sock_ops", "retty_sock_ops"),
-            ("sendmsg4", "retty_sendmsg4"),
-            ("recvmsg4", "retty_recvmsg4"),
-        ] {
+        for (hook, prog_name) in REQUIRED_IPV4_HOOKS {
             let pinned_prog = pin_dir.join(prog_name);
-            if let Err(err) = run_checked(
-                Command::new(&bpftool)
-                    .arg("cgroup")
-                    .arg("attach")
-                    .arg(cgroup_root)
-                    .arg(hook)
-                    .arg("pinned")
-                    .arg(&pinned_prog)
-                    .arg("multi"),
-                &format!("bpftool cgroup attach {hook}"),
-            ) {
-                let _ = detach_all(&bpftool, cgroup_root, pin_dir);
+            if let Err(err) = attach_one(&bpftool, cgroup_root, hook, &pinned_prog) {
+                let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &REQUIRED_IPV4_HOOKS);
                 return Err(err);
             }
         }
 
-        let cgroup_cfg_fd = bpf_obj_get(&pin_dir.join("cgroup_cfg"))?;
+        // Attach IPv6 hooks; if the host kernel disables IPv6 cgroup hooks, cleanly detach
+        // any partial IPv6 hooks and report `ipv6_ready = false` rather than faking dual-stack.
+        let mut ipv6_ready = true;
+        for (hook, prog_name) in IPV6_HOOKS {
+            let pinned_prog = pin_dir.join(prog_name);
+            if !pinned_prog.exists()
+                || attach_one(&bpftool, cgroup_root, hook, &pinned_prog).is_err()
+            {
+                let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &IPV6_HOOKS);
+                ipv6_ready = false;
+                break;
+            }
+        }
+
+        let cgroup_cfg_fd = match bpf_obj_get(&pin_dir.join("cgroup_cfg")) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let _ = detach_all(&bpftool, cgroup_root, pin_dir);
+                return Err(err);
+            }
+        };
         let sport_orig_dst_fd = match bpf_obj_get(&pin_dir.join("sport_orig_dst")) {
             Ok(fd) => fd,
             Err(err) => {
@@ -160,13 +255,31 @@ impl KernelBpfBackend {
             cgroup_root: cgroup_root.to_path_buf(),
             cgroup_cfg_fd,
             sport_orig_dst_fd,
+            ipv6_ready,
         })
+    }
+
+    fn take_by_family(
+        &self,
+        family: u16,
+        client_port: u16,
+    ) -> io::Result<Option<(SocketAddr, u64)>> {
+        let key = sport_map_key(family, client_port);
+        let Some(rec) = bpf_map_lookup::<u64, OrigDstRecord>(self.sport_orig_dst_fd, &key)? else {
+            return Ok(None);
+        };
+        let _ = bpf_map_delete(self.sport_orig_dst_fd, &key);
+        Ok(rec.to_socket_addr().map(|addr| (addr, rec.cgroup_id)))
     }
 }
 
 impl BpfBackend for KernelBpfBackend {
     fn is_ready(&self) -> bool {
         self.cgroup_cfg_fd >= 0 && self.sport_orig_dst_fd >= 0
+    }
+
+    fn is_ipv6_ready(&self) -> bool {
+        self.is_ready() && self.ipv6_ready
     }
 
     fn upsert_cgroup(&self, cgroup_id: u64, cfg: CgroupCfg) -> io::Result<()> {
@@ -181,13 +294,21 @@ impl BpfBackend for KernelBpfBackend {
         }
     }
 
-    fn take_orig_dst(&self, client_port: u16) -> io::Result<Option<SocketAddrV4>> {
-        let key = u32::from(client_port);
-        let Some(rec) = bpf_map_lookup::<u32, OrigDstRecord>(self.sport_orig_dst_fd, &key)? else {
-            return Ok(None);
-        };
-        let _ = bpf_map_delete(self.sport_orig_dst_fd, &key);
-        Ok(Some(rec.to_socket_addr_v4()))
+    fn take_orig_dst(
+        &self,
+        family: Option<u8>,
+        client_port: u16,
+    ) -> io::Result<Option<(SocketAddr, u64)>> {
+        match family {
+            Some(4) => self.take_by_family(AF_INET_VAL, client_port),
+            Some(6) => self.take_by_family(AF_INET6_VAL, client_port),
+            _ => {
+                if let Some(found) = self.take_by_family(AF_INET_VAL, client_port)? {
+                    return Ok(Some(found));
+                }
+                self.take_by_family(AF_INET6_VAL, client_port)
+            }
+        }
     }
 }
 
@@ -204,13 +325,32 @@ impl Drop for KernelBpfBackend {
     }
 }
 
-fn detach_all(bpftool: &Path, cgroup_root: &Path, pin_dir: &Path) -> io::Result<()> {
-    for (hook, prog_name) in [
-        ("connect4", "retty_connect4"),
-        ("sock_ops", "retty_sock_ops"),
-        ("sendmsg4", "retty_sendmsg4"),
-        ("recvmsg4", "retty_recvmsg4"),
-    ] {
+fn attach_one(
+    bpftool: &Path,
+    cgroup_root: &Path,
+    hook: &str,
+    pinned_prog: &Path,
+) -> io::Result<()> {
+    run_checked(
+        Command::new(bpftool)
+            .arg("cgroup")
+            .arg("attach")
+            .arg(cgroup_root)
+            .arg(hook)
+            .arg("pinned")
+            .arg(pinned_prog)
+            .arg("multi"),
+        &format!("bpftool cgroup attach {hook}"),
+    )
+}
+
+fn detach_hooks(
+    bpftool: &Path,
+    cgroup_root: &Path,
+    pin_dir: &Path,
+    hooks: &[(&str, &str)],
+) -> io::Result<()> {
+    for (hook, prog_name) in hooks {
         let pinned_prog = pin_dir.join(prog_name);
         if pinned_prog.exists() {
             let _ = Command::new(bpftool)
@@ -224,6 +364,11 @@ fn detach_all(bpftool: &Path, cgroup_root: &Path, pin_dir: &Path) -> io::Result<
         }
     }
     Ok(())
+}
+
+fn detach_all(bpftool: &Path, cgroup_root: &Path, pin_dir: &Path) -> io::Result<()> {
+    let _ = detach_hooks(bpftool, cgroup_root, pin_dir, &IPV6_HOOKS);
+    detach_hooks(bpftool, cgroup_root, pin_dir, &REQUIRED_IPV4_HOOKS)
 }
 
 pub fn find_bpftool() -> io::Result<PathBuf> {
@@ -366,5 +511,75 @@ fn bpf_map_delete<K>(fd: RawFd, key: &K) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orig_dst_record_decodes_ipv4_ipv6_and_ipv4_mapped_ipv6() {
+        assert_eq!(std::mem::size_of::<CgroupCfg>(), 16);
+        assert_eq!(std::mem::size_of::<OrigDstRecord>(), 32);
+
+        let v4 = OrigDstRecord {
+            addr: [u32::from(Ipv4Addr::new(198, 18, 0, 5)).to_be(), 0, 0, 0],
+            port_be: 443u16.to_be(),
+            family: AF_INET_VAL,
+            _pad: 0,
+            cgroup_id: 77,
+        };
+        assert_eq!(
+            v4.to_socket_addr(),
+            Some(SocketAddr::from(([198, 18, 0, 5], 443)))
+        );
+
+        let ip6: Ipv6Addr = "2001:2:0:7e77::1".parse().unwrap();
+        let octets = ip6.octets();
+        let words = [
+            u32::from_ne_bytes(octets[0..4].try_into().unwrap()),
+            u32::from_ne_bytes(octets[4..8].try_into().unwrap()),
+            u32::from_ne_bytes(octets[8..12].try_into().unwrap()),
+            u32::from_ne_bytes(octets[12..16].try_into().unwrap()),
+        ];
+        let v6 = OrigDstRecord {
+            addr: words,
+            port_be: 8443u16.to_be(),
+            family: AF_INET6_VAL,
+            _pad: 0,
+            cgroup_id: 88,
+        };
+        assert_eq!(
+            v6.to_socket_addr(),
+            Some(SocketAddr::V6(SocketAddrV6::new(ip6, 8443, 0, 0)))
+        );
+
+        // IPv4-mapped IPv6 unwraps cleanly to canonical IPv4 SocketAddr.
+        let mapped: Ipv6Addr = "::ffff:198.18.0.9".parse().unwrap();
+        let mo = mapped.octets();
+        let mwords = [
+            u32::from_ne_bytes(mo[0..4].try_into().unwrap()),
+            u32::from_ne_bytes(mo[4..8].try_into().unwrap()),
+            u32::from_ne_bytes(mo[8..12].try_into().unwrap()),
+            u32::from_ne_bytes(mo[12..16].try_into().unwrap()),
+        ];
+        let mv6 = OrigDstRecord {
+            addr: mwords,
+            port_be: 443u16.to_be(),
+            family: AF_INET6_VAL,
+            _pad: 0,
+            cgroup_id: 99,
+        };
+        assert_eq!(
+            mv6.to_socket_addr(),
+            Some(SocketAddr::from(([198, 18, 0, 9], 443)))
+        );
+
+        // Distinct IPv4/IPv6 keys never collide on identical ephemeral port.
+        assert_ne!(
+            sport_map_key(AF_INET_VAL, 54321),
+            sport_map_key(AF_INET6_VAL, 54321)
+        );
     }
 }
