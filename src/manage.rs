@@ -7,6 +7,7 @@ use rune::{TextEdit, Tx};
 
 use crate::app::{AppState, DrawerTab, Panel, SwitchMode};
 use crate::config::{Machine, Route, RoutePolicy, home_dir, unique_id};
+use crate::core::network_mode::NetworkShareMode;
 use crate::import::{ImportForm, expand_home, valid_host, valid_user};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,6 +137,7 @@ pub struct MachineForm {
     pub remote_daemon: bool,
     pub share_network: bool,
     pub error: Option<String>,
+    pub network_share_mode: NetworkShareMode,
 }
 
 /// Editing a work page's definition.
@@ -1080,6 +1082,7 @@ impl AppState {
         let Some((path, name, machine)) = self
             .inbox
             .entries
+                network_share_mode: m.network_share_mode,
             .iter()
             .find(|e| e.record.file.id == id && e.phase == crate::inbox::Phase::Received)
             .map(|e| {
@@ -1090,6 +1093,7 @@ impl AppState {
                 )
             })
         else {
+                network_share_mode: NetworkShareMode::Auto,
             return;
         };
         match self
@@ -1343,6 +1347,23 @@ impl AppState {
                             .map(|p| p.display().to_string())
                             .unwrap_or_default(),
                     ),
+    pub fn set_form_network_mode(&mut self, mode: NetworkShareMode) {
+        if let Panel::Machine(form) = &mut self.panel {
+            form.network_share_mode = mode;
+        }
+    }
+
+    pub fn set_machine_network_mode(&mut self, id: &str, mode: NetworkShareMode) {
+        let Some(machine) = self.config.machines.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        if machine.network_share_mode == mode {
+            return;
+        }
+        machine.network_share_mode = mode;
+        self.save();
+    }
+
                     edit(m.shell.clone().unwrap_or_default()),
                 ],
                 routes: m
@@ -1536,6 +1557,7 @@ impl AppState {
             },
             _ => return,
         };
+            machine.network_share_mode = form.network_share_mode;
         let candidates = self.jump_candidates(exclude.as_deref());
         let next_id = match current.as_deref() {
             None => candidates.first().map(|(id, _)| id.clone()),

@@ -46,6 +46,7 @@ flowchart TB
     NotifyCore["NotifyCore (notify.rs · 多源状态汇流 / 边沿去噪通知)"]
     RecoveryCore["RecoveryCore (recovery.rs · 退避重连 / 休眠偏斜 / 代际探活)"]
     OverlayCore["OverlayCore (overlay.rs · 多层模态叠加 / PTY 零泄漏隔离)"]
+    NetworkCore["NetworkModeCore (network_mode.rs · eBPF -> Env 优雅降级 / 显式 TUN 预留)"]
   end
 
   subgraph Shell["3. Desktop Shell (src/app.rs · manage.rs · hosts.rs · storage.rs)"]
@@ -113,9 +114,9 @@ flowchart TB
 
 ---
 
-## 3. 已落地的六大零 I/O 核心状态机（`core/src/` · `retty-core`）
+## 3. 已落地的七大零 I/O 核心状态机（`core/src/` · `retty-core`）
 
-桌面端最易出现竞态、串台、重连失步、模态穿透与通知轰炸的 6 条链路已全部收敛到独立零依赖 crate [`retty-core`](../core/src/lib.rs)，所有模块均配备声明式 `GraphSpec`（Tarjan `SCC=1` 死胡同机检 + 节点级 Store 权限 + Mermaid 零漂移校验）、覆盖引导随机行走（90% 合法/故障边 + 10% 非法边全覆盖）与严格 1-minimal `ddmin` 自动缩减。
+桌面端最易出现竞态、串台、重连失步、模态穿透、透明网络驱动降级与通知轰炸的 7 条链路已全部收敛到独立零依赖 crate [`retty-core`](../core/src/lib.rs)，所有模块均配备声明式 `GraphSpec`（Tarjan `SCC=1` 死胡同机检 + 节点级 Store 权限 + Mermaid 零漂移校验）、覆盖引导随机行走（90% 合法/故障边 + 10% 非法边全覆盖）与严格 1-minimal `ddmin` 自动缩减。
 
 ### 3.1 `AgentPadCore`（[`core/src/agent_pad.rs`](../core/src/agent_pad.rs)）
 
@@ -228,7 +229,34 @@ stateDiagram-v2
 ```
 <!-- END GENERATED MERMAID: overlay_core -->
 
-### 3.7 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
+### 3.7 `NetworkModeCore`（[`core/src/network_mode.rs`](../core/src/network_mode.rs)）与可选隔离 eBPF 透明网络层
+
+网络共享的传输底座仍是现有桌面端 SSH `-R` 混合反向代理（[`net/src/proxy.rs`](../net/src/proxy.rs)），但驱动选择与权限边界严格分层隔离：
+
+- **纯核决策（`NetworkModeCore`）**：默认 `Auto` 仅在远端显式安装并探活 `retty-net-helper` 时升级为 Linux cgroup v2 `eBPF`，否则直接优雅降级为无特权 `Env`（`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`），**永不静默进入 `Tun`**（避免破坏 `sudo` 与宿主机 `127.0.0.1` 语义）；所有异步探活回调必须携带不可变 `probe_id` 版本栅栏。
+- **无特权公共算子层（`retty-net` + `retty-daemon`）**：Fake-IP DNS（`198.18.0.0/15`、[`net/src/fake_dns.rs`](../net/src/fake_dns.rs)）、IP 旁路分类与 TCP 透明桥接（[`net/src/transparent.rs`](../net/src/transparent.rs)）及 Daemon 侧客户端（[`daemon/src/net_driver.rs`](../daemon/src/net_driver.rs)）全程保持 `#![forbid(unsafe_code)]` 与静态 musl 兼容，默认直连回环（`127.0.0.0/8`、`::1`）、RFC1918 私网、链路本地与多播地址。
+- **隔离可选特权辅助进程（[`net-helper/`](../net-helper/src/main.rs) · `retty-net-helper`）**：与 `retty-daemon` 完全隔离的独立 Linux 二进制，仅在用户显式执行 `sudo retty-net-helper install` 时安装，绝不改写全局 `iptables` 或 `/etc/resolv.conf`，所有 BPF 挂点严格限定在 `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`，每次 RPC 通过内核 `SO_PEERCRED` + `/proc/<pid>` UID 校验防止跨用户越权。
+
+<!-- BEGIN GENERATED MERMAID: network_mode -->
+```mermaid
+stateDiagram-v2
+  [*] --> Disabled
+  Disabled --> EnvActive: ConfigureHost(enabled, Env) -> ApplyDriver(Env)
+  Disabled --> EbpfActive: ConfigureHost(Auto) + ProbeResult(ebpf_ready) -> Ebpf
+  Disabled --> EnvActive: [fault] ConfigureHost(Auto) + ProbeResult(!ebpf_ready) -> Env
+  Disabled --> TunActive: ConfigureHost(Tun) + ProbeResult(tun_ready) -> Tun
+  EnvActive --> EbpfActive: ConfigureHost(Auto) + ProbeResult(ebpf_ready) -> Ebpf
+  EnvActive --> TunActive: ConfigureHost(Tun) + ProbeResult(tun_ready) -> Tun
+  EnvActive --> EnvActive: [fault] ConfigureHost(Tun) + ProbeResult(!tun_ready) -> Env
+  EnvActive --> Disabled: Disable / RemoveHost -> ApplyDriver(Disabled)
+  EbpfActive --> EnvActive: [fault] DriverDropped -> Env + NotifyDegraded
+  EbpfActive --> Disabled: Disable / RemoveHost -> ApplyDriver(Disabled)
+  TunActive --> EnvActive: [fault] DriverDropped -> Env + NotifyDegraded
+  TunActive --> Disabled: Disable / RemoveHost -> ApplyDriver(Disabled)
+```
+<!-- END GENERATED MERMAID: network_mode -->
+
+### 3.8 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
 
 Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon 内硬编码任何特定 Agent 名称或私有路径：
 
@@ -248,8 +276,9 @@ Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon �
 | 根 crate [`src/`](../src/main.rs) | Rune 桌面客户端、Shell 协调器、终端渲染、草稿本、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH，不含托管 daemon / 收发箱 / 反向共享） |
 | [`core/`](../core/src/lib.rs) (`retty-core`) | 纯同步、零 I/O、零墙钟、零 UI 依赖的六大控制面状态机，以及 `harness`/`graphs` 声明式图行走与 `ddmin` 缩减底座 | 全平台 |
 | [`vt/`](../vt/src/lib.rs) (`retty-vt`) | 零 UI 依赖的 VT100/ANSI/OSC 解析器、逻辑行软折行重排、DEC 2027 字素簇、DEC 2026 同步刷新 | 全平台 |
-| [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发（含 Windows `0.0.0.0` 独占探活）、反向 SOCKS 共享、Mesh Relay | 全平台 |
-| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `16` 会话守护进程、`pty-holder` 进程池、`AgentRegistry`、Notes 历史存储、`outbox`/`cache`、CLI 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
+| [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发（含 Windows `0.0.0.0` 独占探活）、反向 SOCKS/HTTP 混合代理、Fake-IP DNS 与透明桥接、Mesh Relay | 全平台 |
+| [`net-helper/`](../net-helper/src/main.rs) (`retty-net-helper`) | 可选、隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（显式 `sudo retty-net-helper install` 启用、`SO_PEERCRED` 鉴权、零全局路由/DNS 污染） | Linux（其余平台编译为轻量存根） |
+| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `16` 会话守护进程、`pty-holder` 进程池、`AgentRegistry`、Notes 历史存储、`outbox`/`cache`、无特权网络驱动客户端、CLI 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
 
 ---
 

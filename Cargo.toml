@@ -7,7 +7,7 @@ description = "Native SSH terminal workspace with automatic daemon deployment, p
 repository = "https://github.com/cyber-fishing/retty"
 
 [workspace]
-members = [".", "core", "daemon", "net", "vt"]
+members = [".", "core", "daemon", "net", "net-helper", "vt"]
 default-members = [".", "daemon"]
 exclude = ["fuzz"]
 

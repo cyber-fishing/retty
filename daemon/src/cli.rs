@@ -1128,6 +1128,16 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         }
     }
     let inbox_files = crate::cache::inbox().unwrap_or_default();
+    let net_driver = std::env::var("RETTY_NET_DRIVER")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let net_mode = std::env::var("RETTY_NET_MODE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let net_reason = std::env::var("RETTY_NET_REASON")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let helper_probe = crate::net_driver::probe_helper();
     if json {
         let pty = session_id.as_deref().and_then(|id| id.parse().ok());
         let current = registered_agents
@@ -1155,12 +1165,23 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "session_agents": current.map(|a|a.id.as_str()).into_iter().collect::<Vec<_>>(),
             "registered_agents": registered_agents,
             "inbox_count": inbox_files.len(),
+            "network": {
+                "driver": net_driver,
+                "mode": net_mode,
+                "reason": net_reason,
+                "helper_ready": helper_probe.helper_ready,
+                "helper_socket": helper_probe.socket_path,
+                "helper_reason": helper_probe.reason,
+            },
         });
         println!("{}", serde_json::to_string(&payload)?);
     } else {
         println!("in_retty: {in_retty}");
         if let Some(id) = &session_id {
             println!("session_id: {id}");
+        }
+        if let Some(driver) = &net_driver {
+            println!("network_driver: {driver}");
         }
         if let Some(skill) = &retty_skill {
             println!("skill: {skill}");

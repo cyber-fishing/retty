@@ -1068,3 +1068,155 @@ pub fn architecture_mermaid_blocks() -> Vec<(&'static str, String)> {
         ("overlay_core", overlay_core_graph().to_mermaid()),
     ]
 }
+// ---------------------------------------------------------------------------
+// 8. NetworkModeCore Graph (eBPF -> Env Fallback, Explicit TUN)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetworkNode {
+    Disabled,
+    EnvActive,
+    EbpfActive,
+    TunActive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetworkEdge {
+    EnableEnv,
+    ProbeAutoReady,
+    ProbeAutoDegraded,
+    ProbeTunReady,
+    ProbeTunDegraded,
+    DriverDropped,
+    DisableOrRemove,
+}
+
+pub const ALL_NETWORK_EDGES: [NetworkEdge; 7] = [
+    NetworkEdge::EnableEnv,
+    NetworkEdge::ProbeAutoReady,
+    NetworkEdge::ProbeAutoDegraded,
+    NetworkEdge::ProbeTunReady,
+    NetworkEdge::ProbeTunDegraded,
+    NetworkEdge::DriverDropped,
+    NetworkEdge::DisableOrRemove,
+];
+
+pub fn network_mode_graph() -> GraphSpec<NetworkNode, NetworkEdge> {
+    GraphSpec {
+        name: "NetworkModeCore",
+        nodes: vec![
+            NodeSpec {
+                node: NetworkNode::Disabled,
+                label: "Disabled",
+                allowed_writes: &[StoreKind::LocalUi, StoreKind::RemoteNetwork],
+                forbidden_writes: &[StoreKind::DeskConfig, StoreKind::PtyBytes],
+            },
+            NodeSpec {
+                node: NetworkNode::EnvActive,
+                label: "EnvActive",
+                allowed_writes: &[StoreKind::LocalUi, StoreKind::RemoteNetwork],
+                forbidden_writes: &[StoreKind::DeskConfig, StoreKind::PtyBytes],
+            },
+            NodeSpec {
+                node: NetworkNode::EbpfActive,
+                label: "EbpfActive",
+                allowed_writes: &[StoreKind::LocalUi, StoreKind::RemoteNetwork],
+                forbidden_writes: &[StoreKind::DeskConfig, StoreKind::PtyBytes],
+            },
+            NodeSpec {
+                node: NetworkNode::TunActive,
+                label: "TunActive",
+                allowed_writes: &[StoreKind::LocalUi, StoreKind::RemoteNetwork],
+                forbidden_writes: &[StoreKind::DeskConfig, StoreKind::PtyBytes],
+            },
+        ],
+        edges: vec![
+            EdgeSpec {
+                from: NetworkNode::Disabled,
+                edge: NetworkEdge::EnableEnv,
+                label: "ConfigureHost(enabled, Env) -> ApplyDriver(Env)",
+                to: NetworkNode::EnvActive,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NetworkNode::Disabled,
+                edge: NetworkEdge::ProbeAutoReady,
+                label: "ConfigureHost(Auto) + ProbeResult(ebpf_ready) -> Ebpf",
+                to: NetworkNode::EbpfActive,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NetworkNode::Disabled,
+                edge: NetworkEdge::ProbeAutoDegraded,
+                label: "ConfigureHost(Auto) + ProbeResult(!ebpf_ready) -> Env",
+                to: NetworkNode::EnvActive,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: NetworkNode::Disabled,
+                edge: NetworkEdge::ProbeTunReady,
+                label: "ConfigureHost(Tun) + ProbeResult(tun_ready) -> Tun",
+                to: NetworkNode::TunActive,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NetworkNode::EnvActive,
+                edge: NetworkEdge::ProbeAutoReady,
+                label: "ConfigureHost(Auto) + ProbeResult(ebpf_ready) -> Ebpf",
+                to: NetworkNode::EbpfActive,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NetworkNode::EnvActive,
+                edge: NetworkEdge::ProbeTunReady,
+                label: "ConfigureHost(Tun) + ProbeResult(tun_ready) -> Tun",
+                to: NetworkNode::TunActive,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NetworkNode::EnvActive,
+                edge: NetworkEdge::ProbeTunDegraded,
+                label: "ConfigureHost(Tun) + ProbeResult(!tun_ready) -> Env",
+                to: NetworkNode::EnvActive,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: NetworkNode::EnvActive,
+                edge: NetworkEdge::DisableOrRemove,
+                label: "Disable / RemoveHost -> ApplyDriver(Disabled)",
+                to: NetworkNode::Disabled,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NetworkNode::EbpfActive,
+                edge: NetworkEdge::DriverDropped,
+                label: "DriverDropped -> Env + NotifyDegraded",
+                to: NetworkNode::EnvActive,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: NetworkNode::EbpfActive,
+                edge: NetworkEdge::DisableOrRemove,
+                label: "Disable / RemoveHost -> ApplyDriver(Disabled)",
+                to: NetworkNode::Disabled,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NetworkNode::TunActive,
+                edge: NetworkEdge::DriverDropped,
+                label: "DriverDropped -> Env + NotifyDegraded",
+                to: NetworkNode::EnvActive,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: NetworkNode::TunActive,
+                edge: NetworkEdge::DisableOrRemove,
+                label: "Disable / RemoveHost -> ApplyDriver(Disabled)",
+                to: NetworkNode::Disabled,
+                is_fault: false,
+            },
+        ],
+    }
+}
+
+        ("network_mode", network_mode_graph().to_mermaid()),

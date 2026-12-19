@@ -1018,7 +1018,9 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
     }
 
     let sharing = if let Some(machine) = machine.filter(|m| !m.is_local()) {
+        use crate::core::network_mode::NetworkShareMode;
         let id = machine.id.clone();
+        let mode = machine.network_share_mode;
         let description = if let Some(port) = state.shared_port(machine_id) {
             tr!(ui, "tools.shared", port = port)
         } else if machine.share_network {
@@ -1026,14 +1028,117 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         } else {
             tr!(ui, "tools.unshared").into()
         };
-        forms::switch(
+        let mut block = col().w_full().gap(8.).child(forms::switch(
             ui,
             "toggle-share",
             tr!(ui, "machine.share"),
             &description,
             machine.share_network,
             move |s, _| s.toggle_share(&id),
-        )
+        ));
+        if machine.share_network {
+            let is_auto = mode != NetworkShareMode::Env;
+            let id_auto = machine.id.clone();
+            let id_env = machine.id.clone();
+            let mode_btn = |key: &'static str,
+                            label: &str,
+                            active: bool,
+                            mid: String,
+                            target: NetworkShareMode| {
+                button(ui, row())
+                    .key(key)
+                    .role("radio")
+                    .checked(active)
+                    .label(label)
+                    .h(24.)
+                    .px(9.)
+                    .center_y()
+                    .radius(6.)
+                    .fill(if active {
+                        ui.accent.alpha(0.16)
+                    } else {
+                        ui.raised
+                    })
+                    .border(1., if active { ui.accent } else { ui.border })
+                    .on_press(move |s: &mut AppState| s.set_machine_network_mode(&mid, target))
+                    .child(
+                        text(label)
+                            .font(label_font(11., if active { 600. } else { 500. }))
+                            .color(if active { ui.accent } else { ui.body }),
+                    )
+            };
+            let mut card = col()
+                .key("tools-network-mode")
+                .w_full()
+                .px(12.)
+                .py(10.)
+                .gap(7.)
+                .radius(8.)
+                .fill(ui.field_bg)
+                .border(1., ui.border)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .center_y()
+                        .child(
+                            text(tr!(ui, "machine.netMode"))
+                                .font(label_font(11.5, 600.))
+                                .color(ui.foreground)
+                                .grow(1.),
+                        )
+                        .child(mode_btn(
+                            "tools-net-mode-auto",
+                            tr!(ui, "machine.netModeAuto"),
+                            is_auto,
+                            id_auto,
+                            NetworkShareMode::Auto,
+                        ))
+                        .child(mode_btn(
+                            "tools-net-mode-env",
+                            tr!(ui, "machine.netModeEnv"),
+                            !is_auto,
+                            id_env,
+                            NetworkShareMode::Env,
+                        )),
+                )
+                .child(
+                    text(tr!(ui, "machine.netModeHelp"))
+                        .font(label_font(11., 450.))
+                        .color(ui.muted)
+                        .wrap_anywhere(),
+                );
+            if is_auto {
+                card = card.child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .center_y()
+                        .child(
+                            text("sudo retty-net-helper install")
+                                .font(label_font(11., 500.).mono())
+                                .color(ui.body)
+                                .grow(1.),
+                        )
+                        .child(
+                            text_button(
+                                ui,
+                                "tools-copy-net-helper",
+                                tr!(ui, "machine.netHelperCopy"),
+                                false,
+                                |s, tx| {
+                                    tx.copy("sudo retty-net-helper install");
+                                    s.acknowledge(tr!("machine.netHelperCopied"));
+                                },
+                            )
+                            .h(24.)
+                            .px(8.),
+                        ),
+                );
+            }
+            block = block.child(card);
+        }
+        block
     } else {
         row()
             .gap(9.)

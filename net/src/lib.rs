@@ -34,12 +34,15 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod fake_dns;
 pub mod forward;
 pub mod links;
 pub mod proxy;
 pub mod relay;
 pub mod share;
+pub mod transparent;
 
+pub use fake_dns::{FakeDnsPool, FakeDnsServer, is_fake_ip};
 pub use forward::{
     Connector, DEFAULT_IDLE_LEASE, DEFAULT_REAP_INTERVAL, ForwardManager, Mapping, RemoteStream,
     SshConnector, StreamControl, TcpConnector,
@@ -47,6 +50,7 @@ pub use forward::{
 pub use links::{Link, Target};
 pub use proxy::{MixedProxy, UpstreamConfig, UpstreamProxy};
 pub use share::NetworkShare;
+pub use transparent::{OrigDstResolver, SocksTarget, TransparentBridge, is_bypass_ip};
 
 /// Negotiate compression once, when OpenSSH opens the transport. Multiplexed
 /// clients inherit that choice, including scp, rsync and socket forwards.

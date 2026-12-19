@@ -17,6 +17,7 @@ pub mod hook;
 pub mod hyperlinks;
 pub mod locale;
 mod mesh;
+pub mod net_driver;
 pub mod notes;
 pub mod program;
 mod protocol;

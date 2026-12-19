@@ -558,7 +558,7 @@ impl Request {
             let cwd = inherited
                 .unwrap_or_else(|| home.join(self.cwd.strip_prefix("~").unwrap_or(&self.cwd)));
             check_pending()?;
-            let mut env = machine.network_share().map(|s| s.env()).unwrap_or_default();
+            let mut env = machine.network_share_env();
             env.push(("TERM_PROGRAM".into(), "Retty".into()));
             env.extend(self.page.env.iter().map(|(k, v)| (k.clone(), v.clone())));
             client

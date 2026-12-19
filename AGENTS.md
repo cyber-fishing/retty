@@ -4,11 +4,12 @@
 
 ## 一、Workspace 地图
 
-- `core/`（`retty-core`）：纯同步、零 I/O、零墙钟、零 UI 依赖的控制面状态机（`AgentPadCore` / `HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `OverlayCore`），以及 `harness` / `graphs` 验证底座。
+- `core/`（`retty-core`）：纯同步、零 I/O、零墙钟、零 UI 依赖的控制面状态机（`AgentPadCore` / `HostLifecycleCore` / `PasteUploadCore` / `NotifyCore` / `RecoveryCore` / `OverlayCore` / `NetworkModeCore`），以及 `harness` / `graphs` 验证底座。
 - `src/`（`retty`）：Rune 桌面 UI 与 Desktop Shell 适配器（执行 `retty-core` 返回的 `Effect`，持有 `retty-vt` 与 GPU 渲染数据面）。
 - `daemon/`（`retty-daemon`）：协议 16 单机守护进程、`pty-holder`、`AgentRegistry`、`PrefsStore`、Notes/Outbox/Cache、`retty hook` 公共生命周期运行时与 CLI。
 - `vt/`（`retty-vt`）：零 UI 依赖 VT100/ANSI/OSC 解析器与软折行重排（算子层）。
-- `net/`（`retty-net`）：`#![forbid(unsafe_code)]` 端口转发、反向 SOCKS 共享与 Mesh Relay（算子层）。
+- `net/`（`retty-net`）：`#![forbid(unsafe_code)]` 端口转发、反向混合代理共享、Fake-IP DNS / 透明桥接与 Mesh Relay（算子层）。
+- `net-helper/`（`retty-net-helper`）：可选、独立隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（仅由用户显式 `sudo retty-net-helper install` 安装，`SO_PEERCRED` 鉴权，不修改全局 `iptables` / `/etc/resolv.conf`）。
 - `fuzz/`：`cargo-fuzz` 持续模糊测试目标（VT 解析、代理/Relay、协议 16 帧解码与内联图形解析）。
 - `scripts/`：跨平台构建/打包、隔离回环 SSH / Xvfb / Win32 / macOS 接缝测试，以及单调覆盖率与大文件行数棘轮脚本。
 

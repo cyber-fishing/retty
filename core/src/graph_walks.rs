@@ -16,17 +16,22 @@ use crate::agent_pad::{
     SUBMIT_DELAY, TargetGuard, TerminalAttachment, TerminalSnapshot, WarnKind,
 };
 use crate::graphs::{
-    ALL_DELIVERY_EDGES, ALL_HOST_EDGES, ALL_NOTIFY_EDGES, ALL_OVERLAY_EDGES, ALL_PASTE_EDGES,
-    ALL_RECOVERY_EDGES, DeliveryEdge, DeliveryNode, HostEdge, HostNode, NotifyEdge, NotifyNode,
-    OverlayEdge, OverlayNode, PasteEdge, PasteNode, RecoveryEdge, RecoveryNode,
-    agent_pad_attachment_graph, agent_pad_delivery_graph, host_lifecycle_graph, notify_core_graph,
-    overlay_core_graph, paste_upload_graph, recovery_core_graph,
+    ALL_DELIVERY_EDGES, ALL_HOST_EDGES, ALL_NETWORK_EDGES, ALL_NOTIFY_EDGES, ALL_OVERLAY_EDGES,
+    ALL_PASTE_EDGES, ALL_RECOVERY_EDGES, DeliveryEdge, DeliveryNode, HostEdge, HostNode,
+    NetworkEdge, NetworkNode, NotifyEdge, NotifyNode, OverlayEdge, OverlayNode, PasteEdge,
+    PasteNode, RecoveryEdge, RecoveryNode, agent_pad_attachment_graph, agent_pad_delivery_graph,
+    host_lifecycle_graph, network_mode_graph, notify_core_graph, overlay_core_graph,
+    paste_upload_graph, recovery_core_graph,
 };
 use crate::harness::{
     CoverageWalker, GraphSpec, Rng, StoreKind, WalkChoice, check_no_dead_ends, shrink_minimal,
     walk_seeds, walk_steps,
 };
 use crate::host_lifecycle::{HostEffect, HostEvent, HostIdentity, HostLifecycleCore};
+use crate::network_mode::{
+    ActiveNetworkDriver, DriverCapability, HostNetworkStatus, NetworkEffect, NetworkEvent,
+    NetworkModeCore, NetworkShareMode,
+};
 use crate::notify::{
     AlertKind, BELL_COOLDOWN_SECS, CHIME_MIN_GAP_SECS, MAX_VISIBLE_ALERTS, NotifyCore,
     NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
@@ -111,6 +116,7 @@ fn all_declarative_core_graphs_satisfy_scc_eq_1_and_store_consistency() {
     check_no_dead_ends(&overlay_core_graph()).unwrap();
 }
 
+    check_no_dead_ends(&network_mode_graph()).unwrap();
 // ---------------------------------------------------------------------------
 // 1. AgentPadCore: Multi-Tab Delivery + BlockedArchive Coverage-Guided Walk
 // ---------------------------------------------------------------------------
@@ -4281,6 +4287,744 @@ fn agent_pad_randomized_combination_walk_with_ddmin() {
             let minimal = shrink_minimal(&ops, 300, |cand| replay_pad_combo(cand).is_err());
             panic!(
                 "[COMBO-WALK FAIL] AgentPadCore (RETTY_WALK_SEED={seed})\n- 原因: {err}\n- ddmin 最小复现 ({} 步): {:?}",
+                minimal.len(),
+                minimal
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. NetworkModeCore: Coverage-Guided Graph Walk + Full-Action-Space Combo Walk
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NetStep {
+    host: usize,
+    edge: NetworkEdge,
+}
+
+fn net_effect_stores(effect: &NetworkEffect) -> Vec<StoreKind> {
+    match effect {
+        NetworkEffect::ProbeDriver { .. } | NetworkEffect::ApplyDriver { .. } => {
+            vec![StoreKind::RemoteNetwork]
+        }
+        NetworkEffect::NotifyDegraded { .. } => vec![StoreKind::LocalUi],
+    }
+}
+
+fn observe_net(core: &NetworkModeCore, host: &str) -> NetworkNode {
+    match core.active_driver(host) {
+        ActiveNetworkDriver::Disabled => NetworkNode::Disabled,
+        ActiveNetworkDriver::Env => NetworkNode::EnvActive,
+        ActiveNetworkDriver::Ebpf => NetworkNode::EbpfActive,
+        ActiveNetworkDriver::Tun => NetworkNode::TunActive,
+    }
+}
+
+fn replay_net_graph_steps(
+    graph: &GraphSpec<NetworkNode, NetworkEdge>,
+    steps: &[NetStep],
+) -> Result<(), String> {
+    let hosts = ["h1", "h2", "h3"];
+    let mut core = NetworkModeCore::new();
+    for (idx, step) in steps.iter().enumerate() {
+        let host = hosts[step.host];
+        let before = observe_net(&core, host);
+        let expected = graph.expected_target(before, step.edge);
+        let sibs_before: Vec<_> = (0..3)
+            .filter(|&i| i != step.host)
+            .map(|i| (i, core.status(hosts[i])))
+            .collect();
+
+        let mut fx = Vec::new();
+        match step.edge {
+            NetworkEdge::EnableEnv => {
+                if before == NetworkNode::Disabled {
+                    fx.extend(core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Env,
+                    }));
+                }
+            }
+            NetworkEdge::ProbeAutoReady => {
+                if matches!(before, NetworkNode::Disabled | NetworkNode::EnvActive) {
+                    let cfx = core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Auto,
+                    });
+                    let pid = core.pending_probe_id(host);
+                    fx.extend(cfx);
+                    if let Some(probe_id) = pid {
+                        fx.extend(core.step(NetworkEvent::ProbeResult {
+                            host: host.into(),
+                            probe_id,
+                            capability: DriverCapability {
+                                ebpf_ready: true,
+                                ebpf_reason: None,
+                                tun_ready: true,
+                                tun_reason: None,
+                            },
+                        }));
+                    }
+                }
+            }
+            NetworkEdge::ProbeAutoDegraded => {
+                if before == NetworkNode::Disabled {
+                    let cfx = core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Auto,
+                    });
+                    let pid = core.pending_probe_id(host);
+                    fx.extend(cfx);
+                    if let Some(probe_id) = pid {
+                        // Even with tun_ready == true, Auto MUST degrade to Env, NEVER Tun!
+                        fx.extend(core.step(NetworkEvent::ProbeResult {
+                            host: host.into(),
+                            probe_id,
+                            capability: DriverCapability {
+                                ebpf_ready: false,
+                                ebpf_reason: Some("helper missing".into()),
+                                tun_ready: true,
+                                tun_reason: None,
+                            },
+                        }));
+                    }
+                }
+            }
+            NetworkEdge::ProbeTunReady => {
+                if matches!(before, NetworkNode::Disabled | NetworkNode::EnvActive) {
+                    let cfx = core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Tun,
+                    });
+                    let pid = core.pending_probe_id(host);
+                    fx.extend(cfx);
+                    if let Some(probe_id) = pid {
+                        fx.extend(core.step(NetworkEvent::ProbeResult {
+                            host: host.into(),
+                            probe_id,
+                            capability: DriverCapability {
+                                ebpf_ready: false,
+                                ebpf_reason: None,
+                                tun_ready: true,
+                                tun_reason: None,
+                            },
+                        }));
+                    }
+                }
+            }
+            NetworkEdge::ProbeTunDegraded => {
+                if before == NetworkNode::EnvActive {
+                    let cfx = core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Tun,
+                    });
+                    let pid = core.pending_probe_id(host);
+                    fx.extend(cfx);
+                    if let Some(probe_id) = pid {
+                        fx.extend(core.step(NetworkEvent::ProbeResult {
+                            host: host.into(),
+                            probe_id,
+                            capability: DriverCapability {
+                                ebpf_ready: true,
+                                ebpf_reason: None,
+                                tun_ready: false,
+                                tun_reason: Some("userns disabled".into()),
+                            },
+                        }));
+                    }
+                }
+            }
+            NetworkEdge::DriverDropped => {
+                fx.extend(core.step(NetworkEvent::DriverDropped {
+                    host: host.into(),
+                    reason: "helper exited".into(),
+                }));
+            }
+            NetworkEdge::DisableOrRemove => {
+                if before != NetworkNode::Disabled {
+                    fx.extend(core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: false,
+                        mode: NetworkShareMode::Auto,
+                    }));
+                }
+            }
+        }
+
+        for e in &fx {
+            for store in net_effect_stores(e) {
+                if expected.is_none() && store != StoreKind::LocalUi {
+                    return Err(format!(
+                        "[GRAPH-WALK FAIL] NetworkModeCore step={idx} illegal {:?} in {:?} wrote {:?}",
+                        step.edge, before, store
+                    ));
+                }
+            }
+        }
+        let after = observe_net(&core, host);
+        match expected {
+            Some(exp) if after != exp => {
+                return Err(format!(
+                    "[GRAPH-WALK FAIL] NetworkModeCore step={idx}: host {host} in {:?} on {:?} expected {:?}, got {:?}",
+                    before, step.edge, exp, after
+                ));
+            }
+            None if after != before => {
+                return Err(format!(
+                    "[GRAPH-WALK FAIL] NetworkModeCore step={idx}: illegal {:?} moved host {host} from {:?} to {:?}",
+                    step.edge, before, after
+                ));
+            }
+            _ => {}
+        }
+        for (sib, snap_before) in sibs_before {
+            if core.status(hosts[sib]) != snap_before {
+                return Err(format!(
+                    "[GRAPH-ISOLATION FAIL] NetworkModeCore step={idx}: host {host} mutated sibling {}",
+                    hosts[sib]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn network_mode_coverage_guided_graph_walk_with_ddmin() {
+    let graph = network_mode_graph();
+    let total_steps = walk_steps(1_500);
+    for seed in walk_seeds(0x4E45_5401, 2) {
+        let mut rng = Rng::new(seed);
+        let mut walker = CoverageWalker::new(15);
+        let mut core = NetworkModeCore::new();
+        let hosts = ["h1", "h2", "h3"];
+        let mut trace = Vec::with_capacity(total_steps);
+
+        for _ in 0..total_steps {
+            let h = rng.gen_range(hosts.len());
+            let cur = observe_net(&core, hosts[h]);
+            let edge = match walker.pick_next(&graph, &ALL_NETWORK_EDGES, cur, &mut rng) {
+                WalkChoice::Legal { edge, .. } | WalkChoice::Illegal { edge } => edge,
+            };
+            trace.push(NetStep { host: h, edge });
+            // Mirror step locally to track node accurately for coverage guidance.
+            let host = hosts[h];
+            match edge {
+                NetworkEdge::EnableEnv if cur == NetworkNode::Disabled => {
+                    core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Env,
+                    });
+                }
+                NetworkEdge::ProbeAutoReady
+                    if matches!(cur, NetworkNode::Disabled | NetworkNode::EnvActive) =>
+                {
+                    core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Auto,
+                    });
+                    if let Some(probe_id) = core.pending_probe_id(host) {
+                        core.step(NetworkEvent::ProbeResult {
+                            host: host.into(),
+                            probe_id,
+                            capability: DriverCapability {
+                                ebpf_ready: true,
+                                ebpf_reason: None,
+                                tun_ready: true,
+                                tun_reason: None,
+                            },
+                        });
+                    }
+                }
+                NetworkEdge::ProbeAutoDegraded if cur == NetworkNode::Disabled => {
+                    core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Auto,
+                    });
+                    if let Some(probe_id) = core.pending_probe_id(host) {
+                        core.step(NetworkEvent::ProbeResult {
+                            host: host.into(),
+                            probe_id,
+                            capability: DriverCapability {
+                                ebpf_ready: false,
+                                ebpf_reason: Some("helper missing".into()),
+                                tun_ready: true,
+                                tun_reason: None,
+                            },
+                        });
+                    }
+                }
+                NetworkEdge::ProbeTunReady
+                    if matches!(cur, NetworkNode::Disabled | NetworkNode::EnvActive) =>
+                {
+                    core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Tun,
+                    });
+                    if let Some(probe_id) = core.pending_probe_id(host) {
+                        core.step(NetworkEvent::ProbeResult {
+                            host: host.into(),
+                            probe_id,
+                            capability: DriverCapability {
+                                ebpf_ready: false,
+                                ebpf_reason: None,
+                                tun_ready: true,
+                                tun_reason: None,
+                            },
+                        });
+                    }
+                }
+                NetworkEdge::ProbeTunDegraded if cur == NetworkNode::EnvActive => {
+                    core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: true,
+                        mode: NetworkShareMode::Tun,
+                    });
+                    if let Some(probe_id) = core.pending_probe_id(host) {
+                        core.step(NetworkEvent::ProbeResult {
+                            host: host.into(),
+                            probe_id,
+                            capability: DriverCapability {
+                                ebpf_ready: true,
+                                ebpf_reason: None,
+                                tun_ready: false,
+                                tun_reason: Some("userns disabled".into()),
+                            },
+                        });
+                    }
+                }
+                NetworkEdge::DriverDropped => {
+                    core.step(NetworkEvent::DriverDropped {
+                        host: host.into(),
+                        reason: "helper exited".into(),
+                    });
+                }
+                NetworkEdge::DisableOrRemove if cur != NetworkNode::Disabled => {
+                    core.step(NetworkEvent::ConfigureHost {
+                        host: host.into(),
+                        enabled: false,
+                        mode: NetworkShareMode::Auto,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if let Err(err) = replay_net_graph_steps(&graph, &trace) {
+            let minimal = shrink_minimal(&trace, 200, |cand| {
+                replay_net_graph_steps(&graph, cand).is_err()
+            });
+            panic!(
+                "[GRAPH-WALK FAIL] NetworkModeCore (RETTY_WALK_SEED={seed})\n- 原因: {err}\n- ddmin 最小复现 ({} 步): {:?}",
+                minimal.len(),
+                minimal
+            );
+        }
+        walker.assert_full_coverage(&graph, &ALL_NETWORK_EDGES);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NetComboOp {
+    Configure {
+        host: usize,
+        enabled: bool,
+        mode: NetworkShareMode,
+    },
+    ProbeResult {
+        host: usize,
+        stale_probe: bool,
+        ebpf_ready: bool,
+        ebpf_blank_reason: bool,
+        tun_ready: bool,
+        tun_blank_reason: bool,
+    },
+    DriverDropped {
+        host: usize,
+        blank_reason: bool,
+    },
+    RemoveHost {
+        host: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetShadowHost {
+    enabled: bool,
+    mode: NetworkShareMode,
+    active: ActiveNetworkDriver,
+    pending_probe: Option<u64>,
+    degraded_from: Option<ActiveNetworkDriver>,
+    reason: Option<String>,
+}
+
+impl Default for NetShadowHost {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: NetworkShareMode::Auto,
+            active: ActiveNetworkDriver::Disabled,
+            pending_probe: None,
+            degraded_from: None,
+            reason: None,
+        }
+    }
+}
+
+fn replay_net_combo(ops: &[NetComboOp]) -> Result<(), String> {
+    let hosts = ["h1", "h2", "h3"];
+    let mut core = NetworkModeCore::new();
+    let mut model: HashMap<&str, NetShadowHost> = HashMap::new();
+    let mut next_probe_id = 0u64;
+
+    // Verify NetworkShareMode::is_default invariant.
+    if !NetworkShareMode::Auto.is_default()
+        || NetworkShareMode::Env.is_default()
+        || NetworkShareMode::Tun.is_default()
+    {
+        return Err("NetworkShareMode::is_default mismatch".into());
+    }
+
+    for (idx, &op) in ops.iter().enumerate() {
+        let mut expected_fx = Vec::new();
+        let actual_fx = match op {
+            NetComboOp::Configure {
+                host,
+                enabled,
+                mode,
+            } => {
+                let h = hosts[host];
+                let fx = core.step(NetworkEvent::ConfigureHost {
+                    host: h.into(),
+                    enabled,
+                    mode,
+                });
+                let prev = model.get(h).cloned().unwrap_or_default();
+                if !enabled {
+                    let was_active = prev.active != ActiveNetworkDriver::Disabled;
+                    model.insert(
+                        h,
+                        NetShadowHost {
+                            enabled: false,
+                            mode,
+                            active: ActiveNetworkDriver::Disabled,
+                            pending_probe: None,
+                            degraded_from: None,
+                            reason: None,
+                        },
+                    );
+                    if was_active {
+                        expected_fx.push(NetworkEffect::ApplyDriver {
+                            host: h.into(),
+                            driver: ActiveNetworkDriver::Disabled,
+                        });
+                    }
+                } else {
+                    let idempotent = prev.enabled
+                        && prev.mode == mode
+                        && (mode == NetworkShareMode::Env
+                            || prev.pending_probe.is_some()
+                            || (mode == NetworkShareMode::Auto
+                                && prev.active == ActiveNetworkDriver::Ebpf)
+                            || (mode == NetworkShareMode::Tun
+                                && prev.active == ActiveNetworkDriver::Tun));
+                    if !idempotent {
+                        match mode {
+                            NetworkShareMode::Env => {
+                                let prev_active = prev.active;
+                                model.insert(
+                                    h,
+                                    NetShadowHost {
+                                        enabled: true,
+                                        mode,
+                                        active: ActiveNetworkDriver::Env,
+                                        pending_probe: None,
+                                        degraded_from: None,
+                                        reason: None,
+                                    },
+                                );
+                                if prev_active != ActiveNetworkDriver::Env {
+                                    expected_fx.push(NetworkEffect::ApplyDriver {
+                                        host: h.into(),
+                                        driver: ActiveNetworkDriver::Env,
+                                    });
+                                }
+                            }
+                            NetworkShareMode::Auto | NetworkShareMode::Tun => {
+                                next_probe_id = next_probe_id.wrapping_add(1).max(1);
+                                let prev_active = prev.active;
+                                model.insert(
+                                    h,
+                                    NetShadowHost {
+                                        enabled: true,
+                                        mode,
+                                        active: ActiveNetworkDriver::Env,
+                                        pending_probe: Some(next_probe_id),
+                                        degraded_from: None,
+                                        reason: None,
+                                    },
+                                );
+                                if prev_active != ActiveNetworkDriver::Env {
+                                    expected_fx.push(NetworkEffect::ApplyDriver {
+                                        host: h.into(),
+                                        driver: ActiveNetworkDriver::Env,
+                                    });
+                                }
+                                expected_fx.push(NetworkEffect::ProbeDriver {
+                                    host: h.into(),
+                                    mode,
+                                    probe_id: next_probe_id,
+                                });
+                            }
+                        }
+                    }
+                }
+                fx
+            }
+            NetComboOp::ProbeResult {
+                host,
+                stale_probe,
+                ebpf_ready,
+                ebpf_blank_reason,
+                tun_ready,
+                tun_blank_reason,
+            } => {
+                let h = hosts[host];
+                let probe_id = if stale_probe {
+                    next_probe_id.wrapping_add(77)
+                } else {
+                    model
+                        .get(h)
+                        .and_then(|s| s.pending_probe)
+                        .unwrap_or(999_999)
+                };
+                let capability = DriverCapability {
+                    ebpf_ready,
+                    ebpf_reason: if ebpf_blank_reason {
+                        Some("   ".into())
+                    } else {
+                        Some("helper not installed".into())
+                    },
+                    tun_ready,
+                    tun_reason: if tun_blank_reason {
+                        None
+                    } else {
+                        Some("userns blocked".into())
+                    },
+                };
+                let fx = core.step(NetworkEvent::ProbeResult {
+                    host: h.into(),
+                    probe_id,
+                    capability: capability.clone(),
+                });
+                if let Some(st) = model.get_mut(h)
+                    && st.pending_probe == Some(probe_id)
+                {
+                    st.pending_probe = None;
+                    match st.mode {
+                        NetworkShareMode::Auto => {
+                            if capability.ebpf_ready {
+                                st.active = ActiveNetworkDriver::Ebpf;
+                                st.degraded_from = None;
+                                st.reason = None;
+                                expected_fx.push(NetworkEffect::ApplyDriver {
+                                    host: h.into(),
+                                    driver: ActiveNetworkDriver::Ebpf,
+                                });
+                            } else {
+                                let r = if ebpf_blank_reason {
+                                    "eBPF helper unavailable".to_owned()
+                                } else {
+                                    "helper not installed".to_owned()
+                                };
+                                st.active = ActiveNetworkDriver::Env;
+                                st.degraded_from = Some(ActiveNetworkDriver::Ebpf);
+                                st.reason = Some(r.clone());
+                                expected_fx.push(NetworkEffect::NotifyDegraded {
+                                    host: h.into(),
+                                    from: ActiveNetworkDriver::Ebpf,
+                                    to: ActiveNetworkDriver::Env,
+                                    reason: r,
+                                });
+                            }
+                        }
+                        NetworkShareMode::Tun => {
+                            if capability.tun_ready {
+                                st.active = ActiveNetworkDriver::Tun;
+                                st.degraded_from = None;
+                                st.reason = None;
+                                expected_fx.push(NetworkEffect::ApplyDriver {
+                                    host: h.into(),
+                                    driver: ActiveNetworkDriver::Tun,
+                                });
+                            } else {
+                                let r = if tun_blank_reason {
+                                    "TUN driver unavailable".to_owned()
+                                } else {
+                                    "userns blocked".to_owned()
+                                };
+                                st.active = ActiveNetworkDriver::Env;
+                                st.degraded_from = Some(ActiveNetworkDriver::Tun);
+                                st.reason = Some(r.clone());
+                                expected_fx.push(NetworkEffect::NotifyDegraded {
+                                    host: h.into(),
+                                    from: ActiveNetworkDriver::Tun,
+                                    to: ActiveNetworkDriver::Env,
+                                    reason: r,
+                                });
+                            }
+                        }
+                        NetworkShareMode::Env => {}
+                    }
+                }
+                fx
+            }
+            NetComboOp::DriverDropped { host, blank_reason } => {
+                let h = hosts[host];
+                let raw_reason = if blank_reason {
+                    " \t ".to_owned()
+                } else {
+                    "helper crashed".to_owned()
+                };
+                let fx = core.step(NetworkEvent::DriverDropped {
+                    host: h.into(),
+                    reason: raw_reason.clone(),
+                });
+                if let Some(st) = model.get_mut(h)
+                    && matches!(
+                        st.active,
+                        ActiveNetworkDriver::Ebpf | ActiveNetworkDriver::Tun
+                    )
+                {
+                    let from = st.active;
+                    let r = if blank_reason {
+                        "transparent network driver disconnected".to_owned()
+                    } else {
+                        raw_reason
+                    };
+                    st.active = ActiveNetworkDriver::Env;
+                    st.degraded_from = Some(from);
+                    st.reason = Some(r.clone());
+                    expected_fx.push(NetworkEffect::ApplyDriver {
+                        host: h.into(),
+                        driver: ActiveNetworkDriver::Env,
+                    });
+                    expected_fx.push(NetworkEffect::NotifyDegraded {
+                        host: h.into(),
+                        from,
+                        to: ActiveNetworkDriver::Env,
+                        reason: r,
+                    });
+                }
+                fx
+            }
+            NetComboOp::RemoveHost { host } => {
+                let h = hosts[host];
+                let fx = core.step(NetworkEvent::RemoveHost { host: h.into() });
+                if let Some(prev) = model.remove(h)
+                    && prev.active != ActiveNetworkDriver::Disabled
+                {
+                    expected_fx.push(NetworkEffect::ApplyDriver {
+                        host: h.into(),
+                        driver: ActiveNetworkDriver::Disabled,
+                    });
+                }
+                fx
+            }
+        };
+
+        if actual_fx != expected_fx {
+            return Err(format!(
+                "step={idx} ({op:?}): effects mismatch\n  actual={actual_fx:?}\n  expected={expected_fx:?}"
+            ));
+        }
+        // Assert EVERY host's derived status & invariants after EVERY single step.
+        for &h in &hosts {
+            let exp_host = model.get(h).cloned().unwrap_or_default();
+            let exp_status = HostNetworkStatus {
+                host: h.to_owned(),
+                enabled: exp_host.enabled,
+                desired: exp_host.mode,
+                active: exp_host.active,
+                probing: exp_host.pending_probe.is_some(),
+                degraded_from: exp_host.degraded_from,
+                reason: exp_host.reason.clone(),
+            };
+            let got_status = core.status(h);
+            if got_status != exp_status {
+                return Err(format!(
+                    "step={idx}: status({h}) mismatch\n  got={got_status:?}\n  exp={exp_status:?}"
+                ));
+            }
+            if core.active_driver(h) != exp_host.active {
+                return Err(format!("step={idx}: active_driver({h}) mismatch"));
+            }
+            if core.pending_probe_id(h) != exp_host.pending_probe {
+                return Err(format!("step={idx}: pending_probe_id({h}) mismatch"));
+            }
+            // Hard policy invariant: Auto NEVER enters Tun!
+            if got_status.desired == NetworkShareMode::Auto
+                && got_status.active == ActiveNetworkDriver::Tun
+            {
+                return Err(format!(
+                    "step={idx}: POLICY VIOLATION: Auto host {h} entered Tun!"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn network_mode_randomized_combination_walk_with_ddmin() {
+    let steps = walk_steps(2_000);
+    for seed in walk_seeds(0x4E45_C0B0, 2) {
+        let mut rng = Rng::new(seed);
+        let mut ops = Vec::with_capacity(steps);
+        for _ in 0..steps {
+            let host = rng.gen_range(3);
+            let mode = match rng.gen_range(3) {
+                0 => NetworkShareMode::Auto,
+                1 => NetworkShareMode::Tun,
+                _ => NetworkShareMode::Env,
+            };
+            let op = match rng.gen_range(10) {
+                0..=3 => NetComboOp::Configure {
+                    host,
+                    enabled: rng.gen_range(4) != 0,
+                    mode,
+                },
+                4..=6 => NetComboOp::ProbeResult {
+                    host,
+                    stale_probe: rng.gen_range(4) == 0,
+                    ebpf_ready: rng.gen_range(2) == 0,
+                    ebpf_blank_reason: rng.gen_range(2) == 0,
+                    tun_ready: rng.gen_range(2) == 0,
+                    tun_blank_reason: rng.gen_range(2) == 0,
+                },
+                7..=8 => NetComboOp::DriverDropped {
+                    host,
+                    blank_reason: rng.gen_range(2) == 0,
+                },
+                _ => NetComboOp::RemoveHost { host },
+            };
+            ops.push(op);
+        }
+        if let Err(err) = replay_net_combo(&ops) {
+            let minimal = shrink_minimal(&ops, 300, |cand| replay_net_combo(cand).is_err());
+            panic!(
+                "[COMBO-WALK FAIL] NetworkModeCore (RETTY_WALK_SEED={seed})\n- 原因: {err}\n- ddmin 最小复现 ({} 步): {:?}",
                 minimal.len(),
                 minimal
             );

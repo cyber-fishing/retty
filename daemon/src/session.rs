@@ -117,6 +117,7 @@ pub(crate) struct Session {
     readers_waiting: AtomicUsize,
     /// Size of the most recent PTY read, used to coalesce multi-read TUI redraw bursts.
     last_read_bytes: AtomicUsize,
+    network: Mutex<Option<crate::net_driver::ActiveSessionNetwork>>,
     changed: watch::Sender<()>,
 }
 
@@ -173,6 +174,7 @@ impl Session {
             .map_err(io::Error::other)?;
         crate::locale::enable_pty_utf8(&*pair.master);
         let id = SessionId::new_v4();
+        let net_prep = crate::net_driver::PreparedSessionNetwork::prepare(id, &spec.env);
         let mut command = CommandBuilder::new(&shell);
         command.args(&spec.args);
         command.cwd(&cwd);
@@ -183,7 +185,16 @@ impl Session {
         command.env("RETTY_CAPABILITIES", crate::skill::CAPABILITIES);
         crate::locale::apply_to_pty_command(&mut command, &spec.env, &[]);
         for (key, value) in &spec.env {
+            if net_prep.strip_proxy_env && crate::net_driver::is_proxy_env_key(key) {
+                continue;
+            }
             command.env(key, value);
+        }
+        if net_prep.driver != "disabled" {
+            command.env("RETTY_NET_DRIVER", net_prep.driver);
+        }
+        if let Some(reason) = &net_prep.reason {
+            command.env("RETTY_NET_REASON", reason);
         }
         // Ignore any inherited or forwarded identity from the launching shell.
         command.env("RETTY_SESSION_ID", id.to_string());
@@ -198,6 +209,7 @@ impl Session {
             let _ = child.kill();
             return Err(io::Error::other("shell has no pid"));
         };
+        let active_network = net_prep.activate_for_pid(pid);
         let (rows, cols) = nonzero(size);
         let info = SessionInfo {
             id,
@@ -226,6 +238,7 @@ impl Session {
             closed: AtomicBool::new(false),
             readers_waiting: AtomicUsize::new(0),
             last_read_bytes: AtomicUsize::new(0),
+            network: Mutex::new(active_network),
             changed: watch::Sender::new(()),
         });
         let (done_tx, done_rx) = mpsc::channel();
@@ -300,6 +313,7 @@ impl Session {
             Err(error) => Status::Failed(error.to_string()),
         };
         self.reaped.store(true, Ordering::SeqCst);
+        let _ = lock(&self.network).take();
         // Let the reader drain what the shell wrote last, unless a background job keeps the PTY open.
         let _ = output_done.recv_timeout(Duration::from_millis(500));
         self.update(|term| term.info.status = status);

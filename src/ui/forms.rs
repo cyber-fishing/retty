@@ -263,10 +263,112 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
             body = body.child(divider(ui)).child(daemon);
             if form.advanced {
                 body = body.child(share);
+                if form.share_network {
+                    body = body.child(network_share_mode_row(ui, form.network_share_mode));
+                }
             }
         }
     }
     body
+}
+
+pub(super) fn network_share_mode_row(
+    ui: &Ui,
+    mode: crate::core::network_mode::NetworkShareMode,
+) -> El {
+    use crate::core::network_mode::NetworkShareMode;
+    let is_auto = mode != NetworkShareMode::Env;
+    let pill = |key: &'static str, label: &str, active: bool, target: NetworkShareMode| {
+        button(ui, row())
+            .key(key)
+            .role("radio")
+            .checked(active)
+            .label(label)
+            .h(26.)
+            .px(10.)
+            .center_y()
+            .radius(6.)
+            .fill(if active {
+                ui.accent.alpha(0.16)
+            } else {
+                ui.raised
+            })
+            .border(1., if active { ui.accent } else { ui.border })
+            .on_press(move |s: &mut AppState| s.set_form_network_mode(target))
+            .child(
+                text(label)
+                    .font(label_font(11.5, if active { 600. } else { 500. }))
+                    .color(if active { ui.accent } else { ui.body }),
+            )
+    };
+    let mut box_el = col()
+        .key("form-network-mode")
+        .w_full()
+        .px(12.)
+        .py(10.)
+        .gap(7.)
+        .radius(8.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(
+            row()
+                .w_full()
+                .gap(8.)
+                .center_y()
+                .child(
+                    text(tr!(ui, "machine.netMode"))
+                        .font(label_font(12., 600.))
+                        .color(ui.foreground)
+                        .grow(1.),
+                )
+                .child(pill(
+                    "net-mode-auto",
+                    tr!(ui, "machine.netModeAuto"),
+                    is_auto,
+                    NetworkShareMode::Auto,
+                ))
+                .child(pill(
+                    "net-mode-env",
+                    tr!(ui, "machine.netModeEnv"),
+                    !is_auto,
+                    NetworkShareMode::Env,
+                )),
+        )
+        .child(
+            text(tr!(ui, "machine.netModeHelp"))
+                .font(label_font(11.5, 450.))
+                .color(ui.muted)
+                .wrap_anywhere(),
+        );
+    if is_auto {
+        box_el = box_el.child(
+            row()
+                .w_full()
+                .gap(8.)
+                .center_y()
+                .child(
+                    text("sudo retty-net-helper install")
+                        .font(label_font(11.5, 500.).mono())
+                        .color(ui.body)
+                        .grow(1.),
+                )
+                .child(
+                    text_button(
+                        ui,
+                        "copy-net-helper-install",
+                        tr!(ui, "machine.netHelperCopy"),
+                        false,
+                        |s, tx| {
+                            tx.copy("sudo retty-net-helper install");
+                            s.acknowledge(tr!("machine.netHelperCopied"));
+                        },
+                    )
+                    .h(26.)
+                    .px(9.),
+                ),
+        );
+    }
+    box_el
 }
 
 fn route_input(ui: &Ui, index: usize, edit: &TextEdit, placeholder: &str, mono: bool) -> El {

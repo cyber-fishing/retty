@@ -1,0 +1,16 @@
+[package]
+name = "retty-net-helper"
+version = "1.1.1"
+edition = "2024"
+publish = false
+description = "Optional isolated Linux cgroup v2 eBPF transparent network helper for Retty"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

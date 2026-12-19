@@ -12,6 +12,7 @@ use retty_net::share::NetworkShare;
 use rune_i18n::I18n;
 use serde::{Deserialize, Serialize};
 
+use crate::core::network_mode::NetworkShareMode;
 use crate::terminal::{TerminalTarget, default_shell, ssh_control_path};
 
 pub const PRIMARY_ROUTE_ID: &str = "primary";
@@ -208,6 +209,10 @@ pub struct Machine {
     /// Let remote programs reach the network through this computer (reverse SOCKS over SSH).
     #[serde(default)]
     pub share_network: bool,
+    /// Transparent network driver mode when `share_network` is enabled (`auto`: Linux cgroup v2
+    /// eBPF -> env fallback; `env`: env proxy vars only; `tun`: explicit Phase-2 rootless TUN).
+    #[serde(default, skip_serializing_if = "NetworkShareMode::is_default")]
+    pub network_share_mode: NetworkShareMode,
     /// Older configurations used ordinary SSH. Only newly added hosts opt into installation.
     #[serde(default)]
     pub remote_daemon: bool,
@@ -231,6 +236,7 @@ impl Machine {
             shell: None,
             cwd: None,
             share_network: false,
+            network_share_mode: NetworkShareMode::Auto,
             remote_daemon: false,
         }
     }
@@ -380,6 +386,24 @@ impl Machine {
     pub fn network_share(&self) -> Option<NetworkShare> {
         (cfg!(unix) && self.share_network && !self.is_local())
             .then(|| NetworkShare::for_machine(&self.id))
+    }
+
+    /// Environment passed to hosted remote daemon sessions when network sharing is on,
+    /// including `RETTY_NET_MODE` and `RETTY_NET_UPSTREAM` so `retty-daemon` can
+    /// transparently upgrade to Linux cgroup v2 eBPF or fall back to env proxy vars.
+    pub fn network_share_env(&self) -> Vec<(String, String)> {
+        let Some(share) = self.network_share() else {
+            return Vec::new();
+        };
+        let mut env = share.env();
+        let mode = match self.network_share_mode {
+            NetworkShareMode::Auto => "auto",
+            NetworkShareMode::Tun => "tun",
+            NetworkShareMode::Env => "env",
+        };
+        env.push(("RETTY_NET_MODE".into(), mode.into()));
+        env.push(("RETTY_NET_UPSTREAM".into(), share.listen_spec()));
+        env
     }
 
     /// Where new work pages start: the configured directory, else home (`~` remotely).
@@ -1173,3 +1197,42 @@ mod tests {
         assert!(routed.proxy_jump.is_none());
     }
 }
+
+    #[test]
+    fn network_share_mode_defaults_to_auto_and_populates_daemon_env() {
+        let mut machine = Machine::ssh("GPU", "gpu.example.com");
+        assert_eq!(machine.network_share_mode, NetworkShareMode::Auto);
+        assert!(machine.network_share_env().is_empty());
+
+        machine.share_network = true;
+        #[cfg(unix)]
+        {
+            let env = machine.network_share_env();
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k == "RETTY_NET_MODE" && v == "auto")
+            );
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k == "RETTY_NET_UPSTREAM" && v.starts_with("127.0.0.1:"))
+            );
+            assert!(env.iter().any(|(k, _)| k == "HTTP_PROXY"));
+        }
+
+        // Default `Auto` is skipped on serialization for backward compatibility; explicit `Env` persists.
+        let json_auto = serde_json::to_string(&machine).unwrap();
+        assert!(!json_auto.contains("network_share_mode"));
+        let decoded_auto: Machine = serde_json::from_str(&json_auto).unwrap();
+        assert_eq!(decoded_auto.network_share_mode, NetworkShareMode::Auto);
+
+        machine.network_share_mode = NetworkShareMode::Env;
+        let json_env = serde_json::to_string(&machine).unwrap();
+        assert!(json_env.contains(r#""network_share_mode":"env""#));
+        let decoded_env: Machine = serde_json::from_str(&json_env).unwrap();
+        assert_eq!(decoded_env.network_share_mode, NetworkShareMode::Env);
+        #[cfg(unix)]
+        {
+            let env = decoded_env.network_share_env();
+            assert!(env.iter().any(|(k, v)| k == "RETTY_NET_MODE" && v == "env"));
+        }
+    }

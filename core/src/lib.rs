@@ -9,6 +9,7 @@
 
 pub mod agent_pad;
 pub mod host_lifecycle;
+pub mod network_mode;
 pub mod notify;
 pub mod overlay;
 pub mod paste_guard;
