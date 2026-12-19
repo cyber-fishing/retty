@@ -185,7 +185,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev \
             libx11-dev libx11-xcb-dev libxkbcommon-x11-dev \
-            openssh-server openssh-client xvfb x11-utils libxtst6 python3-pil \
+            openssh-server openssh-client xvfb x11-utils libxtst6 xclip python3-pil \
             libgl1-mesa-dri libegl1 mesa-vulkan-drivers
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -199,6 +199,11 @@ jobs:
         env:
           RETTY_TEST_BUILD_DIR: target/debug
         run: xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-terminal-graphics.py
+
+      - name: Run Linux Xvfb desktop window smoke seam suite
+        env:
+          RETTY_TEST_BUILD_DIR: target/debug
+        run: python3 scripts/test-desktop.py
 
       - name: Run slow-link SSH seam suite
         env:

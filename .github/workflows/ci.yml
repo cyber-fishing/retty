@@ -70,12 +70,11 @@ jobs:
       - name: Build desktop and daemon binaries for Xvfb UI tests
         run: cargo build --bin retty --bin retty-daemon --locked
 
-      - name: Run real Linux Xvfb desktop input, window smoke, and TUI tests
+      - name: Run real Linux Xvfb desktop input and TUI tests
         env:
           RETTY_TEST_BUILD_DIR: target/debug
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-keys.py
-          python3 scripts/test-desktop.py
           xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-terminal-tui.py
 
   coverage-ratchet:
