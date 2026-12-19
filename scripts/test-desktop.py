@@ -66,14 +66,14 @@ class Desktop:
         for code in reversed(codes):
             self.test.XTestFakeKeyEvent(self.display, code, 0, 0)
         self.x.XFlush(self.display)
-        time.sleep(0.045)
+        time.sleep(0.08 if os.environ.get("CI") else 0.045)
 
     def click(self, x, y):
         self.test.XTestFakeMotionEvent(self.display, 0, x, y, 0)
         for down in (1, 0):
             self.test.XTestFakeButtonEvent(self.display, 1, down, 0)
         self.x.XFlush(self.display)
-        time.sleep(0.2)
+        time.sleep(0.35 if os.environ.get("CI") else 0.2)
 
     def type_text(self, value):
         for key in value:
@@ -356,6 +356,7 @@ def run(tmp):
         time.sleep(0.15)
         ui.click(883, 592)
         ui.click(848, 655)
+        time.sleep(0.5 if os.environ.get("CI") else 0.2)
         ui.click(635, 280)
         ui.click(811, 367)
         ui.capture("appearance-edited")

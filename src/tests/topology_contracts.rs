@@ -298,7 +298,9 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
 fn architecture_doc_mermaid_graphs_have_zero_drift() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let doc_path = root.join("docs/architecture.md");
-    let doc = std::fs::read_to_string(&doc_path).unwrap();
+    let doc = std::fs::read_to_string(&doc_path)
+        .unwrap()
+        .replace("\r\n", "\n");
 
     for (id, expected) in retty_core::graphs::architecture_mermaid_blocks() {
         let begin = format!("<!-- BEGIN GENERATED MERMAID: {id} -->");
