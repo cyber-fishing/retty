@@ -37,6 +37,15 @@ pub(crate) fn expected_helper_build_id() -> &'static str {
     )
 }
 
+/// Exact `retty-net-helper --version` output expected from the bundled Linux helper binary.
+pub(crate) fn expected_helper_version_line() -> String {
+    format!(
+        "retty-net-helper {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        expected_helper_build_id()
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RemoteHelperProbe {
     pub helper_running: bool,
@@ -1196,6 +1205,7 @@ printf 'RETTY_HELPER_ABSENT\n'"#
                 .get("running_build")
                 .and_then(|x| x.as_str())
                 .map(str::to_owned);
+            probe.reason = v.get("reason").and_then(|x| x.as_str()).map(str::to_owned);
         } else if let Some((_, rest)) = output.split_once("RETTY_DAEMON_CONTEXT_BEGIN ")
             && let Some((json_str, _)) = rest.split_once(" RETTY_DAEMON_CONTEXT_END")
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str.trim())
@@ -1252,7 +1262,7 @@ printf 'RETTY_HELPER_ABSENT\n'"#
         file.rewind().map_err(err)?;
         let digest = format!("{:x}", sha.finalize());
         let expected_build = expected_helper_build_id();
-        let allow_mock = cfg!(test) && std::env::var_os("RETTY_TEST_ALLOW_MOCK_HELPER").is_some();
+        let expected_version = expected_helper_version_line();
 
         let setup = format!(
             r#"set -eu
@@ -1272,27 +1282,26 @@ digest() {{
         );
 
         let current = self.master.script(
-            &format!("{setup}uid=$(id -u); if test -x ./net-helper; then h=$(digest ./net-helper); printf '%s\\t%s\\n' \"$uid\" \"${{h%% *}}\"; else printf '%s\\t\\n' \"$uid\"; fi"),
+            &format!("{setup}uid=$(id -u); if test -x ./net-helper; then h=$(digest ./net-helper); printf 'RETTY_STAGE_META=%s,%s\\n' \"$uid\" \"${{h%% *}}\"; else printf 'RETTY_STAGE_META=%s,\\n' \"$uid\"; fi"),
             None,
         )?;
         let mut is_root = false;
         let mut matches_digest = false;
-        if let Some(line) = current.lines().last() {
-            let mut parts = line.split('\t');
+        if let Some((_, meta_tail)) = current.split_once("RETTY_STAGE_META=")
+            && let Some(meta) = meta_tail.split_whitespace().next()
+        {
+            let mut parts = meta.split(',');
             is_root = parts.next() == Some("0");
             matches_digest = parts.next() == Some(digest.as_str());
         }
 
         if !matches_digest {
-            let version_check = if allow_mock {
-                r#""$tmp" --version >/dev/null || { echo 'helper self-check failed' >&2; exit 1; }"#
-                    .to_owned()
-            } else {
-                format!(
-                    r#"test "$("$tmp" --version)" = {} || {{ echo 'incompatible helper binary' >&2; exit 1; }}"#,
-                    shell_quote(expected_build)
-                )
-            };
+            let version_check = format!(
+                r#"ver=$("$tmp" --version)
+test "$ver" = {} || test "$ver" = {} || {{ printf 'incompatible helper binary: %s\n' "$ver" >&2; exit 1; }}"#,
+                shell_quote(&expected_version),
+                shell_quote(expected_build),
+            );
             let upload = format!(
                 r#"{setup}
 tmp=$(mktemp ./net-helper.XXXXXXXX)

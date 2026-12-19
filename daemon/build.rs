@@ -53,15 +53,21 @@ fn main() -> io::Result<()> {
     let mut helper_files = vec![helper_dir.join("Cargo.toml"), helper_dir.join("build.rs")];
     sources(&helper_dir.join("src"), &mut helper_files)?;
     sources(&helper_dir.join("bpf"), &mut helper_files)?;
-    helper_files.sort();
+    let mut helper_entries: Vec<(String, PathBuf)> = helper_files
+        .into_iter()
+        .map(|path| {
+            let rel = path
+                .strip_prefix(&helper_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, path)
+        })
+        .collect();
+    helper_entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut helper_hash = Sha256::new();
-    for path in helper_files {
+    for (rel, path) in helper_entries {
         println!("cargo:rerun-if-changed={}", path.display());
-        let rel = path
-            .strip_prefix(&helper_dir)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
         helper_hash.update(rel.as_bytes());
         helper_hash.update([0]);
         let raw = fs::read(&path)?;

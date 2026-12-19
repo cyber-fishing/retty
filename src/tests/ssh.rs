@@ -1605,16 +1605,44 @@ fn loopback_ssh_net_helper_probe_stage_and_status_refresh() {
         _ => "x86_64",
     };
     let expected_build = crate::deploy::expected_helper_build_id();
+    let expected_version = crate::deploy::expected_helper_version_line();
+
+    let mut machine = config::Machine::ssh("helper-box", "retty-test");
+    machine.share_network = true;
+    machine.network_share_mode = crate::core::network_mode::NetworkShareMode::Auto;
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+
+    let conn = crate::deploy::Connection::connect(&machine, |_| {}).unwrap();
+
+    // 0. Stage the REAL compiled `retty-net-helper` ELF binary over loopback SSH so
+    //    `--version` format and cross-crate build fingerprint are verified end-to-end.
+    if let Some(real_bin) = std::env::var_os("RETTY_TEST_REAL_HELPER_BIN") {
+        let real_dir = tmp.path().join("real-helpers");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let staged_payload = real_dir.join(format!("retty-net-helper-linux-{arch}"));
+        std::fs::copy(&real_bin, &staged_payload).unwrap();
+        // SAFETY: loopback SSH tests run sequentially (`--test-threads=1`).
+        unsafe {
+            std::env::set_var("RETTY_HELPER_DIR", &real_dir);
+        }
+        let (real_staged, _) = conn.stage_remote_helper().unwrap();
+        assert_eq!(real_staged, base.join("net-helper"));
+        // Repeat staging with identical binary hits the digest fast-path.
+        let (real_staged_again, _) = conn.stage_remote_helper().unwrap();
+        assert_eq!(real_staged_again, base.join("net-helper"));
+        // Remove so the subsequent mock-helper probe starts from clean absent state.
+        let _ = std::fs::remove_file(&real_staged);
+    }
+
     let mock_bin = mock_dir.join(format!("retty-net-helper-linux-{arch}"));
-    // Mock helper script: supports `--version`, `install` (writes marker), and `status --json`.
-    // Note: this exercises the SSH staging & health-check pipeline; real kernel BPF is tested
-    // separately by `scripts/test-net-helper-privileged.sh`.
+    // Mock helper script: supports `--version` (real format), `install` (writes marker),
+    // and `status --json`. Real kernel BPF is tested separately by `scripts/test-net-helper-privileged.sh`.
     let script = format!(
         r#"#!/bin/sh
 set -eu
 case "${{1:-}}" in
     --version)
-        printf '%s\n' '{expected_build}'
+        printf '%s\n' '{expected_version}'
         ;;
     install)
         printf 'installed\n' > '{}'
@@ -1645,12 +1673,6 @@ esac
         std::env::set_var("RETTY_HELPER_DIR", &mock_dir);
     }
 
-    let mut machine = config::Machine::ssh("helper-box", "retty-test");
-    machine.share_network = true;
-    machine.network_share_mode = crate::core::network_mode::NetworkShareMode::Auto;
-    let base = crate::deploy::test_install_dir(&machine).unwrap();
-
-    let conn = crate::deploy::Connection::connect(&machine, |_| {}).unwrap();
     // 1. Initial probe: helper is absent.
     let p0 = conn.probe_remote_helper(None).unwrap();
     assert!(!p0.helper_running);

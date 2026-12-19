@@ -80,8 +80,9 @@ if test "${RETTY_PERF_MODE:-}" = ssh; then
         profile=release
     fi
 fi
-cargo build -p retty-daemon --locked "$@"
+cargo build -p retty-daemon -p retty-net-helper --locked "$@"
 export RETTY_TEST_RELAY_BIN="$(pwd)/${CARGO_TARGET_DIR:-target}/$profile/retty-daemon"
+export RETTY_TEST_REAL_HELPER_BIN="$(pwd)/${CARGO_TARGET_DIR:-target}/$profile/retty-net-helper"
 # A release from an older checkout can be present in target/release. Default
 # the isolated fixture to the just-built native server unless testing a package.
 if test -z "${RETTY_DAEMON_DIR:-}"; then

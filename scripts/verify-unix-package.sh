@@ -56,7 +56,10 @@ if [ "$os" = linux ]; then
     check_cli "$work/install/usr/bin"
     test "$("$root/daemons/retty-daemon-linux-$cpu" --version)" = "$("$root/retty-daemon" --version)"
     helper_ver=$("$root/retty-net-helper" --version)
-    test -n "$helper_ver"
+    case "$helper_ver" in
+        "retty-net-helper $version ($version+helper.2+"*")") ;;
+        *) echo "Unexpected retty-net-helper --version format: $helper_ver" >&2; exit 1 ;;
+    esac
     test "$("$root/helpers/retty-net-helper-linux-$cpu" --version)" = "$helper_ver"
     test "$("$work/install/usr/bin/retty-net-helper" --version)" = "$helper_ver"
     test "$("$work/install/usr/lib/retty/helpers/retty-net-helper-linux-$cpu" --version)" = "$helper_ver"

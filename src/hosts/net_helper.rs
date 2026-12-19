@@ -112,7 +112,9 @@ fn classify_post_install_probe(
             }
         }
     } else if !probe.ebpf_ready {
-        "retty-net-helper started but eBPF hooks are not ready (Env fallback active)".into()
+        probe.reason.clone().unwrap_or_else(|| {
+            "retty-net-helper started but eBPF hooks are not ready (Env fallback active)".into()
+        })
     } else {
         let running = probe
             .running_build

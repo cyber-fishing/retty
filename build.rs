@@ -20,16 +20,22 @@ fn emit_helper_fingerprint(manifest_dir: &Path) -> io::Result<()> {
     let mut files = vec![helper_dir.join("Cargo.toml"), helper_dir.join("build.rs")];
     collect_files(&helper_dir.join("src"), &mut files)?;
     collect_files(&helper_dir.join("bpf"), &mut files)?;
-    files.sort();
+    let mut entries: Vec<(String, PathBuf)> = files
+        .into_iter()
+        .map(|path| {
+            let rel = path
+                .strip_prefix(&helper_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, path)
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hash = Sha256::new();
-    for path in files {
+    for (rel, path) in entries {
         println!("cargo:rerun-if-changed={}", path.display());
-        let rel = path
-            .strip_prefix(&helper_dir)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
         hash.update(rel.as_bytes());
         hash.update([0]);
         let raw = fs::read(&path)?;
