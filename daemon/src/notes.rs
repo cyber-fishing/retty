@@ -418,6 +418,23 @@ struct Store {
     older: Vec<(NoteId, String)>,
 }
 
+impl Store {
+    fn push_with_cap(&mut self, note: Note, cap: usize) -> Vec<NoteId> {
+        self.items.push_front(note);
+        let mut evicted_unbound = Vec::new();
+        while self.items.len() > cap {
+            if let Some(dropped) = self.items.pop_back() {
+                if let Some(key) = dropped.conversation_key {
+                    self.older.push((dropped.id, key));
+                } else {
+                    evicted_unbound.push(dropped.id);
+                }
+            }
+        }
+        evicted_unbound
+    }
+}
+
 pub(crate) struct Notes {
     dir: PathBuf,
     store: Mutex<Store>,
@@ -695,18 +712,7 @@ impl Notes {
 
         let evicted: Vec<NoteId> = {
             let mut store = self.store.lock().unwrap();
-            store.items.push_front(note.clone());
-            let mut old = Vec::new();
-            while store.items.len() > MAX_STORED_NOTES {
-                if let Some(dropped) = store.items.pop_back() {
-                    if let Some(key) = dropped.conversation_key {
-                        store.older.push((dropped.id, key));
-                    } else {
-                        old.push(dropped.id);
-                    }
-                }
-            }
-            old
+            store.push_with_cap(note.clone(), MAX_STORED_NOTES)
         };
         for old_id in evicted {
             remove_note_dir(&self.dir.join(old_id.to_string()));
@@ -875,5 +881,55 @@ mod tests {
             "review.md"
         );
         assert_eq!(infer_title("Plain paragraph", None), "Note");
+    }
+
+    #[test]
+    fn scaled_eviction_preserves_bound_history_and_evicts_unbound_deterministically() {
+        // Test-time parameter scaling (`cap = 3` vs prod `MAX_STORED_NOTES = 32`)
+        // forces deep eviction & `older` promotion within 12 insertions.
+        const SCALED_CAP: usize = 3;
+        let mut store = Store::default();
+        let key = "c".repeat(64);
+        let mut total_evicted_unbound = 0usize;
+        for i in 0..12u64 {
+            let bound = i % 2 == 0;
+            let note = Note {
+                id: NoteId::new_v4(),
+                title: format!("n-{i}"),
+                body: format!("body-{i}"),
+                prompt: None,
+                session_id: None,
+                conversation_key: bound.then(|| key.clone()),
+                created_at: i,
+                images: vec![],
+            };
+            let evicted = store.push_with_cap(note, SCALED_CAP);
+            total_evicted_unbound += evicted.len();
+            assert!(store.items.len() <= SCALED_CAP);
+        }
+        // 12 total -> 3 live + 9 dropped (5 bound promoted to `older` or live, 4+ unbound evicted).
+        assert_eq!(store.items.len(), SCALED_CAP);
+        assert_eq!(
+            store.items.len() + store.older.len() + total_evicted_unbound,
+            12
+        );
+        assert!(store.older.len() >= 4);
+        assert!(total_evicted_unbound >= 4);
+    }
+
+    #[test]
+    fn operator_fuzz_protocol_and_markdown_image_extractor_never_panics() {
+        use retty_core::harness::Rng;
+        let mut rng = Rng::new(0xF022_0016);
+        for _ in 0..300 {
+            let len = rng.gen_range(256);
+            let bytes: Vec<u8> = (0..len).map(|_| (rng.next_u64() & 0xff) as u8).collect();
+            crate::fuzz_wire_frame(&bytes);
+            let text = String::from_utf8_lossy(&bytes);
+            for src in extract_local_images(&text) {
+                assert!(!src.is_empty());
+                assert!(!src.chars().any(char::is_control));
+            }
+        }
     }
 }

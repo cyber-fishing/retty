@@ -517,3 +517,29 @@ fn stateful_vt_randomized_invariants_and_chunk_equivalence() {
         run_seed(seed, steps);
     }
 }
+
+/// Real-scale operator capacity floor (complements scaled-down 16-row scrollback fuzzing):
+/// drives 10,000 lines across a realistic 4,000-line scrollback buffer verifying bounded
+/// memory/row count and whole-vs-chunked equivalence at production scale.
+#[test]
+fn real_scale_scrollback_capacity_and_chunk_equivalence_floor() {
+    const REAL_SCROLLBACK: usize = 4_000;
+    let mut whole = Parser::new(nz(40), nz(120), REAL_SCROLLBACK);
+    let mut chunked = Parser::new(nz(40), nz(120), REAL_SCROLLBACK);
+
+    let mut payload = Vec::with_capacity(256 * 1024);
+    for i in 0..10_000usize {
+        payload.extend_from_slice(
+            format!("line-{i:05} \x1b[32mOK\x1b[0m 中文宽度测试 0123456789\r\n").as_bytes(),
+        );
+    }
+    whole.process(&payload);
+    for chunk in payload.chunks(137) {
+        chunked.process(chunk);
+    }
+
+    assert_eq!(whole.screen().scrollback_len(), REAL_SCROLLBACK);
+    assert_eq!(chunked.screen().scrollback_len(), REAL_SCROLLBACK);
+    assert_screens_equal(whole.screen(), chunked.screen(), 0x5CA1E, 10_000);
+    assert_screen_invariants(whole.screen(), 0x5CA1E, 10_000);
+}

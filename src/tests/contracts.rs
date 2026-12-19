@@ -332,3 +332,63 @@ fn shell_host_lifecycle_and_paste_guard_effect_wiring_contracts() {
     assert!(term_frame(&rt.state, t1).input_version > t1_snap.input_version);
     assert_eq!(term_frame(&rt.state, t2), t2_snap);
 }
+
+#[test]
+fn workspace_stacked_overlays_zero_pty_leakage_and_top_down_unwind() {
+    let mut state = state_with_terminal();
+    let t1 = state.focused_id().unwrap();
+    state.add_terminal();
+    let t2 = state.focused_id().unwrap();
+    state.activate_terminal(t1);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(0.2);
+
+    // Stack 1: Search + ToolsDrawer + ConfirmClose simultaneously active.
+    rt.update(|s, tx| s.open_search(tx));
+    rt.state.toggle_tools();
+    rt.state.closing = crate::manage::CloseRequest::new(&rt.state, t1);
+    rt.frame(0.1);
+    assert!(!rt.state.overlay_snapshot().can_paste_to_terminal());
+    assert!(!rt.state.overlay_snapshot().allows_terminal_keystrokes());
+    assert!(!rt.state.can_paste(t1));
+
+    let t1_before = term_frame(&rt.state, t1);
+    let t2_before = term_frame(&rt.state, t2);
+
+    // Typing and pasting while stacked MUST NOT touch T1 or sibling T2 PTY!
+    rt.key(KeyEvent::from(Key::Text("a".into())));
+    rt.paste("echo MUST_NOT_LEAK");
+    rt.frame(0.1);
+    assert_eq!(term_frame(&rt.state, t1), t1_before);
+    assert_eq!(term_frame(&rt.state, t2), t2_before);
+
+    // Pressing Escape while any overlay is open unwinds top-down with zero PTY leakage.
+    let mut unwind_steps = 0usize;
+    while !rt.state.overlay_snapshot().allows_terminal_keystrokes() {
+        unwind_steps += 1;
+        assert!(unwind_steps <= 6, "stacked overlays failed to unwind");
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(0.1);
+        assert_eq!(term_frame(&rt.state, t1), t1_before);
+        assert_eq!(term_frame(&rt.state, t2), t2_before);
+    }
+    assert!(unwind_steps >= 2);
+    assert!(rt.state.overlay_snapshot().allows_terminal_keystrokes());
+
+    // Stack 2: Settings panel + PendingMultilinePaste simultaneously.
+    rt.state.close_search();
+    rt.state.tools_open = false;
+    rt.state.close_panel();
+    rt.frame(0.1);
+    rt.paste("echo L1\necho L2\n");
+    rt.state.open_settings();
+    rt.frame(0.1);
+    assert!(!rt.state.overlay_snapshot().can_paste_to_terminal());
+    assert!(!rt.state.can_paste(t1));
+
+    rt.key(KeyEvent::from(Key::Text("z".into())));
+    rt.frame(0.1);
+    assert_eq!(term_frame(&rt.state, t1), t1_before);
+    assert_eq!(term_frame(&rt.state, t2), t2_before);
+}

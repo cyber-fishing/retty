@@ -14,6 +14,7 @@ arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
 retty-vt = { path = "../vt" }
 retty-net = { path = "../net" }
+retty-daemon = { path = "../daemon" }
 
 [[bin]]
 name = "vt_parser"
@@ -25,6 +26,13 @@ bench = false
 [[bin]]
 name = "proxy_and_relay"
 path = "fuzz_targets/proxy_and_relay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "daemon_protocol_and_graphics"
+path = "fuzz_targets/daemon_protocol_and_graphics.rs"
 test = false
 doc = false
 bench = false

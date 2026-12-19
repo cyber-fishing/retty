@@ -572,6 +572,14 @@ pub(crate) fn write_message(
     writer.write_all(&encode(message, limit)?)
 }
 
+/// Public fuzz/operator entry point decoding arbitrary wire bytes as Protocol 16 frames.
+pub fn fuzz_wire_frame(data: &[u8]) {
+    let mut cursor = io::Cursor::new(data);
+    let _ = read_message::<Request>(&mut cursor, REQUEST_LIMIT);
+    let mut cursor = io::Cursor::new(data);
+    let _ = read_message::<Response>(&mut cursor, RESPONSE_LIMIT);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

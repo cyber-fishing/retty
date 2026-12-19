@@ -146,8 +146,12 @@ fn assert_ui_invariants(rt: &Runtime<AppState>, seed: u64, step: usize, pointer_
         );
     }
 
-    // 6. Every rendered element has finite, non-negative bounding geometry.
-    for el in rt.elements() {
+    // 6. Every rendered element has finite, non-negative bounding geometry, and
+    //    visible terminal tabs / visible split panes never overlap each other.
+    let mut tab_rects: Vec<(&str, [f32; 4])> = Vec::new();
+    let mut pane_rects: Vec<(&str, [f32; 4])> = Vec::new();
+    let elements = rt.elements();
+    for el in &elements {
         let [x, y, w, h] = el.visible;
         assert!(
             x.is_finite()
@@ -160,7 +164,41 @@ fn assert_ui_invariants(rt: &Runtime<AppState>, seed: u64, step: usize, pointer_
             el.visible,
             el.key
         );
+        if !el.exiting
+            && el.opacity > 0.5
+            && w >= 2.0
+            && h >= 2.0
+            && let Some(key) = el.key.as_deref()
+        {
+            if key.starts_with("terminal-tab-") {
+                tab_rects.push((key, el.visible));
+            } else if key == app::PRIMARY_PANE
+                || key == app::SECONDARY_PANE
+                || (key.starts_with("pane-")
+                    && key["pane-".len()..].bytes().all(|b| b.is_ascii_digit()))
+            {
+                pane_rects.push((key, el.visible));
+            }
+        }
     }
+    let check_disjoint = |kind: &str, rects: &[(&str, [f32; 4])]| {
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (ka, [ax, ay, aw, ah]) = rects[i];
+                let (kb, [bx, by, bw, bh]) = rects[j];
+                let ox = (ax + aw).min(bx + bw) - ax.max(bx);
+                let oy = (ay + ah).min(by + bh) - ay.max(by);
+                assert!(
+                    ox <= 1.0 || oy <= 1.0,
+                    "seed={seed} step={step}: overlapping {kind} `{ka}` {:?} and `{kb}` {:?} (overlap {ox:.1}x{oy:.1})",
+                    rects[i].1,
+                    rects[j].1
+                );
+            }
+        }
+    };
+    check_disjoint("tabs", &tab_rects);
+    check_disjoint("panes", &pane_rects);
 }
 
 fn random_point(rng: &mut Rng, vp: (f32, f32), allow_outside: bool) -> (f32, f32) {
@@ -623,5 +661,107 @@ fn drag_lifecycle_release_and_cancel_outside_viewport_never_sticks() {
             rt.frame(1.0 / 60.0);
             assert_eq!(rt.state.stuck_drag_state(), None);
         }
+    }
+}
+
+/// Deterministic idle-wakeup & zero-spin performance floor (`graph-harness` §03 Oracle #4):
+/// once startup springs settle with no PTY output or user events, quiet frames must not
+/// report spurious state changes every tick (preventing 0ms CPU spin loops).
+#[test]
+fn idle_runtime_does_not_spin_dirty_across_quiet_frames() {
+    let mut rt = runtime(state_with_terminal());
+    // Let initial layout, shell prompt, and spring animations settle.
+    for _ in 0..30 {
+        rt.frame(0.1);
+    }
+    let mut dirty_polls = 0usize;
+    let mut clock = 10.0f64;
+    for _ in 0..40 {
+        clock += 1.0 / 60.0;
+        let mut tx = rune::Tx::default();
+        if rt.state.poll(clock, &mut tx) {
+            dirty_polls += 1;
+        }
+        rt.frame(1.0 / 60.0);
+    }
+    // Cursor blink toggles at 500ms (~1-2 times in 40 frames at 60Hz); anything near 40
+    // indicates a broken 0ms spin loop.
+    assert!(
+        dirty_polls <= 6,
+        "[UI-PERF FLOOR FAIL] src/tests/monkey.rs\n\
+         - 40 帧静默期触发了 {dirty_polls} 次 state.poll() 脏更新 (上限 <= 6)\n\
+         - 修复指引: 检查 poll() 是否每帧无条件返回 true 或挂了 0ms 周期唤醒导致空转。"
+    );
+}
+
+/// Verifies `ddmin` (`retty_core::harness::shrink_minimal`) works directly over recorded
+/// high-level workspace UI operations (shrinking long random workspace sequences on failure).
+#[test]
+fn headless_ui_workspace_ops_shrink_with_ddmin_to_strict_1_minimal() {
+    use retty_core::harness::{Rng, shrink_minimal};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum UiOp {
+        AddTab,
+        OpenSearch,
+        CloseSearch,
+        ToggleTools,
+        OpenSettings,
+        ClosePanel,
+        Escape,
+    }
+
+    let mut rng = Rng::new(0x0101_0042);
+    let mut ops = Vec::with_capacity(80);
+    for _ in 0..80 {
+        ops.push(match rng.gen_range(7) {
+            0 => UiOp::AddTab,
+            1 => UiOp::OpenSearch,
+            2 => UiOp::CloseSearch,
+            3 => UiOp::ToggleTools,
+            4 => UiOp::OpenSettings,
+            5 => UiOp::ClosePanel,
+            _ => UiOp::Escape,
+        });
+    }
+    // Inject a synthetic failure predicate: "Search AND Settings open simultaneously"
+    // so ddmin proves it shrinks an 80-step UI op trace down to strictly 2 steps.
+    let triggers_stacked = |seq: &[UiOp]| -> bool {
+        let mut rt = runtime(state_with_terminal());
+        rt.frame(0.0);
+        for &op in seq {
+            match op {
+                UiOp::AddTab => {
+                    if rt.state.sessions.len() < 4 {
+                        rt.state.add_terminal();
+                    }
+                }
+                UiOp::OpenSearch => rt.update(|s, tx| s.open_search(tx)),
+                UiOp::CloseSearch => rt.state.close_search(),
+                UiOp::ToggleTools => rt.state.toggle_tools(),
+                UiOp::OpenSettings => rt.state.open_settings(),
+                UiOp::ClosePanel => rt.state.close_panel(),
+                UiOp::Escape => rt.key(KeyEvent::from(Key::Escape)),
+            }
+            if rt.state.search.is_some() && matches!(rt.state.panel, app::Panel::Settings(_)) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(
+        triggers_stacked(&ops),
+        "seed must trigger stacked search+settings"
+    );
+    let minimal = shrink_minimal(&ops, 300, triggers_stacked);
+    assert_eq!(
+        minimal.len(),
+        2,
+        "ddmin must shrink 80 UI ops down to 2 minimal steps, got {minimal:?}"
+    );
+    for drop_idx in 0..minimal.len() {
+        let mut shorter = minimal.clone();
+        shorter.remove(drop_idx);
+        assert!(!triggers_stacked(&shorter));
     }
 }
