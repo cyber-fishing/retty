@@ -13,9 +13,9 @@ use crate::protocol::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -252,22 +252,36 @@ impl AgentProfile {
 }
 
 /// Persistent, live-synced store for the user's Reply Preferences (`PREFS.md`).
+struct PrefsState {
+    text: String,
+    blocked: bool,
+}
+
 pub struct PrefsStore {
     path: PathBuf,
-    text: Mutex<String>,
+    state: Mutex<PrefsState>,
 }
 
 impl PrefsStore {
     pub fn open(socket: &Path) -> Self {
         let dir = socket.parent().unwrap_or_else(|| Path::new("."));
         let path = dir.join("PREFS.md");
-        let existing = fs::read_to_string(&path)
-            .ok()
-            .filter(|s| s.len() <= MAX_PREFS_BYTES)
-            .unwrap_or_default();
+        let (text, blocked) = match fs::read(&path) {
+            Ok(bytes) => {
+                if bytes.len() > MAX_PREFS_BYTES {
+                    (String::new(), true)
+                } else if let Ok(s) = String::from_utf8(bytes) {
+                    (s, false)
+                } else {
+                    (String::new(), true)
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (String::new(), false),
+            Err(_) => (String::new(), true),
+        };
         Self {
             path,
-            text: Mutex::new(existing),
+            state: Mutex::new(PrefsState { text, blocked }),
         }
     }
 
@@ -275,8 +289,12 @@ impl PrefsStore {
         &self.path
     }
 
+    pub fn is_blocked(&self) -> bool {
+        self.state.lock().unwrap().blocked
+    }
+
     pub fn get(&self) -> String {
-        self.text.lock().unwrap().clone()
+        self.state.lock().unwrap().text.clone()
     }
 
     pub fn set(&self, raw: &str) -> io::Result<String> {
@@ -284,16 +302,30 @@ impl PrefsStore {
         if normalized.len() > MAX_PREFS_BYTES {
             return Err(invalid_input("reply preferences exceed 32 KiB limit"));
         }
+        // Hold the lock across disk commit and memory update so concurrent `set`
+        // RPCs cannot race on temp files or invert disk vs. in-memory order.
+        let mut state = self.state.lock().unwrap();
+        if state.blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PREFS.md on disk is unreadable or exceeds 32 KiB; refusing to overwrite",
+            ));
+        }
         atomic_write_private(&self.path, normalized.as_bytes())?;
-        *self.text.lock().unwrap() = normalized.clone();
+        state.text = normalized.clone();
         Ok(normalized)
     }
 }
 
 /// Persistent store + live watch broadcaster for self-registered Agent profiles.
+struct RegistryState {
+    items: Vec<AgentProfile>,
+    blocked: bool,
+}
+
 pub struct AgentRegistry {
     path: PathBuf,
-    items: Mutex<Vec<AgentProfile>>,
+    state: Mutex<RegistryState>,
     pub changed: watch::Sender<()>,
 }
 
@@ -301,32 +333,51 @@ impl AgentRegistry {
     pub fn open(socket: &Path) -> Self {
         let dir = socket.parent().unwrap_or_else(|| Path::new("."));
         let path = dir.join("agents.json");
-        let mut loaded: Vec<AgentProfile> = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Vec<AgentProfile>>(&bytes).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|p| p.sanitize_and_validate().ok())
-            .collect();
+        let (mut loaded, blocked) = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<AgentProfile>>(&bytes) {
+                Ok(raw) => (
+                    raw.into_iter()
+                        .filter_map(|p| p.sanitize_and_validate().ok())
+                        .collect(),
+                    false,
+                ),
+                Err(_) => (Vec::new(), true),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (Vec::new(), false),
+            Err(_) => (Vec::new(), true),
+        };
         loaded.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
         loaded.truncate(MAX_REGISTERED_AGENTS);
         let (changed, _) = watch::channel(());
         Self {
             path,
-            items: Mutex::new(loaded),
+            state: Mutex::new(RegistryState {
+                items: loaded,
+                blocked,
+            }),
             changed,
         }
     }
 
+    pub fn is_blocked(&self) -> bool {
+        self.state.lock().unwrap().blocked
+    }
+
     pub fn list(&self) -> Vec<AgentProfile> {
-        self.items.lock().unwrap().clone()
+        self.state.lock().unwrap().items.clone()
     }
 
     // Serialize the on-disk commit with the read/modify/write operation. Watchers must
     // never see an update that failed to persist or a stale concurrent snapshot.
-    fn commit(&self, items: &mut Vec<AgentProfile>, next: Vec<AgentProfile>) -> io::Result<()> {
+    fn commit(&self, state: &mut RegistryState, next: Vec<AgentProfile>) -> io::Result<()> {
+        if state.blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "agents.json on disk is corrupted; refusing to overwrite",
+            ));
+        }
         atomic_write_private(&self.path, &serde_json::to_vec_pretty(&next)?)?;
-        *items = next;
+        state.items = next;
         self.changed.send_replace(());
         Ok(())
     }
@@ -349,8 +400,8 @@ impl AgentRegistry {
                 "verification failed; fix the failed checks before registering",
             ));
         }
-        let mut items = self.items.lock().unwrap();
-        let existing = items.iter().find(|a| {
+        let mut state = self.state.lock().unwrap();
+        let existing = state.items.iter().find(|a| {
             a.session_id == Some(sid)
                 && a.id == clean.id
                 && a.agent_session_id == clean.agent_session_id
@@ -363,7 +414,7 @@ impl AgentRegistry {
             let mut updated = current.clone();
             updated.run_state = clean.run_state;
             updated.updated_at = now_secs();
-            let mut next = items.clone();
+            let mut next = state.items.clone();
             if let Some(slot) = next.iter_mut().find(|a| {
                 a.session_id == Some(sid)
                     && a.id == clean.id
@@ -372,7 +423,7 @@ impl AgentRegistry {
             }) {
                 *slot = updated.clone();
             }
-            self.commit(&mut items, next)?;
+            self.commit(&mut state, next)?;
             return Ok(updated);
         }
         if clean.run_state.is_none() {
@@ -385,7 +436,7 @@ impl AgentRegistry {
                 .unwrap_or_else(SessionId::new_v4)
         });
         clean.updated_at = now_secs();
-        let mut next = items.clone();
+        let mut next = state.items.clone();
         // Replace both ends in one snapshot. Two anonymous terminals never match.
         next.retain(|a| {
             let same_thread =
@@ -404,16 +455,20 @@ impl AgentRegistry {
             }
         }
         next.insert(0, clean.clone());
-        self.commit(&mut items, next)?;
+        self.commit(&mut state, next)?;
         Ok(clean)
     }
 
     pub fn forget_session(&self, session: SessionId) -> io::Result<()> {
-        let mut items = self.items.lock().unwrap();
-        if items.iter().any(|item| item.session_id == Some(session)) {
-            let mut next = items.clone();
+        let mut state = self.state.lock().unwrap();
+        if state
+            .items
+            .iter()
+            .any(|item| item.session_id == Some(session))
+        {
+            let mut next = state.items.clone();
             next.retain(|item| item.session_id != Some(session));
-            self.commit(&mut items, next)?;
+            self.commit(&mut state, next)?;
         }
         Ok(())
     }
@@ -427,8 +482,9 @@ impl AgentRegistry {
         f: impl FnOnce(Option<String>) -> io::Result<T>,
     ) -> io::Result<T> {
         let Some(token) = token else { return f(None) };
-        let items = self.items.lock().unwrap();
-        let key = items
+        let state = self.state.lock().unwrap();
+        let key = state
+            .items
             .iter()
             .find(|a| sid.is_some() && a.session_id == sid && a.binding_id == Some(token))
             .and_then(AgentProfile::conversation_key)
@@ -447,14 +503,14 @@ impl AgentRegistry {
         token: Option<SessionId>,
     ) -> io::Result<()> {
         let target = slugify_id(id);
-        let mut items = self.items.lock().unwrap();
-        let mut next = items.clone();
+        let mut state = self.state.lock().unwrap();
+        let mut next = state.items.clone();
         next.retain(|a| {
             a.id != target
                 || (session.is_some() && (a.session_id != session || a.binding_id != token))
         });
-        if next.len() != items.len() {
-            self.commit(&mut items, next)?
+        if next.len() != state.items.len() {
+            self.commit(&mut state, next)?
         }
         Ok(())
     }
@@ -1204,20 +1260,21 @@ fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("retty.tmp");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+        .unwrap_or("retty");
+    // Always allocate a unique private 0600 sibling temp file (never PID-only),
+    // fsync its contents, atomically rename, then fsync the parent directory.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{name}."))
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|err| err.error)?;
+    #[cfg(unix)]
+    if let Ok(parent) = fs::File::open(dir) {
+        let _ = parent.sync_all();
     }
     Ok(())
 }
@@ -1701,5 +1758,490 @@ mod tests {
         assert_ne!(main2.binding_id, Some(main1_bid));
 
         let _ = client.shutdown(true);
+    }
+
+    #[test]
+    fn prefs_store_concurrent_sets_never_collide_or_diverge_from_disk() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let store = Arc::new(PrefsStore::open(&sock));
+
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            let store = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..25 {
+                    let body = format!("worker-{worker}-iter-{iter}");
+                    store
+                        .set(&body)
+                        .expect("concurrent PrefsStore::set must never fail temp-file collision");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Final in-memory text must equal the exact bytes persisted on disk.
+        let on_disk = fs::read_to_string(store.path()).unwrap();
+        assert_eq!(store.get(), on_disk);
+        assert!(on_disk.starts_with("worker-"));
+        // Zero leftover temporary files in daemon dir.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn corrupt_or_oversized_prefs_and_agents_json_are_blocked_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+
+        // 1. Invalid UTF-8 PREFS.md -> blocked, verbatim bytes preserved across set().
+        let bad_prefs_bytes = vec![0xff, 0xfe, 0x00, b'p', b'r', b'e', b'f'];
+        let prefs_path = dir.path().join("PREFS.md");
+        fs::write(&prefs_path, &bad_prefs_bytes).unwrap();
+        let prefs = PrefsStore::open(&sock);
+        assert!(prefs.is_blocked());
+        assert!(prefs.set("new prefs").is_err());
+        assert_eq!(fs::read(&prefs_path).unwrap(), bad_prefs_bytes);
+
+        // 2. Oversized PREFS.md (> MAX_PREFS_BYTES) -> blocked, verbatim bytes preserved.
+        let huge_prefs = vec![b'a'; MAX_PREFS_BYTES + 128];
+        fs::write(&prefs_path, &huge_prefs).unwrap();
+        let prefs_huge = PrefsStore::open(&sock);
+        assert!(prefs_huge.is_blocked());
+        assert!(prefs_huge.set("short").is_err());
+        assert_eq!(fs::read(&prefs_path).unwrap(), huge_prefs);
+
+        // 3. Corrupt agents.json -> blocked, verbatim bytes preserved across upsert/delete/forget.
+        let corrupt_agents = b"{ malformed agents json [";
+        let agents_path = dir.path().join("agents.json");
+        fs::write(&agents_path, corrupt_agents).unwrap();
+        let reg = AgentRegistry::open(&sock);
+        assert!(reg.is_blocked());
+        assert!(reg.list().is_empty());
+
+        let sid = SessionId::new_v4();
+        let profile = AgentProfile {
+            id: "demo".into(),
+            name: "Demo".into(),
+            version: None,
+            session_id: Some(sid),
+            agent_session_id: Some("conv-1".into()),
+            binding_id: None,
+            hook_mode: "turn-end-hook".into(),
+            prefs_mode: "hook-inject".into(),
+            skill_path: None,
+            hook_path: None,
+            capabilities: vec!["hook".into()],
+            checks: vec![],
+            run_state: Some(AgentRunState::Idle),
+            updated_at: 0,
+        };
+        assert!(reg.upsert(profile, false, &[sid]).is_err());
+        assert!(reg.list().is_empty());
+        assert_eq!(fs::read(&agents_path).unwrap(), corrupt_agents);
+    }
+
+    #[test]
+    fn agent_registry_coverage_guided_graph_walk_with_scc_and_corrupt_fault() {
+        use retty_core::harness::{
+            CoverageWalker, EdgeSpec, GraphSpec, NodeSpec, Rng, StoreKind, WalkChoice,
+            check_no_dead_ends, shrink_minimal, walk_seeds, walk_steps,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        enum RegNode {
+            Unregistered,
+            PtyBound,
+            ConversationBound,
+            Superseded,
+            CorruptBlocked,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        enum RegEdge {
+            BindPtyOnly,
+            BindConversation,
+            SupersedeBySiblingPty,
+            DeleteScoped,
+            ForgetSession,
+            InjectCorruptDiskAndReopen,
+            RestoreHealthyDiskAndReopen,
+            WriteWithActiveBinding,
+        }
+
+        const ALL_EDGES: [RegEdge; 8] = [
+            RegEdge::BindPtyOnly,
+            RegEdge::BindConversation,
+            RegEdge::SupersedeBySiblingPty,
+            RegEdge::DeleteScoped,
+            RegEdge::ForgetSession,
+            RegEdge::InjectCorruptDiskAndReopen,
+            RegEdge::RestoreHealthyDiskAndReopen,
+            RegEdge::WriteWithActiveBinding,
+        ];
+
+        let graph = GraphSpec {
+            name: "DaemonAgentRegistry",
+            nodes: vec![
+                NodeSpec {
+                    node: RegNode::Unregistered,
+                    label: "Unregistered",
+                    allowed_writes: &[StoreKind::DaemonRegistry],
+                    forbidden_writes: &[StoreKind::DaemonNotes],
+                },
+                NodeSpec {
+                    node: RegNode::PtyBound,
+                    label: "PtyBound",
+                    allowed_writes: &[StoreKind::DaemonRegistry],
+                    forbidden_writes: &[StoreKind::DaemonNotes],
+                },
+                NodeSpec {
+                    node: RegNode::ConversationBound,
+                    label: "ConversationBound",
+                    allowed_writes: &[StoreKind::DaemonRegistry, StoreKind::DaemonNotes],
+                    forbidden_writes: &[],
+                },
+                NodeSpec {
+                    node: RegNode::Superseded,
+                    label: "Superseded",
+                    allowed_writes: &[StoreKind::DaemonRegistry],
+                    forbidden_writes: &[StoreKind::DaemonNotes],
+                },
+                NodeSpec {
+                    node: RegNode::CorruptBlocked,
+                    label: "CorruptBlocked",
+                    allowed_writes: &[],
+                    forbidden_writes: &[StoreKind::DaemonRegistry, StoreKind::DaemonNotes],
+                },
+            ],
+            edges: vec![
+                EdgeSpec {
+                    from: RegNode::Unregistered,
+                    edge: RegEdge::BindPtyOnly,
+                    label: "upsert(pty only)",
+                    to: RegNode::PtyBound,
+                    is_fault: false,
+                },
+                EdgeSpec {
+                    from: RegNode::Unregistered,
+                    edge: RegEdge::BindConversation,
+                    label: "upsert(named conv)",
+                    to: RegNode::ConversationBound,
+                    is_fault: false,
+                },
+                EdgeSpec {
+                    from: RegNode::Unregistered,
+                    edge: RegEdge::InjectCorruptDiskAndReopen,
+                    label: "corrupt agents.json + reopen",
+                    to: RegNode::CorruptBlocked,
+                    is_fault: true,
+                },
+                EdgeSpec {
+                    from: RegNode::PtyBound,
+                    edge: RegEdge::BindConversation,
+                    label: "upgrade to named conv",
+                    to: RegNode::ConversationBound,
+                    is_fault: false,
+                },
+                EdgeSpec {
+                    from: RegNode::PtyBound,
+                    edge: RegEdge::DeleteScoped,
+                    label: "delete_bound(s1)",
+                    to: RegNode::Unregistered,
+                    is_fault: false,
+                },
+                EdgeSpec {
+                    from: RegNode::PtyBound,
+                    edge: RegEdge::ForgetSession,
+                    label: "forget_session(s1)",
+                    to: RegNode::Unregistered,
+                    is_fault: true,
+                },
+                EdgeSpec {
+                    from: RegNode::ConversationBound,
+                    edge: RegEdge::WriteWithActiveBinding,
+                    label: "with_binding(s1, b1) -> Ok(conv_key)",
+                    to: RegNode::ConversationBound,
+                    is_fault: false,
+                },
+                EdgeSpec {
+                    from: RegNode::ConversationBound,
+                    edge: RegEdge::SupersedeBySiblingPty,
+                    label: "s3 takes over conv -> old b1 invalid",
+                    to: RegNode::Superseded,
+                    is_fault: true,
+                },
+                EdgeSpec {
+                    from: RegNode::ConversationBound,
+                    edge: RegEdge::DeleteScoped,
+                    label: "delete_bound(s1, b1)",
+                    to: RegNode::Unregistered,
+                    is_fault: false,
+                },
+                EdgeSpec {
+                    from: RegNode::ConversationBound,
+                    edge: RegEdge::ForgetSession,
+                    label: "forget_session(s1)",
+                    to: RegNode::Unregistered,
+                    is_fault: true,
+                },
+                EdgeSpec {
+                    from: RegNode::Superseded,
+                    edge: RegEdge::BindConversation,
+                    label: "s1 reclaims conv -> fresh binding_id",
+                    to: RegNode::ConversationBound,
+                    is_fault: false,
+                },
+                EdgeSpec {
+                    from: RegNode::Superseded,
+                    edge: RegEdge::ForgetSession,
+                    label: "forget_session(s3)",
+                    to: RegNode::Unregistered,
+                    is_fault: false,
+                },
+                EdgeSpec {
+                    from: RegNode::CorruptBlocked,
+                    edge: RegEdge::RestoreHealthyDiskAndReopen,
+                    label: "repair agents.json + reopen",
+                    to: RegNode::Unregistered,
+                    is_fault: false,
+                },
+            ],
+        };
+        check_no_dead_ends(&graph).unwrap();
+
+        let mk_prof = |id: &str, sid: SessionId, conv: Option<&str>| AgentProfile {
+            id: id.into(),
+            name: id.into(),
+            version: Some("1.0".into()),
+            session_id: Some(sid),
+            agent_session_id: conv.map(str::to_owned),
+            binding_id: None,
+            hook_mode: "turn-end-hook".into(),
+            prefs_mode: "hook-inject".into(),
+            skill_path: None,
+            hook_path: None,
+            capabilities: vec!["conversation-binding".into()],
+            checks: vec![],
+            run_state: Some(AgentRunState::Idle),
+            updated_at: 0,
+        };
+
+        let replay = |steps: &[RegEdge]| -> Result<(), String> {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("daemon.sock");
+            let agents_path = dir.path().join("agents.json");
+            let corrupt_bytes = b"{ corrupt agents json";
+            let s1 = SessionId::from_u128(1);
+            let s2 = SessionId::from_u128(2); // Untouched sibling session
+            let s3 = SessionId::from_u128(3); // Takeover session for conv-1
+            let live = [s1, s2, s3];
+
+            let mut reg = AgentRegistry::open(&sock);
+            let sib_saved = reg
+                .upsert(mk_prof("sib", s2, Some("conv-sib")), false, &live)
+                .unwrap();
+            let sib_bid = sib_saved.binding_id.unwrap();
+            let mut last_s1_bid: Option<SessionId> = None;
+
+            let observe = |reg: &AgentRegistry| -> RegNode {
+                if reg.is_blocked() {
+                    return RegNode::CorruptBlocked;
+                }
+                let list = reg.list();
+                if let Some(a) = list.iter().find(|a| a.session_id == Some(s1)) {
+                    if a.agent_session_id.is_some() && a.binding_id.is_some() {
+                        RegNode::ConversationBound
+                    } else {
+                        RegNode::PtyBound
+                    }
+                } else if list.iter().any(|a| a.session_id == Some(s3)) {
+                    RegNode::Superseded
+                } else {
+                    RegNode::Unregistered
+                }
+            };
+
+            for (idx, &edge) in steps.iter().enumerate() {
+                let before = observe(&reg);
+                let expected = graph.expected_target(before, edge);
+                let sib_before = reg.list().into_iter().find(|a| a.session_id == Some(s2));
+
+                match edge {
+                    RegEdge::BindPtyOnly => {
+                        if before == RegNode::Unregistered {
+                            reg.upsert(mk_prof("alpha", s1, None), false, &live)
+                                .map_err(|e| e.to_string())?;
+                            last_s1_bid = None;
+                        } else if before == RegNode::CorruptBlocked {
+                            if reg.upsert(mk_prof("alpha", s1, None), false, &live).is_ok() {
+                                return Err(format!("step={idx}: CorruptBlocked allowed upsert!"));
+                            }
+                            if fs::read(&agents_path).unwrap() != corrupt_bytes {
+                                return Err(format!(
+                                    "step={idx}: CorruptBlocked overwrote agents.json!"
+                                ));
+                            }
+                        }
+                    }
+                    RegEdge::BindConversation => {
+                        if matches!(
+                            before,
+                            RegNode::Unregistered | RegNode::PtyBound | RegNode::Superseded
+                        ) {
+                            let saved = reg
+                                .upsert(mk_prof("alpha", s1, Some("conv-1")), false, &live)
+                                .map_err(|e| e.to_string())?;
+                            last_s1_bid = saved.binding_id;
+                        } else if before == RegNode::CorruptBlocked
+                            && reg
+                                .upsert(mk_prof("alpha", s1, Some("conv-1")), false, &live)
+                                .is_ok()
+                        {
+                            return Err(format!("step={idx}: CorruptBlocked allowed upsert!"));
+                        }
+                    }
+                    RegEdge::SupersedeBySiblingPty => {
+                        if before == RegNode::ConversationBound {
+                            let old_bid = last_s1_bid.unwrap();
+                            let p3 = reg
+                                .upsert(mk_prof("alpha", s3, Some("conv-1")), false, &live)
+                                .map_err(|e| e.to_string())?;
+                            if p3.binding_id == Some(old_bid) {
+                                return Err(format!("step={idx}: takeover reused old binding_id"));
+                            }
+                            if reg.with_binding(Some(s1), Some(old_bid), Ok).is_ok() {
+                                return Err(format!(
+                                    "step={idx}: superseded binding_id still accepted!"
+                                ));
+                            }
+                        }
+                    }
+                    RegEdge::DeleteScoped => {
+                        if before == RegNode::PtyBound {
+                            reg.delete_bound("alpha", Some(s1), None)
+                                .map_err(|e| e.to_string())?;
+                        } else if before == RegNode::ConversationBound {
+                            reg.delete_bound("alpha", Some(s1), last_s1_bid)
+                                .map_err(|e| e.to_string())?;
+                        } else if before == RegNode::Superseded {
+                            // Illegal probe: stale s1 token cannot delete s3!
+                            let _ = reg.delete_bound("alpha", Some(s1), last_s1_bid);
+                        }
+                    }
+                    RegEdge::ForgetSession => {
+                        if matches!(before, RegNode::PtyBound | RegNode::ConversationBound) {
+                            reg.forget_session(s1).map_err(|e| e.to_string())?;
+                        } else if before == RegNode::Superseded {
+                            reg.forget_session(s3).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    RegEdge::InjectCorruptDiskAndReopen => {
+                        if before == RegNode::Unregistered {
+                            fs::write(&agents_path, corrupt_bytes).unwrap();
+                            reg = AgentRegistry::open(&sock);
+                        }
+                    }
+                    RegEdge::RestoreHealthyDiskAndReopen => {
+                        if before == RegNode::CorruptBlocked {
+                            let _ = fs::remove_file(&agents_path);
+                            reg = AgentRegistry::open(&sock);
+                            let _ = reg
+                                .upsert(mk_prof("sib", s2, Some("conv-sib")), false, &live)
+                                .unwrap();
+                        }
+                    }
+                    RegEdge::WriteWithActiveBinding => {
+                        let tok = last_s1_bid.unwrap_or_else(SessionId::new_v4);
+                        let res = reg.with_binding(Some(s1), Some(tok), Ok);
+                        if before == RegNode::ConversationBound {
+                            if res.is_err() {
+                                return Err(format!("step={idx}: active binding rejected"));
+                            }
+                        } else if res.is_ok() {
+                            return Err(format!(
+                                "step={idx}: illegal WriteWithActiveBinding accepted in {before:?}"
+                            ));
+                        }
+                    }
+                }
+
+                let after = observe(&reg);
+                match expected {
+                    Some(exp) if after != exp => {
+                        return Err(format!(
+                            "step={idx}: {before:?} --{edge:?}--> expected {exp:?}, got {after:?}"
+                        ));
+                    }
+                    None if after != before => {
+                        return Err(format!(
+                            "step={idx}: illegal {edge:?} moved {before:?} -> {after:?}"
+                        ));
+                    }
+                    _ => {}
+                }
+
+                // Sibling S2 must stay completely untouched whenever not in CorruptBlocked reopen!
+                if !matches!(
+                    edge,
+                    RegEdge::InjectCorruptDiskAndReopen | RegEdge::RestoreHealthyDiskAndReopen
+                ) && before != RegNode::CorruptBlocked
+                {
+                    let sib_after = reg.list().into_iter().find(|a| a.session_id == Some(s2));
+                    if sib_after != sib_before {
+                        return Err(format!(
+                            "step={idx}: sibling S2 mutated by {edge:?} in {before:?}"
+                        ));
+                    }
+                    if sib_after.as_ref().and_then(|a| a.binding_id) == Some(sib_bid)
+                        && reg.with_binding(Some(s2), Some(sib_bid), Ok).is_err()
+                    {
+                        return Err(format!("step={idx}: sibling S2 binding broke"));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let steps_per_seed = walk_steps(900);
+        for seed in walk_seeds(0xDAE0_0001, 2) {
+            let mut rng = Rng::new(seed);
+            let mut walker = CoverageWalker::new(25);
+            let mut cur = RegNode::Unregistered;
+            let mut trace = Vec::with_capacity(steps_per_seed);
+
+            for _ in 0..steps_per_seed {
+                let choice = walker.pick_next(&graph, &ALL_EDGES, cur, &mut rng);
+                match choice {
+                    WalkChoice::Legal {
+                        edge, expected_to, ..
+                    } => {
+                        trace.push(edge);
+                        cur = expected_to;
+                    }
+                    WalkChoice::Illegal { edge } => {
+                        trace.push(edge);
+                    }
+                }
+            }
+            walker.assert_full_coverage(&graph, &ALL_EDGES);
+            if let Err(err) = replay(&trace) {
+                let minimal = shrink_minimal(&trace, 200, |cand| replay(cand).is_err());
+                panic!(
+                    "[GRAPH-WALK FAIL] DaemonAgentRegistry (RETTY_WALK_SEED={seed})\n\
+                     - 原因: {err}\n\
+                     - ddmin 最小复现 ({} 步): {:?}\n\
+                     - 修复指引: 用 RETTY_WALK_SEED={seed} 复现并固化为永久回归哨兵。",
+                    minimal.len(),
+                    minimal
+                );
+            }
+        }
     }
 }

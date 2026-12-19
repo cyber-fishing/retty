@@ -419,3 +419,368 @@ fn daemon_verify_probe_never_mutates_live_bindings_or_named_notes() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
 }
+
+#[test]
+fn daemon_cli_blackbox_context_json_graph_walk_with_sibling_isolation() {
+    use retty_core::harness::{
+        CoverageWalker, EdgeSpec, GraphSpec, NodeSpec, Rng, StoreKind, WalkChoice,
+        check_no_dead_ends,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    enum CliNode {
+        Unregistered,
+        Idle,
+        Working,
+        Blocked,
+        Done,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    enum CliEdge {
+        HookStart,
+        HookTurnWorking,
+        HookTurnBlocked,
+        HookStopDone,
+        HookEnd,
+        SubagentProbe,
+    }
+
+    const ALL_EDGES: [CliEdge; 6] = [
+        CliEdge::HookStart,
+        CliEdge::HookTurnWorking,
+        CliEdge::HookTurnBlocked,
+        CliEdge::HookStopDone,
+        CliEdge::HookEnd,
+        CliEdge::SubagentProbe,
+    ];
+
+    let graph = GraphSpec {
+        name: "DaemonCliBlackBox",
+        nodes: vec![
+            NodeSpec {
+                node: CliNode::Unregistered,
+                label: "Unregistered",
+                allowed_writes: &[StoreKind::DaemonRegistry],
+                forbidden_writes: &[StoreKind::DaemonNotes],
+            },
+            NodeSpec {
+                node: CliNode::Idle,
+                label: "Idle",
+                allowed_writes: &[StoreKind::DaemonRegistry],
+                forbidden_writes: &[StoreKind::DaemonNotes],
+            },
+            NodeSpec {
+                node: CliNode::Working,
+                label: "Working",
+                allowed_writes: &[StoreKind::DaemonRegistry],
+                forbidden_writes: &[StoreKind::DaemonNotes],
+            },
+            NodeSpec {
+                node: CliNode::Blocked,
+                label: "Blocked",
+                allowed_writes: &[StoreKind::DaemonRegistry],
+                forbidden_writes: &[StoreKind::DaemonNotes],
+            },
+            NodeSpec {
+                node: CliNode::Done,
+                label: "Done",
+                allowed_writes: &[StoreKind::DaemonRegistry, StoreKind::DaemonNotes],
+                forbidden_writes: &[],
+            },
+        ],
+        edges: vec![
+            EdgeSpec {
+                from: CliNode::Unregistered,
+                edge: CliEdge::HookStart,
+                label: "retty hook start",
+                to: CliNode::Idle,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: CliNode::Idle,
+                edge: CliEdge::HookTurnWorking,
+                label: "retty hook turn",
+                to: CliNode::Working,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: CliNode::Idle,
+                edge: CliEdge::SubagentProbe,
+                label: "subagent hook probe -> no-op",
+                to: CliNode::Idle,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: CliNode::Idle,
+                edge: CliEdge::HookEnd,
+                label: "retty hook end",
+                to: CliNode::Unregistered,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: CliNode::Working,
+                edge: CliEdge::HookTurnBlocked,
+                label: "retty hook turn --state blocked",
+                to: CliNode::Blocked,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: CliNode::Working,
+                edge: CliEdge::HookStopDone,
+                label: "retty hook stop -> capture note",
+                to: CliNode::Done,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: CliNode::Working,
+                edge: CliEdge::SubagentProbe,
+                label: "subagent hook probe -> no-op",
+                to: CliNode::Working,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: CliNode::Working,
+                edge: CliEdge::HookEnd,
+                label: "retty hook end",
+                to: CliNode::Unregistered,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: CliNode::Blocked,
+                edge: CliEdge::HookTurnWorking,
+                label: "retty hook turn (resume)",
+                to: CliNode::Working,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: CliNode::Blocked,
+                edge: CliEdge::HookStopDone,
+                label: "retty hook stop",
+                to: CliNode::Done,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: CliNode::Blocked,
+                edge: CliEdge::HookEnd,
+                label: "retty hook end",
+                to: CliNode::Unregistered,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: CliNode::Done,
+                edge: CliEdge::HookTurnWorking,
+                label: "retty hook turn (next turn)",
+                to: CliNode::Working,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: CliNode::Done,
+                edge: CliEdge::HookEnd,
+                label: "retty hook end",
+                to: CliNode::Unregistered,
+                is_fault: false,
+            },
+        ],
+    };
+    check_no_dead_ends(&graph).unwrap();
+
+    let daemon = Daemon::start();
+    let cwd = tempfile::tempdir().unwrap();
+    let s1 = daemon.spawn_pty(cwd.path());
+    let s2 = daemon.spawn_pty(cwd.path());
+
+    // Bind sibling s2 once and assert it NEVER mutates across the entire s1 CLI walk.
+    let mut client = daemon.client();
+    let s2_init = client
+        .register_agent(agent_profile("sibling", "Sibling", s2, "conv-sib"))
+        .unwrap();
+
+    // Pure external read-only `observe()` via public `retty context --json` CLI!
+    let observe_cli = |sid: SessionId| -> (CliNode, serde_json::Value) {
+        let out = daemon
+            .cli(Some(sid))
+            .args(["context", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "retty context --json failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let node = if json["binding_id"].is_null() {
+            CliNode::Unregistered
+        } else {
+            match json["run_state"].as_str() {
+                Some("working") => CliNode::Working,
+                Some("blocked") => CliNode::Blocked,
+                Some("done") => CliNode::Done,
+                _ => CliNode::Idle,
+            }
+        };
+        (node, json)
+    };
+
+    let run_hook = |sid: SessionId, args: &[&str], payload: &str| {
+        let mut child = daemon
+            .cli(Some(sid))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "hook {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let mut rng = Rng::new(20261219);
+    let mut walker = CoverageWalker::new(20);
+    let mut seq = 0u64;
+
+    for step in 0..80 {
+        let (before, before_ctx) = observe_cli(s1);
+        let before_notes = before_ctx["notes_count"].as_u64().unwrap_or(0);
+        let choice = walker.pick_next(&graph, &ALL_EDGES, before, &mut rng);
+        let edge = match choice {
+            WalkChoice::Legal { edge, .. } | WalkChoice::Illegal { edge } => edge,
+        };
+        seq += 1;
+
+        match edge {
+            CliEdge::HookStart => {
+                if before == CliNode::Unregistered {
+                    run_hook(
+                        s1,
+                        &["hook", "start", "--id", "alpha", "--name", "Alpha"],
+                        r#"{"conversation_id":"conv-cli-main"}"#,
+                    );
+                } else {
+                    // Illegal probe: unverified start on already-bound PTY must NOT hijack!
+                    run_hook(
+                        s1,
+                        &["hook", "start", "--id", "alpha", "--name", "Alpha"],
+                        r#"{"conversation_id":"conv-rogue-hijack"}"#,
+                    );
+                }
+            }
+            CliEdge::HookTurnWorking => {
+                if before != CliNode::Unregistered {
+                    run_hook(
+                        s1,
+                        &["hook", "turn", "--id", "alpha", "--name", "Alpha"],
+                        r#"{"conversation_id":"conv-cli-main","last_user_input":"go"}"#,
+                    );
+                }
+            }
+            CliEdge::HookTurnBlocked => {
+                if before == CliNode::Working {
+                    run_hook(
+                        s1,
+                        &[
+                            "hook", "turn", "--id", "alpha", "--name", "Alpha", "--state",
+                            "blocked",
+                        ],
+                        r#"{"conversation_id":"conv-cli-main"}"#,
+                    );
+                }
+            }
+            CliEdge::HookStopDone => {
+                if matches!(before, CliNode::Working | CliNode::Blocked) {
+                    let body = format!(
+                        r#"{{"conversation_id":"conv-cli-main","last_assistant_message":"reply #{seq}"}}"#
+                    );
+                    run_hook(
+                        s1,
+                        &["hook", "stop", "--id", "alpha", "--name", "Alpha"],
+                        &body,
+                    );
+                } else {
+                    // Illegal probe in Unregistered / Idle / Done: rogue conv must write zero notes!
+                    let body = format!(
+                        r#"{{"conversation_id":"conv-rogue-{seq}","last_assistant_message":"rogue #{seq}"}}"#
+                    );
+                    run_hook(
+                        s1,
+                        &["hook", "stop", "--id", "alpha", "--name", "Alpha"],
+                        &body,
+                    );
+                }
+            }
+            CliEdge::HookEnd => {
+                if before != CliNode::Unregistered {
+                    run_hook(
+                        s1,
+                        &["hook", "end", "--id", "alpha", "--name", "Alpha"],
+                        r#"{"conversation_id":"conv-cli-main"}"#,
+                    );
+                } else {
+                    run_hook(
+                        s1,
+                        &["hook", "end", "--id", "alpha", "--name", "Alpha"],
+                        r#"{"conversation_id":"conv-rogue"}"#,
+                    );
+                }
+            }
+            CliEdge::SubagentProbe => {
+                run_hook(
+                    s1,
+                    &["hook", "turn", "--id", "alpha", "--name", "Alpha"],
+                    r#"{"conversation_id":"conv-sub","parent_conversation_id":"conv-cli-main","is_subagent":true}"#,
+                );
+            }
+        }
+
+        let (after, after_ctx) = observe_cli(s1);
+        let after_notes = after_ctx["notes_count"].as_u64().unwrap_or(0);
+
+        match choice {
+            WalkChoice::Legal { expected_to, .. } => {
+                assert_eq!(
+                    after, expected_to,
+                    "CLI step={step}: {before:?} --{edge:?}--> expected {expected_to:?}, got {after:?}"
+                );
+            }
+            WalkChoice::Illegal { .. } => {
+                assert_eq!(
+                    after, before,
+                    "CLI step={step}: illegal {edge:?} mutated {before:?} -> {after:?}"
+                );
+                assert_eq!(
+                    after_notes, before_notes,
+                    "CLI step={step}: illegal {edge:?} mutated notes_count"
+                );
+            }
+        }
+
+        // Verify sibling S2 remained 100% untouched.
+        let s2_now = client
+            .agents()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.session_id == Some(s2))
+            .expect("sibling S2 must stay registered");
+        assert_eq!(s2_now.binding_id, s2_init.binding_id);
+        assert_eq!(s2_now.run_state, s2_init.run_state);
+    }
+
+    assert!(
+        walker.uncovered_legal_edges(&graph).is_empty(),
+        "uncovered CLI legal edges: {:?}",
+        walker.uncovered_legal_edges(&graph)
+    );
+    assert!(walker.total_illegal_hits() > 0);
+}
