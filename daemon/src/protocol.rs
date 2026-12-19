@@ -161,6 +161,68 @@ impl SessionCapabilities {
     };
 }
 
+/// Network sharing policy requested when a PTY session was spawned.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestedNetMode {
+    #[default]
+    Off,
+    EnvOnly,
+    Auto,
+    Tun,
+}
+
+/// Actual network driver applied when a PTY session was spawned.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActualNetDriver {
+    None,
+    Env,
+    Ebpf,
+    #[default]
+    Unknown,
+}
+
+/// Health classification of a session's network sharing binding.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionNetHealth {
+    NotShared,
+    Working,
+    Degraded,
+    StaleUpstream,
+    #[default]
+    Unknown,
+}
+
+/// Address-family capability actively handled for a session's shared network.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionNetCapability {
+    #[default]
+    None,
+    Ipv4Only,
+    DualStack,
+}
+
+/// Authoritative per-session network sharing metadata recorded at PTY spawn time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionNetworkInfo {
+    pub requested: RequestedNetMode,
+    pub actual_driver: ActualNetDriver,
+    pub health: SessionNetHealth,
+    pub capability: SessionNetCapability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_port: Option<u16>,
+    #[serde(default)]
+    pub upstream_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_id: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: SessionId,
@@ -181,6 +243,10 @@ pub struct SessionInfo {
     /// Actual holder-side features, not capabilities inferred from the public daemon version.
     #[serde(default)]
     pub capabilities: SessionCapabilities,
+    /// Real network sharing driver and upstream binding recorded when this session started.
+    /// `None` when served by an older daemon/holder (desktop treats as `Unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<SessionNetworkInfo>,
 }
 
 /// A self-contained viewport. Replacing an older frame never requires replaying shell input.
@@ -714,15 +780,47 @@ mod tests {
         assert!(!old.capabilities.logical_history);
         assert!(!old.capabilities.graphics);
         assert!(!old.capabilities.palette);
+        assert!(old.network.is_none());
 
         let mut current = serde_json::to_value(SessionInfo {
             capabilities: SessionCapabilities::CURRENT,
+            network: Some(SessionNetworkInfo {
+                requested: RequestedNetMode::Auto,
+                actual_driver: ActualNetDriver::Ebpf,
+                health: SessionNetHealth::Working,
+                capability: SessionNetCapability::DualStack,
+                reason: None,
+                upstream_port: Some(21000),
+                upstream_generation: 3,
+                cgroup_id: Some(99),
+            }),
             ..old
         })
         .unwrap();
         current["capabilities"]["future_feature"] = serde_json::json!(true);
+        current["network"]["future_net_field"] = serde_json::json!("ignored");
         let decoded: SessionInfo = serde_json::from_value(current).unwrap();
         assert_eq!(decoded.capabilities, SessionCapabilities::CURRENT);
+        assert_eq!(
+            decoded.network.as_ref().map(|n| (
+                n.requested,
+                n.actual_driver,
+                n.health,
+                n.capability,
+                n.upstream_port,
+                n.upstream_generation,
+                n.cgroup_id
+            )),
+            Some((
+                RequestedNetMode::Auto,
+                ActualNetDriver::Ebpf,
+                SessionNetHealth::Working,
+                SessionNetCapability::DualStack,
+                Some(21000),
+                3,
+                Some(99),
+            ))
+        );
     }
 
     #[test]

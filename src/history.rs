@@ -298,6 +298,7 @@ mod tests {
                 revision,
                 cwd: None,
                 capabilities: SessionCapabilities::CURRENT,
+                network: None,
             },
             offset,
             history_rows,

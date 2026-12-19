@@ -19,10 +19,33 @@ $target = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $PWD.Path)
 $dest = Join-Path $target 'installers'
 $work = Join-Path $target ("installer-" + [guid]::NewGuid().ToString('N'))
 $root = Join-Path $work 'Retty'
+$helpersStage = Join-Path $target 'release\helpers'
 $base = "Retty-$version-windows-x86_64"
 if (Test-Path $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $root, $dest | Out-Null
+New-Item -ItemType Directory -Force -Path $root, (Join-Path $root 'helpers'), $helpersStage, $dest | Out-Null
 try {
+    # Cross-build dual-arch static Linux retty-net-helper payloads with Rust's bundled rust-lld.exe
+    # so Windows desktop users connecting to Linux servers carry the exact matching helpers (#35).
+    $hostTriple = ((rustc -vV) | Select-String '^host:\s*(.+)$').Matches[0].Groups[1].Value.Trim()
+    $sysroot = (rustc --print sysroot).Trim()
+    $rustLld = Join-Path $sysroot "lib\rustlib\$hostTriple\bin\rust-lld.exe"
+    if (!(Test-Path $rustLld)) { throw "Rust's rust-lld.exe was not found at $rustLld." }
+    foreach ($arch in 'x86_64', 'aarch64') {
+        $muslTarget = "$arch-unknown-linux-musl"
+        $libdir = (rustc --print target-libdir --target $muslTarget).Trim()
+        if (!(Test-Path $libdir) -or !(Get-ChildItem "$libdir\libstd-*.rlib" -ErrorAction SilentlyContinue)) {
+            Invoke-BuildTool rustup @('target','add',$muslTarget)
+        }
+        $linkerEnv = "CARGO_TARGET_$($muslTarget.ToUpperInvariant().Replace('-','_'))_LINKER"
+        Set-Item -Path "Env:$linkerEnv" -Value $rustLld
+        Invoke-BuildTool cargo @('build','--locked','--release','-p','retty-net-helper','--target',$muslTarget)
+        $srcHelper = Join-Path $target "$muslTarget\release\retty-net-helper"
+        $helperName = "retty-net-helper-linux-$arch"
+        Copy-Item $srcHelper (Join-Path $helpersStage $helperName) -Force
+        Copy-Item $srcHelper (Join-Path $root "helpers\$helperName") -Force
+    }
+    $env:RETTY_HELPER_PAYLOAD_DIR = $helpersStage
+
     $resource = Join-Path $work 'Retty.res'
     '1 ICON "assets/retty.ico"' | Set-Content "$work\Retty.rc" -Encoding ascii
     Invoke-BuildTool $rc.FullName @('/nologo','/fo',$resource,"$work\Retty.rc")

@@ -454,6 +454,7 @@ impl DaemonLink {
             // Kept for the history caller, but now scoped to this holder's session.
             modern: info.capabilities.logical_history,
             capabilities: info.capabilities,
+            network: info.network.clone(),
             palette: None,
             id,
             socket: self.socket.clone(),
@@ -514,6 +515,7 @@ pub struct DaemonSession {
     /// Per-session logical history support (the field name is retained for `history`).
     pub modern: bool,
     capabilities: SessionCapabilities,
+    network: Option<retty_daemon::SessionNetworkInfo>,
     palette: Option<Box<crate::queries::Colors>>,
     id: SessionId,
     pub socket: PathBuf,
@@ -536,6 +538,10 @@ impl Drop for DaemonSession {
 impl DaemonSession {
     pub fn capabilities(&self) -> SessionCapabilities {
         self.capabilities
+    }
+
+    pub fn network(&self) -> Option<&retty_daemon::SessionNetworkInfo> {
+        self.network.as_ref()
     }
 
     pub fn set_palette(&mut self, colors: crate::queries::Colors) {

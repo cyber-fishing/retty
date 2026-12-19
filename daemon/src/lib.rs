@@ -44,8 +44,9 @@ pub use client::{
 };
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{
-    DaemonInfo, Frame, PROTOCOL_VERSION, SessionCapabilities, SessionId, SessionInfo, Size, Status,
-    TextRange, build_id, fuzz_wire_frame, short_build_id,
+    ActualNetDriver, DaemonInfo, Frame, PROTOCOL_VERSION, RequestedNetMode, SessionCapabilities,
+    SessionId, SessionInfo, SessionNetCapability, SessionNetHealth, SessionNetworkInfo, Size,
+    Status, TextRange, build_id, fuzz_wire_frame, short_build_id,
 };
 pub use relay_host::{RelayAgentStatus, RelayStatus};
 pub use server::serve;

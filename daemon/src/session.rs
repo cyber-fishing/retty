@@ -209,7 +209,7 @@ impl Session {
             let _ = child.kill();
             return Err(io::Error::other("shell has no pid"));
         };
-        let active_network = net_prep.activate_for_pid(pid);
+        let (active_network, network_info) = net_prep.activate_for_pid(pid);
         let (rows, cols) = nonzero(size);
         let info = SessionInfo {
             id,
@@ -222,6 +222,7 @@ impl Session {
             revision: 0,
             cwd: None,
             capabilities: crate::protocol::SessionCapabilities::CURRENT,
+            network: Some(network_info),
         };
         let session = Arc::new(Self {
             term: Mutex::new(Term {

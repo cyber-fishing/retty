@@ -130,6 +130,7 @@ impl AppState {
             session.send(format!("{}\r", command.trim_end()));
         }
         self.sessions.push(session);
+        self.record_plain_ssh_terminal_network(id, &machine);
         Ok(id)
     }
 
@@ -160,6 +161,7 @@ impl AppState {
             Ok(session) => {
                 self.cancel_ime();
                 self.sessions.push(session);
+                self.record_plain_ssh_terminal_network(id, &machine);
                 let view = self.pages.entry(page.id).or_default();
                 view.tabs.push(id);
                 view.active = Some(id);
@@ -375,6 +377,7 @@ impl AppState {
     /// Ends a terminal's program and removes its tab.
     pub fn close_terminal(&mut self, id: usize) {
         self.scratchpad.remove_session(id);
+        self.net_ui.remove_terminal(id);
         if self
             .closing
             .as_ref()

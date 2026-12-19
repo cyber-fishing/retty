@@ -8,6 +8,7 @@ use std::{sync::mpsc::RecvTimeoutError, time::Duration};
 pub(super) struct DirectShare {
     requested: ShareRequest,
     pub(super) port: Option<u16>,
+    pub(super) generation: u64,
     commands: mpsc::Sender<ShareRequest>,
     results: mpsc::Receiver<(ShareRequest, Result<(), String>)>,
 }
@@ -89,6 +90,7 @@ impl DirectShare {
         Self {
             requested: ShareRequest::default(),
             port: None,
+            generation: 0,
             commands,
             results,
         }
@@ -104,7 +106,11 @@ impl DirectShare {
             }
             // A rejected request leaves the listener in the opposite state.
             self.requested.enabled = if result.is_ok() { enabled } else { !enabled };
-            self.port = self.requested.enabled.then_some(port);
+            let next_port = self.requested.enabled.then_some(port);
+            if next_port.is_some() && next_port != self.port {
+                self.generation = self.generation.saturating_add(1);
+            }
+            self.port = next_port;
             return Some(result);
         }
         None
@@ -173,6 +179,7 @@ mod tests {
         let mut share = DirectShare {
             requested: ShareRequest::default(),
             port: None,
+            generation: 0,
             commands,
             results,
         };

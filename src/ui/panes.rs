@@ -815,7 +815,8 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .py(4.)
             .motion(Spring::NONE)
             .on_press(move |s: &mut AppState| s.focus_slot(slot))
-            .child(grid(ui, state, slot, id)),
+            .child(grid(ui, state, slot, id))
+            .children(super::net_badge::pane_network_footer(ui, state, slot, id)),
     )
 }
 

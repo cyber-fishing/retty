@@ -389,9 +389,16 @@ impl Machine {
     }
 
     /// Environment passed to hosted remote daemon sessions when network sharing is on,
-    /// including `RETTY_NET_MODE` and `RETTY_NET_UPSTREAM` so `retty-daemon` can
-    /// transparently upgrade to Linux cgroup v2 eBPF or fall back to env proxy vars.
+    /// including `RETTY_NET_MODE`, `RETTY_NET_UPSTREAM`, and optional `RETTY_NET_GENERATION`
+    /// so `retty-daemon` can transparently upgrade to Linux cgroup v2 eBPF or fall back to
+    /// env proxy vars while recording exact per-session upstream binding.
+    #[cfg(test)]
     pub fn network_share_env(&self) -> Vec<(String, String)> {
+        self.network_share_env_with_generation(0)
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn network_share_env_with_generation(&self, generation: u64) -> Vec<(String, String)> {
         let Some(share) = self.network_share() else {
             return Vec::new();
         };
@@ -403,6 +410,9 @@ impl Machine {
         };
         env.push(("RETTY_NET_MODE".into(), mode.into()));
         env.push(("RETTY_NET_UPSTREAM".into(), share.listen_spec()));
+        if generation > 0 {
+            env.push(("RETTY_NET_GENERATION".into(), generation.to_string()));
+        }
         env
     }
 
@@ -503,6 +513,8 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     /// Automatically open the Scratchpad when an Agent binds to the focused terminal.
     pub auto_open_scratchpad: bool,
+    /// Show the non-intrusive bottom-right network status floating pill inside remote terminal panes.
+    pub show_network_badge: bool,
     /// User's live Reply Preferences synced to local & remote daemons (`PREFS.md`).
     /// `None` uses the built-in localized default preset; `Some("")` explicitly disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +545,7 @@ impl Default for AppConfig {
             auto_receive: true,
             auto_check_updates: true,
             auto_open_scratchpad: true,
+            show_network_badge: true,
             reply_prefs: None,
         }
     }

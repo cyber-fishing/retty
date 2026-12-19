@@ -10,6 +10,7 @@ mod files;
 mod groups;
 mod input;
 mod monkey;
+mod network_ui;
 mod scratchpad;
 mod sessions;
 #[cfg(unix)]

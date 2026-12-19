@@ -25,12 +25,22 @@
               <RemoveFolder Id="RemoveRetty" On="uninstall"/>
               <RemoveFolder Id="RemovePrograms" Directory="UserPrograms" On="uninstall"/>
             </Component>
+            <Directory Id="HelpersFolder" Name="helpers">
+              <Component Id="NetHelpers" Guid="B8C4194E-2D90-4B18-8E5F-74A9D6B2C103" Win64="yes">
+                <File Id="NetHelperLinuxX64" Source="$(var.Source)\helpers\retty-net-helper-linux-x86_64"/>
+                <File Id="NetHelperLinuxArm64" Source="$(var.Source)\helpers\retty-net-helper-linux-aarch64"/>
+                <RegistryValue Root="HKCU" Key="Software\Retty" Name="NetHelpers"
+                               Type="string" Value="[ProductVersion]" KeyPath="yes"/>
+                <RemoveFolder Id="RemoveHelpers" On="uninstall"/>
+              </Component>
+            </Directory>
           </Directory>
         </Directory>
       </Directory>
     </Directory>
     <Feature Id="Terminal" Title="Retty" Level="1">
       <ComponentRef Id="Desktop"/>
+      <ComponentRef Id="NetHelpers"/>
     </Feature>
   </Product>
 </Wix>

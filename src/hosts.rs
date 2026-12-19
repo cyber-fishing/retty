@@ -1,9 +1,12 @@
 //! Non-blocking machine connections. A shared lock serializes bootstrap and SSH
 //! changes per machine, never on the Rune thread. No input is queued during login.
 mod direct;
+mod net_helper;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
@@ -67,6 +70,8 @@ struct Host {
     published: Mutex<Option<PublishedHost>>,
     share: Mutex<ShareRequest>,
     shared_port: AtomicU16,
+    share_generation: AtomicU64,
+    share_traffic: Mutex<Option<Arc<retty_net::TrafficCounters>>>,
     connection_revision: AtomicU64,
     syncing: AtomicBool,
     logout_risk: AtomicBool,
@@ -85,11 +90,27 @@ impl Host {
                 enabled: share,
             }),
             shared_port: AtomicU16::new(0),
+            share_generation: AtomicU64::new(0),
+            share_traffic: Mutex::new(None),
             connection_revision: AtomicU64::new(0),
             syncing: AtomicBool::new(false),
             logout_risk: Default::default(),
             warn_logout: Default::default(),
         })
+    }
+
+    fn publish_share(&self, conn: &Connection) {
+        let next_port = conn.shared_port().unwrap_or(0);
+        let prev_port = self.shared_port.swap(next_port, Ordering::AcqRel);
+        if next_port != 0 && prev_port != next_port {
+            self.share_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        *self.share_traffic.lock().unwrap() = conn.share_traffic_counters();
+    }
+
+    fn clear_share(&self) {
+        self.shared_port.store(0, Ordering::Release);
+        *self.share_traffic.lock().unwrap() = None;
     }
 
     /// Inbox-only connections reuse the same machine lease, without opening
@@ -112,7 +133,7 @@ impl Host {
         let mut machine = machine.clone();
         machine.share_network = terminal && self.share.lock().unwrap().enabled;
         if !ready {
-            self.shared_port.store(0, Ordering::Release);
+            self.clear_share();
             *self.published.lock().unwrap() = None;
             *slot = None;
             check()?;
@@ -127,8 +148,7 @@ impl Host {
         let conn = slot.as_mut().unwrap();
         if terminal {
             let result = conn.share(machine.network_share());
-            self.shared_port
-                .store(conn.shared_port().unwrap_or(0), Ordering::Release);
+            self.publish_share(conn);
             result?;
         }
         let link = conn.link.clone();
@@ -152,7 +172,7 @@ impl Host {
                 .ok_or_else(|| tr!("host.interrupted").into())
                 .and_then(Connection::probe);
             if result.is_err() {
-                self.shared_port.store(0, Ordering::Release);
+                self.clear_share();
                 *self.published.lock().unwrap() = None;
                 *slot = None;
             }
@@ -218,6 +238,7 @@ enum Event {
         requested: ShareRequest,
         error: Option<String>,
     },
+    Helper(net_helper::HelperEvent),
 }
 
 struct Update {
@@ -407,6 +428,40 @@ impl Hosts {
         (port != 0).then_some(port)
     }
 
+    pub fn share_generation(&self, host: &str) -> u64 {
+        if let Some(plain) = self.direct.get(host) {
+            return plain.generation;
+        }
+        self.entries
+            .get(host)
+            .map_or(0, |e| e.share_generation.load(Ordering::Acquire))
+    }
+
+    pub fn share_traffic(&self, host: &str) -> Option<retty_net::TrafficSnapshot> {
+        if self.direct.contains_key(host) {
+            return self.share_proxy.lock().ok()?.as_ref().map(|p| p.traffic());
+        }
+        self.entries
+            .get(host)?
+            .share_traffic
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|c| c.snapshot())
+    }
+
+    pub fn platform_os(&self, host: &str) -> Option<&'static str> {
+        Some(
+            self.entries
+                .get(host)?
+                .published
+                .lock()
+                .ok()?
+                .as_ref()?
+                .platform_os,
+        )
+    }
+
     pub fn has_connections(&self) -> bool {
         self.entries
             .values()
@@ -423,10 +478,14 @@ impl Hosts {
             {
                 connection.check_network();
                 if !connection.alive() {
-                    source.shared_port.store(0, Ordering::Release);
+                    source.clear_share();
                     changed |= source.published.lock().unwrap().take().is_some();
                 } else if connection.shared_port().is_none() {
-                    changed |= source.shared_port.swap(0, Ordering::AcqRel) != 0;
+                    let was = source.shared_port.swap(0, Ordering::AcqRel);
+                    if was != 0 {
+                        *source.share_traffic.lock().unwrap() = None;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -483,9 +542,7 @@ impl Hosts {
             }
             if let Some(connection) = slot.as_mut() {
                 let error = connection.share(share).err();
-                source
-                    .shared_port
-                    .store(connection.shared_port().unwrap_or(0), Ordering::Release);
+                source.publish_share(connection);
                 drop(slot);
                 let _ = tx.send(Update {
                     host,
@@ -511,6 +568,7 @@ struct Request {
     recovering: bool,
     initialize: bool,
     inherit: Option<SessionId>,
+    custom_command: Option<(PathBuf, Vec<String>)>,
     pending: Weak<()>,
     waker: SharedWaker,
 }
@@ -558,9 +616,21 @@ impl Request {
             let cwd = inherited
                 .unwrap_or_else(|| home.join(self.cwd.strip_prefix("~").unwrap_or(&self.cwd)));
             check_pending()?;
-            let mut env = machine.network_share_env();
-            env.push(("TERM_PROGRAM".into(), "Retty".into()));
-            env.extend(self.page.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let (shell, args, env) = if let Some((prog, cmd_args)) = &self.custom_command {
+                let env = vec![("TERM_PROGRAM".into(), "Retty".into())];
+                (Some(prog.clone()), cmd_args.clone(), env)
+            } else {
+                let live_port = source.shared_port.load(Ordering::Acquire);
+                let share_gen = source.share_generation.load(Ordering::Acquire);
+                let mut env = if live_port != 0 {
+                    machine.network_share_env_with_generation(share_gen)
+                } else {
+                    Vec::new()
+                };
+                env.push(("TERM_PROGRAM".into(), "Retty".into()));
+                env.extend(self.page.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                (None, Vec::new(), env)
+            };
             client
                 .create_with_colors(
                     CreateSpec {
@@ -569,8 +639,9 @@ impl Request {
                             rows: self.size.0.clamp(2, 200),
                             cols: self.size.1.clamp(10, 400),
                         },
+                        shell,
+                        args,
                         env,
-                        ..Default::default()
                     },
                     link.modern().then_some(self.colors),
                 )
@@ -616,11 +687,19 @@ impl AppState {
         inherit: Option<SessionId>,
         initialize: bool,
     ) {
-        self.connect_mode(id, inherit, false, initialize);
+        self.connect_mode(id, inherit, false, initialize, None);
     }
 
     pub(crate) fn recover_remote(&mut self, id: usize) {
-        self.connect_mode(id, None, true, false);
+        self.connect_mode(id, None, true, false, None);
+    }
+
+    pub(crate) fn connect_with_custom_command(
+        &mut self,
+        id: usize,
+        command: (PathBuf, Vec<String>),
+    ) {
+        self.connect_mode(id, None, false, false, Some(command));
     }
 
     fn connect_mode(
@@ -629,6 +708,7 @@ impl AppState {
         inherit: Option<SessionId>,
         recovering: bool,
         initialize: bool,
+        custom_command: Option<(PathBuf, Vec<String>)>,
     ) {
         let Some(session) = self.session(id) else {
             return;
@@ -656,6 +736,7 @@ impl AppState {
             recovering,
             initialize,
             inherit,
+            custom_command,
             waker: self.wake.clone(),
         };
         self.session_mut(id)
@@ -906,9 +987,7 @@ impl AppState {
                         }
                         let risk = new_conn.logout_risk();
                         source.logout_risk.store(risk, Ordering::Release);
-                        source
-                            .shared_port
-                            .store(new_conn.shared_port().unwrap_or(0), Ordering::Release);
+                        source.publish_share(&new_conn);
                         *source.published.lock().unwrap() =
                             Some(PublishedHost::from_connection(&new_conn));
                         let previous = slot.replace(new_conn);
@@ -1120,6 +1199,7 @@ impl AppState {
         self.hosts.upgrading.remove(host);
         self.hosts.startup_reconcile.remove(host);
         self.hosts.entries.remove(host);
+        self.net_ui.invalidate_host(host);
         self.forwards.close_machine(host);
         let ids: Vec<usize> = self
             .sessions
@@ -1253,10 +1333,7 @@ impl AppState {
                                 let share_enabled = source.share.lock().unwrap().enabled;
                                 if share_enabled && has_running {
                                     let _ = connection.share(machine.network_share());
-                                    source.shared_port.store(
-                                        connection.shared_port().unwrap_or(0),
-                                        Ordering::Release,
-                                    );
+                                    source.publish_share(&connection);
                                 }
                                 let link = connection.link.clone();
                                 *slot = Some(connection);
@@ -1478,17 +1555,27 @@ impl AppState {
                 }
                 continue;
             }
+            if let Event::Helper(helper_event) = event {
+                self.handle_helper_event(&host, &source, helper_event);
+                continue;
+            }
             if let Event::Share { requested, error } = event {
                 let current = *source.share.lock().unwrap();
-                if let Some(error) = error
-                    && current == requested
-                    && self
-                        .config
-                        .machine(&host)
-                        .is_some_and(|m| m.share_network == requested.enabled)
-                {
-                    source.share.lock().unwrap().next(!requested.enabled);
-                    self.share_failed(&host, requested.enabled, error);
+                match error {
+                    Some(error)
+                        if current == requested
+                            && self
+                                .config
+                                .machine(&host)
+                                .is_some_and(|m| m.share_network == requested.enabled) =>
+                    {
+                        source.share.lock().unwrap().next(!requested.enabled);
+                        self.share_failed(&host, requested.enabled, error);
+                    }
+                    None if current == requested && requested.enabled => {
+                        self.probe_net_helper(&host);
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -1524,6 +1611,7 @@ impl AppState {
                     });
                 if valid {
                     self.hosts.route_switches.remove(&host);
+                    self.net_ui.invalidate_host(&host);
                     self.cancel_host_recovery(&host);
                     let mut handled = HashSet::new();
                     for (local_id, fresh) in switched.sessions {
@@ -1658,6 +1746,20 @@ impl AppState {
                     let rebuilt = opened.created && slot.daemon_id().is_some();
                     slot.reattach(*opened.session.take().unwrap());
                     let socket = slot.daemon().map(|s| s.socket.clone());
+                    let net_info = slot
+                        .daemon()
+                        .and_then(|d| d.network())
+                        .map(crate::network_state::TerminalNetworkInfo::from);
+                    if let Some(net_info) = net_info {
+                        let helper_gen = self.net_ui.helper_restart_generation(&host);
+                        self.net_ui.session_meta.insert(
+                            id,
+                            crate::network_state::CachedTerminalNet {
+                                info: net_info,
+                                helper_generation: helper_gen,
+                            },
+                        );
+                    }
                     if rebuilt {
                         self.reset_terminal_paste(id);
                         self.selections.remove(&id);
@@ -1699,9 +1801,18 @@ impl AppState {
                     if self.hosts.startup_reconcile.remove(&host) {
                         self.reconcile_connected_host(&host, source.clone());
                     }
+                    if self
+                        .net_ui
+                        .helper
+                        .get(&host)
+                        .is_none_or(|h| h.status == crate::network_state::HelperDeployStatus::Idle)
+                    {
+                        self.probe_net_helper(&host);
+                    }
                     self.save();
                 }
                 Event::Share { .. }
+                | Event::Helper(_)
                 | Event::Inbox(_)
                 | Event::Discovered(_)
                 | Event::RouteSwitched(_)
@@ -1759,234 +1870,4 @@ fn discover_from_link(
         socket: link.socket.clone(),
         sessions,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::AppConfig;
-
-    #[test]
-    fn late_share_failures_cannot_cancel_a_retry_or_dismiss_other_notices() {
-        let mut cfg = AppConfig::default();
-        let mut machine = Machine::ssh("Test", "example.invalid");
-        machine.share_network = true;
-        let host = machine.id.clone();
-        cfg.upsert_machine(machine);
-        let mut state = AppState::with_config(cfg);
-        let source = Host::new(false);
-        state.hosts.entries.insert(host.clone(), source.clone());
-        let mut desired = source.share.lock().unwrap();
-        let first = desired.next(true);
-        desired.next(false);
-        let retry = desired.next(true);
-        drop(desired);
-        let reject = |s: &mut AppState, requested| {
-            s.hosts
-                .tx
-                .send(Update {
-                    host: host.clone(),
-                    source: source.clone(),
-                    id: 0,
-                    request: Weak::new(),
-                    event: Event::Share {
-                        requested,
-                        error: Some("refused".into()),
-                    },
-                })
-                .unwrap();
-            s.poll_hosts();
-        };
-        reject(&mut state, first);
-        assert!(state.config.machine(&host).unwrap().share_network);
-        assert!(state.notice.is_none());
-        reject(&mut state, retry);
-        assert!(!state.config.machine(&host).unwrap().share_network);
-        assert_eq!(state.notice.as_deref(), Some("refused"));
-        state.retry_share("another");
-        assert_eq!(state.notice.as_deref(), Some("refused"));
-        state.warn("different failure");
-        state.retry_share(&host);
-        assert_eq!(state.notice.as_deref(), Some("different failure"));
-    }
-
-    #[test]
-    fn late_terminal_updates_cannot_overtake_a_new_request() {
-        let machine = Machine::ssh("request-generation", "example.invalid");
-        let host = machine.id.clone();
-        let page = crate::config::WorkPage::new("request-generation", &machine);
-        let page_id = page.id.clone();
-        let mut config = AppConfig::default();
-        config.upsert_machine(machine);
-        config.pages.push(page);
-        let mut state = AppState::with_config(config);
-        state.sessions.push(TerminalSession::pending(
-            7,
-            page_id,
-            "/tmp".into(),
-            "ssh".into(),
-            Some(SessionId::new_v4()),
-        ));
-        let source = Host::new(false);
-        state.hosts.entries.insert(host.clone(), source.clone());
-        let old = Arc::new(());
-        let current = Arc::new(());
-        state.hosts.pending.insert(7, current.clone());
-        for (request, event) in [
-            (Arc::downgrade(&old), Event::Progress("old request".into())),
-            (
-                Arc::downgrade(&current),
-                Event::Progress("current request".into()),
-            ),
-            (Arc::downgrade(&old), Event::Failed("old failure".into())),
-        ] {
-            state
-                .hosts
-                .tx
-                .send(Update {
-                    host: host.clone(),
-                    source: source.clone(),
-                    id: 7,
-                    request,
-                    event,
-                })
-                .unwrap();
-        }
-        state.poll_hosts();
-        assert!(matches!(
-            state.session(7).unwrap().status(),
-            SessionStatus::Connecting(message) if message == "current request"
-        ));
-        assert!(state.hosts.pending.contains_key(&7));
-    }
-
-    #[test]
-    fn startup_discovery_reattaches_saved_and_adopts_unclaimed_without_stealing_focus() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("remote-daemon.sock");
-        let path = socket.clone();
-        let handle = std::thread::spawn(move || retty_daemon::run_blocking(&path));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let link = loop {
-            if let Ok(link) = crate::remote::DaemonLink::connect(socket.clone()) {
-                break link;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for test daemon"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        let machine = Machine::ssh("prod", "prod.invalid");
-        let host = machine.id.clone();
-
-        // Idle daemon with 0 running sessions and 0 queued files must not surface.
-        let source = Host::new(false);
-        let idle = discover_from_link(&link, &machine, &source, &SharedWaker::default()).unwrap();
-        assert!(idle.is_none());
-
-        // Spawn two running remote sessions: one previously saved on a secondary page,
-        // and one completely unclaimed session running on the server.
-        let mut client = link.client().unwrap();
-        let saved_info = client
-            .create(CreateSpec {
-                shell: Some("/bin/sh".into()),
-                cwd: Some(dir.path().to_path_buf()),
-                size: Size { rows: 24, cols: 80 },
-                ..Default::default()
-            })
-            .unwrap();
-        let unclaimed_info = client
-            .create(CreateSpec {
-                shell: Some("/bin/sh".into()),
-                cwd: Some(dir.path().to_path_buf()),
-                size: Size { rows: 24, cols: 80 },
-                ..Default::default()
-            })
-            .unwrap();
-
-        let mut config = AppConfig {
-            persist_sessions: false,
-            ..AppConfig::default()
-        };
-        config.machines[0].shell = Some("/bin/sh".into());
-        config.pages[0].cwd = dir.path().to_path_buf();
-        let secondary_page = WorkPage::new("logs", &machine);
-        let secondary_page_id = secondary_page.id.clone();
-        config.upsert_machine(machine.clone());
-        config.pages.push(secondary_page);
-        let mut state = AppState::with_config(config);
-        state.add_terminal();
-        let local_focus = state.focused_id().unwrap();
-        let local_page = state.active_page_id();
-
-        // Add a dormant saved tab for `saved_info.id` on the secondary page.
-        let saved_tab_id = state.next_id;
-        state.next_id += 1;
-        state.sessions.push(TerminalSession::pending(
-            saved_tab_id,
-            secondary_page_id.clone(),
-            dir.path().to_path_buf(),
-            "ssh".into(),
-            Some(saved_info.id),
-        ));
-        state
-            .pages
-            .entry(secondary_page_id.clone())
-            .or_default()
-            .tabs
-            .push(saved_tab_id);
-        assert!(!state.machine_active(&host));
-
-        let discovered = discover_from_link(&link, &machine, &source, &state.wake)
-            .unwrap()
-            .expect("expected live sessions to be discovered");
-        assert_eq!(discovered.sessions.len(), 2);
-
-        let token = Arc::new(());
-        state.hosts.entries.insert(host.clone(), source.clone());
-        state.hosts.discovery.insert(host.clone(), token.clone());
-        state
-            .hosts
-            .tx
-            .send(Update {
-                host: host.clone(),
-                source: source.clone(),
-                id: 0,
-                request: Arc::downgrade(&token),
-                event: Event::Discovered(discovered),
-            })
-            .unwrap();
-        assert!(state.poll_hosts());
-
-        // Focus stays on the local terminal; remote machine now surfaces in sidebar.
-        assert_eq!(state.active_page_id(), local_page);
-        assert_eq!(state.focused_id(), Some(local_focus));
-        assert!(state.machine_active(&host));
-
-        // Saved tab reattached cleanly to its original daemon session id.
-        let reattached = state.session(saved_tab_id).unwrap();
-        assert!(reattached.alive());
-        assert_eq!(reattached.daemon_id(), Some(saved_info.id));
-        assert_eq!(reattached.page_id, secondary_page_id);
-
-        // Unclaimed session was adopted onto the machine's newly created root page.
-        let root_page = state
-            .config
-            .pages
-            .iter()
-            .find(|p| p.machine_id == host && p.is_root())
-            .expect("root page created for adopted session");
-        let adopted = state
-            .sessions
-            .iter()
-            .find(|s| s.daemon_id() == Some(unclaimed_info.id))
-            .expect("unclaimed session adopted");
-        assert!(adopted.alive());
-        assert_eq!(adopted.page_id, root_page.id);
-        assert!(state.pages[&root_page.id].tabs.contains(&adopted.id));
-
-        client.shutdown(true).unwrap();
-        let _ = handle.join();
-    }
 }

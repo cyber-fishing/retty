@@ -32,6 +32,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::traffic::{TrafficCounters, TrafficSource};
+
 /// Default idle lease: a mapping without connections survives this long.
 pub const DEFAULT_IDLE_LEASE: Duration = Duration::from_secs(15 * 60);
 /// How often the background reaper runs.
@@ -431,6 +433,9 @@ pub struct Mapping {
     pub local_port: u16,
     pub active_connections: usize,
     pub total_connections: u64,
+    pub failed_connections: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
     pub last_used: Instant,
     pub pinned: bool,
     /// Why the most recent failed connection failed; cleared by the next
@@ -481,12 +486,14 @@ struct MapState {
     /// Only changed while `stats` is locked.
     closed: AtomicBool,
     next_conn: AtomicU64,
+    traffic: Arc<TrafficCounters>,
     stats: Mutex<Stats>,
 }
 
 impl MapState {
     fn snapshot(&self) -> Mapping {
         let stats = lock(&self.stats);
+        let snap = self.traffic.snapshot();
         Mapping {
             id: self.id,
             machine_id: self.machine_id.clone(),
@@ -495,6 +502,9 @@ impl MapState {
             local_port: self.local_port,
             active_connections: stats.active,
             total_connections: stats.total,
+            failed_connections: snap.failed_conns,
+            tx_bytes: snap.tx_bytes,
+            rx_bytes: snap.rx_bytes,
             last_used: stats.last_used,
             pinned: stats.pinned,
             last_error: stats.last_error.clone(),
@@ -606,6 +616,7 @@ fn run_connection(mapping: Arc<MapState>, conn_id: u64, client: TcpStream) {
     let remote = match connector.connect(&mapping.remote_host, mapping.remote_port) {
         Ok(remote) => remote,
         Err(e) => {
+            mapping.traffic.record_io_failure(&e);
             let _ = client.shutdown(Shutdown::Both);
             let error = format!(
                 "cannot reach {}:{}: {e}",
@@ -690,6 +701,7 @@ impl Pair {
                         self.abort();
                         break;
                     }
+                    self.mapping.traffic.record_tx(n as u64);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
@@ -725,6 +737,7 @@ impl Pair {
                         self.abort();
                         break;
                     }
+                    self.mapping.traffic.record_rx(n as u64);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
@@ -764,7 +777,13 @@ impl Pair {
         let error = if got_data || self.mapping.is_closed() {
             None
         } else {
-            self.control.failure(FAILURE_WAIT)
+            let reason = self.control.failure(FAILURE_WAIT);
+            if reason.is_some() {
+                self.mapping
+                    .traffic
+                    .record_failure(crate::traffic::TrafficErrorKind::ConnectionRefused);
+            }
+            reason
         };
         self.abort();
         finish_connection(&self.mapping, self.conn_id, error, got_data);
@@ -968,6 +987,7 @@ impl ForwardManager {
             connector: Mutex::new(connector),
             closed: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
+            traffic: TrafficCounters::new(TrafficSource::PortForward),
             stats: Mutex::new(Stats {
                 active: 0,
                 total: 0,

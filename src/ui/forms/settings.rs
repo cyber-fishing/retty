@@ -137,6 +137,18 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         ))
+        .child(switch(
+            ui,
+            "setting-show-network-badge",
+            tr!(ui, "netState.badgeToggle"),
+            tr!(ui, "netState.badgeToggleHelp"),
+            form.show_network_badge,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.show_network_badge = !f.show_network_badge;
+                }
+            },
+        ))
         .child(agent_skill_card(ui))
         .child(reply_prefs_card(ui, form))
         .child(registered_agents_card(ui, state))

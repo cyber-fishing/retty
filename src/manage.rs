@@ -35,6 +35,7 @@ pub struct SettingsForm {
     pub auto_receive: bool,
     pub auto_check_updates: bool,
     pub auto_open_scratchpad: bool,
+    pub show_network_badge: bool,
     pub error: Option<String>,
 }
 use crate::terminal::is_env_name;
@@ -838,6 +839,7 @@ impl AppState {
             auto_receive: self.config.auto_receive,
             auto_check_updates: self.config.auto_check_updates,
             auto_open_scratchpad: self.config.auto_open_scratchpad,
+            show_network_badge: self.config.show_network_badge,
             error: None,
         }));
     }
@@ -885,6 +887,7 @@ impl AppState {
             || form.auto_receive != self.config.auto_receive
             || form.auto_check_updates != self.config.auto_check_updates
             || form.auto_open_scratchpad != self.config.auto_open_scratchpad
+            || form.show_network_badge != self.config.show_network_badge
             || form.fields[0].text != self.config.font_size.to_string()
             || form.fields[1].text != self.config.forward_idle_minutes.to_string()
             || form.reply_prefs.text.trim()
@@ -945,6 +948,8 @@ impl AppState {
         self.config.auto_receive = form.auto_receive;
         self.config.auto_check_updates = form.auto_check_updates;
         self.config.auto_open_scratchpad = form.auto_open_scratchpad;
+        let badge_changed = self.config.show_network_badge != form.show_network_badge;
+        self.config.show_network_badge = form.show_network_badge;
         self.scratchpad
             .core
             .set_auto_open_on_bind(form.auto_open_scratchpad);
@@ -964,6 +969,9 @@ impl AppState {
             .set_idle_lease(std::time::Duration::from_secs(lease * 60));
         self.sync_notify_policy();
         self.dismiss_panel();
+        if badge_changed {
+            self.fit_visible();
+        }
         self.save();
         if restart {
             self.acknowledge(tr!("settings.restart"));
@@ -1361,6 +1369,7 @@ impl AppState {
             return;
         }
         machine.network_share_mode = mode;
+        self.on_network_setting_changed(id);
         self.save();
     }
 
@@ -1675,6 +1684,7 @@ impl AppState {
         }
         #[cfg(unix)]
         self.disconnect_host(id);
+        self.net_ui.invalidate_host(id);
         self.config.remove_machine(id);
         self.forwards.close_machine(id);
         let parent = self.settings_parent.take();
@@ -1705,6 +1715,7 @@ impl AppState {
         }
         // The switch reflects intent. Only the acknowledged channel earns a badge.
         self.config.upsert_machine(machine);
+        self.on_network_setting_changed(machine_id);
         self.save();
     }
 

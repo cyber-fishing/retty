@@ -67,14 +67,26 @@ function Invoke-RettyInstaller([string]$Operation) {
         throw "msiexec failed with $($process.ExitCode)"
     }
 }
+function Test-BundledHelpers([string]$BaseDir) {
+    foreach ($arch in 'x86_64', 'aarch64') {
+        $helper = Join-Path $BaseDir "helpers\retty-net-helper-linux-$arch"
+        if (!(Test-Path $helper)) { throw "Missing bundled Linux helper: $helper" }
+        $bytes = [IO.File]::ReadAllBytes($helper)
+        if ($bytes.Length -lt 4 -or $bytes[0] -ne 0x7F -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4C -or $bytes[3] -ne 0x46) {
+            throw "Bundled Linux helper is not a valid ELF binary: $helper"
+        }
+    }
+}
 Expand-Archive $zip -DestinationPath $smoke
 Test-RettyBinary "$smoke\Retty\retty.exe"
+Test-BundledHelpers "$smoke\Retty"
 Invoke-RettyInstaller 'i'
 try {
     Test-RettyBinary "$root\retty.exe"
+    Test-BundledHelpers $root
     if (!(Test-Path $shortcut)) { throw 'Missing Start menu shortcut.' }
     Test-InstalledTerminal "$root\retty.exe"
 } finally {
     Invoke-RettyInstaller 'x'
 }
-if ((Test-Path "$root\retty.exe") -or (Test-Path $shortcut)) { throw 'Incomplete uninstall.' }
+if ((Test-Path "$root\retty.exe") -or (Test-Path "$root\helpers") -or (Test-Path $shortcut)) { throw 'Incomplete uninstall.' }

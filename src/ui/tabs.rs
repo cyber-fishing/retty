@@ -91,6 +91,9 @@ pub(super) fn signal(
             {
                 best = best.max(Some(Badge::Error));
             }
+            if state.tab_has_network_anomaly(id) {
+                best = best.max(Some(Badge::Error));
+            }
             best
         })
         .max()?;

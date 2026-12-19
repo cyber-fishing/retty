@@ -2227,19 +2227,19 @@ mod tests {
 
     #[cfg(unix)]
     fn daemon_frame(id: retty_daemon::SessionId, revision: u64) -> retty_daemon::Frame {
-        use retty_daemon::{SessionInfo, Size, Status};
         retty_daemon::Frame {
-            session: SessionInfo {
+            session: retty_daemon::SessionInfo {
                 id,
                 pid: 1,
                 shell: "sh".into(),
                 args: vec![],
                 initial_cwd: "/".into(),
-                size: Size::default(),
-                status: Status::Running,
+                size: retty_daemon::Size::default(),
+                status: retty_daemon::Status::Running,
                 revision,
                 cwd: None,
                 capabilities: retty_daemon::SessionCapabilities::CURRENT,
+                network: None,
             },
             offset: 0,
             history_rows: 2,

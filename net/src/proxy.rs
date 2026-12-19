@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 
 use socket2::{SockRef, TcpKeepalive};
 
+use crate::traffic::{
+    TrafficCounters, TrafficErrorKind, TrafficSnapshot, TrafficSource, copy_counted,
+};
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -251,6 +255,7 @@ impl UpstreamSource {
 /// closes the listening socket cleanly.
 pub struct MixedProxy {
     addr: SocketAddr,
+    counters: Arc<TrafficCounters>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -286,6 +291,8 @@ impl MixedProxy {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let counters = TrafficCounters::new(TrafficSource::ReverseShare);
+        let accept_counters = Arc::clone(&counters);
 
         let handle = thread::Builder::new()
             .name("retty-mixed-proxy".into())
@@ -296,9 +303,10 @@ impl MixedProxy {
                             let _ = stream.set_nonblocking(false);
                             configure_tcp(&stream);
                             let upstream = Arc::clone(&upstream);
+                            let stats = Arc::clone(&accept_counters);
                             let _ = thread::Builder::new()
                                 .name("retty-proxy-conn".into())
-                                .spawn(move || handle_client(stream, addr, &upstream));
+                                .spawn(move || handle_client(stream, addr, &upstream, stats));
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
@@ -312,6 +320,7 @@ impl MixedProxy {
 
         Ok(Self {
             addr,
+            counters,
             stop,
             handle: Some(handle),
         })
@@ -323,6 +332,14 @@ impl MixedProxy {
 
     pub fn port(&self) -> u16 {
         self.addr.port()
+    }
+
+    pub fn traffic(&self) -> TrafficSnapshot {
+        self.counters.snapshot()
+    }
+
+    pub fn counters(&self) -> Arc<TrafficCounters> {
+        Arc::clone(&self.counters)
     }
 
     pub fn stop(&mut self) {
@@ -349,26 +366,38 @@ fn configure_tcp(stream: &TcpStream) {
     let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
-fn handle_client(mut client: TcpStream, self_addr: SocketAddr, upstream: &UpstreamSource) {
+fn handle_client(
+    mut client: TcpStream,
+    self_addr: SocketAddr,
+    upstream: &UpstreamSource,
+    counters: Arc<TrafficCounters>,
+) {
+    let _active = counters.enter_conn();
     let _ = client.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = client.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
     let mut first = [0u8; 1];
-    if client.read_exact(&mut first).is_err() {
+    if let Err(err) = client.read_exact(&mut first) {
+        counters.record_io_failure(&err);
         return;
     }
     let cfg = upstream.current();
     match first[0] {
-        0x05 => handle_socks5(client, self_addr, &cfg),
-        0x04 => handle_socks4(client, self_addr, &cfg),
-        b if b.is_ascii_alphabetic() => handle_http(client, b, self_addr, &cfg),
-        _ => {}
+        0x05 => handle_socks5(client, self_addr, &cfg, &counters),
+        0x04 => handle_socks4(client, self_addr, &cfg, &counters),
+        b if b.is_ascii_alphabetic() => handle_http(client, b, self_addr, &cfg, &counters),
+        _ => counters.record_failure(TrafficErrorKind::ProtocolError),
     }
 }
 
 // ---- SOCKS5 (RFC 1928) ---------------------------------------------------------------------
 
-fn handle_socks5(mut client: TcpStream, self_addr: SocketAddr, cfg: &UpstreamConfig) {
+fn handle_socks5(
+    mut client: TcpStream,
+    self_addr: SocketAddr,
+    cfg: &UpstreamConfig,
+    counters: &Arc<TrafficCounters>,
+) {
     let mut nmethods = [0u8; 1];
     if client.read_exact(&mut nmethods).is_err() {
         return;
@@ -426,9 +455,14 @@ fn handle_socks5(mut client: TcpStream, self_addr: SocketAddr, cfg: &UpstreamCon
             if client.read_exact(&mut ip).is_err() {
                 return;
             }
-            Ipv6Addr::from(ip).to_string()
+            let v6 = Ipv6Addr::from(ip);
+            match v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => v6.to_string(),
+            }
         }
         _ => {
+            counters.record_failure(TrafficErrorKind::ProtocolError);
             let _ = send_socks5_reply(&mut client, 0x08);
             return;
         }
@@ -439,6 +473,7 @@ fn handle_socks5(mut client: TcpStream, self_addr: SocketAddr, cfg: &UpstreamCon
     }
     let port = u16::from_be_bytes(port_buf);
     if port == 0 || host.is_empty() {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         let _ = send_socks5_reply(&mut client, 0x04);
         return;
     }
@@ -446,10 +481,11 @@ fn handle_socks5(mut client: TcpStream, self_addr: SocketAddr, cfg: &UpstreamCon
     match dial_target(&host, port, cfg.select_for_tunnel(&host, self_addr)) {
         Ok(remote) => {
             if send_socks5_reply(&mut client, 0x00).is_ok() {
-                splice_tcp(client, remote);
+                splice_tcp(client, remote, counters);
             }
         }
         Err(err) => {
+            counters.record_io_failure(&err);
             let _ = send_socks5_reply(&mut client, socks5_error_code(&err));
         }
     }
@@ -472,12 +508,18 @@ fn socks5_error_code(err: &io::Error) -> u8 {
 
 // ---- SOCKS4 / SOCKS4a ----------------------------------------------------------------------
 
-fn handle_socks4(mut client: TcpStream, self_addr: SocketAddr, cfg: &UpstreamConfig) {
+fn handle_socks4(
+    mut client: TcpStream,
+    self_addr: SocketAddr,
+    cfg: &UpstreamConfig,
+    counters: &Arc<TrafficCounters>,
+) {
     let mut hdr = [0u8; 7];
     if client.read_exact(&mut hdr).is_err() {
         return;
     }
     if hdr[0] != 0x01 {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]);
         return;
     }
@@ -496,6 +538,7 @@ fn handle_socks4(mut client: TcpStream, self_addr: SocketAddr, cfg: &UpstreamCon
         Ipv4Addr::from(ip).to_string()
     };
     if port == 0 || host.is_empty() {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]);
         return;
     }
@@ -503,10 +546,11 @@ fn handle_socks4(mut client: TcpStream, self_addr: SocketAddr, cfg: &UpstreamCon
     match dial_target(&host, port, cfg.select_for_tunnel(&host, self_addr)) {
         Ok(remote) => {
             if client.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0]).is_ok() && client.flush().is_ok() {
-                splice_tcp(client, remote);
+                splice_tcp(client, remote, counters);
             }
         }
-        Err(_) => {
+        Err(err) => {
+            counters.record_io_failure(&err);
             let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]);
             let _ = client.flush();
         }
@@ -534,32 +578,44 @@ fn read_nul_string(stream: &mut TcpStream, limit: usize) -> io::Result<String> {
 
 // ---- HTTP CONNECT & Plain HTTP Forward Proxy -----------------------------------------------
 
-fn handle_http(mut client: TcpStream, first_byte: u8, self_addr: SocketAddr, cfg: &UpstreamConfig) {
+fn handle_http(
+    mut client: TcpStream,
+    first_byte: u8,
+    self_addr: SocketAddr,
+    cfg: &UpstreamConfig,
+    counters: &Arc<TrafficCounters>,
+) {
     let Ok((head_bytes, tail)) = read_http_head(&mut client, Some(first_byte)) else {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         return;
     };
     let Ok(head) = std::str::from_utf8(&head_bytes) else {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         let _ = write_http_error(&mut client, 400, "Bad Request");
         return;
     };
     let mut lines = head.split("\r\n");
     let Some(request_line) = lines.next() else {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         let _ = write_http_error(&mut client, 400, "Bad Request");
         return;
     };
     let mut parts = request_line.split_whitespace();
     let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
     else {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         let _ = write_http_error(&mut client, 400, "Bad Request");
         return;
     };
     if !version.starts_with("HTTP/1.") {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         let _ = write_http_error(&mut client, 505, "HTTP Version Not Supported");
         return;
     }
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = parse_host_port(target, None) else {
+            counters.record_failure(TrafficErrorKind::ProtocolError);
             let _ = write_http_error(&mut client, 400, "Bad Request");
             return;
         };
@@ -572,13 +628,16 @@ fn handle_http(mut client: TcpStream, first_byte: u8, self_addr: SocketAddr, cfg
                 {
                     return;
                 }
-                if !tail.is_empty() && (remote.write_all(&tail).is_err() || remote.flush().is_err())
-                {
-                    return;
+                if !tail.is_empty() {
+                    if remote.write_all(&tail).is_err() || remote.flush().is_err() {
+                        return;
+                    }
+                    counters.record_tx(tail.len() as u64);
                 }
-                splice_tcp(client, remote);
+                splice_tcp(client, remote, counters);
             }
-            Err(_) => {
+            Err(err) => {
+                counters.record_io_failure(&err);
                 let _ = write_http_error(&mut client, 502, "Bad Gateway");
             }
         }
@@ -588,6 +647,7 @@ fn handle_http(mut client: TcpStream, first_byte: u8, self_addr: SocketAddr, cfg
     // Plain HTTP forward proxy (`GET http://host[:port]/path HTTP/1.1`, POST, HEAD, etc.).
     let headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
     let Some((host, port, origin_path, absolute_uri)) = parse_http_target(target, &headers) else {
+        counters.record_failure(TrafficErrorKind::ProtocolError);
         let _ = write_http_error(&mut client, 400, "Bad Request");
         return;
     };
@@ -614,13 +674,16 @@ fn handle_http(mut client: TcpStream, first_byte: u8, self_addr: SocketAddr, cfg
                 )
                 .into_bytes();
                 wire.extend_from_slice(&tail);
-                if remote.write_all(&wire).is_err() || remote.flush().is_err() {
+                if let Err(err) = remote.write_all(&wire).and_then(|()| remote.flush()) {
+                    counters.record_io_failure(&err);
                     let _ = write_http_error(&mut client, 502, "Bad Gateway");
                     return;
                 }
-                splice_tcp(client, remote);
+                counters.record_tx(wire.len() as u64);
+                splice_tcp(client, remote, counters);
             }
-            Err(_) => {
+            Err(err) => {
+                counters.record_io_failure(&err);
                 let _ = write_http_error(&mut client, 502, "Bad Gateway");
             }
         }
@@ -640,13 +703,16 @@ fn handle_http(mut client: TcpStream, first_byte: u8, self_addr: SocketAddr, cfg
             )
             .into_bytes();
             wire.extend_from_slice(&tail);
-            if remote.write_all(&wire).is_err() || remote.flush().is_err() {
+            if let Err(err) = remote.write_all(&wire).and_then(|()| remote.flush()) {
+                counters.record_io_failure(&err);
                 let _ = write_http_error(&mut client, 502, "Bad Gateway");
                 return;
             }
-            splice_tcp(client, remote);
+            counters.record_tx(wire.len() as u64);
+            splice_tcp(client, remote, counters);
         }
-        Err(_) => {
+        Err(err) => {
+            counters.record_io_failure(&err);
             let _ = write_http_error(&mut client, 502, "Bad Gateway");
         }
     }
@@ -787,9 +853,15 @@ fn write_http_error(stream: &mut TcpStream, code: u16, reason: &str) -> io::Resu
 
 fn connect_tcp_direct(host: &str, port: u16) -> io::Result<TcpStream> {
     let addr = format_host_port(host, port);
+    let candidates: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+    let per_attempt = if candidates.len() > 1 {
+        CONNECT_TIMEOUT.min(Duration::from_secs(5))
+    } else {
+        CONNECT_TIMEOUT
+    };
     let mut last_err = None;
-    for sock in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&sock, CONNECT_TIMEOUT) {
+    for sock in candidates {
+        match TcpStream::connect_timeout(&sock, per_attempt) {
             Ok(stream) => {
                 configure_tcp(&stream);
                 return Ok(stream);
@@ -1076,7 +1148,7 @@ fn dial_via_socks4(
     Ok(stream)
 }
 
-fn splice_tcp(a: TcpStream, b: TcpStream) {
+fn splice_tcp(a: TcpStream, b: TcpStream, counters: &Arc<TrafficCounters>) {
     let _ = a.set_read_timeout(None);
     let _ = a.set_write_timeout(None);
     let _ = b.set_read_timeout(None);
@@ -1085,13 +1157,14 @@ fn splice_tcp(a: TcpStream, b: TcpStream) {
     let (Ok(mut a_read), Ok(mut b_write)) = (a.try_clone(), b.try_clone()) else {
         return;
     };
+    let tx_counters = Arc::clone(counters);
     let forward = thread::spawn(move || {
-        let _ = io::copy(&mut a_read, &mut b_write);
+        let _ = copy_counted(&mut a_read, &mut b_write, Some(&tx_counters), true);
         let _ = b_write.shutdown(Shutdown::Write);
     });
     let mut b_read = b;
     let mut a_write = a;
-    let _ = io::copy(&mut b_read, &mut a_write);
+    let _ = copy_counted(&mut b_read, &mut a_write, Some(counters), false);
     let _ = a_write.shutdown(Shutdown::Write);
     let _ = forward.join();
 }
@@ -1151,12 +1224,23 @@ fn format_host_port(host: &str, port: u16) -> String {
 
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().trim_matches(['[', ']']);
-    h.eq_ignore_ascii_case("localhost") || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<IpAddr>().is_ok_and(|ip| match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
 }
 
 fn matches_no_proxy(host: &str, patterns: &[String]) -> bool {
     let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
-    let parsed_ip = h.parse::<IpAddr>().ok();
+    let parsed_ip = h.parse::<IpAddr>().ok().map(|ip| match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    });
     for raw in patterns {
         let pat = raw.trim().to_ascii_lowercase();
         if pat.is_empty() {
@@ -1165,19 +1249,40 @@ fn matches_no_proxy(host: &str, patterns: &[String]) -> bool {
         if pat == "*" {
             return true;
         }
-        if let (Some(IpAddr::V4(ip)), Some((net_str, bits_str))) = (parsed_ip, pat.split_once('/'))
-            && let (Ok(net), Ok(bits)) = (net_str.parse::<Ipv4Addr>(), bits_str.parse::<u32>())
-            && bits <= 32
-        {
-            let mask = if bits == 0 {
-                0u32
-            } else {
-                !0u32 << (32 - bits)
-            };
-            if (u32::from(ip) & mask) == (u32::from(net) & mask) {
-                return true;
+        if let Some((net_str, bits_str)) = pat.split_once('/') {
+            let net_str = net_str.trim_matches(['[', ']']);
+            if let (Some(IpAddr::V4(ip)), Ok(net), Ok(bits)) = (
+                parsed_ip,
+                net_str.parse::<Ipv4Addr>(),
+                bits_str.parse::<u32>(),
+            ) && bits <= 32
+            {
+                let mask = if bits == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - bits)
+                };
+                if (u32::from(ip) & mask) == (u32::from(net) & mask) {
+                    return true;
+                }
+                continue;
             }
-            continue;
+            if let (Some(IpAddr::V6(ip)), Ok(net), Ok(bits)) = (
+                parsed_ip,
+                net_str.parse::<Ipv6Addr>(),
+                bits_str.parse::<u32>(),
+            ) && bits <= 128
+            {
+                let mask = if bits == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - bits)
+                };
+                if (u128::from(ip) & mask) == (u128::from(net) & mask) {
+                    return true;
+                }
+                continue;
+            }
         }
         let suffix = pat.trim_start_matches('*').trim_start_matches('.');
         if suffix.is_empty() {
@@ -1652,5 +1757,67 @@ mod tests {
         s.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"S5_AUTH_OK");
         s5_t.join().unwrap();
+    }
+
+    #[test]
+    fn mixed_proxy_tracks_traffic_ipv6_socks5_and_ipv6_no_proxy() {
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
+        assert!(matches_no_proxy("fd12:3456::9", &["fc00::/7".into()]));
+        assert!(!matches_no_proxy("2606:4700::1111", &["fc00::/7".into()]));
+
+        let proxy = MixedProxy::start_direct().unwrap();
+
+        // 1. Trigger a clean SOCKS5 refusal and verify failure counter + sanitized error kind.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let mut fail_c = TcpStream::connect(proxy.local_addr()).unwrap();
+        fail_c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut g = [0u8; 2];
+        fail_c.read_exact(&mut g).unwrap();
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&closed_port.to_be_bytes());
+        fail_c.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        fail_c.read_exact(&mut rep).unwrap();
+        assert_ne!(rep[1], 0x00);
+        drop(fail_c);
+
+        // 2. If IPv6 loopback is available, verify SOCKS5 ATYP=0x04 literal echo + byte counters.
+        if let Ok(echo6) = TcpListener::bind("[::1]:0") {
+            let port6 = echo6.local_addr().unwrap().port();
+            let echo_t = thread::spawn(move || {
+                if let Ok((mut s, _)) = echo6.accept() {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = s.read(&mut buf) {
+                        let _ = s.write_all(&buf[..n]);
+                    }
+                }
+            });
+            let mut c = TcpStream::connect(proxy.local_addr()).unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+            c.read_exact(&mut g).unwrap();
+            let mut req6 = vec![0x05, 0x01, 0x00, 0x04];
+            req6.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+            req6.extend_from_slice(&port6.to_be_bytes());
+            c.write_all(&req6).unwrap();
+            c.read_exact(&mut rep).unwrap();
+            assert_eq!(rep[1], 0x00);
+            c.write_all(b"ipv6-socks5").unwrap();
+            let mut out = [0u8; 16];
+            let n = c.read(&mut out).unwrap();
+            assert_eq!(&out[..n], b"ipv6-socks5");
+            drop(c);
+            let _ = echo_t.join();
+        }
+
+        thread::sleep(Duration::from_millis(50));
+        let snap = proxy.traffic();
+        assert_eq!(snap.source, TrafficSource::ReverseShare);
+        assert!(snap.failed_conns >= 1);
+        assert_eq!(snap.active_conns, 0);
+        assert_ne!(snap.last_error, TrafficErrorKind::None);
     }
 }

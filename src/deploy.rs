@@ -24,6 +24,33 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/daemon_payloads.rs"));
 }
 
+mod embedded_helpers {
+    include!(concat!(env!("OUT_DIR"), "/helper_payloads.rs"));
+}
+
+/// Exact `retty-net-helper` build ID expected by this desktop build.
+pub(crate) fn expected_helper_build_id() -> &'static str {
+    concat!(
+        env!("CARGO_PKG_VERSION"),
+        "+helper.2+",
+        env!("RETTY_HELPER_BUILD_FINGERPRINT")
+    )
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemoteHelperProbe {
+    pub helper_running: bool,
+    pub ebpf_ready: bool,
+    pub ipv6_ready: bool,
+    pub installed: bool,
+    pub installed_mode: Option<String>,
+    pub running_version: Option<String>,
+    pub running_build: Option<String>,
+    pub is_root: bool,
+    pub staged_exists: bool,
+    pub reason: Option<String>,
+}
+
 /// A payload either stays on disk or is streamed from bytes linked into the
 /// desktop. Anonymous temporary files keep the SSH upload path identical.
 enum DaemonPayload {
@@ -129,6 +156,60 @@ impl Platform {
         };
         Ok((!bytes.is_empty()).then_some(DaemonPayload::Embedded(bytes)))
     }
+
+    fn helper_binary(&self) -> Result<Option<DaemonPayload>> {
+        if self.os != "linux" {
+            return Ok(None);
+        }
+        let exe = std::env::current_exe().map_err(err)?;
+        let dir = exe.parent().ok_or(tr!("deploy.binaryFolder"))?;
+        let name = format!("retty-net-helper-linux-{}", self.arch);
+        let mut paths = Vec::new();
+        if let Some(env_dir) = std::env::var_os("RETTY_HELPER_DIR") {
+            paths.push(PathBuf::from(env_dir).join(&name));
+        }
+        paths.push(dir.join("helpers").join(&name));
+        paths.push(crate::config::config_dir().join("helpers").join(&name));
+        if self.os == std::env::consts::OS && self.arch == std::env::consts::ARCH {
+            paths.push(dir.join("retty-net-helper"));
+        }
+        #[cfg(debug_assertions)]
+        {
+            for ancestor in dir.ancestors().take(4) {
+                paths.push(ancestor.join("release/helpers").join(&name));
+                paths.push(
+                    ancestor
+                        .join(format!("{}-unknown-linux-musl/release", self.arch))
+                        .join("retty-net-helper"),
+                );
+                if self.os == std::env::consts::OS && self.arch == std::env::consts::ARCH {
+                    paths.push(ancestor.join("release/retty-net-helper"));
+                    paths.push(ancestor.join("debug/retty-net-helper"));
+                }
+            }
+        }
+        if let Some(path) = paths.into_iter().find(|path| path.is_file()) {
+            return Ok(Some(DaemonPayload::File(path)));
+        }
+        let bytes = match self.arch {
+            "x86_64" => embedded_helpers::LINUX_X86_64,
+            "aarch64" => embedded_helpers::LINUX_AARCH64,
+            _ => &[],
+        };
+        Ok((!bytes.is_empty()).then_some(DaemonPayload::Embedded(bytes)))
+    }
+}
+
+/// Whether this desktop build can supply a Linux `retty-net-helper` payload for `(os, arch)`.
+#[allow(dead_code)]
+pub(crate) fn has_helper_payload_for(os: &str, arch: &str) -> bool {
+    let os = match os {
+        "linux" | "Linux" => "Linux",
+        _ => return false,
+    };
+    Platform::parse(os, arch)
+        .and_then(|platform| platform.helper_binary())
+        .is_ok_and(|payload| payload.is_some())
 }
 
 /// Whether this desktop build can supply a daemon binary for `(os, arch)`.
@@ -1018,6 +1099,215 @@ impl Connection {
 
     pub fn control(&self) -> PathBuf {
         self.master.control()
+    }
+
+    pub fn share_traffic_counters(&self) -> Option<std::sync::Arc<retty_net::TrafficCounters>> {
+        self.share_proxy.as_ref().map(|p| p.counters())
+    }
+
+    pub fn remote_helper_path(&self) -> PathBuf {
+        self.base.join("net-helper")
+    }
+
+    /// Probes the remote Linux host for an active/installed `retty-net-helper`
+    /// over the existing ControlMaster without requiring root privileges (#35).
+    pub(crate) fn probe_remote_helper(
+        &self,
+        staged_override: Option<&Path>,
+    ) -> Result<RemoteHelperProbe> {
+        if self.platform_os != "linux" {
+            return Err("eBPF transparent helper is only supported on Linux remotes".into());
+        }
+        let staged = staged_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.remote_helper_path());
+        let staged_q = shell_quote(&staged.to_string_lossy());
+        let daemon_bin_q = shell_quote(&self.base.join("bin/retty").to_string_lossy());
+        let script = format!(
+            r#"set -u
+uid=$(id -u 2>/dev/null || echo 1000)
+staged_exists=0
+if test -x {staged_q}; then staged_exists=1; fi
+printf 'RETTY_HELPER_META=%s,%s ' "$uid" "$staged_exists"
+if test -x {staged_q}; then
+    if out=$({staged_q} status --json 2>/dev/null); then
+        printf 'RETTY_HELPER_STATUS_BEGIN %s RETTY_HELPER_STATUS_END\n' "$out"
+        exit 0
+    fi
+fi
+if test -x /usr/local/bin/retty-net-helper; then
+    if out=$(/usr/local/bin/retty-net-helper status --json 2>/dev/null); then
+        printf 'RETTY_HELPER_STATUS_BEGIN %s RETTY_HELPER_STATUS_END\n' "$out"
+        exit 0
+    fi
+fi
+if command -v retty-net-helper >/dev/null 2>&1; then
+    if out=$(retty-net-helper status --json 2>/dev/null); then
+        printf 'RETTY_HELPER_STATUS_BEGIN %s RETTY_HELPER_STATUS_END\n' "$out"
+        exit 0
+    fi
+fi
+if test -x {daemon_bin_q}; then
+    if out=$({daemon_bin_q} context --json 2>/dev/null); then
+        printf 'RETTY_DAEMON_CONTEXT_BEGIN %s RETTY_DAEMON_CONTEXT_END\n' "$out"
+        exit 0
+    fi
+fi
+printf 'RETTY_HELPER_ABSENT\n'"#
+        );
+        let output = self.master.script(&script, None)?;
+        let mut probe = RemoteHelperProbe::default();
+        if let Some((_, meta_tail)) = output.split_once("RETTY_HELPER_META=")
+            && let Some(meta) = meta_tail.split_whitespace().next()
+        {
+            let mut parts = meta.split(',');
+            probe.is_root = parts.next() == Some("0");
+            probe.staged_exists = parts.next() == Some("1");
+        }
+        if let Some((_, rest)) = output.split_once("RETTY_HELPER_STATUS_BEGIN ")
+            && let Some((json_str, _)) = rest.split_once(" RETTY_HELPER_STATUS_END")
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+        {
+            probe.helper_running = v
+                .get("helper_running")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            probe.ebpf_ready = v
+                .get("ebpf_ready")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            probe.ipv6_ready = v
+                .get("ipv6_ready")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            probe.installed = v
+                .get("installed")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            probe.installed_mode = v
+                .get("installed_mode")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned);
+            probe.running_version = v
+                .get("running_version")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned);
+            probe.running_build = v
+                .get("running_build")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned);
+        } else if let Some((_, rest)) = output.split_once("RETTY_DAEMON_CONTEXT_BEGIN ")
+            && let Some((json_str, _)) = rest.split_once(" RETTY_DAEMON_CONTEXT_END")
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+            && let Some(net) = v.get("network")
+        {
+            let ready = net
+                .get("helper_ready")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let running_build = net
+                .get("helper_running_build")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned);
+            probe.helper_running = ready || running_build.is_some();
+            probe.ebpf_ready = ready;
+            probe.ipv6_ready = net
+                .get("helper_ipv6_ready")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            probe.running_build = running_build;
+            probe.running_version = probe
+                .running_build
+                .as_deref()
+                .and_then(|b| b.split('+').next())
+                .map(str::to_owned);
+            probe.reason = net
+                .get("helper_reason")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned);
+        }
+        Ok(probe)
+    }
+
+    /// Uploads the matching Linux `retty-net-helper` payload over the existing SSH
+    /// ControlMaster to user-writable `~/.retty/remote/net-helper` with SHA-256
+    /// verification, atomic rename, and executable self-check (no root required, #35).
+    pub(crate) fn stage_remote_helper(&self) -> Result<(PathBuf, bool)> {
+        if self.platform_os != "linux" {
+            return Err("eBPF transparent helper is only supported on Linux remotes".into());
+        }
+        let platform = Platform {
+            os: self.platform_os,
+            arch: self.platform_arch,
+        };
+        let payload = platform.helper_binary()?.ok_or_else(|| {
+            format!(
+                "Bundled retty-net-helper-linux-{} payload not found in this Retty package",
+                platform.arch
+            )
+        })?;
+        let mut file = payload.open().map_err(err)?;
+        let mut sha = Sha256::new();
+        io::copy(&mut file, &mut sha).map_err(err)?;
+        file.rewind().map_err(err)?;
+        let digest = format!("{:x}", sha.finalize());
+        let expected_build = expected_helper_build_id();
+        let allow_mock = cfg!(test) && std::env::var_os("RETTY_TEST_ALLOW_MOCK_HELPER").is_some();
+
+        let setup = format!(
+            r#"set -eu
+umask 077
+d={}
+mkdir -p "$d"
+test ! -L "$d"
+chmod 700 "$d"
+cd "$d"
+digest() {{
+  if command -v sha256sum >/dev/null; then sha256sum "$1"
+  elif command -v shasum >/dev/null; then shasum -a 256 "$1"
+  else echo 'sha256sum / shasum unavailable' >&2; exit 1; fi
+}}
+"#,
+            shell_quote(&self.base.to_string_lossy())
+        );
+
+        let current = self.master.script(
+            &format!("{setup}uid=$(id -u); if test -x ./net-helper; then h=$(digest ./net-helper); printf '%s\\t%s\\n' \"$uid\" \"${{h%% *}}\"; else printf '%s\\t\\n' \"$uid\"; fi"),
+            None,
+        )?;
+        let mut is_root = false;
+        let mut matches_digest = false;
+        if let Some(line) = current.lines().last() {
+            let mut parts = line.split('\t');
+            is_root = parts.next() == Some("0");
+            matches_digest = parts.next() == Some(digest.as_str());
+        }
+
+        if !matches_digest {
+            let version_check = if allow_mock {
+                r#""$tmp" --version >/dev/null || { echo 'helper self-check failed' >&2; exit 1; }"#
+                    .to_owned()
+            } else {
+                format!(
+                    r#"test "$("$tmp" --version)" = {} || {{ echo 'incompatible helper binary' >&2; exit 1; }}"#,
+                    shell_quote(expected_build)
+                )
+            };
+            let upload = format!(
+                r#"{setup}
+tmp=$(mktemp ./net-helper.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat >"$tmp"
+hash=$(digest "$tmp")
+test "${{hash%% *}}" = {digest} || {{ echo 'SHA-256 mismatch' >&2; exit 1; }}
+chmod 755 "$tmp"
+{version_check}
+mv -f "$tmp" ./net-helper
+"#
+            );
+            self.master.script(&upload, Some(file))?;
+        }
+        Ok((self.remote_helper_path(), is_root))
     }
     /// A setting is only a request. Report a port once OpenSSH has acknowledged the forward.
     pub fn shared_port(&self) -> Option<u16> {

@@ -5,6 +5,9 @@
 //! checksum in pure Rust before touching any installed file, and applies
 //! atomic in-place updates (with backup rollback) where writable.
 
+#[cfg_attr(not(unix), allow(dead_code))]
+mod portable;
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
@@ -1258,39 +1261,7 @@ fn atomic_replace_unix_portable(
     staged_root: &Path,
     stage: &Path,
 ) -> Result<(), String> {
-    let target_bin = target_dir.join("retty");
-    let backup_bin = stage.join("retty.backup");
-    if target_bin.is_file() {
-        fs::copy(&target_bin, &backup_bin).map_err(|e| format!("backup current binary: {e}"))?;
-    }
-
-    let apply = || -> Result<(), String> {
-        replace_file_atomic(&staged_root.join("retty"), &target_bin)?;
-        let staged_daemon = staged_root.join("retty-daemon");
-        if staged_daemon.is_file() {
-            replace_file_atomic(&staged_daemon, &target_dir.join("retty-daemon"))?;
-        }
-        let staged_daemons = staged_root.join("daemons");
-        if staged_daemons.is_dir() {
-            for entry in fs::read_dir(&staged_daemons).map_err(|e| e.to_string())? {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                if path.is_file()
-                    && let Some(name) = path.file_name()
-                {
-                    replace_file_atomic(&path, &target_dir.join("daemons").join(name))?;
-                }
-            }
-        }
-        Ok(())
-    };
-
-    if let Err(err) = apply() {
-        if backup_bin.is_file() {
-            let _ = replace_file_atomic(&backup_bin, &target_bin);
-        }
-        return Err(err);
-    }
-    Ok(())
+    portable::atomic_replace_unix_portable(target_dir, staged_root, stage)
 }
 
 fn spawn_mac_relaunch(app_dir: &Path) -> Result<(), String> {

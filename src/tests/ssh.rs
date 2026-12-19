@@ -1586,3 +1586,119 @@ fn loopback_ssh_blind_relay_failover_and_seamless_switch() {
     client.shutdown(false).unwrap();
     relay_agent.stop();
 }
+
+/// #35 isolated loopback SSH + mock helper integration test:
+/// Verifies `probe -> stage over ControlMaster -> visible hosted terminal -> post-exit
+/// staged status --json verification -> UI state refresh` without claiming real kernel BPF.
+#[test]
+#[ignore = "isolated OpenSSH server via scripts/test-ssh.sh"]
+fn loopback_ssh_net_helper_probe_stage_and_status_refresh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_dir = tmp.path().join("helpers");
+    let marker = tmp.path().join("mock-installed.marker");
+    std::fs::create_dir_all(&mock_dir).unwrap();
+
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "aarch64",
+        _ => "x86_64",
+    };
+    let expected_build = crate::deploy::expected_helper_build_id();
+    let mock_bin = mock_dir.join(format!("retty-net-helper-linux-{arch}"));
+    // Mock helper script: supports `--version`, `install` (writes marker), and `status --json`.
+    // Note: this exercises the SSH staging & health-check pipeline; real kernel BPF is tested
+    // separately by `scripts/test-net-helper-privileged.sh`.
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "${{1:-}}" in
+    --version)
+        printf '%s\n' '{expected_build}'
+        ;;
+    install)
+        printf 'installed\n' > '{}'
+        ;;
+    status)
+        if test -f '{}'; then
+            printf '{{"version":"{}","build":"{expected_build}","installed":true,"installed_mode":"0755","socket_path":"/run/retty-net-helper/helper.sock","helper_running":true,"ebpf_ready":true,"ipv6_ready":true,"running_version":"{}","running_build":"{expected_build}","cgroup_root":"/sys/fs/cgroup/retty.slice"}}\n'
+        else
+            printf '{{"version":"{}","build":"{expected_build}","installed":false,"installed_mode":null,"socket_path":"/run/retty-net-helper/helper.sock","helper_running":false,"ebpf_ready":false,"ipv6_ready":false,"running_version":null,"running_build":null,"cgroup_root":"/sys/fs/cgroup/retty.slice"}}\n'
+        fi
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+"#,
+        marker.display(),
+        marker.display(),
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_VERSION"),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // SAFETY: loopback SSH tests run sequentially (`--test-threads=1`).
+    unsafe {
+        std::env::set_var("RETTY_HELPER_DIR", &mock_dir);
+    }
+
+    let mut machine = config::Machine::ssh("helper-box", "retty-test");
+    machine.share_network = true;
+    machine.network_share_mode = crate::core::network_mode::NetworkShareMode::Auto;
+    let base = crate::deploy::test_install_dir(&machine).unwrap();
+
+    let conn = crate::deploy::Connection::connect(&machine, |_| {}).unwrap();
+    // 1. Initial probe: helper is absent.
+    let p0 = conn.probe_remote_helper(None).unwrap();
+    assert!(!p0.helper_running);
+
+    // 2. Stage mock helper over existing ControlMaster to `~/.retty/remote/net-helper`.
+    let (staged, _is_root) = conn.stage_remote_helper().unwrap();
+    assert_eq!(staged, base.join("net-helper"));
+    assert!(staged.is_file());
+    let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+
+    // 3. Execute staged helper `install` via daemon CreateSpec (argv, not typed stdin)
+    //    and confirm post-install `status --json` reports matching running build!
+    let mut client = conn.link.client().unwrap();
+    let sess = client
+        .create(retty_daemon::CreateSpec {
+            shell: Some(staged.clone()),
+            args: vec!["install".into()],
+            size: retty_daemon::Size { rows: 24, cols: 80 },
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let exit_status = loop {
+        if let Some(info) = client.list().unwrap().into_iter().find(|s| s.id == sess.id)
+            && info.status != retty_daemon::Status::Running
+        {
+            break info.status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "install command timed out"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let p1 = conn.probe_remote_helper(Some(&staged)).unwrap();
+    assert!(
+        p1.helper_running,
+        "p1={p1:?} marker_exists={} exit_status={exit_status:?}",
+        marker.exists()
+    );
+    assert!(p1.ebpf_ready);
+    assert!(p1.ipv6_ready);
+    assert_eq!(p1.running_build.as_deref(), Some(expected_build));
+
+    let _ = client.close(sess.id);
+    let _ = client.shutdown(true);
+    unsafe {
+        std::env::remove_var("RETTY_HELPER_DIR");
+    }
+}

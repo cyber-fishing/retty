@@ -96,8 +96,9 @@ jobs:
           test "$(dpkg-query -W -f='${Status}' retty)" = 'install ok installed'
           test "$(/usr/bin/retty --version)" = "$(target/release/retty --version)"
           test "$(/usr/bin/retty-daemon --version)" = "$(target/release/retty-daemon --version)"
+          test "$(/usr/bin/retty-net-helper --version)" = "$(target/release/retty-net-helper --version)"
           sudo dpkg --remove retty
-          test ! -L /usr/bin/retty && test ! -L /usr/bin/retty-daemon
+          test ! -L /usr/bin/retty && test ! -L /usr/bin/retty-daemon && test ! -L /usr/bin/retty-net-helper
           test ! -f /usr/share/applications/retty.desktop
 
       - name: Build Windows MSI and portable ZIP

@@ -40,9 +40,10 @@ pub mod links;
 pub mod proxy;
 pub mod relay;
 pub mod share;
+pub mod traffic;
 pub mod transparent;
 
-pub use fake_dns::{FakeDnsPool, FakeDnsServer, is_fake_ip};
+pub use fake_dns::{FakeDnsPool, FakeDnsServer, is_fake_ip, is_fake_ip_addr, is_fake_ipv6};
 pub use forward::{
     Connector, DEFAULT_IDLE_LEASE, DEFAULT_REAP_INTERVAL, ForwardManager, Mapping, RemoteStream,
     SshConnector, StreamControl, TcpConnector,
@@ -50,7 +51,13 @@ pub use forward::{
 pub use links::{Link, Target};
 pub use proxy::{MixedProxy, UpstreamConfig, UpstreamProxy};
 pub use share::NetworkShare;
-pub use transparent::{OrigDstResolver, SocksTarget, TransparentBridge, is_bypass_ip};
+pub use traffic::{
+    TrafficCounters, TrafficErrorKind, TrafficRateTracker, TrafficRates, TrafficSnapshot,
+    TrafficSource,
+};
+pub use transparent::{
+    OrigDstResolver, SocksTarget, TransparentBridge, is_bypass_ip, is_bypass_ipv4, is_bypass_ipv6,
+};
 
 /// Negotiate compression once, when OpenSSH opens the transport. Multiplexed
 /// clients inherit that choice, including scp, rsync and socket forwards.

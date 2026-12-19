@@ -342,32 +342,21 @@ pub(super) fn network_share_mode_row(
         );
     if is_auto {
         box_el = box_el.child(
-            row()
+            text(tr!(ui, "netHelper.connectFirst"))
+                .key("form-net-helper-readonly")
+                .font(label_font(11., 450.))
+                .color(ui.muted)
                 .w_full()
-                .gap(8.)
-                .center_y()
-                .child(
-                    text("sudo retty-net-helper install")
-                        .font(label_font(11.5, 500.).mono())
-                        .color(ui.body)
-                        .grow(1.),
-                )
-                .child(
-                    text_button(
-                        ui,
-                        "copy-net-helper-install",
-                        tr!(ui, "machine.netHelperCopy"),
-                        false,
-                        |s, tx| {
-                            tx.copy("sudo retty-net-helper install");
-                            s.acknowledge(tr!("machine.netHelperCopied"));
-                        },
-                    )
-                    .h(26.)
-                    .px(9.),
-                ),
+                .wrap_anywhere(),
         );
     }
+    box_el = box_el.child(
+        text(tr!(ui, "netState.newTerminalsOnly"))
+            .font(label_font(10.5, 450.))
+            .color(ui.faint)
+            .w_full()
+            .wrap_anywhere(),
+    );
     box_el
 }
 

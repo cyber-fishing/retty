@@ -939,6 +939,21 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 .color(ui.muted)
                 .w_full()
                 .wrap_anywhere(),
+            )
+            .child(
+                text(tr!(
+                    ui,
+                    "netTraffic.forwardStats",
+                    total = mapping.total_connections,
+                    failed = mapping.failed_connections,
+                    tx = crate::network_state::format_bytes(mapping.tx_bytes),
+                    rx = crate::network_state::format_bytes(mapping.rx_bytes)
+                ))
+                .key(format!("forward-traffic-{id}"))
+                .font(label_font(10.5, 450.).mono())
+                .color(ui.faint)
+                .w_full()
+                .wrap_anywhere(),
             );
         if let Some(error) = &mapping.last_error {
             item = item.child(
@@ -1109,32 +1124,9 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                         .wrap_anywhere(),
                 );
             if is_auto {
-                card = card.child(
-                    row()
-                        .w_full()
-                        .gap(6.)
-                        .center_y()
-                        .child(
-                            text("sudo retty-net-helper install")
-                                .font(label_font(11., 500.).mono())
-                                .color(ui.body)
-                                .grow(1.),
-                        )
-                        .child(
-                            text_button(
-                                ui,
-                                "tools-copy-net-helper",
-                                tr!(ui, "machine.netHelperCopy"),
-                                false,
-                                |s, tx| {
-                                    tx.copy("sudo retty-net-helper install");
-                                    s.acknowledge(tr!("machine.netHelperCopied"));
-                                },
-                            )
-                            .h(24.)
-                            .px(8.),
-                        ),
-                );
+                card = card.child(super::tools_network::helper_status_card(
+                    ui, state, machine, online,
+                ));
             }
             block = block.child(card);
         }
@@ -1158,6 +1150,12 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                     .wrap_anywhere(),
             )
     };
+    let terminal_network = machine
+        .filter(|m| !m.is_local())
+        .map(|m| super::tools_network::terminals_network_section(ui, state, m));
+    let traffic = machine
+        .filter(|m| !m.is_local())
+        .and_then(|_| super::tools_network::traffic_section(ui, state, machine_id));
     col()
         .key("tools")
         .w_full()
@@ -1175,7 +1173,9 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 .gap(17.)
                 .child(connection)
                 .children(cfg!(unix).then_some(sharing))
-                .children(show_forwards.then_some(forwards)),
+                .children(show_forwards.then_some(forwards))
+                .children(traffic)
+                .children(terminal_network),
         )
 }
 

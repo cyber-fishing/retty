@@ -29,6 +29,7 @@ mod inbox;
 mod interact;
 mod latency;
 mod manage;
+mod network_state;
 mod notify;
 mod paste;
 #[cfg(unix)]

@@ -7,6 +7,7 @@ mod forms;
 mod icons;
 #[cfg(unix)]
 mod inbox;
+mod net_badge;
 mod panes;
 mod scratchpad;
 mod sidebar;
@@ -15,6 +16,7 @@ mod switcher;
 mod tabs;
 mod theme;
 mod tools;
+mod tools_network;
 
 use forms::panel;
 use icons::*;

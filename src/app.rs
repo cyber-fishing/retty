@@ -4,10 +4,13 @@
 mod drop;
 mod groups;
 mod input;
+mod network;
 #[cfg(unix)]
 mod recovery;
 mod restore;
 mod workspace;
+
+pub use self::network::DaemonSummary;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -253,21 +256,8 @@ pub struct AppState {
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
     pub updater: crate::update::Manager,
+    pub(crate) net_ui: crate::network_state::AppNetworkState,
     last_tools_tick: f64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DaemonSummary {
-    pub build: String,
-    pub short_build: String,
-    pub expected_short_build: String,
-    pub protocol: u32,
-    pub pid: u32,
-    pub platform: String,
-    pub up_to_date: bool,
-    pub can_upgrade: bool,
-    pub upgrading: bool,
-    pub has_payload: bool,
 }
 
 pub struct PendingFileSend {
@@ -638,6 +628,7 @@ impl AppState {
             last_clock: 0.0,
             scratch: TextEdit::new(""),
             updater: crate::update::Manager::new(false),
+            net_ui: Default::default(),
             last_tools_tick: -1.0,
         }
     }
@@ -1211,6 +1202,10 @@ impl AppState {
         }
         changed |= self.poll_latency(clock, tx);
         #[cfg(unix)]
+        {
+            changed |= self.poll_net_helper_exits();
+        }
+        #[cfg(unix)]
         while let Ok(done) = self.file_send_rx.try_recv() {
             changed = true;
             match done.result {
@@ -1568,6 +1563,7 @@ impl AppState {
                 let mappings = self.forwards.list();
                 self.forward_urls
                     .retain(|id, _| mappings.iter().any(|m| m.id == *id));
+                self.tick_network_ui();
                 changed |= self.tools_open || self.forward_urls.len() != before;
             }
         }
