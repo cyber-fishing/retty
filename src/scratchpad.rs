@@ -4,13 +4,14 @@
 //! reply (+ LaTeX math, Mermaid, bundled images), navigated by a collapsible left
 //! Timeline Spine with pinning and anchored by one clean advancing Composer.
 
+mod adopt;
 mod archive;
+mod bridge;
 mod svg;
 #[cfg(unix)]
 use crate::core::agent_pad::TargetGuard;
 use crate::core::agent_pad::{
-    AgentLeaseSource, AgentPadCore, DeliveryPayload, Effect as CoreEffect, Event as CoreEvent,
-    PadKey,
+    AgentLeaseSource, AgentPadCore, DeliveryPayload, Event as CoreEvent, PadKey,
 };
 use crate::terminal::{SharedWaker, wake};
 use rune::{Image, ImageCache, TextEdit};
@@ -821,64 +822,7 @@ impl Scratchpad {
             .collect()
     }
 
-    /// Executes Scratchpad-local effects (`LoadPad`, `SavePad`, `CancelPadUploads`,
-    /// `FetchHistory`, `ClearPadUiState`, `ArchiveError`) and returns remaining App effects.
-    pub(crate) fn apply_pad_effects(&mut self, effects: Vec<CoreEffect>) -> Vec<CoreEffect> {
-        let mut remaining = Vec::new();
-        for effect in effects {
-            match effect {
-                CoreEffect::LoadPad(key) => {
-                    let outcome = self.load_conversation_from_disk(&key);
-                    let follow = self.core.step(CoreEvent::PadLoaded {
-                        conversation: key,
-                        outcome,
-                    });
-                    for e in follow {
-                        if let CoreEffect::ArchiveError(msg) = e {
-                            self.record_archive_error(msg);
-                        } else {
-                            remaining.push(e);
-                        }
-                    }
-                }
-                CoreEffect::SavePad(key) => self.checkpoint_conversation(&key),
-                CoreEffect::CancelPadUploads(key) => self.cancel_pad_uploads(&key),
-                CoreEffect::FetchHistory {
-                    terminal,
-                    conversation,
-                    daemon_session_id,
-                    binding_id,
-                    writer_id,
-                    machine,
-                } => {
-                    #[cfg(unix)]
-                    self.spawn_history_fetch(
-                        terminal,
-                        &conversation,
-                        &daemon_session_id,
-                        &binding_id,
-                        &writer_id,
-                        &machine,
-                    );
-                    #[cfg(not(unix))]
-                    let _ = (
-                        terminal,
-                        conversation,
-                        daemon_session_id,
-                        binding_id,
-                        writer_id,
-                        machine,
-                    );
-                }
-                CoreEffect::ClearPadUiState => self.clear_pad_ui_state(),
-                CoreEffect::ArchiveError(msg) => self.record_archive_error(msg),
-                other => remaining.push(other),
-            }
-        }
-        remaining
-    }
-
-    fn clear_pad_ui_state(&mut self) {
+    pub(super) fn clear_pad_ui_state(&mut self) {
         self.zoom_target = None;
         self.drop_hover = false;
         self.split_drag_start = None;

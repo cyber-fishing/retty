@@ -54,10 +54,12 @@ fn pad_effect_stores(effect: &PadEffect) -> Vec<StoreKind> {
         | PadEffect::ArchiveError(_)
         | PadEffect::FocusTerminal
         | PadEffect::ClearPadUiState
+        | PadEffect::AutoOpenedPad { .. }
         | PadEffect::WakeAfter(_) => vec![StoreKind::LocalUi],
-        PadEffect::LoadPad(_) | PadEffect::SavePad(_) | PadEffect::CancelPadUploads(_) => {
-            vec![StoreKind::DeskScratchpadArchive]
-        }
+        PadEffect::LoadPad(_)
+        | PadEffect::AdoptLocalPad { .. }
+        | PadEffect::SavePad(_)
+        | PadEffect::CancelPadUploads(_) => vec![StoreKind::DeskScratchpadArchive],
         PadEffect::FetchHistory { .. } | PadEffect::StageRemoteDraft { .. } => {
             vec![StoreKind::RemoteNetwork]
         }
@@ -114,9 +116,9 @@ fn all_declarative_core_graphs_satisfy_scc_eq_1_and_store_consistency() {
     check_no_dead_ends(&notify_core_graph()).unwrap();
     check_no_dead_ends(&recovery_core_graph()).unwrap();
     check_no_dead_ends(&overlay_core_graph()).unwrap();
+    check_no_dead_ends(&network_mode_graph()).unwrap();
 }
 
-    check_no_dead_ends(&network_mode_graph()).unwrap();
 // ---------------------------------------------------------------------------
 // 1. AgentPadCore: Multi-Tab Delivery + BlockedArchive Coverage-Guided Walk
 // ---------------------------------------------------------------------------
@@ -177,7 +179,11 @@ impl PadHarness {
         let tid = self.terms[tab_idx].terminal;
         match self.core.attachment(tid) {
             TerminalAttachment::Unbound | TerminalAttachment::PtyOnly { .. } => {
-                DeliveryNode::Unbound
+                if self.core.is_open(tid) {
+                    DeliveryNode::LocalDraft
+                } else {
+                    DeliveryNode::Unbound
+                }
             }
             TerminalAttachment::Conversation { conversation, .. } => {
                 if self.core.is_blocked(conversation) {
@@ -204,8 +210,108 @@ impl PadHarness {
         let mut all_fx = Vec::new();
 
         match edge {
+            DeliveryEdge::OpenLocalDraft => {
+                if self.observe(tab_idx) == DeliveryNode::Unbound {
+                    all_fx.extend(self.core.step(PadEvent::OpenPad {
+                        terminal: tid,
+                        selection_quote: None,
+                    }));
+                }
+            }
+            DeliveryEdge::DeliverLocalDraft => {
+                if self.observe(tab_idx) == DeliveryNode::LocalDraft {
+                    let mut local_term = self.terms[tab_idx].clone();
+                    local_term.is_remote = false;
+                    local_term.hosted_remote = false;
+                    let fx = self.core.step(PadEvent::DeliverDraft(DeliveryRequest {
+                        terminal: local_term,
+                        ui_ready: true,
+                        payload: Self::payload("first prompt"),
+                        deliver_as_file: false,
+                        auto_submit: true,
+                    }));
+                    for e in &fx {
+                        if let PadEffect::PasteAndCommit {
+                            terminal,
+                            writer_id,
+                            as_file,
+                            auto_submit,
+                            ..
+                        } = e
+                        {
+                            self.terms[tab_idx].input_version += 1;
+                            all_fx.extend(self.core.step(PadEvent::PasteCommitted {
+                                terminal: *terminal,
+                                session_instance: self.terms[tab_idx].session_instance,
+                                post_paste_input_version: self.terms[tab_idx].input_version,
+                                writer_id: writer_id.clone(),
+                                as_file: *as_file,
+                                auto_submit: *auto_submit,
+                            }));
+                            // Arm & fire Enter only when no sibling is awaiting enter, or cancel cleanly via next tick.
+                            let sibling_awaiting = (0..3).any(|i| {
+                                i != tab_idx && self.observe(i) == DeliveryNode::AwaitingEnter
+                            });
+                            if !sibling_awaiting {
+                                all_fx.extend(self.core.step(PadEvent::Tick {
+                                    clock: self.clock,
+                                    terminals: self.terms.to_vec(),
+                                }));
+                                self.clock += SUBMIT_DELAY + 0.001;
+                                all_fx.extend(self.core.step(PadEvent::Tick {
+                                    clock: self.clock,
+                                    terminals: self.terms.to_vec(),
+                                }));
+                            } else {
+                                // Clear unbound pending enter via manual input tick without touching siblings.
+                                self.terms[tab_idx].input_version += 1;
+                                all_fx.extend(self.core.step(PadEvent::Tick {
+                                    clock: self.clock,
+                                    terminals: self.terms.to_vec(),
+                                }));
+                            }
+                        }
+                    }
+                    all_fx.extend(fx);
+                }
+            }
+            DeliveryEdge::CloseLocalDraft => {
+                if self.observe(tab_idx) == DeliveryNode::LocalDraft {
+                    all_fx.extend(self.core.step(PadEvent::ClosePad { terminal: tid }));
+                }
+            }
+            DeliveryEdge::UpgradeToConversation => {
+                if self.observe(tab_idx) == DeliveryNode::LocalDraft {
+                    self.next_bid += 1;
+                    let conv_name = format!("upgraded-tab-{tid}-{}", self.next_bid);
+                    let conv = ConversationId::new(&host, &conv_name);
+                    self.agents.insert(
+                        tid,
+                        AgentLeaseSource {
+                            host: host.clone(),
+                            machine: format!("m-{host}"),
+                            agent_id: "ag".into(),
+                            session_id: Some(sid),
+                            conversation_key: Some(conv_name),
+                            binding_id: Some(format!("bid-{}", self.next_bid)),
+                            healthy: true,
+                        },
+                    );
+                    let fx = self.core.step(PadEvent::Sync {
+                        terminals: self.terms.to_vec(),
+                        agents: self.agents.values().cloned().collect(),
+                        focused: Some(tid),
+                        ui_obscured: false,
+                    });
+                    all_fx.extend(fx);
+                    all_fx.extend(self.core.step(PadEvent::PadLoaded {
+                        conversation: conv,
+                        outcome: LoadOutcome::Loaded,
+                    }));
+                }
+            }
             DeliveryEdge::BindAndOpen => {
-                if !self.core.attachment(tid).is_bound() {
+                if self.observe(tab_idx) == DeliveryNode::Unbound {
                     self.next_bid += 1;
                     let conv_name = format!("healthy-tab-{tid}-{}", self.next_bid);
                     let conv = ConversationId::new(&host, &conv_name);
@@ -289,7 +395,7 @@ impl PadHarness {
                 }
             }
             DeliveryEdge::DeliverLocalAuto => {
-                if self.observe(tab_idx) == DeliveryNode::BlockedArchive {
+                if self.observe(tab_idx) != DeliveryNode::Idle {
                     return all_fx;
                 }
                 let mut local_term = self.terms[tab_idx].clone();
@@ -331,7 +437,7 @@ impl PadHarness {
                 all_fx.extend(fx);
             }
             DeliveryEdge::DeliverRemoteAuto => {
-                if self.observe(tab_idx) == DeliveryNode::BlockedArchive {
+                if self.observe(tab_idx) != DeliveryNode::Idle {
                     return all_fx;
                 }
                 let fx = self.core.step(PadEvent::DeliverDraft(DeliveryRequest {
@@ -564,6 +670,32 @@ fn replay_pad_steps(
                         "[GRAPH-STORE FAIL] AgentPadDelivery step={idx}: BlockedArchive emitted SavePad: {e:?}"
                     ));
                 }
+                if before == DeliveryNode::LocalDraft
+                    && step.edge == DeliveryEdge::DeliverLocalDraft
+                    && matches!(e, PadEffect::LoadPad(_) | PadEffect::AdoptLocalPad { .. })
+                {
+                    return Err(format!(
+                        "[GRAPH-STORE FAIL] AgentPadDelivery step={idx}: LocalDraft delivery touched archive: {e:?}"
+                    ));
+                }
+            }
+        }
+
+        // Verify seamless LocalDraft -> Conversation upgrade keeps Scratchpad open and emits AdoptLocalPad.
+        if before == DeliveryNode::LocalDraft && step.edge == DeliveryEdge::UpgradeToConversation {
+            let tid = h.terms[step.tab].terminal;
+            if !h.core.is_open(tid) {
+                return Err(format!(
+                    "[GRAPH-UPGRADE FAIL] AgentPadDelivery step={idx}: UpgradeToConversation closed tab {tid}"
+                ));
+            }
+            if !fx
+                .iter()
+                .any(|e| matches!(e, PadEffect::AdoptLocalPad { terminal, .. } if *terminal == tid))
+            {
+                return Err(format!(
+                    "[GRAPH-UPGRADE FAIL] AgentPadDelivery step={idx}: UpgradeToConversation missed AdoptLocalPad for tab {tid}"
+                ));
             }
         }
 
@@ -3468,6 +3600,7 @@ enum PadTickStep {
 #[derive(Clone, Copy, Debug)]
 enum PadComboOp {
     SetArchiveEnabled(bool),
+    SetAutoOpenOnBind(bool),
     SetSelectionQuote {
         tab: usize,
         kind: PadQuoteKind,
@@ -3479,6 +3612,7 @@ enum PadComboOp {
     Sync {
         modes: [PadBindMode; 3],
         alive_mask: u8,
+        pending_input_mask: u8,
         focused: Option<usize>,
         ui_obscured: bool,
     },
@@ -3534,6 +3668,7 @@ enum PadComboOp {
 fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
     let mut core = AgentPadCore::new();
     let mut archive_enabled = false;
+    let mut auto_open_on_bind = false;
     let mut terms: [TerminalSnapshot; 3] = std::array::from_fn(|i| TerminalSnapshot {
         terminal: i + 1,
         host: if i == 2 { "h2" } else { "h1" }.into(),
@@ -3574,6 +3709,13 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                     next_save = None;
                 }
             }
+            PadComboOp::SetAutoOpenOnBind(en) => {
+                core.set_auto_open_on_bind(en);
+                auto_open_on_bind = en;
+                if core.auto_open_on_bind() != en {
+                    return Err(format!("step={idx}: auto_open_on_bind getter mismatch"));
+                }
+            }
             PadComboOp::SetSelectionQuote { tab, kind } => {
                 let tid = tab + 1;
                 let q = mk_quote(kind);
@@ -3612,6 +3754,7 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
             PadComboOp::Sync {
                 modes,
                 alive_mask,
+                pending_input_mask,
                 focused,
                 ui_obscured,
             } => {
@@ -3619,6 +3762,7 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                 let mut used_convs = HashSet::new();
                 for t in 0..3 {
                     terms[t].alive = (alive_mask & (1 << t)) != 0;
+                    terms[t].has_pending_input = (pending_input_mask & (1 << t)) != 0;
                     let sid = terms[t].daemon_id.clone().unwrap();
                     let host = terms[t].host.clone();
                     match modes[t] {
@@ -3685,18 +3829,37 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                 });
                 let mut expect_focus = false;
                 let mut expect_clear = false;
+                let mut expect_adopt: Vec<(usize, ConversationId)> = Vec::new();
+                let mut expect_auto_open: Vec<usize> = Vec::new();
                 for tid in 1..=3 {
                     let old_att = &old_attachments[&tid];
                     let new_att = core.attachment(tid);
+                    let is_alive = terms[tid - 1].alive;
+                    let seamless = matches!(
+                        (old_att, new_att),
+                        (
+                            TerminalAttachment::Unbound,
+                            TerminalAttachment::PtyOnly { .. }
+                        ) | (
+                            TerminalAttachment::Unbound,
+                            TerminalAttachment::Conversation { .. }
+                        ) | (
+                            TerminalAttachment::PtyOnly { .. },
+                            TerminalAttachment::Conversation { .. }
+                        )
+                    );
                     if old_att != new_att && old_att.is_bound() {
-                        if old_open.contains(&tid) {
-                            open_tabs.remove(&tid);
-                            expect_clear = true;
-                            if focused == Some(tid) && !ui_obscured {
-                                expect_focus = true;
+                        let preserve_open = seamless && is_alive;
+                        if !preserve_open {
+                            if old_open.contains(&tid) {
+                                open_tabs.remove(&tid);
+                                expect_clear = true;
+                                if focused == Some(tid) && !ui_obscured {
+                                    expect_focus = true;
+                                }
                             }
+                            quotes.remove(&tid);
                         }
-                        quotes.remove(&tid);
                         if let TerminalAttachment::Conversation {
                             conversation: old_c,
                             ..
@@ -3706,6 +3869,30 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                             && !blocked.contains(old_c)
                         {
                             dirty.remove(old_c);
+                        }
+                    }
+                    if !is_alive && open_tabs.remove(&tid) {
+                        quotes.remove(&tid);
+                        expect_clear = true;
+                        if focused == Some(tid) && !ui_obscured {
+                            expect_focus = true;
+                        }
+                    }
+                    if old_att != new_att {
+                        if seamless && let Some(conv) = new_att.conversation() {
+                            expect_adopt.push((tid, conv.clone()));
+                        }
+                        if auto_open_on_bind
+                            && matches!(old_att, TerminalAttachment::Unbound)
+                            && new_att.is_bound()
+                            && focused == Some(tid)
+                            && !ui_obscured
+                            && !open_tabs.contains(&tid)
+                            && is_alive
+                            && !terms[tid - 1].has_pending_input
+                        {
+                            open_tabs.insert(tid);
+                            expect_auto_open.push(tid);
                         }
                     }
                     if !matches!(
@@ -3726,6 +3913,33 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                 if got_focus != expect_focus || got_clear != expect_clear {
                     return Err(format!(
                         "step={idx}: Sync UI effects mismatch: focus={got_focus}/{expect_focus} clear={got_clear}/{expect_clear} fx={fx:?}"
+                    ));
+                }
+                let got_adopt: Vec<(usize, ConversationId)> = fx
+                    .iter()
+                    .filter_map(|e| match e {
+                        PadEffect::AdoptLocalPad {
+                            terminal,
+                            conversation,
+                        } => Some((*terminal, conversation.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                if got_adopt != expect_adopt {
+                    return Err(format!(
+                        "step={idx}: Sync AdoptLocalPad mismatch got={got_adopt:?} expected={expect_adopt:?}"
+                    ));
+                }
+                let got_auto_open: Vec<usize> = fx
+                    .iter()
+                    .filter_map(|e| match e {
+                        PadEffect::AutoOpenedPad { terminal } => Some(*terminal),
+                        _ => None,
+                    })
+                    .collect();
+                if got_auto_open != expect_auto_open {
+                    return Err(format!(
+                        "step={idx}: Sync AutoOpenedPad mismatch got={got_auto_open:?} expected={expect_auto_open:?}"
                     ));
                 }
             }
@@ -3754,15 +3968,13 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                     terminal: tid,
                     selection_quote: q.clone(),
                 });
-                if core.attachment(tid).is_bound() {
-                    open_tabs.insert(tid);
-                    match q {
-                        Some(text) if !text.trim().is_empty() => {
-                            quotes.insert(tid, text);
-                        }
-                        _ => {
-                            quotes.remove(&tid);
-                        }
+                open_tabs.insert(tid);
+                match q {
+                    Some(text) if !text.trim().is_empty() => {
+                        quotes.insert(tid, text);
+                    }
+                    _ => {
+                        quotes.remove(&tid);
                     }
                 }
             }
@@ -3795,10 +4007,7 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                     attachment_names: Vec::new(),
                 };
                 // Check current_staging_guard gate invariant before delivering!
-                let expect_guard = terms[tab].alive
-                    && ui_ready
-                    && open_tabs.contains(&tid)
-                    && core.attachment(tid).writer_id().is_some();
+                let expect_guard = terms[tab].alive && ui_ready && open_tabs.contains(&tid);
                 if core
                     .current_staging_guard(Some(&terms[tab]), ui_ready, Some(&p))
                     .is_some()
@@ -3828,9 +4037,9 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                     if fx != vec![PadEffect::Acknowledge(AckKind::Staging)] {
                         return Err(format!("step={idx}: busy staging Deliver got {fx:?}"));
                     }
-                } else if core.attachment(tid).writer_id().is_none() || !terms[tab].alive {
+                } else if !terms[tab].alive {
                     if fx != vec![PadEffect::Warn(WarnKind::NoTerminal)] {
-                        return Err(format!("step={idx}: dead/unbound Deliver got {fx:?}"));
+                        return Err(format!("step={idx}: dead Deliver got {fx:?}"));
                     }
                 } else if has_pending_input || awaiting_fire_at.contains_key(&tid) {
                     if fx != vec![PadEffect::Warn(WarnKind::PromptBusy)] {
@@ -3888,12 +4097,9 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                 let writer = if stale_writer {
                     "stale-writer".to_owned()
                 } else {
-                    core.attachment(tid)
-                        .writer_id()
-                        .unwrap_or("none")
-                        .to_owned()
+                    core.attachment(tid).effective_writer_id().to_owned()
                 };
-                let matched = core.attachment(tid).writer_id() == Some(writer.as_str());
+                let matched = core.attachment(tid).effective_writer_id() == writer.as_str();
                 let fx = core.step(PadEvent::PasteCommitted {
                     terminal: tid,
                     session_instance: terms[tab].session_instance,
@@ -3998,7 +4204,7 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                     let t = &terms[tid - 1];
                     let valid = t.alive
                         && t.session_instance == guard.session_instance
-                        && core.attachment(tid).writer_id() == Some(guard.writer_id.as_str());
+                        && core.attachment(tid).effective_writer_id() == guard.writer_id.as_str();
                     if !valid {
                         pruned_staged.push(tid);
                     }
@@ -4014,7 +4220,7 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                     if !awaiting_fire_at.contains_key(&tid) {
                         continue;
                     }
-                    if !t.alive || core.attachment(tid).writer_id().is_none() {
+                    if !t.alive {
                         awaiting_fire_at.remove(&tid);
                         continue;
                     }
@@ -4115,7 +4321,11 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
         if core.all_attachments().len() != bound_count {
             return Err(format!("step={idx}: all_attachments len mismatch"));
         }
-        if core.needs_sync(false) != (bound_count > 0) || !core.needs_sync(true) {
+        let delivery_count = staged.len() + awaiting_fire_at.len();
+        if core.needs_sync(false)
+            != (bound_count > 0 || !open_tabs.is_empty() || delivery_count > 0)
+            || !core.needs_sync(true)
+        {
             return Err(format!("step={idx}: needs_sync mismatch"));
         }
         if core.open_tabs() != &open_tabs {
@@ -4125,7 +4335,6 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                 open_tabs
             ));
         }
-        let delivery_count = staged.len() + awaiting_fire_at.len();
         if core.all_deliveries().len() != delivery_count {
             return Err(format!(
                 "step={idx}: all_deliveries len mismatch core={} model={delivery_count}",
@@ -4149,6 +4358,9 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                     binding_id,
                     ..
                 } => {
+                    if core.attachment(tid).writer_id() != Some(binding_id.as_str()) {
+                        return Err(format!("step={idx}: writer_id({tid}) conv mismatch"));
+                    }
                     if !core.matches_scope(
                         tid,
                         &conversation.host,
@@ -4170,7 +4382,27 @@ fn replay_pad_combo(ops: &[PadComboOp]) -> Result<(), String> {
                         ));
                     }
                 }
-                TerminalAttachment::Unbound | TerminalAttachment::PtyOnly { .. } => {
+                TerminalAttachment::PtyOnly { agent_id, .. } => {
+                    if core.attachment(tid).writer_id() != Some(agent_id.as_str()) {
+                        return Err(format!("step={idx}: writer_id({tid}) pty mismatch"));
+                    }
+                    if !core.matches_scope(tid, "h1", None)
+                        || core.matches_scope(tid, "h1", Some("c-0"))
+                    {
+                        return Err(format!(
+                            "step={idx}: matches_scope({tid}) non-conv mismatch"
+                        ));
+                    }
+                    if core.accepts_history(tid, "any").is_some() {
+                        return Err(format!(
+                            "step={idx}: accepts_history on non-conv returned Some"
+                        ));
+                    }
+                }
+                TerminalAttachment::Unbound => {
+                    if core.attachment(tid).writer_id().is_some() {
+                        return Err(format!("step={idx}: writer_id({tid}) unbound must be None"));
+                    }
                     if !core.matches_scope(tid, "h1", None)
                         || core.matches_scope(tid, "h1", Some("c-0"))
                     {
@@ -4203,23 +4435,35 @@ fn agent_pad_randomized_combination_walk_with_ddmin() {
                 1 => PadQuoteKind::Whitespace,
                 v => PadQuoteKind::Text(v as u8),
             };
-            let op = match rng.gen_range(18) {
+            let op = match rng.gen_range(19) {
                 0 => PadComboOp::SetArchiveEnabled(rng.gen_range(3) != 0),
                 1 => PadComboOp::SetSelectionQuote { tab, kind: quote },
                 2 => PadComboOp::TakeSelectionQuote { tab },
                 3 => PadComboOp::MarkAllBoundDirty,
                 4..=5 => {
                     let mk_mode = |rng: &mut Rng| match rng.gen_range(5) {
-                        0 => PadBindMode::Unbound,
-                        1 => PadBindMode::PtyOnly,
-                        v => PadBindMode::Conv((v - 2) as u8),
+                        0 | 1 => PadBindMode::Unbound,
+                        2 => PadBindMode::PtyOnly,
+                        v => PadBindMode::Conv((v - 3) as u8),
+                    };
+                    let modes = if rng.gen_range(3) == 0 {
+                        // Pure unbound world so dead_open isolation on focused/unfocused/obscured
+                        // tabs is exercised without sibling bound-tab FocusTerminal masking it.
+                        [PadBindMode::Unbound; 3]
+                    } else {
+                        [mk_mode(&mut rng), mk_mode(&mut rng), mk_mode(&mut rng)]
                     };
                     PadComboOp::Sync {
-                        modes: [mk_mode(&mut rng), mk_mode(&mut rng), mk_mode(&mut rng)],
-                        alive_mask: if rng.gen_range(4) == 0 {
+                        modes,
+                        alive_mask: if rng.gen_range(3) == 0 {
                             rng.gen_range(8) as u8
                         } else {
                             0b111
+                        },
+                        pending_input_mask: if rng.gen_range(3) == 0 {
+                            rng.gen_range(8) as u8
+                        } else {
+                            0
                         },
                         focused: (rng.gen_range(4) > 0).then(|| 1 + rng.gen_range(3)),
                         ui_obscured: rng.gen_range(2) == 0,
@@ -4273,6 +4517,7 @@ fn agent_pad_randomized_combination_walk_with_ddmin() {
                         })
                     }
                 }
+                17 => PadComboOp::SetAutoOpenOnBind(rng.gen_range(2) == 0),
                 _ => {
                     if rng.gen_range(2) == 0 {
                         PadComboOp::FlushAll

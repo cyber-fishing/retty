@@ -521,7 +521,7 @@ impl AppState {
         let notify_sound_enabled = config.notify_sound;
         let reply_prefs = config.effective_reply_prefs(config.appearance.language.messages());
         let mut scratchpad = crate::scratchpad::Scratchpad::new(Default::default());
-        scratchpad.set_reply_prefs(reply_prefs);
+        scratchpad.configure(reply_prefs, config.auto_open_scratchpad);
         #[cfg(unix)]
         let (file_send_tx, file_send_rx) = std::sync::mpsc::channel();
         #[cfg(unix)]

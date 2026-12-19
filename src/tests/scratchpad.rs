@@ -96,6 +96,8 @@ fn managed_state() -> (PadDaemon, AppState) {
 #[test]
 fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_layouts() {
     let (daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
     let tab_id = state.focused_id().unwrap();
     let sample = "# Experiment Report\n\n\
         Inline math $E = mc^2$ and display:\n\n\
@@ -271,7 +273,9 @@ fn tab_owned_timeline_embeds_under_tab_bar_supports_spine_pin_quote_and_three_la
 #[cfg(unix)]
 #[test]
 fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
-    let (daemon, state) = managed_state();
+    let (daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
     let sock = daemon.sock.clone();
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -300,9 +304,9 @@ fn multiple_tabs_isolate_ai_messages_drafts_view_state_and_injection_targets() {
     }));
 
     daemon.bind(&mut rt, tab_a);
-    assert!(rt.find("tab-view-scratchpad").is_none());
-    rt.update(|s, _| s.open_scratchpad());
-    assert!(!rt.state.scratchpad_open());
+    // Option A: live unbound tab_b already exposes the Scratchpad switch even before registration.
+    assert!(rt.find("tab-view-scratchpad").is_some());
+    assert!(rt.state.registered_scope(tab_b).is_none());
     daemon.bind(&mut rt, tab_b);
     assert!(rt.state.registered_scope(tab_a).is_some());
     // Both Agents push notes tagged with their respective RETTY_SESSION IDs.
@@ -462,19 +466,20 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
     let tab_id = state.focused_id().unwrap();
     let mut rt = runtime(state);
     rt.frame(0.0);
-    daemon.bind(&mut rt, tab_id);
     type_text(&mut rt, "printf '\\033[?2004h'");
     rt.key(KeyEvent::from(Key::Enter));
     assert!(wait(&mut rt, |s| {
         s.focused_session()
             .is_some_and(|sess| sess.screen().bracketed_paste())
     }));
+    daemon.bind(&mut rt, tab_id);
+    // Option B: binding an Agent to the focused idle terminal auto-opens Scratchpad.
+    assert!(rt.state.scratchpad_open());
 
     // Drop a real local PNG image into this tab's Scratchpad and compose a clean draft.
     let dir = tempfile::tempdir().unwrap();
     let png = dir.path().join("chart.png");
     std::fs::write(&png, include_bytes!("../../assets/tray-18.png")).unwrap();
-    rt.update(|s, _| s.open_scratchpad());
     rt.frame(0.2);
     rt.update(|s, _| s.drop_scratchpad_files(vec![png.clone()]));
     rt.frame(0.2);
@@ -574,6 +579,8 @@ fn scratchpad_clean_injection_waits_for_enter_retains_draft_history_and_handles_
 #[test]
 fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() {
     let (daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
     let sock = daemon.sock.clone();
     let tab_id = state.focused_id().unwrap();
     state.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new("WIP user reply");
@@ -810,7 +817,7 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
     rt.update(|s, _| s.open_scratchpad());
     rt.frame(0.3);
     assert!(rt.find("scratchpad-agent-badge").is_none());
-    assert!(!rt.state.scratchpad_open());
+    assert!(rt.state.scratchpad_open());
 
     rt.update(|s, _| {
         s.open_update_settings();
@@ -838,7 +845,7 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
 }
 
 #[test]
-fn unregistered_terminal_has_no_scratchpad_or_bypass() {
+fn unregistered_terminal_opens_local_scratchpad_without_agent_unread_badge() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.);
     let id = rt.state.focused_id().unwrap();
@@ -847,19 +854,24 @@ fn unregistered_terminal_has_no_scratchpad_or_bypass() {
             .push_test_note(id, "pending", "not a registration");
     });
     rt.frame(0.2);
-    assert!(rt.find("tab-view-scratchpad").is_none());
-    assert!(rt.find("tab-view-terminal").is_none());
+    // Live unbound terminals expose the Scratchpad switch immediately, while unread
+    // badges stay scoped strictly to bound Agents.
+    assert!(rt.find("tab-view-scratchpad").is_some());
+    assert!(rt.find("tab-view-terminal").is_some());
     assert_eq!(rt.state.scratchpad_unread_for_tab(id), 0);
     rt.update(|s, _| s.open_scratchpad());
-    rt.frame(0.1);
-    assert!(!rt.state.scratchpad_open());
-    assert!(rt.find("tab-scratchpad-layer").is_none());
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad_open());
+    assert!(rt.find("tab-scratchpad-layer").is_some());
+    assert!(rt.find("scratchpad-agent-badge").is_none());
 }
 
 #[cfg(unix)]
 #[test]
 fn revoke_closes_only_bound_view_preserves_quote_and_never_submits_multiline() {
-    let (daemon, state) = managed_state();
+    let (daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
     let mut rt = runtime(state);
     rt.frame(0.);
     let id = rt.state.focused_id().unwrap();
@@ -887,7 +899,7 @@ fn revoke_closes_only_bound_view_preserves_quote_and_never_submits_multiline() {
         .unregister_agent("demo", sid)
         .unwrap();
     assert!(wait(&mut rt, |s| !s.scratchpad.is_open(id)));
-    assert!(rt.find("tab-view-scratchpad").is_none());
+    assert!(rt.find("tab-view-scratchpad").is_some());
     assert!(rt.find("tab-scratchpad-layer").is_none());
     assert!(rt.state.terminal_active());
     daemon.bind(&mut rt, id);
@@ -909,12 +921,13 @@ fn revoke_closes_only_bound_view_preserves_quote_and_never_submits_multiline() {
 #[test]
 fn randomized_session_transitions_match_the_two_tab_model() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum View {
-        Unbound,
-        Terminal,
-        Draft,
+    struct TabModel {
+        bound: bool,
+        open: bool,
     }
-    let (daemon, state) = managed_state();
+    let (daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
     let mut rt = runtime(state);
     rt.frame(0.);
     let first = rt.state.focused_id().unwrap();
@@ -922,7 +935,11 @@ fn randomized_session_transitions_match_the_two_tab_model() {
     rt.frame(0.2);
     let tabs = [first, rt.state.focused_id().unwrap()];
     let mut focused = 1;
-    let mut model = [View::Unbound; 2];
+    let mut auto_open = false;
+    let mut model = [TabModel {
+        bound: false,
+        open: false,
+    }; 2];
     let mut drafts = [String::new(), String::new()];
     let seed = std::env::var("RETTY_FUZZ_SEED")
         .ok()
@@ -936,12 +953,14 @@ fn randomized_session_transitions_match_the_two_tab_model() {
     for step in 0..steps {
         let index = rng.range(2);
         let id = tabs[index];
-        let action = rng.range(6);
+        let action = rng.range(7);
         match action {
             0 => {
+                let was_bound = model[index].bound;
                 daemon.bind(&mut rt, id);
-                if model[index] == View::Unbound {
-                    model[index] = View::Terminal;
+                model[index].bound = true;
+                if auto_open && !was_bound && focused == index {
+                    model[index].open = true;
                 }
             }
             1 => {
@@ -954,7 +973,10 @@ fn randomized_session_transitions_match_the_two_tab_model() {
                     wait(&mut rt, |s| s.registered_scope(id).is_none()),
                     "seed {seed}, step {step}"
                 );
-                model[index] = View::Unbound;
+                if model[index].bound {
+                    model[index].open = false;
+                }
+                model[index].bound = false;
             }
             2 => {
                 rt.update(|s, _| s.activate_terminal(id));
@@ -962,46 +984,36 @@ fn randomized_session_transitions_match_the_two_tab_model() {
             }
             3 => {
                 rt.update(|s, _| s.toggle_scratchpad());
-                model[focused] = match model[focused] {
-                    View::Unbound => View::Unbound,
-                    View::Terminal => View::Draft,
-                    View::Draft => View::Terminal,
-                };
+                model[focused].open = !model[focused].open;
             }
-            4 if model[focused] == View::Draft => {
+            4 if model[focused].open => {
                 drafts[focused] = format!("tab {focused} step {step}");
                 rt.update(|s, _| {
                     s.scratchpad.pad_mut(tabs[focused]).composer.edit =
                         rune::TextEdit::new(&drafts[focused])
                 });
             }
+            5 => {
+                auto_open = !auto_open;
+                rt.update(|s, _| {
+                    s.config.auto_open_scratchpad = auto_open;
+                    s.scratchpad.core.set_auto_open_on_bind(auto_open);
+                });
+            }
             _ => {
                 rt.update(|s, _| s.open_scratchpad());
-                if model[focused] != View::Unbound {
-                    model[focused] = View::Draft;
-                }
+                model[focused].open = true;
             }
         }
         rt.frame(0.12);
-        let trace =
-            format!("seed {seed}, step {step}, action {action}, tab {index}, model {model:?}");
+        let trace = format!(
+            "seed {seed}, step {step}, action {action}, tab {index}, auto_open {auto_open}, model {model:?}"
+        );
         assert_eq!(rt.state.focused_id(), Some(tabs[focused]), "{trace}");
-        assert_eq!(
-            rt.find("tab-view-scratchpad").is_some(),
-            model[focused] != View::Unbound,
-            "{trace}"
-        );
-        assert_eq!(
-            rt.state.scratchpad_open(),
-            model[focused] == View::Draft,
-            "{trace}"
-        );
+        assert!(rt.find("tab-view-scratchpad").is_some(), "{trace}");
+        assert_eq!(rt.state.scratchpad_open(), model[focused].open, "{trace}");
         for (i, &tab) in tabs.iter().enumerate() {
-            assert_eq!(
-                rt.state.scratchpad.is_open(tab),
-                model[i] == View::Draft,
-                "{trace}"
-            );
+            assert_eq!(rt.state.scratchpad.is_open(tab), model[i].open, "{trace}");
             assert_eq!(
                 rt.state.scratchpad.pad(tab).composer.edit.text,
                 drafts[i],
@@ -1018,7 +1030,6 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
     let mut rt = runtime(state);
     rt.frame(0.);
     let id = rt.state.focused_id().unwrap();
-    daemon.bind(&mut rt, id);
     let mode_key = KeyEvent {
         key: Key::Command('e'),
         mods: rune::Mods {
@@ -1029,6 +1040,14 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
         },
     };
     let previous = rt.state.focused_session().unwrap().input_version();
+    // Binding an Agent auto-opens Scratchpad and focuses its editor.
+    daemon.bind(&mut rt, id);
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad_open());
+    // Cmd+Shift+E toggles to terminal and back to Scratchpad cleanly.
+    rt.key(mode_key.clone());
+    rt.frame(0.2);
+    assert!(rt.state.terminal_active());
     rt.key(mode_key.clone());
     rt.frame(0.2);
     rt.frame(0.1);
@@ -1365,7 +1384,8 @@ fn restart_on_a_different_pty_keeps_an_archived_conversation_after_note_eviction
     let pad = rt.state.scratchpad.pad(b);
     assert_eq!(pad.composer.edit.text, "unsent");
     assert_eq!(pad.composer.attachments[0].source_path, path);
-    assert!(!rt.state.scratchpad.is_open(b));
+    // Option B: resuming a conversation on the focused terminal auto-opens Scratchpad.
+    assert!(rt.state.scratchpad.is_open(b));
     let steps = rt
         .state
         .scratchpad
@@ -1578,5 +1598,145 @@ fn scratchpad_renders_text_inside_local_and_daemon_svg_images() {
     assert!(
         typed_ink > 250,
         "typed Composer SVG <text> must render visible glyph ink, got {typed_ink} px"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unbound_scratchpad_sends_first_prompt_and_seamlessly_adopts_on_agent_bind() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let tab_id = rt.state.focused_id().unwrap();
+    assert!(rt.state.registered_scope(tab_id).is_none());
+
+    // Option A: live unbound terminal exposes Scratchpad immediately.
+    assert!(rt.find("tab-view-scratchpad").is_some());
+    press_button(&mut rt, "tab-view-scratchpad");
+    rt.frame(0.3);
+    assert!(rt.state.scratchpad_open());
+    assert!(rt.find("tab-scratchpad-layer").is_some());
+
+    // User sends their very first prompt BEFORE any Agent hook has registered.
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new("echo FIRST_UNBOUND_TURN");
+    });
+    rt.frame(0.2);
+    press_button(&mut rt, "scratchpad-inject");
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad_open());
+    assert!(wait(&mut rt, |s| {
+        !s.has_pending_submits() && screen(s).contains("FIRST_UNBOUND_TURN")
+    }));
+    // Zero disk archive written while unbound.
+    let archive_dir = daemon._dir.path().join("scratchpads");
+    assert!(
+        !archive_dir.exists() || std::fs::read_dir(&archive_dir).unwrap().next().is_none(),
+        "unbound LocalDraft must never write scratchpads/ archive files"
+    );
+
+    // User begins typing a follow-up draft while waiting for the Agent to bind.
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new("WIP_FOLLOWUP_DRAFT");
+    });
+
+    // Agent now fires SessionStart (Unbound -> Conversation) after receiving turn #1.
+    let bound = daemon.identify(&mut rt, tab_id, Some("conv-seamless"));
+    rt.frame(0.2);
+    assert!(
+        rt.state.scratchpad_open(),
+        "upgrading Unbound -> Conversation must keep an already-open Scratchpad OPEN"
+    );
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        "WIP_FOLLOWUP_DRAFT",
+        "pre-bound Composer draft must be adopted seamlessly"
+    );
+    let scope = rt.state.registered_scope(tab_id).unwrap();
+    let steps_before = rt.state.scratchpad.timeline_for(&scope);
+    assert_eq!(steps_before.len(), 1);
+    assert_eq!(
+        steps_before[0].user_text.as_deref(),
+        Some("echo FIRST_UNBOUND_TURN")
+    );
+
+    // Agent's reply pairs directly onto the adopted Step #1!
+    retty_daemon::Client::post_bound_note(
+        &daemon.sock,
+        "Turn 1 Reply".into(),
+        bound.session_id,
+        bound.binding_id,
+        Some("echo FIRST_UNBOUND_TURN".into()),
+        "Adopted seamlessly.",
+        &mut [],
+    )
+    .unwrap();
+    assert!(wait(&mut rt, |s| {
+        let steps = s.scratchpad.timeline_for(&scope);
+        steps.len() == 1 && steps[0].notes.len() == 1
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_open_scratchpad_opens_on_initial_bind_and_respects_setting_and_focus() {
+    let (daemon, state) = managed_state();
+    assert!(state.config.auto_open_scratchpad);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let tab_a = rt.state.focused_id().unwrap();
+    rt.update(|s, _| s.add_terminal());
+    rt.frame(0.2);
+    let tab_b = rt.state.focused_id().unwrap();
+    assert_eq!(rt.state.focused_id(), Some(tab_b));
+
+    // 1. Background tab binding must NOT steal focus or auto-open the focused tab.
+    daemon.bind(&mut rt, tab_a);
+    assert!(!rt.state.scratchpad.is_open(tab_a));
+    assert!(!rt.state.scratchpad_open());
+
+    // 2. Focused tab binding while obscured by Settings panel must NOT auto-open.
+    rt.update(|s, _| s.open_update_settings());
+    rt.frame(0.2);
+    daemon.bind(&mut rt, tab_b);
+    assert!(!rt.state.scratchpad.is_open(tab_b));
+    press_button(&mut rt, "close-panel");
+    rt.frame(0.2);
+    assert!(!rt.state.scratchpad_open());
+
+    // 3. Focused, unobscured idle tab auto-opens Scratchpad immediately on initial bind.
+    rt.update(|s, _| s.add_terminal());
+    rt.frame(0.2);
+    let tab_c = rt.state.focused_id().unwrap();
+    daemon.identify(&mut rt, tab_c, Some("conv-auto"));
+    assert!(
+        rt.state.scratchpad_open(),
+        "initial bind on focused unobscured terminal must auto-open Scratchpad"
+    );
+
+    // Manually returning to Terminal view stays closed on subsequent frames.
+    press_button(&mut rt, "tab-view-terminal");
+    rt.frame(0.3);
+    assert!(!rt.state.scratchpad_open());
+
+    // 4. Turning off the Settings -> General switch disables auto-open on new binds.
+    rt.update(|s, _| s.open_update_settings());
+    rt.frame(0.3);
+    let (px, py) = rt.find("panel").expect("Settings panel");
+    rt.wheel_event(rune::WheelEvent::new(0.0, -360.0).at(px, py));
+    rt.frame(0.2);
+    assert!(rt.find("setting-auto-open-scratchpad").is_some());
+    press_button(&mut rt, "setting-auto-open-scratchpad");
+    rt.frame(0.2);
+    rt.update(|s, _| assert!(s.save_settings()));
+    assert!(!rt.state.config.auto_open_scratchpad);
+
+    rt.update(|s, _| s.add_terminal());
+    rt.frame(0.2);
+    let tab_d = rt.state.focused_id().unwrap();
+    daemon.identify(&mut rt, tab_d, Some("conv-manual"));
+    assert!(
+        !rt.state.scratchpad_open(),
+        "disabling auto_open_scratchpad must prevent auto-opening on bind"
     );
 }

@@ -1408,7 +1408,12 @@ fn composer_panel(
     let mut inject_help = tr!(ui, "scratchpad.injectHelp").to_owned();
     if let Some(target) = session_label(ui, state, session_id) {
         inject_help.push('\n');
-        inject_help.push_str(&tr!(ui, "scratchpad.targetHelp", target = target));
+        let help = if state.registered_scope(session_id).is_some() {
+            tr!(ui, "scratchpad.targetHelp", target = target)
+        } else {
+            tr!(ui, "scratchpad.targetHelpLocal", target = target)
+        };
+        inject_help.push_str(&help);
     }
     let mut footer = row()
         .key("scratchpad-composer-footer")

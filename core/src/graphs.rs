@@ -41,23 +41,22 @@ pub fn agent_pad_attachment_graph() -> GraphSpec<AttachmentNode, AttachmentEdge>
             NodeSpec {
                 node: AttachmentNode::Unbound,
                 label: "Unbound",
-                allowed_writes: &[StoreKind::LocalUi],
-                forbidden_writes: &[
-                    StoreKind::DeskConfig,
-                    StoreKind::DeskScratchpadArchive,
+                allowed_writes: &[
+                    StoreKind::LocalUi,
                     StoreKind::PtyBytes,
                     StoreKind::RemoteNetwork,
                 ],
+                forbidden_writes: &[StoreKind::DeskConfig, StoreKind::DeskScratchpadArchive],
             },
             NodeSpec {
                 node: AttachmentNode::PtyOnly,
                 label: "PtyOnly",
-                allowed_writes: &[StoreKind::LocalUi, StoreKind::PtyBytes],
-                forbidden_writes: &[
-                    StoreKind::DeskConfig,
-                    StoreKind::DeskScratchpadArchive,
+                allowed_writes: &[
+                    StoreKind::LocalUi,
+                    StoreKind::PtyBytes,
                     StoreKind::RemoteNetwork,
                 ],
+                forbidden_writes: &[StoreKind::DeskConfig, StoreKind::DeskScratchpadArchive],
             },
             NodeSpec {
                 node: AttachmentNode::Conversation,
@@ -125,6 +124,7 @@ pub fn agent_pad_attachment_graph() -> GraphSpec<AttachmentNode, AttachmentEdge>
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeliveryNode {
     Unbound,
+    LocalDraft,
     Idle,
     BlockedArchive,
     StagingRemote,
@@ -133,6 +133,10 @@ pub enum DeliveryNode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeliveryEdge {
+    OpenLocalDraft,
+    DeliverLocalDraft,
+    CloseLocalDraft,
+    UpgradeToConversation,
     BindAndOpen,
     LoadCorruptArchive,
     SwitchHealthyConv,
@@ -146,7 +150,11 @@ pub enum DeliveryEdge {
     RevokeOrClose,
 }
 
-pub const ALL_DELIVERY_EDGES: [DeliveryEdge; 11] = [
+pub const ALL_DELIVERY_EDGES: [DeliveryEdge; 15] = [
+    DeliveryEdge::OpenLocalDraft,
+    DeliveryEdge::DeliverLocalDraft,
+    DeliveryEdge::CloseLocalDraft,
+    DeliveryEdge::UpgradeToConversation,
     DeliveryEdge::BindAndOpen,
     DeliveryEdge::LoadCorruptArchive,
     DeliveryEdge::SwitchHealthyConv,
@@ -173,6 +181,16 @@ pub fn agent_pad_delivery_graph() -> GraphSpec<DeliveryNode, DeliveryEdge> {
                     StoreKind::PtyBytes,
                     StoreKind::RemoteNetwork,
                 ],
+            },
+            NodeSpec {
+                node: DeliveryNode::LocalDraft,
+                label: "LocalDraft",
+                allowed_writes: &[
+                    StoreKind::LocalUi,
+                    StoreKind::PtyBytes,
+                    StoreKind::RemoteNetwork,
+                ],
+                forbidden_writes: &[StoreKind::DeskScratchpadArchive, StoreKind::DeskConfig],
             },
             NodeSpec {
                 node: DeliveryNode::Idle,
@@ -220,8 +238,36 @@ pub fn agent_pad_delivery_graph() -> GraphSpec<DeliveryNode, DeliveryEdge> {
         edges: vec![
             EdgeSpec {
                 from: DeliveryNode::Unbound,
+                edge: DeliveryEdge::OpenLocalDraft,
+                label: "OpenPad (unbound live terminal, zero disk archive)",
+                to: DeliveryNode::LocalDraft,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: DeliveryNode::LocalDraft,
+                edge: DeliveryEdge::DeliverLocalDraft,
+                label: "DeliverDraft(unbound) -> Paste + Enter (zero archive)",
+                to: DeliveryNode::LocalDraft,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: DeliveryNode::LocalDraft,
+                edge: DeliveryEdge::UpgradeToConversation,
+                label: "Sync(conv) -> keep open + AdoptLocalPad + LoadPad",
+                to: DeliveryNode::Idle,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: DeliveryNode::LocalDraft,
+                edge: DeliveryEdge::CloseLocalDraft,
+                label: "ClosePad / TerminalClosed",
+                to: DeliveryNode::Unbound,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: DeliveryNode::Unbound,
                 edge: DeliveryEdge::BindAndOpen,
-                label: "Sync + PadLoaded(Ok) + OpenPad",
+                label: "Sync + PadLoaded(Ok) + OpenPad / AutoOpen",
                 to: DeliveryNode::Idle,
                 is_fault: false,
             },
@@ -1053,21 +1099,6 @@ pub fn overlay_core_graph() -> GraphSpec<OverlayNode, OverlayEdge> {
     }
 }
 
-/// Authoritative Mermaid blocks verified for zero drift against `docs/architecture.md`.
-pub fn architecture_mermaid_blocks() -> Vec<(&'static str, String)> {
-    vec![
-        (
-            "agent_pad_attachment",
-            agent_pad_attachment_graph().to_mermaid(),
-        ),
-        (
-            "agent_pad_delivery",
-            agent_pad_delivery_graph().to_mermaid(),
-        ),
-        ("recovery_core", recovery_core_graph().to_mermaid()),
-        ("overlay_core", overlay_core_graph().to_mermaid()),
-    ]
-}
 // ---------------------------------------------------------------------------
 // 8. NetworkModeCore Graph (eBPF -> Env Fallback, Explicit TUN)
 // ---------------------------------------------------------------------------
@@ -1219,4 +1250,19 @@ pub fn network_mode_graph() -> GraphSpec<NetworkNode, NetworkEdge> {
     }
 }
 
+/// Authoritative Mermaid blocks verified for zero drift against `docs/architecture.md`.
+pub fn architecture_mermaid_blocks() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "agent_pad_attachment",
+            agent_pad_attachment_graph().to_mermaid(),
+        ),
+        (
+            "agent_pad_delivery",
+            agent_pad_delivery_graph().to_mermaid(),
+        ),
+        ("recovery_core", recovery_core_graph().to_mermaid()),
+        ("overlay_core", overlay_core_graph().to_mermaid()),
         ("network_mode", network_mode_graph().to_mermaid()),
+    ]
+}

@@ -125,6 +125,18 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         ))
+        .child(switch(
+            ui,
+            "setting-auto-open-scratchpad",
+            tr!(ui, "settings.autoOpenScratchpad"),
+            tr!(ui, "settings.autoOpenScratchpadHelp"),
+            form.auto_open_scratchpad,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.auto_open_scratchpad = !f.auto_open_scratchpad;
+                }
+            },
+        ))
         .child(agent_skill_card(ui))
         .child(reply_prefs_card(ui, form))
         .child(registered_agents_card(ui, state))

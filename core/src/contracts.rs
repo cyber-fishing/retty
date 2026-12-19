@@ -58,11 +58,13 @@ fn agent_pad_effect_radius(effect: &Effect) -> BlastRadius {
         | Effect::ArchiveError(_)
         | Effect::FocusTerminal
         | Effect::ClearPadUiState
+        | Effect::AutoOpenedPad { .. }
         | Effect::WakeAfter(_) => BlastRadius::L1LocalUi,
 
-        Effect::LoadPad(_) | Effect::SavePad(_) | Effect::CancelPadUploads(_) => {
-            BlastRadius::L2LocalPersistence
-        }
+        Effect::LoadPad(_)
+        | Effect::AdoptLocalPad { .. }
+        | Effect::SavePad(_)
+        | Effect::CancelPadUploads(_) => BlastRadius::L2LocalPersistence,
 
         Effect::FetchHistory { .. }
         | Effect::StageRemoteDraft { .. }
@@ -82,9 +84,19 @@ fn agent_pad_effect_targets(effect: &Effect) -> Vec<EffectTarget> {
         | Effect::ClearPadUiState
         | Effect::WakeAfter(_) => vec![EffectTarget::GlobalUi],
 
+        Effect::AutoOpenedPad { terminal } => vec![EffectTarget::Terminal(*terminal)],
+
         Effect::LoadPad(c) | Effect::SavePad(c) | Effect::CancelPadUploads(c) => {
             vec![EffectTarget::Conversation(c.clone())]
         }
+
+        Effect::AdoptLocalPad {
+            terminal,
+            conversation,
+        } => vec![
+            EffectTarget::Terminal(*terminal),
+            EffectTarget::Conversation(conversation.clone()),
+        ],
 
         Effect::FetchHistory {
             terminal,
@@ -112,18 +124,25 @@ fn max_agent_pad_radius(effects: &[Effect]) -> BlastRadius {
 }
 
 fn assert_agent_pad_invariants(core: &AgentPadCore, context: &str) {
-    // 1. No Unbound terminal may ever remain open.
+    // 1. Every Unbound terminal keeps PadKey::Pty (never addresses a disk conversation archive).
     for &tab in core.open_tabs() {
-        assert!(
-            core.attachment(tab).is_bound(),
-            "[{context}] invariant violated: unbound terminal {tab} is open"
-        );
+        if !core.attachment(tab).is_bound() {
+            assert_eq!(
+                core.pad_key(tab),
+                PadKey::Pty(tab),
+                "[{context}] invariant violated: unbound open tab {tab} must stay on PadKey::Pty"
+            );
+        }
     }
-    // 2. No Unbound terminal may ever own an active delivery transaction.
+    // 2. Active delivery writer_id always matches its terminal's effective_writer_id.
     for (&term, tx) in core.all_deliveries() {
-        assert!(
-            core.attachment(term).is_bound(),
-            "[{context}] invariant violated: unbound terminal {term} holds delivery {tx:?}"
+        let guard = match tx {
+            DeliveryTransaction::StagingRemote { guard, .. }
+            | DeliveryTransaction::AwaitingEnter { guard, .. } => guard,
+        };
+        assert_eq!(
+            guard.terminal, term,
+            "[{context}] invariant violated: delivery guard terminal mismatch on {term}"
         );
     }
     // 3. PadKey addressing always matches TerminalAttachment.
@@ -191,6 +210,7 @@ const T3: usize = 3; // Untouched sibling terminal on OTHER host "h2" (Conversat
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AgentStateFixture {
     Unbound,
+    UnboundOpen,
     PtyOnlyClosed,
     PtyOnlyOpen,
     ConvCleanClosed,
@@ -203,8 +223,9 @@ enum AgentStateFixture {
 }
 
 impl AgentStateFixture {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Unbound,
+        Self::UnboundOpen,
         Self::PtyOnlyClosed,
         Self::PtyOnlyOpen,
         Self::ConvCleanClosed,
@@ -289,7 +310,7 @@ impl AgentWorld {
         let a3 = make_agent("h2", "s3", "agent-3", Some("c3"), Some("bid-3"), true);
 
         let a1 = match fixture {
-            AgentStateFixture::Unbound => None,
+            AgentStateFixture::Unbound | AgentStateFixture::UnboundOpen => None,
             AgentStateFixture::PtyOnlyClosed | AgentStateFixture::PtyOnlyOpen => {
                 Some(make_agent("h1", "s1", "agent-1", None, None, true))
             }
@@ -343,7 +364,7 @@ impl AgentWorld {
             AgentStateFixture::Unbound
             | AgentStateFixture::PtyOnlyClosed
             | AgentStateFixture::ConvCleanClosed => {}
-            AgentStateFixture::PtyOnlyOpen => {
+            AgentStateFixture::UnboundOpen | AgentStateFixture::PtyOnlyOpen => {
                 core.step(Event::OpenPad {
                     terminal: T1,
                     selection_quote: None,
@@ -513,10 +534,9 @@ fn agent_pad_state_command_blast_radius_matrix() {
                 &t1_only,
             );
             assert!(fx.is_empty());
-            assert_eq!(
+            assert!(
                 w.core.is_open(T1),
-                fixture != AgentStateFixture::Unbound,
-                "{fixture:?}::OpenPad open mismatch"
+                "{fixture:?}::OpenPad must open pad on live terminal"
             );
         }
 
@@ -545,7 +565,8 @@ fn agent_pad_state_command_blast_radius_matrix() {
                 auto_submit: true,
             };
             let max_r = match fixture {
-                AgentStateFixture::PtyOnlyOpen
+                AgentStateFixture::UnboundOpen
+                | AgentStateFixture::PtyOnlyOpen
                 | AgentStateFixture::ConvCleanOpen
                 | AgentStateFixture::ConvDirtyOpen
                 | AgentStateFixture::ConvBlockedOpen => BlastRadius::L3PtyOrRemote,
@@ -575,7 +596,8 @@ fn agent_pad_state_command_blast_radius_matrix() {
                 AgentStateFixture::ConvDeadTerminal => {
                     assert_eq!(fx, vec![Effect::Warn(WarnKind::NoTerminal)]);
                 }
-                AgentStateFixture::PtyOnlyOpen
+                AgentStateFixture::UnboundOpen
+                | AgentStateFixture::PtyOnlyOpen
                 | AgentStateFixture::ConvCleanOpen
                 | AgentStateFixture::ConvDirtyOpen
                 | AgentStateFixture::ConvBlockedOpen => {
@@ -731,7 +753,10 @@ fn agent_pad_state_command_blast_radius_matrix() {
             let is_conv = expects_save || fixture == AgentStateFixture::ConvBlockedOpen;
             let max_r = if is_conv {
                 BlastRadius::L2LocalPersistence
-            } else if fixture == AgentStateFixture::PtyOnlyOpen {
+            } else if matches!(
+                fixture,
+                AgentStateFixture::UnboundOpen | AgentStateFixture::PtyOnlyOpen
+            ) {
                 BlastRadius::L1LocalUi
             } else {
                 BlastRadius::L0MemoryOnly
@@ -768,7 +793,10 @@ fn agent_pad_state_command_blast_radius_matrix() {
             );
             let max_r = if is_conv {
                 BlastRadius::L2LocalPersistence
-            } else if fixture == AgentStateFixture::PtyOnlyOpen {
+            } else if matches!(
+                fixture,
+                AgentStateFixture::UnboundOpen | AgentStateFixture::PtyOnlyOpen
+            ) {
                 BlastRadius::L1LocalUi
             } else {
                 BlastRadius::L0MemoryOnly
@@ -785,7 +813,10 @@ fn agent_pad_state_command_blast_radius_matrix() {
                 &t1_and_c1,
             );
             assert_eq!(w.core.attachment(T1), &TerminalAttachment::Unbound);
-            assert!(!w.core.is_open(T1));
+            assert_eq!(
+                w.core.is_open(T1),
+                fixture == AgentStateFixture::UnboundOpen
+            );
             assert!(w.core.delivery(T1).is_none());
             if fixture == AgentStateFixture::ConvBlockedOpen {
                 assert!(!fx.iter().any(|e| matches!(e, Effect::SavePad(_))));
@@ -877,6 +908,7 @@ fn agent_pad_explicit_handoff_scope_and_non_bracketed_remote_guards() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum StateBucket {
     Unbound,
+    UnboundOpen,
     PtyOnlyClosed,
     PtyOnlyOpen,
     ConvIdleClosed,
@@ -899,7 +931,13 @@ enum CommandKind {
 
 fn bucket_of(core: &AgentPadCore, terminal: usize) -> StateBucket {
     match core.attachment(terminal) {
-        TerminalAttachment::Unbound => StateBucket::Unbound,
+        TerminalAttachment::Unbound => {
+            if core.is_open(terminal) {
+                StateBucket::UnboundOpen
+            } else {
+                StateBucket::Unbound
+            }
+        }
         TerminalAttachment::PtyOnly { .. } => {
             if core.is_open(terminal) {
                 StateBucket::PtyOnlyOpen
@@ -1123,16 +1161,37 @@ fn agent_pad_coverage_guided_explorer_enforces_invariants_and_radius_over_12k_st
             }
         }
 
-        // Unbound terminals must NEVER trigger L3 PTY writes directly via OpenPad/ClosePad.
+        // Closed Unbound terminals must NEVER trigger L2/L3 writes directly via OpenPad/ClosePad/Deliver.
         if bucket == StateBucket::Unbound
             && matches!(
                 kind,
-                CommandKind::OpenPad | CommandKind::ClosePad | CommandKind::DeliverLocal
+                CommandKind::OpenPad
+                    | CommandKind::ClosePad
+                    | CommandKind::DeliverLocal
+                    | CommandKind::DeliverRemote
             )
         {
             assert!(
                 max_agent_pad_radius(&effects) <= BlastRadius::L1LocalUi,
-                "step {step}: Unbound {kind:?} exceeded L1: {effects:?}"
+                "step {step}: closed Unbound {kind:?} exceeded L1: {effects:?}"
+            );
+        }
+        // Open Unbound (LocalDraft) terminals must NEVER touch disk conversation archives directly.
+        if bucket == StateBucket::UnboundOpen
+            && matches!(
+                kind,
+                CommandKind::OpenPad
+                    | CommandKind::ClosePad
+                    | CommandKind::DeliverLocal
+                    | CommandKind::DeliverRemote
+            )
+        {
+            assert!(
+                !effects.iter().any(|e| matches!(
+                    e,
+                    Effect::LoadPad(_) | Effect::SavePad(_) | Effect::AdoptLocalPad { .. }
+                )),
+                "step {step}: UnboundOpen {kind:?} touched archive: {effects:?}"
             );
         }
 
@@ -1142,6 +1201,7 @@ fn agent_pad_coverage_guided_explorer_enforces_invariants_and_radius_over_12k_st
     // Coverage gate: verify every major state bucket was exercised across all core command kinds.
     for state in [
         StateBucket::Unbound,
+        StateBucket::UnboundOpen,
         StateBucket::PtyOnlyClosed,
         StateBucket::PtyOnlyOpen,
         StateBucket::ConvIdleClosed,

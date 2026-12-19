@@ -148,7 +148,11 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
   [*] --> Unbound
-  Unbound --> Idle: Sync + PadLoaded(Ok) + OpenPad
+  Unbound --> LocalDraft: OpenPad (unbound live terminal, zero disk archive)
+  LocalDraft --> LocalDraft: DeliverDraft(unbound) -> Paste + Enter (zero archive)
+  LocalDraft --> Idle: Sync(conv) -> keep open + AdoptLocalPad + LoadPad
+  LocalDraft --> Unbound: ClosePad / TerminalClosed
+  Unbound --> Idle: Sync + PadLoaded(Ok) + OpenPad / AutoOpen
   Idle --> BlockedArchive: [fault] PadLoaded(Failed) -> Blocked
   Idle --> AwaitingEnter: DeliverDraft(local, auto_submit) -> PasteCommitted
   Idle --> StagingRemote: DeliverDraft(remote) -> StageRemoteDraft

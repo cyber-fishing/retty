@@ -501,6 +501,8 @@ pub struct AppConfig {
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
+    /// Automatically open the Scratchpad when an Agent binds to the focused terminal.
+    pub auto_open_scratchpad: bool,
     /// User's live Reply Preferences synced to local & remote daemons (`PREFS.md`).
     /// `None` uses the built-in localized default preset; `Some("")` explicitly disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,6 +532,7 @@ impl Default for AppConfig {
             confirm_paste: true,
             auto_receive: true,
             auto_check_updates: true,
+            auto_open_scratchpad: true,
             reply_prefs: None,
         }
     }
@@ -1196,7 +1199,6 @@ mod tests {
         assert!(routed.relay.is_some());
         assert!(routed.proxy_jump.is_none());
     }
-}
 
     #[test]
     fn network_share_mode_defaults_to_auto_and_populates_daemon_env() {
@@ -1236,3 +1238,4 @@ mod tests {
             assert!(env.iter().any(|(k, v)| k == "RETTY_NET_MODE" && v == "env"));
         }
     }
+}

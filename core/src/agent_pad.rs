@@ -12,6 +12,12 @@ pub const SUBMIT_DELAY: f64 = 0.05;
 /// Coalescing debounce for persisting dirty conversation Scratchpads to disk.
 pub const SAVE_DEBOUNCE: f64 = 0.35;
 
+/// Synthetic writer sentinel used when delivering a draft from a live,
+/// not-yet-bound terminal (`LocalDraft` mode). Replaced by `agent_id` (`PtyOnly`)
+/// or `binding_id` (`Conversation`) once an Agent binds, so `TargetGuard` still
+/// fences strictly across binding transitions.
+pub const UNBOUND_WRITER_ID: &str = "local:unbound";
+
 /// Stable key identifying a persistent conversation across PTYs on one host.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ConversationId {
@@ -103,6 +109,16 @@ impl TerminalAttachment {
             Self::Unbound => None,
             Self::PtyOnly { agent_id, .. } => Some(agent_id.as_str()),
             Self::Conversation { binding_id, .. } => Some(binding_id.as_str()),
+        }
+    }
+
+    /// Writer identity used for `TargetGuard` fencing on any live terminal,
+    /// including `Unbound` local-draft sessions before an Agent hook registers.
+    pub fn effective_writer_id(&self) -> &str {
+        match self {
+            Self::Unbound => UNBOUND_WRITER_ID,
+            Self::PtyOnly { agent_id, .. } => agent_id.as_str(),
+            Self::Conversation { binding_id, .. } => binding_id.as_str(),
         }
     }
 
@@ -306,10 +322,18 @@ pub enum Event {
 pub enum Effect {
     /// Load a conversation archive from disk (`scratchpads/<hash>.json`).
     LoadPad(ConversationId),
+    /// Migrate any pre-bound local draft/steps (`PadKey::Pty(terminal)`) into a newly
+    /// bound conversation pad (`PadKey::Conversation(conversation)`) after `LoadPad`.
+    AdoptLocalPad {
+        terminal: usize,
+        conversation: ConversationId,
+    },
     /// Checkpoint a conversation archive to disk (`scratchpads/<hash>.json`).
     SavePad(ConversationId),
     /// Cancel any in-flight attachment uploads on a conversation pad before detaching.
     CancelPadUploads(ConversationId),
+    /// Scratchpad was opened automatically because an Agent newly bound to the focused tab.
+    AutoOpenedPad { terminal: usize },
     /// Fetch archived conversation replies beyond the live daemon window.
     FetchHistory {
         terminal: usize,
@@ -383,6 +407,7 @@ pub struct AgentPadCore {
     open_tabs: HashSet<usize>,
     tab_quotes: HashMap<usize, String>,
     archive_enabled: bool,
+    auto_open_on_bind: bool,
     loaded_conversations: HashSet<ConversationId>,
     blocked_conversations: HashSet<ConversationId>,
     dirty_conversations: HashSet<ConversationId>,
@@ -402,6 +427,14 @@ impl AgentPadCore {
             self.dirty_conversations.clear();
             self.next_save = None;
         }
+    }
+
+    pub fn auto_open_on_bind(&self) -> bool {
+        self.auto_open_on_bind
+    }
+
+    pub fn set_auto_open_on_bind(&mut self, enabled: bool) {
+        self.auto_open_on_bind = enabled;
     }
 
     pub fn attachment(&self, terminal: usize) -> &TerminalAttachment {
@@ -457,10 +490,14 @@ impl AgentPadCore {
         )
     }
 
-    /// Every open tab and in-flight delivery belongs to a bound attachment, so
-    /// polling sync is needed iff agents exist or any attachment is active.
+    /// Polling sync is needed whenever agents exist, any attachment is active,
+    /// any tab has Scratchpad open (including `Unbound` local drafts), or any
+    /// delivery transaction is in flight.
     pub fn needs_sync(&self, has_agents: bool) -> bool {
-        has_agents || !self.attachments.is_empty()
+        has_agents
+            || !self.attachments.is_empty()
+            || !self.open_tabs.is_empty()
+            || !self.deliveries.is_empty()
     }
 
     pub fn needs_tick(&self) -> bool {
@@ -588,7 +625,7 @@ impl AgentPadCore {
         if !term.alive || !ui_ready || !self.is_open(term.terminal) {
             return None;
         }
-        let writer_id = self.attachment(term.terminal).writer_id()?;
+        let writer_id = self.attachment(term.terminal).effective_writer_id();
         let payload = current_payload?;
         Some(TargetGuard::for_staging(term, writer_id, payload))
     }
@@ -598,7 +635,7 @@ impl AgentPadCore {
         if !term.alive {
             return None;
         }
-        let writer_id = self.attachment(term.terminal).writer_id()?;
+        let writer_id = self.attachment(term.terminal).effective_writer_id();
         Some(TargetGuard::for_enter(
             term.terminal,
             term.session_instance,
@@ -633,9 +670,6 @@ impl AgentPadCore {
                 terminal,
                 selection_quote,
             } => {
-                if !self.attachment(terminal).is_bound() {
-                    return Vec::new();
-                }
                 self.open_tabs.insert(terminal);
                 self.set_selection_quote(terminal, selection_quote);
                 Vec::new()
@@ -745,6 +779,25 @@ impl AgentPadCore {
         }
     }
 
+    /// Upgrades on the same live PTY (`Unbound -> PtyOnly`, `Unbound -> Conversation`,
+    /// `PtyOnly -> Conversation`) keep an already-open Scratchpad open and adopt any
+    /// pre-bound local draft into the newly bound conversation.
+    fn is_seamless_upgrade(old: &TerminalAttachment, next: &TerminalAttachment) -> bool {
+        matches!(
+            (old, next),
+            (
+                TerminalAttachment::Unbound,
+                TerminalAttachment::PtyOnly { .. }
+            ) | (
+                TerminalAttachment::Unbound,
+                TerminalAttachment::Conversation { .. }
+            ) | (
+                TerminalAttachment::PtyOnly { .. },
+                TerminalAttachment::Conversation { .. }
+            )
+        )
+    }
+
     fn handle_sync(
         &mut self,
         terminals: &[TerminalSnapshot],
@@ -774,16 +827,21 @@ impl AgentPadCore {
 
         let mut cleared_ui = false;
         let mut need_focus_terminal = false;
+        let mut old_attachments: HashMap<usize, TerminalAttachment> = HashMap::new();
 
         for id in changed_terminals {
             let old = self.attachments.remove(&id).unwrap_or_default();
             let next = desired.get(&id).cloned().unwrap_or_default();
-            let was_open = self.open_tabs.remove(&id);
-            self.tab_quotes.remove(&id);
-            if was_open {
-                cleared_ui = true;
-                if focused == Some(id) && !ui_obscured {
-                    need_focus_terminal = true;
+            let preserve_open = Self::is_seamless_upgrade(&old, &next);
+            old_attachments.insert(id, old.clone());
+            if !preserve_open {
+                let was_open = self.open_tabs.remove(&id);
+                self.tab_quotes.remove(&id);
+                if was_open {
+                    cleared_ui = true;
+                    if focused == Some(id) && !ui_obscured {
+                        need_focus_terminal = true;
+                    }
                 }
             }
             if let TerminalAttachment::Conversation {
@@ -800,6 +858,24 @@ impl AgentPadCore {
             }
         }
 
+        // Close any open Scratchpad (including Unbound local drafts) whose terminal died
+        // or disappeared from the live terminal list.
+        let mut dead_open: Vec<usize> = self
+            .open_tabs
+            .iter()
+            .copied()
+            .filter(|id| !term_map.get(id).is_some_and(|t| t.alive))
+            .collect();
+        dead_open.sort_unstable();
+        for id in dead_open {
+            self.open_tabs.remove(&id);
+            self.tab_quotes.remove(&id);
+            cleared_ui = true;
+            if focused == Some(id) && !ui_obscured {
+                need_focus_terminal = true;
+            }
+        }
+
         // Pass 2: attach newly bound or rebound terminals.
         let mut attach_ids: Vec<usize> = desired.keys().copied().collect();
         attach_ids.sort_unstable();
@@ -809,6 +885,8 @@ impl AgentPadCore {
             if next == current {
                 continue;
             }
+            let prev = old_attachments.remove(&id).unwrap_or(current);
+            let seamless = Self::is_seamless_upgrade(&prev, &next);
             if let TerminalAttachment::Conversation {
                 conversation,
                 binding_id,
@@ -819,6 +897,12 @@ impl AgentPadCore {
             {
                 if self.archive_enabled && !self.loaded_conversations.contains(conversation) {
                     effects.push(Effect::LoadPad(conversation.clone()));
+                }
+                if seamless {
+                    effects.push(Effect::AdoptLocalPad {
+                        terminal: id,
+                        conversation: conversation.clone(),
+                    });
                 }
                 effects.push(Effect::FetchHistory {
                     terminal: id,
@@ -831,6 +915,16 @@ impl AgentPadCore {
             }
             if next.is_bound() {
                 self.attachments.insert(id, next);
+                if self.auto_open_on_bind
+                    && matches!(prev, TerminalAttachment::Unbound)
+                    && focused == Some(id)
+                    && !ui_obscured
+                    && !self.open_tabs.contains(&id)
+                    && term_map.get(&id).is_some_and(|t| !t.has_pending_input)
+                {
+                    self.open_tabs.insert(id);
+                    effects.push(Effect::AutoOpenedPad { terminal: id });
+                }
             } else {
                 self.attachments.remove(&id);
             }
@@ -877,12 +971,10 @@ impl AgentPadCore {
         if self.is_staging_remote_for(id) {
             return vec![Effect::Acknowledge(AckKind::Staging)];
         }
-        let Some(writer_id) = self.attachment(id).writer_id().map(str::to_owned) else {
-            return vec![Effect::Warn(WarnKind::NoTerminal)];
-        };
         if !req.terminal.alive {
             return vec![Effect::Warn(WarnKind::NoTerminal)];
         }
+        let writer_id = self.attachment(id).effective_writer_id().to_owned();
         if req.terminal.has_pending_input || self.has_pending_submit(id) {
             return vec![Effect::Warn(WarnKind::PromptBusy)];
         }
@@ -941,7 +1033,7 @@ impl AgentPadCore {
         as_file: bool,
         auto_submit: bool,
     ) -> Vec<Effect> {
-        if self.attachment(terminal).writer_id() != Some(writer_id.as_str()) {
+        if self.attachment(terminal).effective_writer_id() != writer_id.as_str() {
             return Vec::new();
         }
         if let Some(conv) = self.attachment(terminal).conversation().cloned() {
@@ -1117,11 +1209,12 @@ impl AgentPadCore {
                     }
                     DeliveryTransaction::StagingRemote { guard, .. } => {
                         // Abort remote staging immediately if the terminal died, changed
-                        // backend instance, or changed/lost its Agent binding.
+                        // backend instance, or changed/lost its effective writer identity.
                         let still_valid = term.is_some_and(|t| {
                             t.alive
                                 && t.session_instance == guard.session_instance
-                                && self.attachment(id).writer_id() == Some(guard.writer_id.as_str())
+                                && self.attachment(id).effective_writer_id()
+                                    == guard.writer_id.as_str()
                         });
                         (!still_valid).then_some(id)
                     }
@@ -1741,18 +1834,13 @@ mod tests {
                     terminals[idx].input_version += 1;
                 }
                 8 => {
-                    // Tick virtual clock; assert SendEnter only ever fires for a currently
-                    // bound terminal with matching live status.
+                    // Tick virtual clock; assert SendEnter only ever fires for a live terminal.
                     let fx = core.step(Event::Tick {
                         clock,
                         terminals: terminals.to_vec(),
                     });
                     for e in fx {
                         if let Effect::SendEnter { terminal } = e {
-                            assert!(
-                                core.attachment(terminal).is_bound(),
-                                "step {step}: SendEnter fired for unbound terminal {terminal}"
-                            );
                             assert!(
                                 terminals[terminal - 1].alive,
                                 "step {step}: SendEnter fired for dead terminal {terminal}"
@@ -1770,15 +1858,23 @@ mod tests {
 
             // Global invariants after every single step:
             for t in &terminals {
-                if !core.attachment(t.terminal).is_bound() {
+                if !t.alive {
                     assert!(
                         !core.is_open(t.terminal),
-                        "step {step}: unbound terminal {} must never keep pad open",
+                        "step {step}: dead terminal {} must never keep pad open",
                         t.terminal
                     );
                     assert!(
                         !core.has_pending_submit(t.terminal),
-                        "step {step}: unbound terminal {} must never keep pending submit",
+                        "step {step}: dead terminal {} must never keep pending submit",
+                        t.terminal
+                    );
+                }
+                if !core.attachment(t.terminal).is_bound() {
+                    assert_eq!(
+                        core.pad_key(t.terminal),
+                        PadKey::Pty(t.terminal),
+                        "step {step}: unbound terminal {} must stay on in-memory PadKey::Pty",
                         t.terminal
                     );
                 }
