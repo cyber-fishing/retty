@@ -19,9 +19,13 @@ use crate::terminal::{SharedWaker, wake};
 use rune::{Image, ImageCache, TextEdit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
 #[cfg(unix)]
-use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -741,6 +745,7 @@ pub struct Scratchpad {
     pub lightbox: lightbox::LightboxState,
     pub zoom_target: Option<ZoomTarget>,
     image_cache: ImageCache,
+    image_ready: Arc<AtomicBool>,
     decoded_images: HashMap<String, Image>,
     #[cfg(unix)]
     fetching_images: HashSet<String>,
@@ -756,10 +761,17 @@ pub struct Scratchpad {
 }
 
 impl Scratchpad {
+    fn make_image_cache(waker: SharedWaker, ready: Arc<AtomicBool>) -> ImageCache {
+        ImageCache::new(Arc::new(move || {
+            ready.store(true, Ordering::Release);
+            wake(&waker);
+        }))
+    }
+
     pub fn new(waker: SharedWaker) -> Self {
         let (tx, rx) = mpsc::channel();
-        let wake_clone = waker.clone();
-        let image_cache = ImageCache::new(std::sync::Arc::new(move || wake(&wake_clone)));
+        let image_ready = Arc::new(AtomicBool::new(false));
+        let image_cache = Self::make_image_cache(waker.clone(), Arc::clone(&image_ready));
         Self {
             core: AgentPadCore::new(),
             archive: archive::Archive::default(),
@@ -775,6 +787,7 @@ impl Scratchpad {
             lightbox: lightbox::LightboxState::new(),
             zoom_target: None,
             image_cache,
+            image_ready,
             decoded_images: HashMap::new(),
             #[cfg(unix)]
             fetching_images: HashSet::new(),
@@ -791,7 +804,8 @@ impl Scratchpad {
 
     pub fn set_waker(&mut self, waker: SharedWaker) {
         self.wake = waker.clone();
-        self.image_cache = ImageCache::new(std::sync::Arc::new(move || wake(&waker)));
+        self.image_ready.store(false, Ordering::Release);
+        self.image_cache = Self::make_image_cache(waker, Arc::clone(&self.image_ready));
         self.decoded_images.clear();
         #[cfg(unix)]
         self.fetching_images.clear();
@@ -2263,7 +2277,7 @@ impl Scratchpad {
     /// without running conversation pairing yet so `AgentPadCore::step(Event::Sync)` always
     /// reconciles bindings and loads archives before pairing newly arrived notes/history.
     pub(crate) fn drain_events(&mut self) -> DrainedScratchpad {
-        let mut changed = false;
+        let mut changed = self.image_ready.swap(false, Ordering::AcqRel);
         #[cfg(unix)]
         let mut staged = Vec::new();
         #[cfg(unix)]
