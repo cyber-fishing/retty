@@ -66,7 +66,7 @@ jobs:
         env:
           RETTY_WALK_SEEDS: '12'
           RETTY_WALK_STEPS: '6000'
-        run: cargo test -p retty-core --locked graph_walks:: -- --nocapture
+        run: 'cargo test -p retty-core --locked graph_walks:: -- --nocapture'
 
       - name: Run deep daemon AgentRegistry graph random walks
         if: runner.os != 'Windows'

@@ -344,11 +344,16 @@ def run(tmp):
         ui.click(883, 592)
         ui.click(848, 685)  # English
         ui.click(734, 418)
+        time.sleep(0.2)
         ui.type_text("system mono")
+        time.sleep(0.15)
         ui.keys("Return")
+        time.sleep(0.25)
         ui.click(881, 418)
         ui.keys("Control_L", "a")
+        time.sleep(0.1)
         ui.type_text("18")
+        time.sleep(0.15)
         ui.click(883, 592)
         ui.click(848, 655)
         ui.click(635, 280)
@@ -436,6 +441,8 @@ def run(tmp):
         if home:
             remote_delivery(ui, home, config, env)
     except Exception:
+        if (config / "config.json").is_file():
+            print("DEBUG config.json:", (config / "config.json").read_text(), file=sys.stderr)
         if app is not None and app.poll() is None and "ui" in locals():
             ui.capture("failure")
         raise

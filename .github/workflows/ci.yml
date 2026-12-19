@@ -75,7 +75,7 @@ jobs:
           RETTY_TEST_BUILD_DIR: target/debug
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-keys.py
-          xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-desktop.py
+          python3 scripts/test-desktop.py
           xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-terminal-tui.py
 
   coverage-ratchet:
@@ -92,13 +92,20 @@ jobs:
           rustup toolchain install stable --profile minimal --component llvm-tools-preview --no-self-update
           cargo install cargo-llvm-cov --locked
 
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev \
+            libx11-dev libx11-xcb-dev libxkbcommon-x11-dev
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-coverage
 
-      - name: Generate core coverage JSON and enforce monotonic ratchet
+      - name: Generate workspace coverage JSON and enforce monotonic ratchet
         run: |
-          cargo llvm-cov --package retty-core --package retty-daemon --package retty-vt --package retty-net --locked --json --output-path target/coverage.json -- --test-threads=1
+          cargo llvm-cov --workspace --locked --json --output-path target/coverage.json -- --test-threads=1
           python3 scripts/coverage-ratchet.py --baseline .ci/coverage-baseline.json --report target/coverage.json --root .
 
   windows:

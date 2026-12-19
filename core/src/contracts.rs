@@ -1167,17 +1167,15 @@ fn agent_pad_coverage_guided_explorer_enforces_invariants_and_radius_over_12k_st
 }
 
 // ---------------------------------------------------------------------------
-// 2. HostLifecycleCore: State × Command × Blast-Radius Matrix (Unix)
+// 2. HostLifecycleCore: State × Command × Blast-Radius Matrix
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
 fn host_effect_radius(effect: &HostEffect) -> BlastRadius {
     match effect {
         HostEffect::Watch { .. } | HostEffect::Disconnect { .. } => BlastRadius::L3PtyOrRemote,
     }
 }
 
-#[cfg(unix)]
 fn host_effect_target(effect: &HostEffect) -> EffectTarget {
     match effect {
         HostEffect::Watch { generation, .. } => EffectTarget::Host(generation.host.clone()),
@@ -1185,7 +1183,6 @@ fn host_effect_target(effect: &HostEffect) -> EffectTarget {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn host_lifecycle_state_command_blast_radius_matrix() {
     fn ident(sock: &str, pid: u32, proto: u32, build: &str) -> HostIdentity {
@@ -1392,10 +1389,9 @@ fn host_lifecycle_state_command_blast_radius_matrix() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. PasteUploadCore: State × Command × Blast-Radius Matrix (Unix)
+// 3. PasteUploadCore: State × Command × Blast-Radius Matrix
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
 fn paste_effect_radius(effect: &PasteEffect) -> BlastRadius {
     match effect {
         PasteEffect::Acknowledge(_) | PasteEffect::WarnCacheFailed(_) => BlastRadius::L1LocalUi,
@@ -1405,7 +1401,6 @@ fn paste_effect_radius(effect: &PasteEffect) -> BlastRadius {
     }
 }
 
-#[cfg(unix)]
 fn paste_effect_target(effect: &PasteEffect) -> EffectTarget {
     match effect {
         PasteEffect::Acknowledge(_) | PasteEffect::WarnCacheFailed(_) => EffectTarget::GlobalUi,
@@ -1416,7 +1411,6 @@ fn paste_effect_target(effect: &PasteEffect) -> EffectTarget {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn paste_upload_state_command_blast_radius_matrix() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
