@@ -81,32 +81,53 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    // 1. Node 2 (Desktop Core `src/core/`): strictly zero I/O, zero threads, zero wall clock.
+    // 1. Node 2 (Desktop Core crate `core/src/`): strictly zero I/O, zero threads, zero wall clock,
+    //    zero UI/PTY/daemon/async-runtime dependencies.
     let mut core_files = Vec::new();
-    collect_rs_files(&root.join("src/core"), &mut core_files);
-    assert!(!core_files.is_empty(), "expected src/core/*.rs files");
+    collect_rs_files(&root.join("core/src"), &mut core_files);
+    assert!(
+        !core_files.is_empty(),
+        "[ARCH-GUARDRAIL FAIL] core/src/\n\
+         - 实测状态: 未找到 core/src/*.rs\n\
+         - 修复指引: 确认独立纯核 crate `retty-core` 位于 workspace 根目录 `core/`。"
+    );
     let core_forbidden = [
         "std::fs",
+        "std::{fs",
         "std::net",
         "std::process",
         "std::thread",
         "Instant::now",
         "SystemTime::now",
-        "retty_daemon::Client",
+        "std::time::Instant",
+        "std::time::SystemTime",
+        "tokio::",
+        "rune::",
+        "portable_pty::",
+        "retty_daemon::",
     ];
     for file in &core_files {
-        if file.file_name().and_then(|n| n.to_str()) == Some("contracts.rs") {
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            "contracts.rs" | "graph_walks.rs" | "graphs.rs" | "harness.rs"
+        ) {
             continue;
         }
+        let rel = file
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         let raw = std::fs::read_to_string(file).unwrap();
         let prod = strip_cfg_test_tail(&raw);
         for (line_no, line) in non_comment_code_lines(prod) {
             for forbidden in core_forbidden {
                 assert!(
                     !line.contains(forbidden),
-                    "Desktop Core purity violated in {}:{} (found `{forbidden}`): {}",
-                    file.display(),
-                    line_no,
+                    "[CORE-PURITY FAIL] {rel}:{line_no}\n\
+                     - 实测违禁调用: `{forbidden}` (行内容: `{}`)\n\
+                     - 修复指引: `retty-core` 必须保持纯同步零 I/O 零墙钟；请将外部输入改为 Event/时间戳参数，将副作用改为 Effect 返回给 Desktop Shell。",
                     line.trim()
                 );
             }
@@ -127,15 +148,20 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
         "retty_daemon::Client",
     ];
     for file in &ui_files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         let raw = std::fs::read_to_string(file).unwrap();
         let prod = strip_cfg_test_tail(&raw);
         for (line_no, line) in non_comment_code_lines(prod) {
             for forbidden in ui_forbidden {
                 assert!(
                     !line.contains(forbidden),
-                    "Rune UI purity violated in {}:{} (found `{forbidden}`): {}",
-                    file.display(),
-                    line_no,
+                    "[UI-PURITY FAIL] {rel}:{line_no}\n\
+                     - 实测违禁调用: `{forbidden}` (行内容: `{}`)\n\
+                     - 修复指引: Rune UI 层只做纯投影渲染并发出用户意图；请将 I/O、RPC 或线程派发下沉到 Desktop Shell 适配器。",
                     line.trim()
                 );
             }
@@ -143,8 +169,10 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
     }
 
     // 3. DeskDB single-writer check across production `src/`:
-    //    only `src/storage.rs` opens/writes `config.json`/`state.json` directly,
-    //    and only `src/scratchpad/archive.rs` writes inside `scratchpads/`.
+    //    - `config.json`/`state.json` -> `src/storage.rs`
+    //    - `sent.json` -> `src/inbox/outgoing.rs` (read) / `src/inbox/changes.rs` (write)
+    //    - `receipt.json` -> `src/inbox/disk.rs`
+    //    - `write_json(` -> `src/config.rs` / `src/scratchpad/archive.rs` / `src/inbox/changes.rs`
     let mut src_files = Vec::new();
     collect_rs_files(&root.join("src"), &mut src_files);
     for file in &src_files {
@@ -153,7 +181,7 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if rel.starts_with("src/tests/") || rel == "src/tests.rs" {
+        if rel.starts_with("src/tests/") || rel == "src/tests.rs" || rel == "src/inbox/tests.rs" {
             continue;
         }
         let raw = std::fs::read_to_string(file).unwrap();
@@ -163,24 +191,49 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
                 && rel != "src/storage.rs"
             {
                 panic!(
-                    "DeskDB single-writer violated: `{rel}:{line_no}` touches config/state path outside src/storage.rs: {}",
+                    "[SINGLE-WRITER FAIL] {rel}:{line_no}\n\
+                     - 实测越界: 在 `src/storage.rs` 之外直接访问 config.json/state.json (`{}`)\n\
+                     - 修复指引: 统一通过 `Storage` 单写者持久化，禁止旁路直写配置与运行态文件。",
+                    line.trim()
+                );
+            }
+            if line.contains("\"sent.json\"")
+                && rel != "src/inbox/outgoing.rs"
+                && rel != "src/inbox/changes.rs"
+            {
+                panic!(
+                    "[SINGLE-WRITER FAIL] {rel}:{line_no}\n\
+                     - 实测越界: 在收发箱单写者之外访问 sent.json (`{}`)\n\
+                     - 修复指引: `sent.json` 仅允许由 `src/inbox/outgoing.rs` 读取、`src/inbox/changes.rs` 写入。",
+                    line.trim()
+                );
+            }
+            if line.contains("\"receipt.json\"") && rel != "src/inbox/disk.rs" {
+                panic!(
+                    "[SINGLE-WRITER FAIL] {rel}:{line_no}\n\
+                     - 实测越界: 在 `src/inbox/disk.rs` 之外访问 receipt.json (`{}`)\n\
+                     - 修复指引: `receipt.json` 仅允许由 `src/inbox/disk.rs` 原子读写。",
                     line.trim()
                 );
             }
             if line.contains("write_json(")
                 && rel != "src/config.rs"
                 && rel != "src/scratchpad/archive.rs"
-                && !rel.starts_with("src/inbox/")
+                && rel != "src/inbox/changes.rs"
             {
                 panic!(
-                    "unexpected write_json caller `{rel}:{line_no}`: {}",
+                    "[SINGLE-WRITER FAIL] {rel}:{line_no}\n\
+                     - 实测越界: 未登记的 `write_json(` 调用方 (`{}`)\n\
+                     - 修复指引: 若新增持久文件，先在 `docs/architecture.md` 2.2 唯一写者矩阵登记，再将其唯一写者加入此白名单。",
                     line.trim()
                 );
             }
         }
     }
 
-    // 4. Node 4 (Retty Daemon `daemon/src/`): zero vendor-specific subagent heuristics.
+    // 4. Node 4 (Retty Daemon `daemon/src/`): zero vendor-specific subagent heuristics
+    //    + DaemonDB single-writer discipline (`agents.json`/`PREFS.md` -> `agents.rs`,
+    //    `note.json` -> `notes.rs`, `transfer.json` -> `transfer.rs`).
     let mut daemon_files = Vec::new();
     collect_rs_files(&root.join("daemon/src"), &mut daemon_files);
     assert!(!daemon_files.is_empty(), "expected daemon/src/*.rs files");
@@ -194,19 +247,86 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
         "is_subagent_transcript_step0",
     ];
     for file in &daemon_files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         let raw = std::fs::read_to_string(file).unwrap();
         let prod = strip_cfg_test_tail(&raw);
         for (line_no, line) in non_comment_code_lines(prod) {
             for forbidden in daemon_forbidden {
                 assert!(
                     !line.contains(forbidden),
-                    "Daemon zero-vendor-hardcoding violated in {}:{} (found `{forbidden}`): {}",
-                    file.display(),
-                    line_no,
+                    "[ZERO-VENDOR FAIL] {rel}:{line_no}\n\
+                     - 实测违禁词: `{forbidden}` (行内容: `{}`)\n\
+                     - 修复指引: Daemon 严禁厂商硬编码；请改用规范载荷字段 (`is_subagent`/`parent_conversation_id`/`root_conversation_id`)。",
+                    line.trim()
+                );
+            }
+            if (line.contains("\"agents.json\"") || line.contains("\"PREFS.md\""))
+                && rel != "daemon/src/agents.rs"
+            {
+                panic!(
+                    "[SINGLE-WRITER FAIL] {rel}:{line_no}\n\
+                     - 实测越界: 在 `daemon/src/agents.rs` 之外访问 agents.json/PREFS.md (`{}`)\n\
+                     - 修复指引: 请统一经由 `AgentRegistry` / `PrefsStore` 单写者接口访问。",
+                    line.trim()
+                );
+            }
+            if line.contains("\"note.json\"") && rel != "daemon/src/notes.rs" {
+                panic!(
+                    "[SINGLE-WRITER FAIL] {rel}:{line_no}\n\
+                     - 实测越界: 在 `daemon/src/notes.rs` 之外访问 note.json (`{}`)\n\
+                     - 修复指引: 请统一经由 `NoteStore` 单写者接口访问。",
+                    line.trim()
+                );
+            }
+            if line.contains("\"transfer.json\"") && rel != "daemon/src/transfer.rs" {
+                panic!(
+                    "[SINGLE-WRITER FAIL] {rel}:{line_no}\n\
+                     - 实测越界: 在 `daemon/src/transfer.rs` 之外访问 transfer.json (`{}`)\n\
+                     - 修复指引: 请统一经由 `Outbox` 单写者接口访问。",
                     line.trim()
                 );
             }
         }
+    }
+}
+
+#[test]
+fn architecture_doc_mermaid_graphs_have_zero_drift() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let doc_path = root.join("docs/architecture.md");
+    let doc = std::fs::read_to_string(&doc_path).unwrap();
+
+    for (id, expected) in retty_core::graphs::architecture_mermaid_blocks() {
+        let begin = format!("<!-- BEGIN GENERATED MERMAID: {id} -->");
+        let end = format!("<!-- END GENERATED MERMAID: {id} -->");
+        let Some(start_pos) = doc.find(&begin) else {
+            panic!(
+                "[MERMAID-DRIFT FAIL] docs/architecture.md\n\
+                 - 缺少自动生成标记: `{begin}`\n\
+                 - 修复指引: 在 docs/architecture.md 中插入 `{begin}` / `{end}` 并同步 `retty_core::graphs::{id}` 导出的 Mermaid 块。"
+            );
+        };
+        let rest = &doc[start_pos + begin.len()..];
+        let Some(end_rel) = rest.find(&end) else {
+            panic!(
+                "[MERMAID-DRIFT FAIL] docs/architecture.md\n\
+                 - 找到 `{begin}` 但缺少闭合标记 `{end}`\n\
+                 - 修复指引: 补全闭合标记并保持与 `core/src/graphs.rs` 导出结果逐字一致。"
+            );
+        };
+        let actual = rest[..end_rel].trim();
+        assert_eq!(
+            actual,
+            expected.trim(),
+            "[MERMAID-DRIFT FAIL] docs/architecture.md (graph `{id}`)\n\
+             - 文档中的 Mermaid 图与 `core/src/graphs.rs` 声明式图已发生漂移。\n\
+             - 期望内容:\n{expected}\n\
+             - 修复指引: 若修改了状态图拓扑，先获人工确认，再同步更新 docs/architecture.md 中 `{id}` 对应的 Mermaid 块。"
+        );
     }
 }
 

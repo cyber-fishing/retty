@@ -76,7 +76,6 @@ impl HostLifecycleCore {
         Self::default()
     }
 
-    #[cfg(test)]
     pub fn generation(&self, host: &str) -> Option<&HostGeneration> {
         self.active.get(host)
     }

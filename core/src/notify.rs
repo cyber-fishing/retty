@@ -165,13 +165,13 @@ impl NotifyCore {
             .is_none_or(|t| t.activity != activity || t.bell_count != bell_count)
     }
 
-    #[cfg(test)]
-    pub(crate) fn policy(&self) -> NotifyPolicy {
+    #[cfg(any(test, feature = "harness"))]
+    pub fn policy(&self) -> NotifyPolicy {
         self.policy
     }
 
-    #[cfg(test)]
-    pub(crate) fn tracked_session(&self, id: usize) -> Option<(SessionActivity, u64)> {
+    #[cfg(any(test, feature = "harness"))]
+    pub fn tracked_session(&self, id: usize) -> Option<(SessionActivity, u64)> {
         self.sessions.get(&id).map(|t| (t.activity, t.bell_count))
     }
 

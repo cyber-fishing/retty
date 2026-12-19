@@ -708,6 +708,7 @@ dependencies = [
  "glob",
  "nix",
  "portable-pty",
+ "retty-core",
  "retty-daemon",
  "retty-net",
  "retty-vt",
@@ -724,6 +725,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "retty-core"
+version = "1.1.0"
+dependencies = [
+ "serde",
+ "sha2",
+]
+
+[[package]]
 name = "retty-daemon"
 version = "1.1.0"
 dependencies = [
@@ -732,6 +741,7 @@ dependencies = [
  "image",
  "nix",
  "portable-pty",
+ "retty-core",
  "retty-net",
  "retty-vt",
  "serde",

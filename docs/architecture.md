@@ -12,7 +12,7 @@ Retty 桌面端采用纯 Rust + [Rune](https://github.com/anomalyco/rune) 渲染
 
 1. **不可变优先**：能用不可变事实（Fact / Snapshot / Guard）或纯派生视图（Derived View）解释的行为，**绝不存成可变副本**。
 2. **单一写者（Single Writer）**：每一份持久化数据在全系统内只允许**唯一一个节点**执行写入，其余节点只能读快照或发写意图。
-3. **状态转移与副作用分离**：核心状态机（[`src/core/`](../src/core/mod.rs)）必须同步、纯内存、零 I/O、零墙钟调用；所有外部动作以显式 `Effect` 返回，由 Shell 统一执行并将结果以不可变 `Event` 回送。
+3. **状态转移与副作用分离**：核心状态机独立在零 UI / 零 I/O / 零墙钟 crate [`retty-core`](../core/src/lib.rs) 中；所有外部动作以显式 `Effect` 返回，由 Shell 统一执行并将结果以不可变 `Event` 回送。
 4. **控制面与数据面分离**：PTY 字节流、`retty-vt` 网格、`DrainBudget` 与 GPU 渲染缓存留在 Shell 数据面；Core 只消费不可变的终端控制面快照（存活、实例号、输入版本号、括号粘贴态等）。
 
 ### 1.1 核心立意与坚决不做清单（Core Thesis & Non-Goals）
@@ -39,11 +39,13 @@ Retty 桌面端采用纯 Rust + [Rune](https://github.com/anomalyco/rune) 渲染
 flowchart TB
   UI["1. Rune UI 层 (src/ui/ · 纯投影渲染 + 发出用户意图)"]
 
-  subgraph Core["2. Desktop Core (src/core/ · 纯同步零 I/O 状态机)"]
+  subgraph Core["2. Desktop Core (core/ · retty-core 独立纯核 crate)"]
     AgentPad["AgentPadCore (agent_pad.rs · 租约 / 对话寻址 / 投递事务)"]
     HostLife["HostLifecycleCore (host_lifecycle.rs · 主机连接代际 / 订阅派生)"]
     PasteCore["PasteUploadCore (paste_guard.rs · 远端粘贴上传 / 延迟插入守卫)"]
     NotifyCore["NotifyCore (notify.rs · 多源状态汇流 / 边沿去噪通知)"]
+    RecoveryCore["RecoveryCore (recovery.rs · 退避重连 / 休眠偏斜 / 代际探活)"]
+    OverlayCore["OverlayCore (overlay.rs · 多层模态叠加 / PTY 零泄漏隔离)"]
   end
 
   subgraph Shell["3. Desktop Shell (src/app.rs · manage.rs · hosts.rs · storage.rs)"]
@@ -84,7 +86,7 @@ flowchart TB
 | 节点 | 代码位置 | 允许做的事 | 严格禁止的事 |
 | :--- | :--- | :--- | :--- |
 | **1. Rune UI** | [`src/ui/`](../src/ui.rs) | 读取只读状态与派生视图；直读 `TerminalRuntime` 屏幕句柄渲染；将用户操作转为意图；维护纯视觉临时态（弹簧、hover 坐标、IME 组合态） | 禁止直接写磁盘、发 RPC、spawn 线程或直接写 PTY；禁止在 UI 闭包里塞业务修补逻辑 |
-| **2. Desktop Core** | [`src/core/`](../src/core/mod.rs) | 纯同步 `step(event, now) -> Vec<Effect>`；维护 Agent 租约、对话寻址、投递事务、主机连接代际、粘贴上传守卫；提供只读派生查询 | 禁止任何 I/O（`std::fs`、socket、SSH、线程）；禁止调用系统墙钟 `Instant::now()` / `SystemTime::now()`；禁止持有 VT 网格或 GPU 缓存 |
+| **2. Desktop Core** | [`core/src/`](../core/src/lib.rs) (`retty-core`) | 纯同步 `step(event, now) -> Vec<Effect>`；维护 Agent 租约、对话寻址、投递事务、主机连接代际、粘贴上传守卫、断线重连探活与模态优先级；提供只读派生查询 | 禁止任何 I/O（`std::fs`、socket、SSH、线程）；禁止调用系统墙钟 `Instant::now()` / `SystemTime::now()`；禁止依赖 `rune`/`tokio`/`portable-pty`/`retty-daemon` |
 | **3. Desktop Shell** | [`src/app.rs`](../src/app.rs)、[`src/manage.rs`](../src/manage.rs)、[`src/hosts.rs`](../src/hosts.rs)、[`src/terminal.rs`](../src/terminal.rs) | 执行 Core 下发的 `Effect`（SSH、Daemon RPC/订阅、落盘、上传、定时唤醒、向 PTY 粘贴/发送字节）；管理 `retty-vt` 与 `DrainBudget`；把结果封装为不可变 `Event` 回传 Core | 禁止绕过 Core 擅自关闭草稿本、取消投递或决策重试；禁止把状态机守卫条件重复散落在 `poll()` 或工作线程里 |
 | **4. Retty Daemon** | [`daemon/src/`](../daemon/src/lib.rs) | 单机权威管理 PTY 生命周期（`pty-holder`）、`AgentRegistry`（颁发与校验 `binding_id`、维护 `AgentRunState`）、`retty hook` 公共生命周期运行时、`Notes` 窗口与历史分页、`PREFS.md`、`outbox`/`cache`、Mesh 转发 | 不做桌面 UI 偏好决策；不信任客户端自选 `binding_id`；**零厂商硬编码**，不修改第三方 Agent 配置文件 |
 | **5. External Agent (Trait Impl)** | 外部 Agent + `retty hook` CLI | 自查自身文档与配置规范，将宿主支持的生命周期事件映射到 `retty hook <start\|turn\|stop\|end>`（不支持的项按 Skill 显式降级）；必要时做极薄 JSON 字段归一化 | 禁止维护易漂移的本地 `.owner` / `binding-*.json` 缓存；禁止跨 PTY 借用上下文；禁止绕过 `retty hook` / `binding_id` 降级写具名对话 |
@@ -93,10 +95,10 @@ flowchart TB
 
 | 持久化文件 / 目录 | 位置 | 唯一写者 | 约束 |
 | :--- | :--- | :--- | :--- |
-| `config.json` / `state.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录临时文件原子替换；配置损坏时切临时工作区，不覆盖用户原文件 |
+| `config.json` / `state.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录唯一临时文件 `fsync` + 原子替换 + 父目录 `fsync`；配置损坏时切临时工作区，不覆盖用户原文件 |
 | `scratchpads/<sha256>.json` | Desktop 配置目录 | [`src/scratchpad/archive.rs`](../src/scratchpad/archive.rs) | 主键为 `sha256(host \0 conversation)`；匿名 PTY 永不落盘；加载损坏时标记 `Blocked` 拒绝空稿覆写 |
-| `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | [`src/inbox/`](../src/inbox.rs) | 仅响应收发流程写入；收件后强制校验字节长度与 SHA-256，不自动执行文件 |
-| `agents.json`、`PREFS.md`、`daemon.sock.notes/`、`outbox/`、`cache/` | 各机 Daemon 目录 | [`daemon/src/`](../daemon/src/server.rs) | 桌面端只能通过协议 16 RPC 与订阅读写，严禁直接触碰文件；`retty hook` 直接向 Daemon 查询权威 `binding_id`，不再需要客户端本地缓存文件 |
+| `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | [`src/inbox/disk.rs`](../src/inbox/disk.rs) / [`src/inbox/changes.rs`](../src/inbox/changes.rs) | 仅响应收发流程写入；收件后强制校验字节长度与 SHA-256；`sent.json` 损坏时标 `sent_blocked` 拒绝静默覆写 |
+| `agents.json`、`PREFS.md`、`daemon.sock.notes/`、`outbox/`、`cache/` | 各机 Daemon 目录 | [`daemon/src/agents.rs`](../daemon/src/agents.rs) / [`notes.rs`](../daemon/src/notes.rs) / [`transfer.rs`](../daemon/src/transfer.rs) | 桌面端只能通过协议 16 RPC 与订阅读写；`PrefsStore`/`AgentRegistry` 全程锁内使用唯一 0600 临时文件 + 文件与父目录 `fsync` 原子替换；损坏或超限时进入 `blocked` 拒写原文件 |
 
 ### 2.3 状态四分类红线
 
@@ -111,50 +113,59 @@ flowchart TB
 
 ---
 
-## 3. 已落地的四大零 I/O 核心状态机（`src/core/`）
+## 3. 已落地的六大零 I/O 核心状态机（`core/src/` · `retty-core`）
 
-桌面端最易出现竞态、串台与通知轰炸的 4 条链路已全部收敛到 [`src/core/`](../src/core/mod.rs)，所有模块均通过纯内存单元测试与虚拟时钟验证。
+桌面端最易出现竞态、串台、重连失步、模态穿透与通知轰炸的 6 条链路已全部收敛到独立零依赖 crate [`retty-core`](../core/src/lib.rs)，所有模块均配备声明式 `GraphSpec`（Tarjan `SCC=1` 死胡同机检 + 节点级 Store 权限 + Mermaid 零漂移校验）、覆盖引导随机行走（90% 合法/故障边 + 10% 非法边全覆盖）与严格 1-minimal `ddmin` 自动缩减。
 
-### 3.1 `AgentPadCore`（[`src/core/agent_pad.rs`](../src/core/agent_pad.rs)）
+### 3.1 `AgentPadCore`（[`core/src/agent_pad.rs`](../core/src/agent_pad.rs)）
 
-Core **不猜测第三方 Agent 进程内部状态**，而是将终端上的 Agent 交互拆成两个正交状态机 + 对话主键寻址：
+Core **不猜测第三方 Agent 进程内部状态**，而是将终端上的 Agent 交互拆成两个正交状态机 + 对话主键寻址（远程暂存状态严格按终端 ID 隔离，单标签慢网上传绝不阻塞兄弟标签）：
 
 - **主键寻址（`PadKey`）**：具名对话草稿直接以 `PadKey::Conversation(ConversationId { host, conversation })` 存放，匿名终端以 `PadKey::Pty(terminal)` 存放。切换对话或新 PTY 接管（A → B → A）只切换引用指针，不再在多张 Map 间来回搬运草稿。
 - **同轮回复合并（`TimelineStep`）**：[`src/scratchpad.rs`](../src/scratchpad.rs) 以用户发送/捕获消息为轮次边界，将两次用户输入之间 AI 连续输出的多段 `note` 按单调时间轴合并到同一 `TimelineStep.notes: Vec<StoredNote>` 中展示。
 
-#### (A) 终端 Agent 租约状态机（`TerminalAttachment`）
+#### (A) 终端 Agent 租约状态机（`TerminalAttachment` · 由 `core/src/graphs.rs` 自动校验零漂移）
 
+<!-- BEGIN GENERATED MERMAID: agent_pad_attachment -->
 ```mermaid
 stateDiagram-v2
   [*] --> Unbound
-  Unbound --> PtyOnly: Sync (有 session_id, 无 conversation_key, healthy)
-  Unbound --> Conversation: Sync (有 session_id + conversation_key + binding_id, healthy)
-  PtyOnly --> Conversation: Sync (升级为具名对话 -> LoadPad + FetchHistory)
-  Conversation --> Conversation: Sync (切换对话或 binding_id 变化 -> SavePad + CancelPadUploads + LoadPad + FetchHistory)
-  PtyOnly --> Unbound: 撤销 / unhealthy / 终端退出 / 订阅断开
-  Conversation --> Unbound: 撤销 / 被新 PTY 接管 / unhealthy / 终端退出 / 订阅断开
+  Unbound --> PtyOnly: Sync(session_id, healthy)
+  Unbound --> Conversation: Sync(session_id + conv + binding_id)
+  PtyOnly --> Conversation: Sync(upgrade -> LoadPad + FetchHistory)
+  PtyOnly --> Unbound: [fault] Revoke / Unhealthy / TerminalClosed
+  Conversation --> Conversation: Sync(switch conv or binding_id -> Save + Load + Fetch)
+  Conversation --> Unbound: [fault] Revoke / Takeover / Unhealthy / TerminalClosed
 ```
+<!-- END GENERATED MERMAID: agent_pad_attachment -->
 
-#### (B) 投递与延迟提交事务状态机（`DeliveryTransaction` + `TargetGuard`）
+#### (B) 投递、损坏归档隔离与延迟提交事务状态机（`DeliveryTransaction` + `TargetGuard` · 自动校验零漂移）
 
 所有防误发、防串台守卫收敛为不可变令牌 `TargetGuard { terminal, session_instance, input_version, writer_id, payload_fingerprint }`：
 
+<!-- BEGIN GENERATED MERMAID: agent_pad_delivery -->
 ```mermaid
 stateDiagram-v2
-  [*] --> Idle
-  Idle --> StagingRemote: DeliverDraft (需远端暂存) -> StageRemoteDraft
-  Idle --> AwaitingEnter: DeliverDraft (本地直贴/直插 + auto_submit) -> PasteAndCommit -> PasteCommitted -> WakeAfter(50ms)
-  Idle --> Idle: DeliverDraft (仅插入) -> PasteAndCommit / StageLocalAndPaste
-
-  StagingRemote --> AwaitingEnter: DraftStaged(Ok) 且 TargetGuard 匹配 (auto_submit) -> PasteAndCommit
-  StagingRemote --> Idle: DraftStaged(Ok) 且 TargetGuard 匹配 (仅插入) -> PasteAndCommit
-  StagingRemote --> Idle: TargetGuard 失效或 DraftStaged(Err) -> Warn(TargetChanged/Custom)
-
-  AwaitingEnter --> Idle: Tick(clock >= fire_at) 且 TargetGuard 匹配 -> SendEnter
-  AwaitingEnter --> Idle: TargetGuard 失效 (输入变更 / 退出 / 撤销 / 切换对话) -> 静默取消
+  [*] --> Unbound
+  Unbound --> Idle: Sync + PadLoaded(Ok) + OpenPad
+  Idle --> BlockedArchive: [fault] PadLoaded(Failed) -> Blocked
+  Idle --> AwaitingEnter: DeliverDraft(local, auto_submit) -> PasteCommitted
+  Idle --> StagingRemote: DeliverDraft(remote) -> StageRemoteDraft
+  Idle --> Unbound: [fault] Revoke / TerminalClosed
+  BlockedArchive --> Idle: Sync(healthy conv) -> zero SavePad on blocked
+  BlockedArchive --> Unbound: [fault] Revoke / TerminalClosed -> zero SavePad
+  StagingRemote --> AwaitingEnter: DraftStaged(Ok, guard match) -> PasteCommitted
+  StagingRemote --> Idle: [fault] DraftStaged(Err) -> Warn
+  StagingRemote --> Idle: [fault] DraftStaged(stale TargetGuard) -> Warn
+  StagingRemote --> Unbound: [fault] Revoke / TerminalClosed -> Cancel
+  AwaitingEnter --> AwaitingEnter: Tick(clock < fire_at) -> WakeAfter only
+  AwaitingEnter --> Idle: Tick(clock >= fire_at, guard match) -> SendEnter
+  AwaitingEnter --> Idle: [fault] Tick(input_version changed) -> silent abort
+  AwaitingEnter --> Unbound: [fault] Revoke / TerminalClosed -> abort Enter
 ```
+<!-- END GENERATED MERMAID: agent_pad_delivery -->
 
-### 3.2 `HostLifecycleCore`（[`src/core/host_lifecycle.rs`](../src/core/host_lifecycle.rs)）
+### 3.2 `HostLifecycleCore`（[`core/src/host_lifecycle.rs`](../core/src/host_lifecycle.rs)）
 
 为每台主机维护单调递增的不可变代际快照 `HostGeneration { host, machine_name, generation, identity: HostIdentity { socket, daemon_pid, daemon_protocol, daemon_build } }`：
 
@@ -162,13 +173,13 @@ stateDiagram-v2
 - `HostEvent::DaemonUpgraded` 与 `HostEvent::RouteSwitched` **强制推进代际**并发出 `HostEffect::Watch { force_restart: true }`，彻底消除原地升级 daemon（复用同一 Unix socket 路径）后 `Inbox` / `Scratchpad` 订阅静默失联的隐患。
 - `HostEvent::Disconnected` 发出 `HostEffect::Disconnect`，释放所有关联订阅。
 
-### 3.3 `PasteUploadCore`（[`src/core/paste_guard.rs`](../src/core/paste_guard.rs)）
+### 3.3 `PasteUploadCore`（[`core/src/paste_guard.rs`](../core/src/paste_guard.rs)）
 
 使用不可变 `PasteGuard { terminal, session_instance, input_version, job_id }` 统一管理剪贴板截图/文件拖拽的远端上传与延迟插入：
 
 - 上传完成（`PasteEvent::UploadCompleted`）时严格比对目标终端仍存活且 `session_instance` 一致：若终端当前可接收且 `input_version` 未变化，直接发出 `PasteEffect::PasteText`；若用户期间继续打字、切到后台或正在 IME 组字，则暂存到 `deferred` 等待用户在标签栏手动点击插入；若终端已销毁或会话重置，直接丢弃，绝不串台。
 
-### 3.4 `NotifyCore`（[`src/core/notify.rs`](../src/core/notify.rs)）
+### 3.4 `NotifyCore`（[`core/src/notify.rs`](../core/src/notify.rs)）
 
 汇流多源状态信号（Daemon Hook `AgentRunState` + 终端标准 `OSC 7501` / `OSC 9;4` 状态序列 + 终端标准 `OSC 9` / `OSC 777` / `OSC 99` / `BEL` 关注信号），以纯零 I/O 状态机执行边沿去噪通知：
 
@@ -176,7 +187,48 @@ stateDiagram-v2
 - **边沿触发与多源去重**：仅在非聚焦/后台会话发生 `Working → Blocked/Done/Error` 或新增关注信号时触发；同会话 `2 s` 内若已触发结构化 `Blocked`/`Done`/`Error`，自动吞掉伴随 `BEL` 防双响；全局提示音 `0.8 s` 限频；最多叠放 3 张悬浮卡（优先保留 `Blocked` 卡）；点击悬浮卡唤醒主窗口并直达目标 `(page_id, session_id)`，聚焦或恢复 `Working` 时自动消卡。
 - **影响半径硬上限 `L1`**：只返回 `SyncHud`、`PlayChime`、`FocusSession`、`WakeAfter`，永不触及磁盘或 PTY/网络，由 [`src/notify/`](../src/notify/mod.rs) 薄适配器驱动 Rune 原生悬浮 Overlay（`OverlayInput::Regions` + `KeyPolicy::None`）与纯 Rust 合成轻柔提示音（`rune::AudioOutput`）。
 
-### 3.5 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
+### 3.5 `RecoveryCore`（[`core/src/recovery.rs`](../core/src/recovery.rs)）
+
+将 [`src/app/recovery.rs`](../src/app/recovery.rs) 中的退避计时（`1/2/5/10/30/60s`）、休眠唤醒单调/墙钟偏斜检测、每主机共享远端退避、单本机串行重挂、认证失败（`needs_login`）熔断与 `probe_id` 代际校验全部收口为零墙钟纯状态机（Shell 只负责把 `Instant::elapsed` 转毫秒并执行 `RecoveryEffect`）：
+
+<!-- BEGIN GENERATED MERMAID: recovery_core -->
+```mermaid
+stateDiagram-v2
+  [*] --> Healthy
+  Healthy --> Probing: NetworkChanged / SleepSkew -> StartProbe
+  Probing --> Healthy: ProbeFinished(Ok) -> clear backoff
+  Probing --> Healthy: [fault] ProbeFinished(stale gen) -> re-probe, never disconnect
+  Probing --> BackoffWaiting: [fault] ProbeFinished(Err, current) -> DisconnectHostSessions
+  BackoffWaiting --> BackoffWaiting: Tick(now < due_ms) -> WakeAfter only
+  BackoffWaiting --> Reattaching: Tick(now >= due_ms) -> RecoverRemote
+  BackoffWaiting --> Healthy: [fault] CancelHost -> clear backoff
+  Reattaching --> Healthy: Session Running -> Healthy
+  Reattaching --> BackoffWaiting: [fault] Lost(transport) -> next backoff tier
+  Reattaching --> AuthBlocked: [fault] Lost(needs_login) -> stop retrying
+  AuthBlocked --> Healthy: Manual reconnect / CancelHost
+```
+<!-- END GENERATED MERMAID: recovery_core -->
+
+### 3.6 `OverlayCore`（[`core/src/overlay.rs`](../core/src/overlay.rs)）
+
+将 `AppState` 的 8 类重叠瞬态浮层（`ConfirmDelete`、`ConfirmClose`、`PendingPaste`、`PendingFileSend`、`Panel`、`ToolsDrawer`、`Rename`、`Search`、`Scratchpad` 及 `IME preedit`）统一投影为不可变 `OverlaySnapshot` 与纯优先级状态机，由唯一真源推导 `can_paste_to_terminal()`、`allows_terminal_keystrokes()` 与 `blocks_drop_hover()`：
+
+<!-- BEGIN GENERATED MERMAID: overlay_core -->
+```mermaid
+stateDiagram-v2
+  [*] --> Terminal
+  Terminal --> Terminal: PrintableKey / Paste -> RouteToPty
+  Terminal --> PreeditOnly: SetPreedit(true)
+  Terminal --> SingleOverlay: Open Search / Panel / Drawer / Confirm
+  PreeditOnly --> Terminal: SetPreedit(false) / Escape
+  PreeditOnly --> SingleOverlay: [fault] Open modal during IME
+  SingleOverlay --> StackedOverlays: Stack higher-priority overlay
+  SingleOverlay --> Terminal: Escape -> unwind to Terminal
+  StackedOverlays --> SingleOverlay: Escape -> unwind topmost layer only
+```
+<!-- END GENERATED MERMAID: overlay_core -->
+
+### 3.7 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
 
 Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon 内硬编码任何特定 Agent 名称或私有路径：
 
@@ -193,7 +245,8 @@ Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon �
 
 | Crate / 目录 | 职责 | 平台支持 |
 | :--- | :--- | :--- |
-| 根 crate [`src/`](../src/main.rs) | Rune 桌面客户端、[`src/core/`](../src/core/mod.rs) 纯状态机、Shell 协调器、终端渲染、草稿本、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH，不含托管 daemon / 收发箱 / 反向共享） |
+| 根 crate [`src/`](../src/main.rs) | Rune 桌面客户端、Shell 协调器、终端渲染、草稿本、收发箱与自动更新 | macOS / Linux / Windows（Windows 仅本地 ConPTY + 普通 SSH，不含托管 daemon / 收发箱 / 反向共享） |
+| [`core/`](../core/src/lib.rs) (`retty-core`) | 纯同步、零 I/O、零墙钟、零 UI 依赖的六大控制面状态机，以及 `harness`/`graphs` 声明式图行走与 `ddmin` 缩减底座 | 全平台 |
 | [`vt/`](../vt/src/lib.rs) (`retty-vt`) | 零 UI 依赖的 VT100/ANSI/OSC 解析器、逻辑行软折行重排、DEC 2027 字素簇、DEC 2026 同步刷新 | 全平台 |
 | [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发（含 Windows `0.0.0.0` 独占探活）、反向 SOCKS 共享、Mesh Relay | 全平台 |
 | [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `16` 会话守护进程、`pty-holder` 进程池、`AgentRegistry`、Notes 历史存储、`outbox`/`cache`、CLI 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
@@ -220,11 +273,11 @@ Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon �
 
 | 测试层 | 文件 / 模块 | 覆盖内容 | 运行命令 |
 | :--- | :--- | :--- | :--- |
-| **1. Core 契约矩阵（主力，毫秒级）** | [`src/core/contracts.rs`](../src/core/contracts.rs) | `AgentPadCore`（10 状态 × 9 命令 + 12k 步覆盖率门禁）、`HostLifecycleCore`、`PasteUploadCore`、`NotifyCore`（L1 封顶 + 去重/聚焦抑制/兄弟隔离） | `cargo test --locked -p retty --bin retty core::` |
-| **2. Daemon 权威边界与 Hook 矩阵（毫秒级）** | [`daemon/src/agents.rs`](../daemon/src/agents.rs)、[`daemon/src/hook.rs`](../daemon/src/hook.rs)、[`daemon/tests/contracts.rs`](../daemon/tests/contracts.rs) | `AgentRegistry` 5 绑定态 × 8 命令跨会话隔离；`plan_hook_action` 4 阶段规划矩阵；真实协议 16 跨 `binding_id` 拒写、`Close(S1)` 兄弟隔离、Outbox 路径穿越防御、`retty verify` 合成探针零污染 | `cargo test --locked -p retty-daemon --lib agents::`、`hook::`；`cargo test --locked -p retty-daemon --test contracts` |
-| **3. Shell 与 Workspace 边界契约（亚秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs) | 6 种模态/弹窗态按键零 PTY 泄漏、分屏拆组不杀进程、关非焦点标签不抢焦点、`HostLifecycle`/`PasteUpload` Shell 接线隔离 | `cargo test --locked -p retty --bin retty tests::contracts::` |
-| **4. 五节点拓扑与节点间边契约（秒级）** | [`src/tests/topology_contracts.rs`](../src/tests/topology_contracts.rs) | 架构纯度/唯一写者/零厂商硬编码源码门禁；Core↔Shell↔DeskDB 损坏 `config.json`/`scratchpads/` 零覆写保护；UI↔`NotifyCore`↔Shell 设置联动与跨页跳转；Shell↔Daemon 真 PTY `OSC 9;4+BEL` 去重、不可信 OSC 文本隔离与同 Socket 升级代际；**Node 5→4→3→2→1 五节点全闭环契约（含子代理围攻、同轮合并、图片打包与兄弟零污染）** | `cargo test --locked -p retty --bin retty topology_contracts::` |
-| **5. 全量协议、混沌与端到端烟雾** | `vt/`、`net/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net 混沌、Mesh 三节点无 SSH 路由、协议 16 验收、回环 OpenSSH 部署、Xvfb/Win32/macOS 原生窗口回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
+| **1. Core 程序图行走与契约矩阵（毫秒级）** | [`core/src/contracts.rs`](../core/src/contracts.rs)、[`core/src/graph_walks.rs`](../core/src/graph_walks.rs) | 六大纯核状态矩阵 + 7 张声明式图 Tarjan `SCC=1` + 节点级 Store 权限 + 覆盖引导行走（合法/非法边全覆盖 + 未到点/到点虚拟时钟边界）+ 严格 1-minimal `ddmin` 缩减 | `cargo test --locked -p retty-core` |
+| **2. Daemon 权威边界与黑盒 CLI 图行走（秒级）** | [`daemon/src/agents.rs`](../daemon/src/agents.rs)、[`daemon/src/hook.rs`](../daemon/src/hook.rs)、[`daemon/tests/contracts.rs`](../daemon/tests/contracts.rs) | `AgentRegistry` 5 节点图行走（含损坏 `agents.json` 零覆写故障边与 `ddmin`）、`PrefsStore` 并发落盘与坏文件免疫、`retty context --json` 黑盒 CLI 图行走、Outbox 路径穿越与 `retty verify` 探针隔离 | `cargo test --locked -p retty-daemon --lib agents::`、`hook::`；`cargo test --locked -p retty-daemon --test contracts` |
+| **3. Shell、叠加模态与 UI 几何/空转底线（秒级）** | [`src/tests/contracts.rs`](../src/tests/contracts.rs)、[`src/tests/monkey.rs`](../src/tests/monkey.rs) | 单模态与叠加模态按键/粘贴零 PTY 泄漏、分屏拆组与关非焦点标签隔离、无头 UI 几何零重叠、静默帧零空转底线、`ddmin` UI 操作缩减 | `cargo test --locked -p retty --bin retty tests::contracts::`、`tests::monkey::` |
+| **4. 五节点拓扑、Mermaid 零漂移与棘轮门禁（秒级）** | [`src/tests/topology_contracts.rs`](../src/tests/topology_contracts.rs)、[`scripts/coverage-ratchet.py`](../scripts/coverage-ratchet.py)、[`scripts/file-lines-ratchet.py`](../scripts/file-lines-ratchet.py) | `retty-core` 与 UI 纯度、DeskDB/DaemonDB 全量单写者与零厂商硬编码（三段式报错）；`docs/architecture.md` Mermaid 零漂移校验；核心目录单调覆盖率棘轮（拦截新增 0 覆盖文件）与大文件行数棘轮；夜间 `cargo-mutants` 变异抽检 | `cargo test --locked -p retty --bin retty topology_contracts::`、`python3 scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .` |
+| **5. 全量协议、算子模糊与真实接缝端到端** | `vt/`、`net/`、`fuzz/`、`daemon/tests/`、`scripts/test-*.sh\|py\|ps1` | VT/Net/Protocol 16/图形解析 `cargo-fuzz` + 真实尺度 10k 行滚回底线、Mesh 三节点无 SSH 路由、回环/弱网 OpenSSH、Xvfb 窗口/图形/Win32/macOS 接缝回归 | `cargo test --locked --workspace`、`scripts/test-ssh.sh` |
 
 ---
 

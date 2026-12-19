@@ -25,3 +25,6 @@ retty-vt = { path = "../vt" }
 sha2 = "0.10"
 tempfile = "3"
 retty-net = { path = "../net" }
+
+[dev-dependencies]
+retty-core = { path = "../core", features = ["harness"] }

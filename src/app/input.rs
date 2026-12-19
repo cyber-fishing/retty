@@ -3,15 +3,39 @@ use super::*;
 use rune::ClipboardContent;
 
 impl AppState {
+    /// Read-only projection of all overlapping transient layers into `retty_core::overlay`.
+    pub(crate) fn overlay_snapshot(&self) -> crate::core::overlay::OverlaySnapshot {
+        use crate::core::overlay::{OverlaySnapshot, PanelLayer};
+        let panel = match &self.panel {
+            Panel::None => PanelLayer::None,
+            Panel::Split(_) => PanelLayer::Split,
+            Panel::Switcher { .. } => PanelLayer::Switcher,
+            Panel::MachineMenu(_) => PanelLayer::MachineMenu,
+            Panel::PageMenu(_) => PanelLayer::PageMenu,
+            Panel::CommandMenu { .. } => PanelLayer::CommandMenu,
+            Panel::TerminalMenu(_) => PanelLayer::TerminalMenu,
+            Panel::RenameTerminal(_) => PanelLayer::RenameTerminal,
+            Panel::Machine(_) => PanelLayer::MachineForm,
+            Panel::Page(_) => PanelLayer::PageForm,
+            Panel::Settings(_) => PanelLayer::Settings,
+            Panel::Import(_) => PanelLayer::ImportForm,
+        };
+        OverlaySnapshot {
+            closing: self.closing.is_some(),
+            confirm_delete: self.confirm_delete.is_some(),
+            pending_paste: self.pending_paste.is_some(),
+            pending_file_send: self.pending_file_send.is_some(),
+            panel,
+            tools_open: self.tools_open,
+            search_open: self.search.is_some(),
+            renaming: self.renaming.is_some(),
+            scratchpad_open: self.scratchpad_open(),
+            preedit_active: !self.preedit.is_empty(),
+        }
+    }
+
     pub(crate) fn can_paste(&self, id: usize) -> bool {
-        self.closing.is_none()
-            && !self.scratchpad_open()
-            && matches!(self.panel, Panel::None)
-            && !self.tools_open
-            && self.search.is_none()
-            && self.renaming.is_none()
-            && self.pending_paste.is_none()
-            && self.pending_file_send.is_none()
+        self.overlay_snapshot().can_paste_to_terminal()
             && self.focused_id() == Some(id)
             && self.session(id).is_some_and(|s| s.alive())
     }

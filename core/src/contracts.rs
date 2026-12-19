@@ -17,14 +17,12 @@ use super::agent_pad::{
     DeliveryTransaction, Effect, Event, LoadOutcome, PadKey, SAVE_DEBOUNCE, SUBMIT_DELAY,
     TargetGuard, TerminalAttachment, TerminalSnapshot, WarnKind,
 };
-#[cfg(unix)]
 use super::host_lifecycle::{HostEffect, HostEvent, HostIdentity, HostLifecycleCore};
 use super::notify::{
     AlertKind, BELL_COOLDOWN_SECS, CHIME_MIN_GAP_SECS, MAX_VISIBLE_ALERTS, NotifyCore,
     NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
     merge_activity,
 };
-#[cfg(unix)]
 use super::paste_guard::{
     PasteAck, PasteEffect, PasteEvent, PasteGuard, PasteSessionSnapshot, PasteUploadCore,
 };
@@ -47,7 +45,6 @@ enum BlastRadius {
 enum EffectTarget {
     Terminal(usize),
     Conversation(ConversationId),
-    #[cfg(unix)]
     Host(String),
     GlobalUi,
 }
@@ -1037,7 +1034,11 @@ fn agent_pad_coverage_guided_explorer_enforces_invariants_and_radius_over_12k_st
                         active_agents.insert(tid, make_agent(&host, &sid, "ag", None, None, true));
                     }
                     _ => {
-                        let conv_name = format!("conv-{}", next() % 2);
+                        let conv_name = match next() % 3 {
+                            0 => "conv-0".to_owned(),
+                            1 => "conv-1".to_owned(),
+                            _ => "conv-blocked".to_owned(),
+                        };
                         // Enforce Daemon single-owner invariant per (host, conv)
                         active_agents.retain(|_, a| {
                             !(a.host == host && a.conversation_key.as_deref() == Some(&conv_name))
@@ -1111,6 +1112,12 @@ fn agent_pad_coverage_guided_explorer_enforces_invariants_and_radius_over_12k_st
                         conversation: conv.clone(),
                         outcome,
                     });
+                }
+                Effect::SavePad(conv) => {
+                    assert!(
+                        !core.is_blocked(conv),
+                        "step {step}: blocked conversation {conv:?} must NEVER emit SavePad"
+                    );
                 }
                 _ => {}
             }
@@ -2014,6 +2021,16 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
             .any(|a| a.session_id == 10 && a.kind == AlertKind::Blocked),
         "Blocked card must survive eviction ahead of older Done cards"
     );
+
+    // Verify early Tick strictly before Done TTL (6s) keeps all cards intact.
+    let fx_tick_early = core.step(NotifyEvent::Tick, 26.5);
+    assert!(
+        !fx_tick_early
+            .iter()
+            .any(|e| matches!(e, NotifyEffect::SyncHud(_))),
+        "Tick before Done TTL (21.0 + 6.0 = 27.0) must not expire cards early"
+    );
+    assert_eq!(core.active_alerts().len(), MAX_VISIBLE_ALERTS);
 
     // Tick past Done TTL (6s) expires Done cards while Blocked card (15s TTL) remains.
     let fx_tick_mid = core.step(NotifyEvent::Tick, 30.0);

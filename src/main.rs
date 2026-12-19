@@ -6,7 +6,7 @@ mod app;
 mod appearance;
 mod command_blocks;
 mod config;
-mod core;
+pub use retty_core as core;
 #[cfg(unix)]
 mod deploy;
 #[cfg(unix)]

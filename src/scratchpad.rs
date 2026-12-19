@@ -794,8 +794,8 @@ impl Scratchpad {
         self.core.is_open(session_id)
     }
 
-    pub fn is_injecting(&self) -> bool {
-        self.core.is_staging_remote()
+    pub fn is_injecting(&self, session_id: usize) -> bool {
+        self.core.is_staging_remote_for(session_id)
     }
 
     pub fn selection_quote(&self, session_id: usize) -> Option<&str> {

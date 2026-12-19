@@ -1,53 +1,49 @@
-//! Reattach existing PTYs only. Never infer that a timeout means the
-//! program is gone, and never rerun init, queued input or a failed create.
+//! Thin Desktop Shell adapter over `retty_core::recovery::RecoveryCore`.
+//!
+//! Reattaches existing PTYs only. Never infers that a timeout means the program
+//! is gone, and never reruns init, queued input, or a failed create. All backoff,
+//! clock-skew, and probe-generation decisions live in pure zero-I/O `RecoveryCore`.
+
 use super::*;
+use crate::core::recovery::{
+    RecoveryCore, RecoveryEffect, RecoveryEvent, RecoverySessionSnapshot, RecoverySessionStatus,
+};
 use std::{
     sync::mpsc,
-    time::{Instant, SystemTime},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
-
-struct Attempt {
-    due: Instant,
-    count: usize,
-}
 
 type Restored = Result<Option<(DaemonLink, TerminalSession)>, String>;
 
-const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
-const MIN_PROBE_INTERVAL: Duration = Duration::from_secs(3);
-const SLEEP_SKEW: Duration = Duration::from_secs(5);
-
-#[derive(Default)]
 pub(super) struct Recovery {
-    // Local reattachment is serialized by the single local daemon. Remote
-    // retries are keyed by machine so split panes share one backoff and one
-    // authenticated connection instead of racing independent reconnects.
-    retries: HashMap<usize, Attempt>,
-    remote_retries: HashMap<String, Attempt>,
+    core: RecoveryCore,
+    epoch: Instant,
     scroll: HashMap<usize, usize>,
     local: Option<(usize, mpsc::Receiver<Restored>)>,
-    probes: HashMap<String, u64>,
-    pending_probes: HashSet<String>,
-    probe_ready: HashMap<String, Instant>,
-    next_probe_id: u64,
-    next_health: Option<Instant>,
-    check_all: bool,
-    last_focus: Option<bool>,
-    last_clock: Option<(Instant, SystemTime)>,
 }
 
-fn delay(count: usize) -> Duration {
-    Duration::from_secs([1, 2, 5, 10, 30, 60][count.min(5)])
+impl Default for Recovery {
+    fn default() -> Self {
+        Self {
+            core: RecoveryCore::new(),
+            epoch: Instant::now(),
+            scroll: HashMap::new(),
+            local: None,
+        }
+    }
 }
 
-/// `Instant` stops while macOS is asleep, unlike wall time. A large skew is a
-/// useful platform-independent wake hint; a wall-clock correction only causes
-/// a harmless bounded health check.
-fn system_resumed(previous: (Instant, SystemTime), current: (Instant, SystemTime)) -> bool {
-    let mono = current.0.saturating_duration_since(previous.0);
-    match current.1.duration_since(previous.1) {
-        Ok(wall) => wall > mono + SLEEP_SKEW,
-        Err(_) => true,
+impl Recovery {
+    fn now_mono_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    fn now_wall_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
     }
 }
 
@@ -55,11 +51,11 @@ impl AppState {
     /// A network-change notification and a wake notification share this path.
     /// The actual validation is asynchronous and coalesced per machine.
     pub fn network_changed(&mut self) {
-        self.recovery.check_all = true;
+        let _ = self.recovery.core.step(RecoveryEvent::NetworkChanged);
     }
 
     pub(crate) fn cancel_recovery(&mut self, id: usize) {
-        self.recovery.retries.remove(&id);
+        let _ = self.recovery.core.step(RecoveryEvent::CancelSession { id });
         self.recovery.scroll.remove(&id);
         if self.recovery.local.as_ref().is_some_and(|job| job.0 == id) {
             self.recovery.local = None;
@@ -67,27 +63,9 @@ impl AppState {
     }
 
     pub(crate) fn cancel_host_recovery(&mut self, host: &str) {
-        self.recovery.remote_retries.remove(host);
-        self.recovery.pending_probes.remove(host);
-        self.recovery.probe_ready.remove(host);
-        self.recovery.probes.remove(host);
-    }
-
-    fn recovery_machines(&self) -> HashSet<String> {
-        self.sessions
-            .iter()
-            .filter(|session| {
-                session.hosted_remote
-                    && (session.alive()
-                        || matches!(session.status(), SessionStatus::Lost(reason)
-                            if !crate::deploy::needs_login(reason)))
-            })
-            .filter_map(|session| {
-                self.config
-                    .page(&session.page_id)
-                    .map(|page| page.machine_id.clone())
-            })
-            .collect()
+        let _ = self.recovery.core.step(RecoveryEvent::CancelHost {
+            host: host.to_owned(),
+        });
     }
 
     pub(crate) fn finish_probe(
@@ -97,24 +75,19 @@ impl AppState {
         current: bool,
         result: Result<(), String>,
     ) {
-        if self.recovery.probes.get(host) != Some(&probe) {
-            return;
-        }
-        self.recovery.probes.remove(host);
-        if !current {
-            // The old connection was replaced while its result was in flight.
-            // Validate the replacement rather than applying an old failure.
-            self.recovery.pending_probes.insert(host.to_owned());
-            return;
-        }
-        match result {
-            Ok(()) => {
-                // A newly available route should not wait for the old 60 s
-                // backoff. Successful probes never force healthy PTYs to
-                // reattach or replay their scrollback.
-                self.recovery.remote_retries.remove(host);
-            }
-            Err(error) => {
+        let (ok, error) = match result {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+        let effects = self.recovery.core.step(RecoveryEvent::ProbeFinished {
+            host: host.to_owned(),
+            probe_id: probe,
+            current_generation: current,
+            ok,
+            error,
+        });
+        for effect in effects {
+            if let RecoveryEffect::DisconnectHostSessions { host, error } = effect {
                 for session in &mut self.sessions {
                     if session.hosted_remote
                         && session.alive()
@@ -130,57 +103,38 @@ impl AppState {
         }
     }
 
-    fn start_probes(&mut self, now: Instant, tx: &mut Tx) {
-        let pending: Vec<String> = self.recovery.pending_probes.iter().cloned().collect();
-        for host in pending {
-            if self.recovery.probes.contains_key(&host) {
-                continue;
-            }
-            let ready = self.recovery.probe_ready.get(&host).copied().unwrap_or(now);
-            if ready > now {
-                tx.wake_after(ready - now);
-                continue;
-            }
-            self.recovery.pending_probes.remove(&host);
-            self.recovery.next_probe_id = self.recovery.next_probe_id.wrapping_add(1);
-            let probe = self.recovery.next_probe_id;
-            self.recovery
-                .probe_ready
-                .insert(host.clone(), now + MIN_PROBE_INTERVAL);
-            self.recovery.probes.insert(host.clone(), probe);
-            if !self.hosts.probe(&host, probe, self.wake.clone()) {
-                self.recovery.probes.remove(&host);
-            }
-        }
+    fn recovery_session_snapshots(&self) -> Vec<RecoverySessionSnapshot> {
+        self.sessions
+            .iter()
+            .map(|session| {
+                let host = self
+                    .config
+                    .page(&session.page_id)
+                    .map(|page| page.machine_id.clone())
+                    .unwrap_or_default();
+                let status = match session.status() {
+                    SessionStatus::Running => RecoverySessionStatus::Running,
+                    SessionStatus::Connecting(_) => RecoverySessionStatus::Connecting,
+                    SessionStatus::Lost(reason) => RecoverySessionStatus::Lost {
+                        needs_login: crate::deploy::needs_login(reason),
+                    },
+                    SessionStatus::Dormant | SessionStatus::Exited(_) | SessionStatus::Missing => {
+                        RecoverySessionStatus::Inactive
+                    }
+                };
+                RecoverySessionSnapshot {
+                    id: session.id,
+                    host,
+                    hosted_remote: session.hosted_remote,
+                    has_daemon_id: session.daemon_id().is_some(),
+                    status,
+                }
+            })
+            .collect()
     }
 
     pub(super) fn poll_recovery(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
-        let now = Instant::now();
-        let wall = SystemTime::now();
-        if self
-            .recovery
-            .last_clock
-            .is_some_and(|previous| system_resumed(previous, (now, wall)))
-            || (self.window_focused && self.recovery.last_focus == Some(false))
-        {
-            self.recovery.check_all = true;
-        }
-        self.recovery.last_clock = Some((now, wall));
-        self.recovery.last_focus = Some(self.window_focused);
-
-        let periodic = self.recovery.next_health.is_none_or(|due| due <= now);
-        if periodic {
-            self.recovery.next_health = Some(now + HEALTH_INTERVAL);
-        } else if let Some(due) = self.recovery.next_health {
-            tx.wake_after(due - now);
-        }
-        if std::mem::take(&mut self.recovery.check_all) || periodic {
-            self.recovery
-                .pending_probes
-                .extend(self.recovery_machines());
-        }
-        self.start_probes(now, tx);
 
         let saved_scroll = &mut self.recovery.scroll;
         for session in &mut self.sessions {
@@ -213,6 +167,10 @@ impl AppState {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => self.recovery.local = Some((id, rx)),
                 result => {
+                    let _ = self
+                        .recovery
+                        .core
+                        .step(RecoveryEvent::LocalReattachFinished { id });
                     if let Some(slot) = self.session_mut(id) {
                         changed = true;
                         match result.unwrap_or_else(|_| Err(tr!("host.interrupted").into())) {
@@ -247,110 +205,73 @@ impl AppState {
             }
         }
 
-        let mut local_due = None;
-        let mut remote: HashMap<String, Vec<usize>> = HashMap::new();
-        for session in &self.sessions {
-            let SessionStatus::Lost(reason) = session.status() else {
-                continue;
-            };
-            if session.daemon_id().is_none() || crate::deploy::needs_login(reason) {
-                continue;
-            }
-            if session.hosted_remote {
-                if let Some(page) = self.config.page(&session.page_id) {
-                    remote
-                        .entry(page.machine_id.clone())
-                        .or_default()
-                        .push(session.id);
-                }
-            } else {
-                let retry = self
-                    .recovery
-                    .retries
-                    .entry(session.id)
-                    .or_insert_with(|| Attempt {
-                        due: now + delay(0),
-                        count: 0,
-                    });
-                if retry.due > now {
-                    tx.wake_after(retry.due - now);
-                } else if local_due.is_none() && self.recovery.local.is_none() {
-                    retry.count += 1;
-                    retry.due = now + delay(retry.count);
-                    local_due = Some(session.id);
-                }
-            }
-        }
-        let active_local: HashSet<usize> = self
-            .sessions
-            .iter()
-            .filter(|session| {
-                matches!(
-                    session.status(),
-                    SessionStatus::Lost(_) | SessionStatus::Connecting(_)
-                ) && !session.hosted_remote
-            })
-            .map(|session| session.id)
-            .collect();
-        self.recovery
-            .retries
-            .retain(|id, _| active_local.contains(id));
-        let connecting_remote: HashSet<String> = self
-            .sessions
-            .iter()
-            .filter(|session| {
-                session.hosted_remote && matches!(session.status(), SessionStatus::Connecting(_))
-            })
-            .filter_map(|session| {
-                self.config
-                    .page(&session.page_id)
-                    .map(|page| page.machine_id.clone())
-            })
-            .collect();
-        self.recovery
-            .remote_retries
-            .retain(|host, _| remote.contains_key(host) || connecting_remote.contains(host));
+        let now_mono_ms = self.recovery.now_mono_ms();
+        let now_wall_ms = Recovery::now_wall_ms();
+        let sessions = self.recovery_session_snapshots();
+        let effects = self.recovery.core.step(RecoveryEvent::Tick {
+            now_mono_ms,
+            now_wall_ms,
+            window_focused: self.window_focused,
+            sessions,
+        });
 
-        let mut remote_due = None;
-        for (host, ids) in remote {
-            let retry = self
-                .recovery
-                .remote_retries
-                .entry(host.clone())
-                .or_insert_with(|| Attempt {
-                    due: now + delay(0),
-                    count: 0,
-                });
-            if retry.due > now {
-                tx.wake_after(retry.due - now);
-            } else if remote_due.is_none() {
-                retry.count += 1;
-                retry.due = now + delay(retry.count);
-                remote_due = Some(ids);
+        for effect in effects {
+            match effect {
+                RecoveryEffect::StartProbe { host, probe_id } => {
+                    if !self.hosts.probe(&host, probe_id, self.wake.clone()) {
+                        let _ = self
+                            .recovery
+                            .core
+                            .step(RecoveryEvent::ProbeSpawnRejected { host, probe_id });
+                    }
+                }
+                RecoveryEffect::DisconnectHostSessions { host, error } => {
+                    for session in &mut self.sessions {
+                        if session.hosted_remote
+                            && session.alive()
+                            && self
+                                .config
+                                .page(&session.page_id)
+                                .is_some_and(|page| page.machine_id == host)
+                        {
+                            session.disconnect(SessionStatus::Lost(error.clone()));
+                        }
+                    }
+                }
+                RecoveryEffect::RecoverLocal { id } => {
+                    self.recover_local(id);
+                    changed = true;
+                }
+                RecoveryEffect::RecoverRemote { session_ids, .. } => {
+                    // All tabs on this machine enter Connecting before the next poll,
+                    // so each daemon session is recovered exactly once per generation.
+                    for id in session_ids {
+                        self.recover_remote(id);
+                    }
+                    changed = true;
+                }
+                RecoveryEffect::WakeAfter(delay) => {
+                    tx.wake_after(delay);
+                }
             }
         }
-        if let Some(id) = local_due {
-            self.recover_local(id);
-            tx.wake_after(Duration::from_millis(100));
-            changed = true;
-        }
-        if let Some(ids) = remote_due {
-            // All tabs on this machine enter Connecting before the next poll,
-            // so each daemon session is recovered exactly once per generation.
-            for id in ids {
-                self.recover_remote(id);
-            }
-            tx.wake_after(Duration::from_millis(100));
-            changed = true;
-        }
+
         changed
     }
 
     fn recover_local(&mut self, id: usize) {
         let Some(slot) = self.session_mut(id) else {
+            let _ = self
+                .recovery
+                .core
+                .step(RecoveryEvent::LocalReattachFinished { id });
             return;
         };
         let Some(previous) = slot.daemon_id() else {
+            let _ = self
+                .recovery
+                .core
+                .step(RecoveryEvent::LocalReattachFinished { id });
             return;
         };
         let page = slot.page_id.clone();
@@ -392,37 +313,11 @@ impl AppState {
     }
 }
 
-#[test]
-fn retries_slow_down_and_are_bounded() {
-    assert_eq!(delay(0), Duration::from_secs(1));
-    assert!(delay(2) > delay(1));
-    assert_eq!(delay(100), Duration::from_secs(60));
-}
-
-#[test]
-fn wake_detection_ignores_normal_poll_gaps() {
-    let mono = Instant::now();
-    let wall = SystemTime::now();
-    assert!(!system_resumed(
-        (mono, wall),
-        (
-            mono + Duration::from_secs(20),
-            wall + Duration::from_secs(20)
-        )
-    ));
-    assert!(system_resumed(
-        (mono, wall),
-        (
-            mono + Duration::from_secs(2),
-            wall + Duration::from_secs(20)
-        )
-    ));
-}
-
 #[cfg(test)]
 mod state_tests {
     use super::*;
     use crate::config::{AppConfig, Machine, WorkPage};
+    use crate::core::recovery::HEALTH_INTERVAL_MS;
 
     fn remote_state(tabs: usize) -> (AppState, String, Vec<usize>) {
         let machine = Machine::ssh("recovery-test", "example.invalid");
@@ -452,19 +347,23 @@ mod state_tests {
     }
 
     fn quiet_poll(state: &mut AppState) {
-        state.recovery.next_health = Some(Instant::now() + HEALTH_INTERVAL);
+        let due = state
+            .recovery
+            .now_mono_ms()
+            .saturating_add(HEALTH_INTERVAL_MS);
+        state.recovery.core.set_next_health_ms(Some(due));
         state.poll_recovery(&mut Tx::default());
     }
 
     #[test]
     fn late_health_failure_cannot_disconnect_a_new_connection() {
         let (mut state, host, ids) = remote_state(2);
-        state.recovery.probes.insert(host.clone(), 9);
+        state.recovery.core.insert_synthetic_probe(host.clone(), 9);
         state.finish_probe(&host, 9, false, Err("old route".into()));
         assert!(ids.iter().all(|id| state.session(*id).unwrap().alive()));
-        assert!(state.recovery.pending_probes.contains(&host));
+        assert!(state.recovery.core.is_probe_pending(&host));
 
-        state.recovery.probes.insert(host.clone(), 10);
+        state.recovery.core.insert_synthetic_probe(host.clone(), 10);
         state.finish_probe(&host, 10, true, Err("broken route".into()));
         assert!(ids.iter().all(|id| matches!(
             state.session(*id).unwrap().status(),
@@ -484,19 +383,19 @@ mod state_tests {
                 .disconnect(SessionStatus::Lost("reset".into()));
         }
         quiet_poll(&mut state);
-        assert_eq!(state.recovery.remote_retries.len(), 1);
-        assert!(state.recovery.remote_retries.contains_key(&host));
-        assert_eq!(state.recovery.remote_retries[&host].count, 0);
+        assert_eq!(state.recovery.core.remote_retry_len(), 1);
+        assert!(state.recovery.core.has_remote_retry(&host));
+        assert_eq!(state.recovery.core.remote_retry_count(&host), Some(0));
 
         state.disconnect_host(&host);
         assert!(
             ids.iter()
                 .all(|id| matches!(state.session(*id).unwrap().status(), SessionStatus::Dormant))
         );
-        assert!(state.recovery.remote_retries.is_empty());
+        assert_eq!(state.recovery.core.remote_retry_len(), 0);
         state.network_changed();
         quiet_poll(&mut state);
-        assert!(state.recovery.remote_retries.is_empty());
+        assert_eq!(state.recovery.core.remote_retry_len(), 0);
     }
 
     #[test]
@@ -507,6 +406,6 @@ mod state_tests {
             .unwrap()
             .disconnect(SessionStatus::Lost("Permission denied (publickey)".into()));
         quiet_poll(&mut state);
-        assert!(!state.recovery.remote_retries.contains_key(&host));
+        assert!(!state.recovery.core.has_remote_retry(&host));
     }
 }

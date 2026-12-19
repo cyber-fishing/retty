@@ -358,9 +358,9 @@ pub enum Effect {
     ArchiveError(String),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "harness"))]
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TerminalFrameSnapshot {
+pub struct TerminalFrameSnapshot {
     pub attachment: TerminalAttachment,
     pub pad_key: PadKey,
     pub is_open: bool,
@@ -368,9 +368,9 @@ pub(crate) struct TerminalFrameSnapshot {
     pub delivery: Option<DeliveryTransaction>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "harness"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ConversationFrameSnapshot {
+pub struct ConversationFrameSnapshot {
     pub loaded: bool,
     pub blocked: bool,
     pub dirty: bool,
@@ -443,6 +443,13 @@ impl AgentPadCore {
             .any(|tx| matches!(tx, DeliveryTransaction::StagingRemote { .. }))
     }
 
+    pub fn is_staging_remote_for(&self, terminal: usize) -> bool {
+        matches!(
+            self.deliveries.get(&terminal),
+            Some(DeliveryTransaction::StagingRemote { .. })
+        )
+    }
+
     pub fn has_pending_submit(&self, terminal: usize) -> bool {
         matches!(
             self.deliveries.get(&terminal),
@@ -450,18 +457,17 @@ impl AgentPadCore {
         )
     }
 
+    /// Every open tab and in-flight delivery belongs to a bound attachment, so
+    /// polling sync is needed iff agents exist or any attachment is active.
     pub fn needs_sync(&self, has_agents: bool) -> bool {
-        has_agents
-            || !self.attachments.is_empty()
-            || !self.open_tabs.is_empty()
-            || !self.deliveries.is_empty()
+        has_agents || !self.attachments.is_empty()
     }
 
     pub fn needs_tick(&self) -> bool {
         !self.deliveries.is_empty() || !self.dirty_conversations.is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "harness"))]
     pub fn pending_submit_count(&self) -> usize {
         self.deliveries
             .values()
@@ -469,8 +475,8 @@ impl AgentPadCore {
             .count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn terminal_frame_snapshot(&self, terminal: usize) -> TerminalFrameSnapshot {
+    #[cfg(any(test, feature = "harness"))]
+    pub fn terminal_frame_snapshot(&self, terminal: usize) -> TerminalFrameSnapshot {
         TerminalFrameSnapshot {
             attachment: self.attachment(terminal).clone(),
             pad_key: self.pad_key(terminal),
@@ -480,8 +486,8 @@ impl AgentPadCore {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn conversation_frame_snapshot(
+    #[cfg(any(test, feature = "harness"))]
+    pub fn conversation_frame_snapshot(
         &self,
         conversation: &ConversationId,
     ) -> ConversationFrameSnapshot {
@@ -492,28 +498,28 @@ impl AgentPadCore {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn delivery(&self, terminal: usize) -> Option<&DeliveryTransaction> {
+    #[cfg(any(test, feature = "harness"))]
+    pub fn delivery(&self, terminal: usize) -> Option<&DeliveryTransaction> {
         self.deliveries.get(&terminal)
     }
 
-    #[cfg(test)]
-    pub(crate) fn all_attachments(&self) -> &HashMap<usize, TerminalAttachment> {
+    #[cfg(any(test, feature = "harness"))]
+    pub fn all_attachments(&self) -> &HashMap<usize, TerminalAttachment> {
         &self.attachments
     }
 
-    #[cfg(test)]
-    pub(crate) fn open_tabs(&self) -> &HashSet<usize> {
+    #[cfg(any(test, feature = "harness"))]
+    pub fn open_tabs(&self) -> &HashSet<usize> {
         &self.open_tabs
     }
 
-    #[cfg(test)]
-    pub(crate) fn all_deliveries(&self) -> &HashMap<usize, DeliveryTransaction> {
+    #[cfg(any(test, feature = "harness"))]
+    pub fn all_deliveries(&self) -> &HashMap<usize, DeliveryTransaction> {
         &self.deliveries
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_dirty(&self, conversation: &ConversationId) -> bool {
+    #[cfg(any(test, feature = "harness"))]
+    pub fn is_dirty(&self, conversation: &ConversationId) -> bool {
         self.dirty_conversations.contains(conversation)
     }
 
@@ -601,7 +607,7 @@ impl AgentPadCore {
         ))
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(any(test, feature = "harness"))]
     pub fn delay_pending_submits_for_test(&mut self, until: f64) {
         for tx in self.deliveries.values_mut() {
             if let DeliveryTransaction::AwaitingEnter { fire_at, .. } = tx {
@@ -830,22 +836,6 @@ impl AgentPadCore {
             }
         }
 
-        // Drop any open/quote state for terminals that are no longer bound or no longer exist.
-        let stale_open: Vec<usize> = self
-            .open_tabs
-            .iter()
-            .copied()
-            .filter(|id| !self.attachment(*id).is_bound())
-            .collect();
-        for id in stale_open {
-            self.open_tabs.remove(&id);
-            self.tab_quotes.remove(&id);
-            cleared_ui = true;
-            if focused == Some(id) && !ui_obscured {
-                need_focus_terminal = true;
-            }
-        }
-
         if cleared_ui {
             effects.push(Effect::ClearPadUiState);
         }
@@ -884,7 +874,7 @@ impl AgentPadCore {
         if !req.ui_ready || !self.is_open(id) {
             return Vec::new();
         }
-        if self.is_staging_remote() {
+        if self.is_staging_remote_for(id) {
             return vec![Effect::Acknowledge(AckKind::Staging)];
         }
         let Some(writer_id) = self.attachment(id).writer_id().map(str::to_owned) else {
@@ -1303,6 +1293,13 @@ mod tests {
             terminals: vec![t.clone()],
         });
         assert!(matches!(fx.as_slice(), [Effect::WakeAfter(_)]));
+        // Virtual clock strictly before SUBMIT_DELAY must NOT fire SendEnter early.
+        let fx_early = core.step(Event::Tick {
+            clock: 1.0 + SUBMIT_DELAY - 0.01,
+            terminals: vec![t.clone()],
+        });
+        assert!(matches!(fx_early.as_slice(), [Effect::WakeAfter(_)]));
+        assert_eq!(core.pending_submit_count(), 1);
         let fx = core.step(Event::Tick {
             clock: 1.0 + SUBMIT_DELAY,
             terminals: vec![t.clone()],

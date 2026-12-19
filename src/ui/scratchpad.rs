@@ -1440,7 +1440,7 @@ fn composer_panel(
     }
     footer = footer.child(el().grow(1.));
 
-    if state.scratchpad.is_injecting() {
+    if state.scratchpad.is_injecting(session_id) {
         footer = footer.child(
             text(tr!(ui, "scratchpad.staging"))
                 .font(label_font(11., 550.))

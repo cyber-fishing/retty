@@ -1272,13 +1272,7 @@ impl AppState {
                     input_version: s.input_version(),
                 })
                 .collect();
-            let ui_blocks_hover = self.closing.is_some()
-                || !matches!(self.panel, Panel::None)
-                || self.tools_open
-                || self.search.is_some()
-                || self.renaming.is_some()
-                || self.pending_paste.is_some()
-                || self.pending_file_send.is_some();
+            let ui_blocks_hover = self.overlay_snapshot().blocks_drop_hover();
             let prev_hover = self.paste_core.drop_hover();
             let effects =
                 self.paste_core
