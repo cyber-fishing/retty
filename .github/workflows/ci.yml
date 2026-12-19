@@ -44,11 +44,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev \
             libx11-dev libx11-xcb-dev libxkbcommon-x11-dev \
-            openssh-server openssh-client xvfb x11-utils libxtst6 \
+            openssh-server openssh-client xvfb x11-utils libxtst6 xclip \
             vim tmux libgl1-mesa-dri libegl1 mesa-vulkan-drivers
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Run ratchet unit tests and Shell file-size ratchet
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*ratchet*.py' -v
+          python3 scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .
 
       - name: Run Clippy across workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -65,12 +70,36 @@ jobs:
       - name: Build desktop and daemon binaries for Xvfb UI tests
         run: cargo build --bin retty --bin retty-daemon --locked
 
-      - name: Run real Linux Xvfb desktop input and TUI tests
+      - name: Run real Linux Xvfb desktop input, window smoke, and TUI tests
         env:
           RETTY_TEST_BUILD_DIR: target/debug
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-keys.py
+          xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-desktop.py
           xvfb-run -a -s "-screen 0 1280x800x24" python3 scripts/test-terminal-tui.py
+
+  coverage-ratchet:
+    name: Core Coverage Ratchet (Rust stable llvm-cov)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain with llvm-tools and cargo-llvm-cov
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools-preview --no-self-update
+          cargo install cargo-llvm-cov --locked
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-coverage
+
+      - name: Generate core coverage JSON and enforce monotonic ratchet
+        run: |
+          cargo llvm-cov --package retty-core --package retty-daemon --package retty-vt --package retty-net --locked --json --output-path target/coverage.json -- --test-threads=1
+          python3 scripts/coverage-ratchet.py --baseline .ci/coverage-baseline.json --report target/coverage.json --root .
 
   windows:
     name: Windows (ConPTY + headless monkey + Win32 desktop)
@@ -89,10 +118,10 @@ jobs:
           key: ci-windows
 
       - name: Run Clippy across Windows crates
-        run: cargo clippy -p retty -p retty-vt -p retty-net --all-targets --locked -- -D warnings
+        run: cargo clippy -p retty -p retty-core -p retty-vt -p retty-net --all-targets --locked -- -D warnings
 
-      - name: Run VT, Net chaos, ConPTY, and headless UI monkey tests
-        run: cargo test -p retty -p retty-vt -p retty-net --locked -- --test-threads=1
+      - name: Run Core, VT, Net chaos, ConPTY, and headless UI monkey tests
+        run: cargo test -p retty -p retty-core -p retty-vt -p retty-net --locked -- --test-threads=1
 
       - name: Build Windows desktop binary
         run: cargo build --bin retty --locked
