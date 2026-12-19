@@ -18,13 +18,27 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 fn daemon_command() -> Command {
     let binary = std::env::var_os("RETTY_TEST_DAEMON_BIN")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_retty-daemon").into());
-    if let Some(runner) = std::env::var_os("RETTY_TEST_RUNNER") {
+    let mut command = if let Some(runner) = std::env::var_os("RETTY_TEST_RUNNER") {
         let mut command = Command::new(runner);
         command.arg(binary);
         command
     } else {
         Command::new(binary)
+    };
+    // Keep tests hermetic when `cargo test` itself runs inside a Retty terminal.
+    for key in [
+        "RETTY_SOCKET",
+        "RETTY_SESSION_ID",
+        "RETTY_PREFS",
+        "RETTY_SKILL",
+        "RETTY_CLI",
+        "RETTY_CAPABILITIES",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+    ] {
+        command.env_remove(key);
     }
+    command
 }
 
 struct Daemon {

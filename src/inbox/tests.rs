@@ -680,3 +680,34 @@ fn sent_history_supports_single_remove_and_bulk_clear_preserving_in_flight() {
     assert_eq!(inbox.sent.len(), 1);
     assert_eq!(inbox.sent[0].id, sending_id);
 }
+
+#[test]
+fn corrupt_sent_json_is_blocked_and_never_overwritten_by_new_dispatches() {
+    let f = Fixture::start();
+    fs::create_dir_all(&f.root).unwrap();
+    let corrupt_bytes = b"[{ corrupt sent history json";
+    let sent_path = f.root.join("sent.json");
+    fs::write(&sent_path, corrupt_bytes).unwrap();
+
+    let mut inbox = f.loaded();
+    assert!(inbox.sent_blocked);
+    assert!(inbox.sent.is_empty());
+
+    let id = TransferId::new_v4();
+    inbox.sent.push(Dispatch {
+        id,
+        name: "report.pdf".into(),
+        machine: "srv".into(),
+        status: Delivery::Sent("/remote/report.pdf".into()),
+        time: 42,
+    });
+    inbox.save_dispatches();
+    assert!(inbox.remove_sent(id));
+    drop(inbox);
+
+    assert_eq!(
+        fs::read(&sent_path).unwrap(),
+        corrupt_bytes,
+        "corrupted sent.json must remain byte-for-byte untouched"
+    );
+}

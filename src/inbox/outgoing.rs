@@ -24,16 +24,21 @@ pub struct Dispatch {
     pub time: u64,
 }
 
-pub(super) fn load(root: &Path) -> Vec<Dispatch> {
+pub(super) fn load(root: &Path) -> (Vec<Dispatch>, bool) {
     if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let Ok(file) = disk::open_regular(&root.join("sent.json")) else {
-        return Vec::new();
+    let path = root.join("sent.json");
+    let file = match disk::open_regular(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return (Vec::new(), false),
+        Err(_) => return (Vec::new(), true),
     };
-    let records: Vec<Dispatch> =
-        serde_json::from_reader(file.take(4 * 1024 * 1024)).unwrap_or_default();
-    records
+    let records: Vec<Dispatch> = match serde_json::from_reader(file.take(4 * 1024 * 1024)) {
+        Ok(records) => records,
+        Err(_) => return (Vec::new(), true),
+    };
+    let valid = records
         .into_iter()
         .filter(|record| {
             let Delivery::Sent(path) = &record.status else {
@@ -44,7 +49,8 @@ pub(super) fn load(root: &Path) -> Vec<Dispatch> {
                 && !path.chars().any(char::is_control)
         })
         .take(HISTORY)
-        .collect()
+        .collect();
+    (valid, false)
 }
 
 impl AppState {
@@ -180,7 +186,7 @@ impl Inbox {
                 failed <= HISTORY
             }
         });
-        if !self.root.as_os_str().is_empty() {
+        if !self.root.as_os_str().is_empty() && !self.sent_blocked && self.loading.is_none() {
             let records = self
                 .sent
                 .iter()

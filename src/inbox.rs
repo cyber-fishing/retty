@@ -271,6 +271,7 @@ pub enum Filter {
 
 struct Catalog {
     sent: Vec<Dispatch>,
+    sent_blocked: bool,
     entries: Vec<Entry>,
     paused: HashMap<TransferId, u64>,
 }
@@ -297,10 +298,12 @@ impl Catalog {
                 }
             })
             .collect();
+        let (sent, sent_blocked) = outgoing::load(root);
         Self {
             entries,
             paused,
-            sent: outgoing::load(root),
+            sent,
+            sent_blocked,
         }
     }
 }
@@ -310,6 +313,7 @@ pub struct Inbox {
     pub root: PathBuf,
     pub entries: Vec<Entry>,
     pub sent: Vec<Dispatch>,
+    pub(super) sent_blocked: bool,
     pub confirmation: Option<String>,
     pub confirm_remove: Option<TransferId>,
     pub confirm_clear: Option<ClearRequest>,
@@ -351,6 +355,7 @@ impl Inbox {
             progress_visible: Arc::default(),
             entries: Vec::new(),
             sent: Vec::new(),
+            sent_blocked: false,
             confirmation: None,
             loading,
             tx,
@@ -768,6 +773,7 @@ impl Inbox {
             match loading.try_recv() {
                 Ok(catalog) => {
                     self.sent.extend(catalog.sent);
+                    self.sent_blocked = catalog.sent_blocked;
                     self.entries = catalog.entries;
                     self.paused = catalog.paused;
                 }
