@@ -2490,7 +2490,7 @@ impl Scratchpad {
         self.zoom_target = None;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn test_rgba_image(&mut self, w: u32, h: u32, rgba: Vec<u8>) -> Image {
         self.image_cache.rgba(w, h, rgba)
     }

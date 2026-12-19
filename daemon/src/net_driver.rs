@@ -674,11 +674,17 @@ impl PreparedSessionNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use retty_net::MixedProxy;
+    #[cfg(target_os = "linux")]
     use std::io::Read;
+    #[cfg(target_os = "linux")]
     use std::net::{Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+    #[cfg(target_os = "linux")]
     use std::os::unix::net::UnixListener;
+    #[cfg(target_os = "linux")]
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(target_os = "linux")]
     use std::thread;
 
     #[test]
