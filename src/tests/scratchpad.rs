@@ -1740,3 +1740,272 @@ fn auto_open_scratchpad_opens_on_initial_bind_and_respects_setting_and_focus() {
         "disabling auto_open_scratchpad must prevent auto-opening on bind"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_clipboard_png_paste_shows_thumbnail_and_opens_interactive_lightbox() {
+    let (_daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
+    let tab_id = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    rt.update(|s, _| s.open_scratchpad());
+    rt.frame(0.2);
+    assert!(rt.find("scratchpad-attach-image").is_some());
+    assert!(rt.find("scratchpad-attach-file").is_some());
+
+    // Simulate Cmd+V / Ctrl+V screenshot PNG paste right into the open Scratchpad!
+    let image = rune::ClipboardImage::from_png(include_bytes!("../../assets/tray-18.png").to_vec())
+        .unwrap();
+    rt.paste_content(rune::ClipboardContent::new("").with_image(image));
+    assert!(wait(&mut rt, |s| {
+        let atts = &s.scratchpad.pad(tab_id).composer.attachments;
+        atts.len() == 1 && matches!(atts[0].status, AttachmentStatus::Ready(_))
+    }));
+    rt.frame(0.2);
+    assert!(
+        wait(&mut rt, |s| {
+            let composer = &s.scratchpad.pad(tab_id).composer;
+            let src = composer.attachments[0].source_path.to_str().unwrap();
+            s.scratchpad.resolve_composer_image(composer, src).is_some()
+        }),
+        "pasted screenshot should decode into a live thumbnail"
+    );
+    rt.frame(0.2);
+    assert!(rt.find("scratchpad-att-preview-1").is_some());
+    assert!(rt.find("scratchpad-att-insert-1").is_some());
+
+    // Clicking the thumbnail opens the full-viewport Lightbox.
+    press_button(&mut rt, "scratchpad-att-preview-1");
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad.zoom_target.is_some());
+    assert!(rt.find("image-preview").is_some());
+    assert!(rt.find("image-preview-controls").is_some());
+
+    // Escape closes only the Lightbox and keeps Scratchpad open.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad.zoom_target.is_none());
+    assert!(rt.state.scratchpad_open());
+
+    // Clicking insert places Markdown image reference right at cursor.
+    press_button(&mut rt, "scratchpad-att-insert-1");
+    rt.frame(0.2);
+    assert!(
+        rt.state
+            .scratchpad
+            .pad(tab_id)
+            .composer
+            .edit
+            .text
+            .contains("![screenshot-"),
+        "expected inserted screenshot Markdown, got {:?}",
+        rt.state.scratchpad.pad(tab_id).composer.edit.text
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_lightbox_zooms_pans_and_opens_mermaid_diagrams_without_closing_pad() {
+    let (_daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
+    let tab_id = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        // Open a large 2000x1400 synthetic RGBA screenshot in the Lightbox.
+        let big = s
+            .scratchpad
+            .test_rgba_image(2000, 1400, vec![0x88; 2000 * 1400 * 4]);
+        s.scratchpad.open_zoom("screenshot.png", "Wide Report", big);
+    });
+    assert!(
+        wait(&mut rt, |s| s.scratchpad.lightbox.level_percent() < 100),
+        "2000x1400 image should auto-fit below 100% once async mip build finishes"
+    );
+    assert!(rt.find("image-preview").is_some());
+    assert!(rt.find("lightbox-fit").is_some());
+    assert!(rt.find("lightbox-actual").is_some());
+
+    let fit_pct = rt.state.scratchpad.lightbox.level_percent();
+    assert!(
+        fit_pct < 100,
+        "2000x1400 image should open fitted below 100%, got {fit_pct}%"
+    );
+
+    // Plain mouse wheel zooms in smoothly without needing Ctrl.
+    let (cx, cy) = rt.find("image-preview").unwrap();
+    rt.wheel_event(rune::WheelEvent::new(0.0, -90.0).at(cx, cy));
+    rt.frame(0.1);
+    assert!(
+        rt.state.scratchpad.lightbox.level_percent() > fit_pct,
+        "plain wheel must zoom in"
+    );
+
+    // 1:1 button switches to 100% original resolution.
+    press_button(&mut rt, "lightbox-actual");
+    rt.frame(0.2);
+    assert_eq!(rt.state.scratchpad.lightbox.level_percent(), 100);
+
+    // Left-click drag pans freely in both axes without closing Lightbox.
+    let pan0 = rt.state.scratchpad.lightbox.pan();
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx - 140.0, cy - 90.0);
+    rt.pointer_up(cx - 140.0, cy - 90.0);
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad.zoom_target.is_some());
+    let pan1 = rt.state.scratchpad.lightbox.pan();
+    assert!((pan1[0] - (pan0[0] - 140.0)).abs() < 2.0);
+    assert!((pan1[1] - (pan0[1] - 90.0)).abs() < 2.0);
+
+    // Fit button re-centers and fits cleanly, and dragging STILL pans at fit scale!
+    press_button(&mut rt, "lightbox-fit");
+    rt.frame(0.2);
+    assert_eq!(rt.state.scratchpad.lightbox.pan(), [0.0, 0.0]);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx + 80.0, cy + 50.0);
+    rt.pointer_up(cx + 80.0, cy + 50.0);
+    rt.frame(0.1);
+    assert!(rt.state.scratchpad.zoom_target.is_some());
+    assert!((rt.state.scratchpad.lightbox.pan()[0] - 80.0).abs() < 2.0);
+
+    // Close via Escape keeps Scratchpad open underneath.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad.zoom_target.is_none());
+    assert!(rt.state.scratchpad_open());
+
+    // Mermaid diagram SVG opens in the same zoomable/draggable Lightbox and closes cleanly.
+    rt.update(|s, _| {
+        let src = "flowchart LR\n  A[Client] --> B[Server]\n";
+        let style = rune_kit_core::MarkdownStyle::from_kit(&rune_kit_core::Kit::neutral(true));
+        let svg = rune_kit_core::mermaid::svg(src, &style);
+        assert!(svg.is_some(), "mermaid::svg should render valid flowchart");
+        s.scratchpad.open_mermaid_zoom("Mermaid", src, svg);
+    });
+    rt.frame(0.2);
+    assert!(matches!(
+        rt.state.scratchpad.zoom_target.as_ref().map(|t| &t.content),
+        Some(crate::scratchpad::ZoomContent::Image(_))
+    ));
+    press_button(&mut rt, "image-preview-close");
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad.zoom_target.is_none());
+    assert!(rt.state.scratchpad.is_open(tab_id));
+}
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_composer_toolbar_shortcuts_list_enter_and_resize_work_end_to_end() {
+    let (_daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
+    let tab_id = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        let edit = &mut s.scratchpad.pad_mut(tab_id).composer.edit;
+        *edit = rune::TextEdit::new("hello world");
+        edit.set_selection(6, 11);
+    });
+    rt.frame(0.2);
+
+    // Toolbar Bold wraps & unwraps selected text cleanly.
+    press_button(&mut rt, "scratchpad-md-bold");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        "hello **world**"
+    );
+    press_button(&mut rt, "scratchpad-md-bold");
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        "hello world"
+    );
+
+    // Editor shortcuts: Cmd+I italicizes selection, Tab / Shift+Tab indents & unindents.
+    rt.key(KeyEvent {
+        key: Key::Command('i'),
+        mods: rune::Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        "hello *world*"
+    );
+
+    // Smart Enter continues list items and exits on empty item.
+    rt.update(|s, _| {
+        let edit = &mut s.scratchpad.pad_mut(tab_id).composer.edit;
+        edit.replace_text_recorded("- first item");
+        edit.set_caret(edit.text.len());
+    });
+    rt.frame(0.1);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        "- first item\n- "
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.1);
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        "- first item\n"
+    );
+
+    // Draggable Composer resize handle grows editor height and double-click resets it.
+    let initial_h = rt.state.scratchpad.pad(tab_id).composer_height;
+    let (rx, ry) = rt.find("scratchpad-composer-resize").unwrap();
+    rt.pointer_move(rx, ry);
+    rt.pointer_down(rx, ry);
+    rt.pointer_move(rx, ry - 110.0);
+    rt.pointer_up(rx, ry - 110.0);
+    rt.frame(0.2);
+    assert!(
+        rt.state.scratchpad.pad(tab_id).composer_height > initial_h + 90.0,
+        "dragging composer handle upward should enlarge editor"
+    );
+
+    // Expand toggle flips composer_expanded.
+    press_button(&mut rt, "scratchpad-composer-expand");
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad.pad(tab_id).composer_expanded);
+    press_button(&mut rt, "scratchpad-composer-expand");
+    rt.frame(0.2);
+    assert!(!rt.state.scratchpad.pad(tab_id).composer_expanded);
+
+    // Clear draft empties composer while preserving Undo recovery.
+    press_button(&mut rt, "scratchpad-clear-draft");
+    rt.frame(0.2);
+    assert!(
+        rt.state
+            .scratchpad
+            .pad(tab_id)
+            .composer
+            .edit
+            .text
+            .is_empty()
+    );
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(tab_id).composer.edit.undo();
+    });
+    assert_eq!(
+        rt.state.scratchpad.pad(tab_id).composer.edit.text,
+        "- first item\n"
+    );
+}

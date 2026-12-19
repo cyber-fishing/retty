@@ -1,6 +1,7 @@
 //! Tab-owned Causal Timeline Scratchpad embedded natively below the tab bar.
 //! Built on official `rune_kit_core` components (`Markdown`, `Note`, `TextArea`,
-//! `SegmentedControl`, `ImageZoom`/`Preview`).
+//! `SegmentedControl`) paired with an interactive full-viewport Lightbox for
+//! zoomable/draggable AI images and Mermaid diagrams.
 //!
 //! Each terminal tab owns ONE unified chronological Timeline (`#1 → #2 → #3 → ○ #4`)
 //! where every turn causally pairs the user's message with the Agent's rendered Markdown
@@ -8,11 +9,12 @@
 //! anchored by one clean advancing Composer.
 
 use super::*;
+use crate::scratchpad::editor::MarkdownAction;
 use crate::scratchpad::{
     AttachmentStatus, Composer, Mode, SPLIT_MIN_WIDTH, SessionPad, SessionScope, StoredNote,
-    TimelineLayout, TimelineStep,
+    TimelineLayout, TimelineStep, ZoomContent,
 };
-use rune_kit_core::{Markdown, Note, Preview, SegmentedControl, TextArea};
+use rune_kit_core::{Markdown, MarkdownStyle, Note, SegmentedControl, TextArea};
 use std::collections::HashMap;
 
 fn has_note_blocks(src: &str) -> bool {
@@ -29,6 +31,16 @@ fn has_note_blocks(src: &str) -> bool {
 
 fn has_markdown_images(src: &str) -> bool {
     src.contains("![")
+}
+
+fn has_mermaid_blocks(src: &str) -> bool {
+    src.lines()
+        .any(|line| line.trim_start().starts_with("```mermaid"))
+}
+
+fn mermaid_svg_for(source: &str, k: &rune_kit_core::Kit) -> Option<String> {
+    let style = MarkdownStyle::from_kit(k);
+    rune_kit_core::mermaid::svg(source, &style)
 }
 
 fn open_safe_link(url: &str, tx: &mut Tx) {
@@ -89,28 +101,241 @@ fn collect_composer_images(state: &AppState, composer: &Composer) -> HashMap<Str
     resolved
 }
 
-fn push_zoom_overlay(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit, overlays: &mut Vec<El>) {
-    if let Some(target) = &state.scratchpad.zoom_target {
-        let natural = target
-            .image
-            .intrinsic_size()
-            .or_else(|| target.image.size().map(|[w, h]| [w as f32, h as f32]))
-            .unwrap_or([320.0, 240.0]);
-        let window = [ui.panel.width, ui.panel.height + ui.panel.chrome.top];
-        let zoom_overlay = Preview::new(
-            |s: &mut AppState| &mut s.scratchpad.zoom,
-            natural,
-            el().pixels(target.image.pixels()),
-        )
-        .label(if target.alt.is_empty() {
-            target.src.clone()
+fn lightbox_pill_button(
+    ui: &Ui,
+    key: &'static str,
+    label: String,
+    active: bool,
+    action: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let white = rune::Color::srgb_u8(255, 255, 255);
+    let fg = if active {
+        white
+    } else {
+        rune::Color::srgb_u8(235, 240, 248).alpha(0.92)
+    };
+    button(ui, row())
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .h(26.)
+        .px(8.)
+        .center()
+        .radius(13.)
+        .fill(if active {
+            ui.accent.alpha(0.32)
         } else {
-            target.alt.clone()
+            white.alpha(0.08)
         })
-        .on_close(|s: &mut AppState, _| s.scratchpad.close_zoom())
-        .build(&state.scratchpad.zoom, k, window, ui.reduce_motion);
-        overlays.push(zoom_overlay);
+        .hover_fill(white.alpha(0.16))
+        .on_press(action)
+        .child(text(label).font(label_font(11.5, 620.).mono()).color(fg))
+}
+
+fn push_zoom_overlay(ui: &Ui, state: &AppState, k: &rune_kit_core::Kit, overlays: &mut Vec<El>) {
+    let Some(target) = &state.scratchpad.zoom_target else {
+        return;
+    };
+    let white = rune::Color::srgb_u8(255, 255, 255);
+    let chrome_bg = rune::Color::srgb_u8(18, 21, 27);
+    let full_w = ui.panel.width.max(1.0);
+    let full_h = (ui.panel.height + ui.panel.chrome.top).max(1.0);
+    let natural_opt = match &target.content {
+        ZoomContent::Image(img) => img
+            .intrinsic_size()
+            .or_else(|| img.size().map(|[w, h]| [w as f32, h as f32])),
+        ZoomContent::Mermaid { .. } => Some([900.0, 620.0]),
+    };
+    state
+        .scratchpad
+        .lightbox
+        .sync_metrics([full_w, full_h], natural_opt);
+    let natural = natural_opt.unwrap_or([640.0, 480.0]);
+
+    let [x, y, w, h] = state.scratchpad.lightbox.image_rect();
+    let pct = state.scratchpad.lightbox.level_percent();
+    let dragging = state.scratchpad.lightbox.dragging();
+    let fit_pct = (state.scratchpad.lightbox.fit_scale() * 100.0).round() as u32;
+
+    let media_inner = match &target.content {
+        ZoomContent::Image(img) => el().w_full().h_full().pixels(img.pixels()),
+        ZoomContent::Mermaid { source } => {
+            let fenced = format!("```mermaid\n{source}\n```");
+            col()
+                .w_full()
+                .h_full()
+                .px(16.)
+                .py(16.)
+                .center()
+                .child(Markdown::new(&fenced).build(k))
+        }
+    };
+
+    let media_layer = col()
+        .key("image-preview-canvas")
+        .inert()
+        .absolute(x, y)
+        .size(w, h)
+        .radius(8.)
+        .clip_rounded(8.)
+        .fill(ui.panel_bg.alpha(0.96))
+        .border(1., white.alpha(0.16))
+        .child(media_inner);
+
+    let title = if target.alt.is_empty() {
+        target.src.as_str()
+    } else {
+        target.alt.as_str()
+    };
+    let caption = row()
+        .inert()
+        .absolute(0., ui.panel.chrome.top.max(10.0))
+        .w_full()
+        .h(30.)
+        .center()
+        .child(
+            row()
+                .h(28.)
+                .max_w((full_w - 48.).max(160.))
+                .px(12.)
+                .gap(8.)
+                .center_y()
+                .radius(14.)
+                .fill(chrome_bg.alpha(0.88))
+                .border(1., white.alpha(0.14))
+                .child(
+                    text(title)
+                        .font(label_font(11.5, 600.))
+                        .color(rune::Color::srgb_u8(240, 244, 250).alpha(0.94))
+                        .min_w(0.)
+                        .shrink()
+                        .truncate_fade(),
+                )
+                .child(
+                    text(format!("{} × {}", natural[0].round(), natural[1].round()))
+                        .font(label_font(10.5, 550.).mono())
+                        .color(rune::Color::srgb_u8(186, 196, 212).alpha(0.82)),
+                ),
+        );
+
+    let mut pill = row()
+        .key("image-preview-controls")
+        .h(38.)
+        .px(10.)
+        .gap(5.)
+        .center_y()
+        .radius(19.)
+        .fill(chrome_bg.alpha(0.94))
+        .border(1., white.alpha(0.16))
+        .on_drag(|_: &mut AppState, _: &mut Drag, _: &mut Tx| {})
+        .child(lightbox_pill_button(
+            ui,
+            "image-preview-zoom-out",
+            "−".to_owned(),
+            false,
+            |s, _| s.scratchpad.lightbox.zoom_out(),
+        ))
+        .child(lightbox_pill_button(
+            ui,
+            "image-preview-zoom-level",
+            format!("{pct}%"),
+            false,
+            |s, _| s.scratchpad.lightbox.zoom_fit(),
+        ))
+        .child(lightbox_pill_button(
+            ui,
+            "image-preview-zoom-in",
+            "+".to_owned(),
+            false,
+            |s, _| s.scratchpad.lightbox.zoom_in(),
+        ))
+        .child(el().w(1.).h(16.).mx(2.).fill(white.alpha(0.16)))
+        .child(lightbox_pill_button(
+            ui,
+            "lightbox-fit",
+            tr!(ui, "scratchpad.lightboxFit").to_owned(),
+            pct.abs_diff(fit_pct) <= 1,
+            |s, _| s.scratchpad.lightbox.zoom_fit(),
+        ))
+        .child(lightbox_pill_button(
+            ui,
+            "lightbox-actual",
+            tr!(ui, "scratchpad.lightboxActual").to_owned(),
+            pct == 100,
+            |s, _| s.scratchpad.lightbox.zoom_actual(),
+        ));
+
+    if full_w >= 720.0 {
+        pill = pill
+            .child(el().w(1.).h(16.).mx(2.).fill(white.alpha(0.16)))
+            .child(
+                text(tr!(ui, "scratchpad.lightboxControlsHint"))
+                    .font(label_font(10.8, 500.))
+                    .color(rune::Color::srgb_u8(196, 206, 220).alpha(0.80))
+                    .px(4.),
+            );
     }
+
+    pill = pill.child(
+        button(ui, row())
+            .key("image-preview-close")
+            .role("button")
+            .label(tr!(ui, "scratchpad.lightboxClose"))
+            .size(26., 26.)
+            .center()
+            .radius(13.)
+            .fill(white.alpha(0.10))
+            .hover_fill(white.alpha(0.20))
+            .on_press(|s: &mut AppState| s.scratchpad.close_zoom())
+            .child(symbol(&CLOSE, 13., rune::Color::srgb_u8(245, 248, 252))),
+    );
+
+    let bottom_bar = row()
+        .absolute(0., (full_h - 60.).max(0.))
+        .w_full()
+        .h(46.)
+        .center()
+        .child(pill);
+
+    let overlay = col()
+        .key("image-preview")
+        .absolute(0., 0.)
+        .size(full_w, full_h)
+        .clip_rounded(0.)
+        .fill(rune::Color::srgb_u8(8, 10, 14).alpha(0.88))
+        .focusable(true)
+        .cursor(if dragging {
+            rune::Cursor::Grabbing
+        } else {
+            rune::Cursor::Grab
+        })
+        .on_drag(|s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
+            if s.scratchpad.lightbox.on_drag(drag) {
+                s.scratchpad.close_zoom();
+            }
+        })
+        .on_wheel(|s: &mut AppState, ev: WheelEvent, _: &mut Tx| {
+            s.scratchpad.lightbox.on_wheel(ev);
+            true
+        })
+        .on_magnify(|s: &mut AppState, ev: rune::MagnifyEvent, _: &mut Tx| {
+            s.scratchpad.lightbox.on_magnify(ev);
+            true
+        })
+        .on_key(|s: &mut AppState, ev: &KeyEvent, _: &mut Tx| {
+            if let Some(close) = s.scratchpad.lightbox.on_key(ev) {
+                if close {
+                    s.scratchpad.close_zoom();
+                }
+                return true;
+            }
+            false
+        })
+        .child(media_layer)
+        .child(caption)
+        .child(bottom_bar);
+
+    overlays.push(overlay);
 }
 
 fn session_label(ui: &Ui, state: &AppState, sess_id: usize) -> Option<String> {
@@ -936,31 +1161,48 @@ fn step_detail_card(
                 format!("scratchpad-markdown-{}-{seg_idx}", step.index)
             };
             let note_id_for_task = note.id.clone();
-            let rendered = if has_note_blocks(raw) && !has_markdown_images(raw) {
-                Note::new(raw).key(&md_key).build(k)
-            } else {
-                Markdown::new(raw)
-                    .key(&md_key)
-                    .selectable(true)
-                    .scroll_wide(true)
-                    .images(move |src| images.get(src).cloned())
-                    .image_frame(|img_el, frame| {
-                        let src = frame.src.to_owned();
-                        let alt = frame.alt.to_owned();
-                        let pic = frame.image.clone();
-                        img_el
-                            .image_menu(rune::ImageMenu::new(frame.image).address(frame.src))
-                            .on_press(move |s: &mut AppState| {
-                                s.scratchpad.open_zoom(&src, &alt, pic.clone());
-                            })
-                    })
-                    .on_link_tx(|_: &mut AppState, url, tx| open_safe_link(url, tx))
-                    .on_task(move |s: &mut AppState, _block, offset, checked| {
-                        s.scratchpad
-                            .toggle_step_note_task(&note_id_for_task, offset, checked);
-                    })
-                    .build(k)
-            };
+            let zoom_hint_img = tr!(ui, "scratchpad.zoomHint").to_owned();
+            let zoom_hint_diag = zoom_hint_img.clone();
+            let kit_for_mermaid = k.clone();
+            let rendered =
+                if has_note_blocks(raw) && !has_markdown_images(raw) && !has_mermaid_blocks(raw) {
+                    Note::new(raw).key(&md_key).build(k)
+                } else {
+                    Markdown::new(raw)
+                        .key(&md_key)
+                        .selectable(true)
+                        .scroll_wide(true)
+                        .images(move |src| images.get(src).cloned())
+                        .image_frame(move |img_el, frame| {
+                            let src = frame.src.to_owned();
+                            let alt = frame.alt.to_owned();
+                            let pic = frame.image.clone();
+                            img_el
+                                .cursor(rune::Cursor::ZoomIn)
+                                .help(zoom_hint_img.clone())
+                                .image_menu(rune::ImageMenu::new(frame.image).address(frame.src))
+                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.scratchpad.open_zoom(&src, &alt, pic.clone());
+                                    tx.focus("image-preview", false);
+                                })
+                        })
+                        .diagram_frame(move |card, frame| {
+                            let src = frame.source.to_owned();
+                            let svg = mermaid_svg_for(frame.source, &kit_for_mermaid);
+                            card.cursor(rune::Cursor::ZoomIn)
+                                .help(zoom_hint_diag.clone())
+                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.scratchpad.open_mermaid_zoom("Mermaid", &src, svg.clone());
+                                    tx.focus("image-preview", false);
+                                })
+                        })
+                        .on_link_tx(|_: &mut AppState, url, tx| open_safe_link(url, tx))
+                        .on_task(move |s: &mut AppState, _block, offset, checked| {
+                            s.scratchpad
+                                .toggle_step_note_task(&note_id_for_task, offset, checked);
+                        })
+                        .build(k)
+                };
             agent_col = agent_col.child(rendered);
         }
 
@@ -1044,12 +1286,15 @@ fn empty_timeline_view(ui: &Ui, has_agent: bool) -> El {
         .child(inner)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn composer_toolbar(
     ui: &Ui,
     session_id: usize,
     composer: &Composer,
+    composer_expanded: bool,
     prev_step_index: Option<usize>,
     k: &rune_kit_core::Kit,
+    tall_split: bool,
     compact: bool,
 ) -> El {
     let bridge_label = match prev_step_index {
@@ -1079,7 +1324,8 @@ fn composer_toolbar(
     let mut bar = row()
         .w_full()
         .px(14.)
-        .gap(6.)
+        .gap(5.)
+        .flex_wrap()
         .center_y()
         .child(
             text(bridge_label)
@@ -1089,36 +1335,125 @@ fn composer_toolbar(
                 .shrink()
                 .truncate_fade(),
         )
-        .child(el().grow(1.))
-        .child(mode_switch);
+        .child(mode_switch)
+        .child(
+            button(ui, row())
+                .key("scratchpad-attach-image")
+                .role("button")
+                .label(tr!(ui, "scratchpad.attachImage"))
+                .help(tr!(ui, "scratchpad.pickImages"))
+                .h(24.)
+                .px(7.)
+                .gap(4.)
+                .center()
+                .radius(5.)
+                .fill(ui.raised)
+                .border(1., ui.hairline)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.open_scratchpad_file_picker(true, tx);
+                })
+                .child(symbol(&PHOTO, 12., ui.accent))
+                .child(
+                    text(tr!(ui, "scratchpad.attachImage"))
+                        .font(label_font(10.5, 600.))
+                        .color(ui.foreground),
+                ),
+        )
+        .child(
+            button(ui, row())
+                .key("scratchpad-attach-file")
+                .role("button")
+                .label(tr!(ui, "scratchpad.attachFile"))
+                .help(tr!(ui, "scratchpad.pickFiles"))
+                .h(24.)
+                .px(6.)
+                .center()
+                .radius(5.)
+                .fill(ui.raised)
+                .border(1., ui.hairline)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.open_scratchpad_file_picker(false, tx);
+                })
+                .child(symbol(&IMPORT, 12., ui.muted)),
+        );
 
     if composer.mode == Mode::Edit {
-        for (key, label, help_text, snippet) in [
+        let actions: &[(&'static str, &'static str, &str, MarkdownAction, bool)] = &[
             (
-                "scratchpad-md-h2",
-                "H",
-                tr!(ui, "scratchpad.mdHeading"),
-                "## ",
+                "scratchpad-md-bold",
+                "B",
+                tr!(ui, "scratchpad.mdBold"),
+                MarkdownAction::Bold,
+                false,
+            ),
+            (
+                "scratchpad-md-italic",
+                "I",
+                tr!(ui, "scratchpad.mdItalic"),
+                MarkdownAction::Italic,
+                true,
+            ),
+            (
+                "scratchpad-md-inline-code",
+                "`",
+                tr!(ui, "scratchpad.mdInlineCode"),
+                MarkdownAction::InlineCode,
+                true,
             ),
             (
                 "scratchpad-md-code",
                 "</>",
                 tr!(ui, "scratchpad.mdCode"),
-                "```\n\n```\n",
+                MarkdownAction::CodeBlock,
+                false,
             ),
             (
-                "scratchpad-md-math",
-                "∑",
-                tr!(ui, "scratchpad.mdMath"),
-                "$$\n\n$$\n",
+                "scratchpad-md-h2",
+                "H",
+                tr!(ui, "scratchpad.mdHeading"),
+                MarkdownAction::Heading,
+                false,
+            ),
+            (
+                "scratchpad-md-quote",
+                "”",
+                tr!(ui, "scratchpad.mdQuote"),
+                MarkdownAction::Quote,
+                true,
+            ),
+            (
+                "scratchpad-md-bullet",
+                "•",
+                tr!(ui, "scratchpad.mdBullet"),
+                MarkdownAction::BulletList,
+                false,
             ),
             (
                 "scratchpad-md-task",
                 "☑",
                 tr!(ui, "scratchpad.mdTask"),
-                "- [ ] ",
+                MarkdownAction::TaskList,
+                false,
             ),
-        ] {
+            (
+                "scratchpad-md-math",
+                "∑",
+                tr!(ui, "scratchpad.mdMath"),
+                MarkdownAction::MathBlock,
+                false,
+            ),
+            (
+                "scratchpad-md-link",
+                "🔗",
+                tr!(ui, "scratchpad.mdLink"),
+                MarkdownAction::Link,
+                true,
+            ),
+        ];
+        for &(key, label, help_text, action, hide_compact) in actions {
+            if compact && hide_compact {
+                continue;
+            }
             bar = bar.child(
                 button(ui, row())
                     .key(key)
@@ -1131,7 +1466,8 @@ fn composer_toolbar(
                     .radius(5.)
                     .fill(ui.raised)
                     .on_press(move |s: &mut AppState| {
-                        s.scratchpad.append_markdown_snippet(session_id, snippet);
+                        s.scratchpad.apply_markdown_action(session_id, action);
+                        s.focus_requested = true;
                     })
                     .child(
                         text(label)
@@ -1140,6 +1476,27 @@ fn composer_toolbar(
                     ),
             );
         }
+    }
+
+    bar = bar.child(el().grow(1.));
+
+    if !composer.is_empty() {
+        bar = bar.child(
+            button(ui, row())
+                .key("scratchpad-clear-draft")
+                .role("button")
+                .label(tr!(ui, "scratchpad.clearDraft"))
+                .help(tr!(ui, "scratchpad.clearDraft"))
+                .size(24., 24.)
+                .center()
+                .radius(5.)
+                .fill(ui.raised)
+                .on_press(move |s: &mut AppState| {
+                    s.scratchpad.clear_composer_draft(session_id);
+                    s.focus_requested = true;
+                })
+                .child(symbol(&TRASH, 11.5, ui.muted)),
+        );
     }
 
     if !compact {
@@ -1182,10 +1539,51 @@ fn composer_toolbar(
         );
     }
 
+    if !tall_split {
+        let expand_help = if composer_expanded {
+            tr!(ui, "scratchpad.collapseComposer")
+        } else {
+            tr!(ui, "scratchpad.expandComposer")
+        };
+        bar = bar.child(
+            button(ui, row())
+                .key("scratchpad-composer-expand")
+                .role("button")
+                .label(expand_help)
+                .help(expand_help)
+                .size(24., 24.)
+                .center()
+                .radius(5.)
+                .fill(if composer_expanded {
+                    ui.accent.alpha(0.16)
+                } else {
+                    ui.raised
+                })
+                .on_press(move |s: &mut AppState| {
+                    s.scratchpad.toggle_composer_expanded(session_id);
+                    s.focus_requested = true;
+                })
+                .child(symbol(
+                    if composer_expanded { &SHRINK } else { &EXPAND },
+                    11.5,
+                    if composer_expanded {
+                        ui.accent
+                    } else {
+                        ui.muted
+                    },
+                )),
+        );
+    }
+
     bar
 }
 
-fn attachments_bar(ui: &Ui, session_id: usize, composer: &Composer) -> Option<El> {
+fn attachments_bar(
+    ui: &Ui,
+    state: &AppState,
+    session_id: usize,
+    composer: &Composer,
+) -> Option<El> {
     if composer.attachments.is_empty() {
         return None;
     }
@@ -1206,51 +1604,185 @@ fn attachments_bar(ui: &Ui, session_id: usize, composer: &Composer) -> Option<El
             ),
             AttachmentStatus::Failed(err) => (ui.danger, err.clone()),
         };
-        let chip = row()
-            .key(format!("scratchpad-att-{id}"))
-            .h(24.)
-            .px(7.)
-            .gap(5.)
-            .center_y()
-            .radius(6.)
-            .fill(ui.raised)
-            .border(1., ui.hairline)
-            .child(
-                button(ui, row())
-                    .key(format!("scratchpad-att-insert-{id}"))
+
+        if att.is_image {
+            let thumb = att
+                .source_path
+                .to_str()
+                .and_then(|s| state.scratchpad.resolve_composer_image(composer, s))
+                .or_else(|| match &att.status {
+                    AttachmentStatus::Ready(p) => {
+                        state.scratchpad.resolve_composer_image(composer, p)
+                    }
+                    _ => None,
+                });
+            let preview_tile = if let Some(img) = thumb {
+                let src = match &att.status {
+                    AttachmentStatus::Ready(p) => p.clone(),
+                    _ => att.source_path.display().to_string(),
+                };
+                let alt = att.name.clone();
+                let pic = img.clone();
+                button(ui, el())
+                    .key(format!("scratchpad-att-preview-{id}"))
                     .role("button")
                     .label(att.name.clone())
-                    .help(help)
-                    .gap(5.)
-                    .center_y()
-                    .on_press(move |s: &mut AppState| {
-                        s.scratchpad.insert_attachment_into_composer(session_id, id);
+                    .help(tr!(ui, "scratchpad.clickToPreview"))
+                    .size(44., 44.)
+                    .radius(6.)
+                    .clip_rounded(6.)
+                    .cursor(rune::Cursor::ZoomIn)
+                    .border(1., ui.hairline)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.scratchpad.open_zoom(&src, &alt, pic.clone());
+                        tx.focus("image-preview", false);
                     })
-                    .child(el().size(6., 6.).radius(3.).fill(dot_color))
-                    .child(symbol(
-                        if att.is_image { &PHOTO } else { &DOCUMENT },
-                        11.5,
-                        ui.muted,
-                    ))
-                    .child(
-                        text(att.name.clone())
-                            .font(label_font(11., 550.))
-                            .color(ui.foreground),
-                    ),
-            )
-            .child(
-                glyph_button(
-                    ui,
-                    format!("scratchpad-att-remove-{id}"),
-                    tr!(ui, "scratchpad.removeAttachment"),
-                    &CLOSE,
-                    move |s, _| s.scratchpad.remove_attachment(id),
+                    .child(el().w_full().h_full().pixels(img.pixels()))
+            } else {
+                row()
+                    .key(format!("scratchpad-att-preview-{id}"))
+                    .size(44., 44.)
+                    .center()
+                    .radius(6.)
+                    .fill(ui.field_bg)
+                    .border(1., ui.hairline)
+                    .child(symbol(&PHOTO, 16., ui.muted))
+            };
+
+            let card = row()
+                .key(format!("scratchpad-att-{id}"))
+                .h(52.)
+                .pl(4.)
+                .pr(6.)
+                .gap(7.)
+                .center_y()
+                .radius(8.)
+                .fill(ui.raised)
+                .border(1., ui.hairline)
+                .child(preview_tile)
+                .child(
+                    col()
+                        .max_w(132.)
+                        .min_w(0.)
+                        .gap(3.)
+                        .child(
+                            row()
+                                .gap(4.)
+                                .center_y()
+                                .child(el().size(6., 6.).radius(3.).fill(dot_color))
+                                .child(
+                                    text(att.name.clone())
+                                        .font(label_font(11., 580.))
+                                        .color(ui.foreground)
+                                        .min_w(0.)
+                                        .shrink()
+                                        .truncate_fade(),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .gap(4.)
+                                .center_y()
+                                .child(
+                                    button(ui, row())
+                                        .key(format!("scratchpad-att-insert-{id}"))
+                                        .role("button")
+                                        .label(tr!(ui, "scratchpad.insertAtCursor"))
+                                        .help(help)
+                                        .h(20.)
+                                        .px(6.)
+                                        .gap(3.)
+                                        .center()
+                                        .radius(4.)
+                                        .fill(ui.field_bg)
+                                        .border(1., ui.hairline)
+                                        .on_press(move |s: &mut AppState| {
+                                            s.scratchpad
+                                                .insert_attachment_into_composer(session_id, id);
+                                            s.focus_requested = true;
+                                        })
+                                        .child(symbol(&PLUS, 10., ui.accent))
+                                        .child(
+                                            text(tr!(ui, "scratchpad.insertAtCursor"))
+                                                .font(label_font(9.8, 600.))
+                                                .color(ui.muted),
+                                        ),
+                                )
+                                .child(
+                                    glyph_button(
+                                        ui,
+                                        format!("scratchpad-att-remove-{id}"),
+                                        tr!(ui, "scratchpad.removeAttachment"),
+                                        &CLOSE,
+                                        move |s, _| s.scratchpad.remove_attachment(id),
+                                    )
+                                    .size(20., 20.),
+                                ),
+                        ),
+                );
+            strip = strip.child(card);
+        } else {
+            let chip = row()
+                .key(format!("scratchpad-att-{id}"))
+                .h(26.)
+                .px(7.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.raised)
+                .border(1., ui.hairline)
+                .child(
+                    button(ui, row())
+                        .key(format!("scratchpad-att-insert-{id}"))
+                        .role("button")
+                        .label(att.name.clone())
+                        .help(help)
+                        .gap(5.)
+                        .center_y()
+                        .on_press(move |s: &mut AppState| {
+                            s.scratchpad.insert_attachment_into_composer(session_id, id);
+                            s.focus_requested = true;
+                        })
+                        .child(el().size(6., 6.).radius(3.).fill(dot_color))
+                        .child(symbol(&DOCUMENT, 11.5, ui.muted))
+                        .child(
+                            text(att.name.clone())
+                                .font(label_font(11., 550.))
+                                .color(ui.foreground),
+                        ),
                 )
-                .size(18., 18.),
-            );
-        strip = strip.child(chip);
+                .child(
+                    glyph_button(
+                        ui,
+                        format!("scratchpad-att-remove-{id}"),
+                        tr!(ui, "scratchpad.removeAttachment"),
+                        &CLOSE,
+                        move |s, _| s.scratchpad.remove_attachment(id),
+                    )
+                    .size(18., 18.),
+                );
+            strip = strip.child(chip);
+        }
     }
     Some(strip)
+}
+
+fn composer_resize_handle(ui: &Ui, session_id: usize) -> El {
+    row()
+        .key("scratchpad-composer-resize")
+        .w_full()
+        .h(10.)
+        .motion(Spring::NONE)
+        .center()
+        .hover(ui.accent.alpha(0.14))
+        .press(ui.accent.alpha(0.22))
+        .cursor(rune::Cursor::ResizeRow)
+        .preserve_focus_on_press(true)
+        .help(tr!(ui, "scratchpad.resizeComposer"))
+        .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
+            s.scratchpad.resize_composer_height(session_id, drag);
+        })
+        .child(el().w(38.).h(3.).radius(2.).fill(ui.border))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1258,12 +1790,13 @@ fn composer_panel(
     ui: &Ui,
     state: &AppState,
     session_id: usize,
-    composer: &Composer,
+    pad: &SessionPad,
     prev_step_index: Option<usize>,
     k: &rune_kit_core::Kit,
     tall_split: bool,
     split_capable: bool,
 ) -> El {
+    let composer = &pad.composer;
     let shortcut = if cfg!(target_os = "macos") {
         "⌘↵"
     } else {
@@ -1271,12 +1804,20 @@ fn composer_panel(
     };
     let inject_label = tr!(ui, "scratchpad.inject");
 
-    let editor_max_h = if tall_split {
-        (ui.panel.height - 220.).max(140.)
+    let target_editor_h = if tall_split {
+        (ui.panel.height - 210.).max(160.)
+    } else if pad.composer_expanded {
+        (ui.panel.height * 0.56).clamp(240., 520.)
     } else {
-        118.
+        pad.composer_height.min((ui.panel.height * 0.62).max(120.))
     };
-    let editor_rows = if tall_split { 6 } else { 3 };
+    let editor_rows = if tall_split {
+        8
+    } else if pad.composer_expanded {
+        9
+    } else {
+        4
+    };
 
     let body = match composer.mode {
         Mode::Edit => {
@@ -1284,7 +1825,7 @@ fn composer_panel(
                 .plain()
                 .width(None)
                 .rows(editor_rows)
-                .max_height(editor_max_h)
+                .max_height((target_editor_h - 14.).max(80.))
                 .scroll_bar(true)
                 .return_inserts_newline(true)
                 .label(tr!(ui, "scratchpad.drafts"))
@@ -1292,7 +1833,12 @@ fn composer_panel(
                 .on_edit(move |s: &mut AppState| {
                     &mut s.scratchpad.pad_mut(session_id).composer.edit
                 })
-                .on_key_preview(|s: &mut AppState, ev: &rune::KeyEvent, _| {
+                .on_input_paste(
+                    move |s: &mut AppState, content: &rune::ClipboardContent, _| {
+                        s.paste_into_scratchpad(session_id, content)
+                    },
+                )
+                .on_key_preview(move |s: &mut AppState, ev: &rune::KeyEvent, _| {
                     if ev.mods.cmd
                         && ev.mods.shift
                         && !ev.mods.alt
@@ -1303,35 +1849,69 @@ fn composer_panel(
                         s.inject_scratchpad_only();
                         return true;
                     }
+                    if !ev.mods.alt && !ev.mods.shift && ev.is_command('b') {
+                        s.scratchpad
+                            .apply_markdown_action(session_id, MarkdownAction::Bold);
+                        return true;
+                    }
+                    if !ev.mods.alt && !ev.mods.shift && ev.is_command('i') {
+                        s.scratchpad
+                            .apply_markdown_action(session_id, MarkdownAction::Italic);
+                        return true;
+                    }
+                    if !ev.mods.alt && !ev.mods.shift && ev.is_command('`') {
+                        s.scratchpad
+                            .apply_markdown_action(session_id, MarkdownAction::InlineCode);
+                        return true;
+                    }
+                    if ev.key == rune::Key::Tab && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                        return s.scratchpad.indent_composer(session_id, ev.mods.shift);
+                    }
+                    if ev.key == rune::Key::Enter
+                        && ev.mods == rune::Mods::NONE
+                        && s.scratchpad
+                            .pad(session_id)
+                            .composer
+                            .edit
+                            .preedit()
+                            .is_none()
+                    {
+                        return s.scratchpad.continue_composer_list(session_id);
+                    }
                     false
                 })
                 .on_submit(|s: &mut AppState, _| s.inject_scratchpad())
                 .build(k)
                 .key("scratchpad-editor");
 
+            let mut box_el = col()
+                .w_full()
+                .px(7.)
+                .py(6.)
+                .radius(9.)
+                .clip_rounded(9.)
+                .fill(ui.field_bg)
+                .border(
+                    1.,
+                    if state.scratchpad.drop_hover {
+                        ui.accent
+                    } else {
+                        ui.border
+                    },
+                )
+                .child(area);
+            if tall_split {
+                box_el = box_el.flex_basis(0.).grow(1.).min_h(0.);
+            } else {
+                box_el = box_el.h(target_editor_h);
+            }
+
             let mut wrap = col()
                 .key("scratchpad-editor-wrap")
                 .w_full()
                 .px(14.)
                 .py(2.)
-                .child(
-                    col()
-                        .w_full()
-                        .px(7.)
-                        .py(6.)
-                        .radius(9.)
-                        .clip_rounded(9.)
-                        .fill(ui.field_bg)
-                        .border(
-                            1.,
-                            if state.scratchpad.drop_hover {
-                                ui.accent
-                            } else {
-                                ui.border
-                            },
-                        )
-                        .child(area),
-                );
+                .child(box_el);
             if tall_split {
                 wrap = wrap.flex_basis(0.).grow(1.).min_h(0.);
             }
@@ -1340,6 +1920,9 @@ fn composer_panel(
         Mode::Preview => {
             let images = collect_composer_images(state, composer);
             let raw = composer.edit.text.as_str();
+            let zoom_hint_img = tr!(ui, "scratchpad.zoomHint").to_owned();
+            let zoom_hint_diag = zoom_hint_img.clone();
+            let kit_for_mermaid = k.clone();
             let preview_inner = if raw.trim().is_empty() {
                 col()
                     .w_full()
@@ -1361,7 +1944,10 @@ fn composer_panel(
                             .wrap_anywhere(),
                     )
             } else {
-                let rendered = if has_note_blocks(raw) && !has_markdown_images(raw) {
+                let rendered = if has_note_blocks(raw)
+                    && !has_markdown_images(raw)
+                    && !has_mermaid_blocks(raw)
+                {
                     Note::new(raw).key("scratchpad-draft-preview").build(k)
                 } else {
                     Markdown::new(raw)
@@ -1369,14 +1955,27 @@ fn composer_panel(
                         .selectable(true)
                         .scroll_wide(true)
                         .images(move |src| images.get(src).cloned())
-                        .image_frame(|img_el, frame| {
+                        .image_frame(move |img_el, frame| {
                             let src = frame.src.to_owned();
                             let alt = frame.alt.to_owned();
                             let pic = frame.image.clone();
                             img_el
+                                .cursor(rune::Cursor::ZoomIn)
+                                .help(zoom_hint_img.clone())
                                 .image_menu(rune::ImageMenu::new(frame.image).address(frame.src))
-                                .on_press(move |s: &mut AppState| {
+                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                     s.scratchpad.open_zoom(&src, &alt, pic.clone());
+                                    tx.focus("image-preview", false);
+                                })
+                        })
+                        .diagram_frame(move |card, frame| {
+                            let src = frame.source.to_owned();
+                            let svg = mermaid_svg_for(frame.source, &kit_for_mermaid);
+                            card.cursor(rune::Cursor::ZoomIn)
+                                .help(zoom_hint_diag.clone())
+                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.scratchpad.open_mermaid_zoom("Mermaid", &src, svg.clone());
+                                    tx.focus("image-preview", false);
                                 })
                         })
                         .on_link_tx(|_: &mut AppState, url, tx| open_safe_link(url, tx))
@@ -1388,16 +1987,19 @@ fn composer_panel(
                 };
                 col().w_full().px(10.).py(8.).child(rendered)
             };
-            let mut scroller = col().w_full().px(14.).py(2.).child(
-                col()
-                    .w_full()
-                    .h(if tall_split { 300. } else { 118. })
-                    .radius(9.)
-                    .fill(ui.field_bg)
-                    .border(1., ui.border)
-                    .scroll(rune::ScrollSpec::default())
-                    .child(preview_inner),
-            );
+            let mut inner_box = col()
+                .w_full()
+                .radius(9.)
+                .fill(ui.field_bg)
+                .border(1., ui.border)
+                .scroll(rune::ScrollSpec::default())
+                .child(preview_inner);
+            if tall_split {
+                inner_box = inner_box.flex_basis(0.).grow(1.).min_h(0.).h_full();
+            } else {
+                inner_box = inner_box.h(target_editor_h);
+            }
+            let mut scroller = col().w_full().px(14.).py(2.).child(inner_box);
             if tall_split {
                 scroller = scroller.flex_basis(0.).grow(1.).min_h(0.);
             }
@@ -1441,6 +2043,15 @@ fn composer_panel(
                         .font(label_font(11.5, 600.))
                         .color(ui.accent),
                 ),
+        );
+    }
+    if !composer.edit.text.is_empty() {
+        let lines = composer.edit.text.lines().count().max(1);
+        let chars = composer.edit.text.chars().count();
+        footer = footer.child(
+            text(tr!(ui, "scratchpad.stats", lines = lines, chars = chars))
+                .font(label_font(10.5, 500.).mono())
+                .color(ui.faint),
         );
     }
     footer = footer.child(el().grow(1.));
@@ -1488,7 +2099,7 @@ fn composer_panel(
     let mut panel = col()
         .key("scratchpad-composer")
         .w_full()
-        .pt(8.)
+        .pt(if tall_split { 8. } else { 0. })
         .gap(6.)
         .border_sides(
             if tall_split {
@@ -1497,15 +2108,22 @@ fn composer_panel(
                 [1., 0., 0., 0.]
             },
             ui.hairline,
-        )
-        .child(composer_toolbar(
-            ui,
-            session_id,
-            composer,
-            prev_step_index,
-            k,
-            !split_capable,
-        ));
+        );
+
+    if !tall_split {
+        panel = panel.child(composer_resize_handle(ui, session_id));
+    }
+
+    panel = panel.child(composer_toolbar(
+        ui,
+        session_id,
+        composer,
+        pad.composer_expanded,
+        prev_step_index,
+        k,
+        tall_split,
+        !split_capable,
+    ));
 
     if state.scratchpad.drop_hover {
         panel = panel.child(
@@ -1529,7 +2147,7 @@ fn composer_panel(
     }
 
     panel = panel.child(body);
-    if let Some(att_bar) = attachments_bar(ui, session_id, composer) {
+    if let Some(att_bar) = attachments_bar(ui, state, session_id, composer) {
         panel = panel.child(att_bar);
     }
     panel = panel.child(footer);
@@ -1629,7 +2247,7 @@ pub(super) fn view(
                 ui,
                 state,
                 scope.session_id,
-                &pad.composer,
+                pad,
                 prev_index,
                 &k,
                 false,
@@ -1693,7 +2311,7 @@ pub(super) fn view(
                     ui,
                     state,
                     scope.session_id,
-                    &pad.composer,
+                    pad,
                     prev_index,
                     &k,
                     true,

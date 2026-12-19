@@ -7,6 +7,8 @@
 mod adopt;
 mod archive;
 mod bridge;
+pub mod editor;
+pub mod lightbox;
 mod svg;
 #[cfg(unix)]
 use crate::core::agent_pad::TargetGuard;
@@ -15,7 +17,6 @@ use crate::core::agent_pad::{
 };
 use crate::terminal::{SharedWaker, wake};
 use rune::{Image, ImageCache, TextEdit};
-use rune_kit_core::ImageZoom;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -308,6 +309,10 @@ impl Composer {
 /// Payload prepared for terminal injection + Timeline step commit.
 pub type InjectionPayload = DeliveryPayload;
 
+fn default_composer_height() -> f32 {
+    editor::DEFAULT_COMPOSER_HEIGHT
+}
+
 /// Independent Scratchpad Timeline state owned by one conversation or anonymous PTY.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SessionPad {
@@ -315,6 +320,10 @@ pub struct SessionPad {
     pub spine_open: bool,
     pub pinned_only: bool,
     pub split_ratio: f32,
+    #[serde(default = "default_composer_height")]
+    pub composer_height: f32,
+    #[serde(default)]
+    pub composer_expanded: bool,
     /// Selected step key (`"sent:<id>"` or `"note:<id>"`); `None` follows latest step.
     pub selected_step: Option<String>,
     /// Pinned step keys marked as key decisions / milestones.
@@ -339,6 +348,8 @@ impl SessionPad {
             spine_open: true,
             pinned_only: false,
             split_ratio: DEFAULT_SPLIT_RATIO,
+            composer_height: editor::DEFAULT_COMPOSER_HEIGHT,
+            composer_expanded: false,
             selected_step: None,
             pinned_keys: HashSet::new(),
             sent_steps: Vec::new(),
@@ -413,10 +424,16 @@ fn prompts_match(sent: &str, captured: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
+pub enum ZoomContent {
+    Image(Image),
+    Mermaid { source: String },
+}
+
+#[derive(Clone, Debug)]
 pub struct ZoomTarget {
     pub src: String,
     pub alt: String,
-    pub image: Image,
+    pub content: ZoomContent,
 }
 
 #[cfg(unix)]
@@ -719,8 +736,9 @@ pub struct Scratchpad {
     reply_prefs: String,
     pub split_width: f32,
     split_drag_start: Option<(usize, f32)>,
+    composer_drag_start: Option<(usize, f32)>,
     pub drop_hover: bool,
-    pub zoom: ImageZoom,
+    pub lightbox: lightbox::LightboxState,
     pub zoom_target: Option<ZoomTarget>,
     image_cache: ImageCache,
     decoded_images: HashMap<String, Image>,
@@ -752,8 +770,9 @@ impl Scratchpad {
             reply_prefs: String::new(),
             split_width: 0.0,
             split_drag_start: None,
+            composer_drag_start: None,
             drop_hover: false,
-            zoom: ImageZoom::new(),
+            lightbox: lightbox::LightboxState::new(),
             zoom_target: None,
             image_cache,
             decoded_images: HashMap::new(),
@@ -826,6 +845,7 @@ impl Scratchpad {
         self.zoom_target = None;
         self.drop_hover = false;
         self.split_drag_start = None;
+        self.composer_drag_start = None;
     }
 
     pub fn remove_session(&mut self, session_id: usize) {
@@ -1237,12 +1257,7 @@ impl Scratchpad {
 
         let pad = self.pad_mut(scope.session_id);
         pad.ensure_composer_visible();
-        let mut text = pad.composer.edit.text.clone();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push_str("\n\n");
-        }
-        text.push_str(&quote);
-        pad.composer.replace_text(&text);
+        editor::insert_text_at_cursor(&mut pad.composer.edit, &quote, true);
         pad.composer.mode = Mode::Edit;
         self.zoom_target = None;
     }
@@ -1547,12 +1562,7 @@ impl Scratchpad {
     pub fn append_markdown_snippet(&mut self, session_id: usize, snippet: &str) {
         let pad = self.pad_mut(session_id);
         pad.ensure_composer_visible();
-        let mut text = pad.composer.edit.text.clone();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(snippet);
-        pad.composer.replace_text(&text);
+        editor::insert_text_at_cursor(&mut pad.composer.edit, snippet, true);
         pad.composer.mode = Mode::Edit;
     }
 
@@ -1755,17 +1765,24 @@ impl Scratchpad {
         let AttachmentStatus::Ready(path) = &att.status else {
             return;
         };
-        let snippet = if att.is_image {
+        let is_image = att.is_image;
+        let snippet = if is_image {
             format!("![{}](<{}>)", att.name, path)
         } else {
-            path.clone()
+            let (start, _) = composer.edit.range();
+            let needs_space = start > 0
+                && !composer.edit.text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            if needs_space {
+                format!(" {path}")
+            } else {
+                path.clone()
+            }
         };
-        let mut text = composer.edit.text.clone();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&snippet);
-        composer.replace_text(&text);
+        editor::insert_text_at_cursor(&mut composer.edit, &snippet, is_image);
+        composer.mode = Mode::Edit;
     }
 
     #[cfg(unix)]
@@ -2461,16 +2478,21 @@ impl Scratchpad {
     }
 
     pub fn open_zoom(&mut self, src: &str, alt: &str, image: Image) {
-        self.zoom = ImageZoom::new();
+        self.lightbox.reset();
         self.zoom_target = Some(ZoomTarget {
             src: src.to_owned(),
             alt: alt.to_owned(),
-            image,
+            content: ZoomContent::Image(image),
         });
     }
 
     pub fn close_zoom(&mut self) {
         self.zoom_target = None;
+    }
+
+    #[cfg(test)]
+    pub fn test_rgba_image(&mut self, w: u32, h: u32, rgba: Vec<u8>) -> Image {
+        self.image_cache.rgba(w, h, rgba)
     }
 
     /// Injects a synthetic Agent note directly into `session_id`'s tab in tests without

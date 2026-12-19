@@ -644,6 +644,15 @@ impl AppState {
             return false;
         }
         if self.scratchpad_open() {
+            if self.scratchpad.zoom_target.is_some() {
+                if let Some(close) = self.scratchpad.lightbox.on_key(event) {
+                    if close {
+                        self.scratchpad.close_zoom();
+                    }
+                    return true;
+                }
+                return false;
+            }
             if event.key == Key::Escape {
                 self.back();
                 return true;

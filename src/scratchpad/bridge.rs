@@ -323,4 +323,88 @@ impl AppState {
             });
         self.apply_agent_pad_effects(effects, None);
     }
+
+    /// Handles clipboard paste inside the Scratchpad Composer:
+    /// - Copied files or screenshot images are staged into Composer attachments (with remote
+    ///   upload when targeting SSH) and immediately decoded for live thumbnail preview.
+    /// - Plain text returns `false` so `TextArea` inserts it natively at cursor with Undo.
+    pub fn paste_into_scratchpad(
+        &mut self,
+        session_id: usize,
+        content: &rune::ClipboardContent,
+    ) -> bool {
+        if !self.scratchpad_open() || self.focused_id() != Some(session_id) {
+            return false;
+        }
+        if !content.files().is_empty() {
+            let files = content.files().to_vec();
+            self.drop_scratchpad_files(files);
+            self.focus_requested = true;
+            return true;
+        }
+        if let Some(img) = content.image() {
+            match crate::scratchpad::Scratchpad::save_clipboard_png(img.png()) {
+                Ok(path) => {
+                    self.drop_scratchpad_files(vec![path]);
+                    self.acknowledge(tr!("scratchpad.pastedImage"));
+                    self.focus_requested = true;
+                }
+                Err(err) => self.warn(err),
+            }
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if content.is_empty()
+            && let Some(media) = crate::paste::read_linux_clipboard_media()
+        {
+            match media {
+                crate::paste::LinuxClipboardMedia::Files(files) => {
+                    self.drop_scratchpad_files(files);
+                    self.focus_requested = true;
+                }
+                crate::paste::LinuxClipboardMedia::Png(bytes) => {
+                    match crate::scratchpad::Scratchpad::save_clipboard_png(&bytes) {
+                        Ok(path) => {
+                            self.drop_scratchpad_files(vec![path]);
+                            self.acknowledge(tr!("scratchpad.pastedImage"));
+                            self.focus_requested = true;
+                        }
+                        Err(err) => self.warn(err),
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Opens the OS native multi-file dialog to attach images or arbitrary files to the
+    /// active Scratchpad Composer.
+    pub fn open_scratchpad_file_picker(&mut self, images_only: bool, tx: &mut rune::Tx) {
+        if !self.scratchpad_open() {
+            return;
+        }
+        let mut opts = rune::FileDialogOptions {
+            title: if images_only {
+                tr!("scratchpad.pickImages").into()
+            } else {
+                tr!("scratchpad.pickFiles").into()
+            },
+            ..Default::default()
+        };
+        if images_only {
+            opts = opts.filter(
+                tr!("scratchpad.imageFilter"),
+                &["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp"],
+            );
+        }
+        tx.open_files(opts, |s: &mut AppState, result, _| match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.drop_scratchpad_files(paths);
+                s.focus_requested = true;
+            }
+            Ok(_) => {}
+            Err(e) => s.warn(tr!("file.dialogError", error = format_args!("{e:?}"))),
+        });
+    }
 }

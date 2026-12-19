@@ -1337,7 +1337,6 @@ impl AppState {
             }
         }
         {
-            changed |= self.scratchpad.zoom.poll(clock, tx);
             let mut drained = self.scratchpad.drain_events();
             changed |= drained.changed;
             if self

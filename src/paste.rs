@@ -165,6 +165,19 @@ impl Payload {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) enum LinuxClipboardMedia {
+    Files(Vec<PathBuf>),
+    Png(Vec<u8>),
+}
+
+/// Reads clipboard files or PNG image bytes directly via `wl-paste`/`xclip` on Linux
+/// when the windowing bridge reported an empty clipboard for image/file MIME types.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_linux_clipboard_media() -> Option<LinuxClipboardMedia> {
+    linux::read_media()
+}
+
 // Some Linux session bridges only implement a subset of clipboard MIME types.
 // This fallback runs only on an empty Rune read, never on an ordinary text paste.
 #[cfg(target_os = "linux")]
@@ -229,6 +242,27 @@ mod linux {
         }
         let path = String::from_utf8(decoded).ok()?;
         (!path.chars().any(char::is_control)).then(|| path.into())
+    }
+
+    pub(super) fn read_media() -> Option<LinuxClipboardMedia> {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if !wayland && std::env::var_os("DISPLAY").is_none() {
+            return None;
+        }
+        if let Some(list) = read_type(wayland, "text/uri-list", 1024 * 1024)
+            && let Ok(text) = std::str::from_utf8(&list)
+        {
+            let files: Vec<_> = text.lines().filter_map(local_uri).collect();
+            if !files.is_empty() {
+                return Some(LinuxClipboardMedia::Files(files));
+            }
+        }
+        if let Some(bytes) = read_type(wayland, "image/png", 64 * 1024 * 1024)
+            && ClipboardImage::from_png(bytes.clone()).is_some()
+        {
+            return Some(LinuxClipboardMedia::Png(bytes));
+        }
+        None
     }
 
     pub(super) fn read(target: Option<Target>) -> Result<String, String> {

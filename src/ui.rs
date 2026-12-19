@@ -566,7 +566,11 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let app_root = col()
         .key("app")
         .on_paste_content(|s: &mut AppState, content, _| {
-            if s.terminal_active()
+            if s.scratchpad_open()
+                && let Some(id) = s.focused_id()
+            {
+                let _ = s.paste_into_scratchpad(id, content);
+            } else if s.terminal_active()
                 && let Some(id) = s.focused_id()
             {
                 s.paste_clipboard(id, content)
