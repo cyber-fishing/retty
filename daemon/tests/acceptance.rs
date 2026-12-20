@@ -1545,56 +1545,74 @@ sleep 15"#
 fn scrollback_snapshot_waits_for_synchronized_update_completion() {
     let daemon = Daemon::start();
     let cwd = tempfile::tempdir().unwrap();
-    let opened = cwd.path().join("sync-opened");
     let mut client = daemon.client();
     let mut spec = spec(cwd.path());
     spec.size = Size { rows: 6, cols: 30 };
     spec.args = vec![
         "-c".into(),
-        format!(
-            r#"stty -echo
+        r#"stty -echo
 i=1; while [ "$i" -le 10 ]; do printf 'HIST_%02d\n' "$i"; i=$((i+1)); done
 printf 'LIVE_OK\nBOTTOM_ROW'
 IFS= read -r _
 printf '\033[?2026h\033[1A\033[2K\rHALF_DRAWN'
-: > '{}'
 IFS= read -r _
 printf '\033[2K\rFINAL_SYNC\033[?2026l'
-sleep 15"#,
-            opened.display()
-        ),
+sleep 15"#
+            .into(),
     ];
     let id = client.create(spec).unwrap().id;
     wait_snapshot(&mut client, id, "BOTTOM_ROW");
 
-    // Pre-connect the snapshot client and warm up its thread before opening the DEC 2026
-    // window so socket setup and thread spawn do not eat into the 250 ms sync deadline.
+    // The public daemon opens its holder connection lazily on the first PTY
+    // request. Warm up that entire path before the 250 ms DEC 2026 window.
     let mut snap_client = daemon.client();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::sync_channel(0);
+    let (frame_tx, frame_rx) = mpsc::channel();
     let snap = std::thread::spawn(move || {
-        let _ = ready_tx.send(());
-        let _ = go_rx.recv();
-        snap_client.snapshot(id, 1).unwrap()
+        assert!(text(&snap_client.snapshot(id, 1).unwrap()).contains("LIVE_OK"));
+        ready_tx.send(()).unwrap();
+        go_rx.recv().unwrap();
+        frame_tx.send(snap_client.snapshot(id, 1).unwrap()).unwrap();
     });
-    ready_rx.recv().unwrap();
+    ready_rx.recv_timeout(TIMEOUT).unwrap();
 
-    // Trigger an active DEC 2026 synchronized redraw and wait until the shell has
-    // written the half-erased state before requesting a scrolled snapshot.
+    // History reads the parser's text, whereas a live snapshot must still
+    // show the frozen screen. A shell-side file marker cannot prove either.
+    let start = Instant::now();
     client.input(id, b"g\n").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !opened.exists() {
-        assert!(Instant::now() < deadline, "shell did not open sync update");
-        std::thread::sleep(Duration::from_millis(2));
+    while !client
+        .history(id, None)
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("HALF_DRAWN"))
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "PTY never parsed the partial redraw"
+        );
+        std::thread::yield_now();
     }
-    // Give the daemon PTY reader a moment to parse DECSET 2026 + HALF_DRAWN.
-    std::thread::sleep(Duration::from_millis(20));
+    let frozen = text(&client.snapshot(id, 0).unwrap());
+    assert!(
+        frozen.contains("LIVE_OK") && !frozen.contains("HALF_DRAWN"),
+        "expected frozen live frame at {:?}, got:\n{frozen}",
+        start.elapsed()
+    );
 
-    let _ = go_tx.send(());
-    std::thread::sleep(Duration::from_millis(10));
+    go_tx.send(()).unwrap();
+    assert!(
+        matches!(
+            frame_rx.recv_timeout(Duration::from_millis(10)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "scrollback snapshot returned before the redraw completed at {:?}",
+        start.elapsed()
+    );
     client.input(id, b"c\n").unwrap();
-
-    let frame = snap.join().unwrap();
+    let frame = frame_rx.recv_timeout(TIMEOUT).unwrap();
+    snap.join().unwrap();
+    assert_eq!(frame.offset, 1);
     let visible = text(&frame);
     assert!(
         visible.contains("FINAL_SYNC"),
