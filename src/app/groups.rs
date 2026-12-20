@@ -92,6 +92,7 @@ impl AppState {
         };
         if activate {
             self.cancel_ime();
+            self.scratchpad.clear_pad_ui_state();
             self.mouse_report = None;
             self.wheel_accum = 0.;
             if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {

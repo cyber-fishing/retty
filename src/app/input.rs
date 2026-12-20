@@ -471,6 +471,10 @@ impl AppState {
             || self.ime_finished == Some((id, tx.clock()))
     }
 
+    pub(crate) fn terminal_composing(&self) -> bool {
+        self.ime_owner.is_some() && !self.ime_cancelled
+    }
+
     /// Input-method events for the terminal that opened the composition.
     pub fn ime(&mut self, event: &rune::Ime) -> bool {
         if self.pending_paste.is_some()

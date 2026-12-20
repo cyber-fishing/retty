@@ -361,12 +361,13 @@ fn workspace_bar(
     ui: &Ui,
     state: &AppState,
     scope: &SessionScope,
-    step_count: usize,
+    steps: &[TimelineStep],
     unread: usize,
     split_capable: bool,
     k: &rune_kit_core::Kit,
 ) -> El {
     let pad = state.scratchpad.pad(scope.session_id);
+    let step_count = steps.len();
     let scope_for_switch = scope.clone();
     let session_id = scope.session_id;
 
@@ -477,6 +478,35 @@ fn workspace_bar(
 
     bar = bar.child(switcher).child(el().grow(1.));
 
+    if (pad.layout != TimelineLayout::Stream || pad.pinned_only)
+        && let Some(step) = steps.iter().rev().find(|step| step.unread)
+    {
+        let target = scope.clone();
+        let key = step.key.clone();
+        let label = tr!(ui, "scratchpad.jumpUnread", count = unread);
+        bar = bar.child(
+            button(ui, row())
+                .key("scratchpad-jump-unread")
+                .role("button")
+                .label(label.clone())
+                .h(24.)
+                .px(8.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.accent.alpha(0.12))
+                .preserve_focus_on_press(true)
+                .on_press(move |s: &mut AppState| {
+                    let pad = s.scratchpad.pad_mut(target.session_id);
+                    if pad.layout == TimelineLayout::Stream {
+                        pad.layout = TimelineLayout::Advance;
+                        pad.pinned_only = false;
+                    }
+                    s.scratchpad.select_step(&target, &key);
+                })
+                .child(text(label).font(label_font(11., 600.)).color(ui.accent)),
+        );
+    }
+
     if let Some(agent) = state.scratchpad.agent_for_scope(scope) {
         let dot_color = if agent.checks.is_empty() {
             ui.faint
@@ -564,7 +594,6 @@ fn timeline_spine(
     steps: &[TimelineStep],
     selected_key: Option<&str>,
 ) -> El {
-    let session_id = scope.session_id;
     let pinned_count = steps.iter().filter(|s| s.pinned).count();
     let visible: Vec<&TimelineStep> = if pad.pinned_only {
         steps.iter().filter(|s| s.pinned).collect()
@@ -593,6 +622,7 @@ fn timeline_spine(
         );
 
     if pinned_count > 0 || pad.pinned_only {
+        let filter_scope = scope.clone();
         header = header.child(
             button(ui, row())
                 .key("scratchpad-filter-pinned")
@@ -609,7 +639,7 @@ fn timeline_spine(
                 } else {
                     ui.raised
                 })
-                .on_press(move |s: &mut AppState| s.scratchpad.toggle_pinned_only(session_id))
+                .on_press(move |s: &mut AppState| s.scratchpad.toggle_pinned_only(&filter_scope))
                 .child(
                     text(format!("★ {pinned_count}"))
                         .font(label_font(10.5, 650.))
@@ -1236,24 +1266,25 @@ fn step_detail_card(
 
 /// Properly wrapped empty state (never clips horizontally against any divider or pane edge).
 fn empty_timeline_view(ui: &Ui, has_agent: bool) -> El {
-    let mut inner = col()
-        .w_full()
-        .max_w(440.)
-        .center()
-        .gap(10.)
-        .child(symbol(&DOCUMENT, 28., ui.faint))
-        .child(
+    let mut inner = col().w_full().max_w(440.).center().gap(10.);
+    if ui.panel.height >= 590. {
+        inner = inner.child(symbol(&DOCUMENT, 28., ui.faint)).child(
             text(tr!(ui, "scratchpad.timelineEmptyTitle"))
                 .font(label_font(14., 650.))
                 .color(ui.foreground),
-        )
-        .child(
-            text(tr!(ui, "scratchpad.timelineEmptyBody"))
-                .font(label_font(12., 450.))
-                .color(ui.muted)
-                .w_full()
-                .wrap_anywhere(),
         );
+    }
+    inner = inner.child(
+        text(if has_agent {
+            tr!(ui, "scratchpad.timelineEmptyBody")
+        } else {
+            tr!(ui, "scratchpad.timelineEmptyLocal")
+        })
+        .font(label_font(12., 450.))
+        .color(ui.muted)
+        .w_full()
+        .wrap_anywhere(),
+    );
     if !has_agent {
         inner = inner.child(
             button(ui, row())
@@ -1280,10 +1311,8 @@ fn empty_timeline_view(ui: &Ui, has_agent: bool) -> El {
         .flex_basis(0.)
         .grow(1.)
         .min_h(0.)
-        .px(24.)
-        .py(20.)
-        .center()
-        .child(inner)
+        .scroll(rune::ScrollSpec::default())
+        .child(col().w_full().grow(1.).px(20.).py(6.).center().child(inner))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1325,7 +1354,6 @@ fn composer_toolbar(
         .w_full()
         .px(14.)
         .gap(5.)
-        .flex_wrap()
         .center_y()
         .child(
             text(bridge_label)
@@ -1575,7 +1603,11 @@ fn composer_toolbar(
         );
     }
 
-    bar
+    if ui.panel.short {
+        bar.scroll_x().scroll_fade(rune::ScrollFade::feather(12.))
+    } else {
+        bar.flex_wrap()
+    }
 }
 
 fn attachments_bar(
@@ -1590,9 +1622,11 @@ fn attachments_bar(
     let mut strip = row()
         .key("scratchpad-attachments")
         .w_full()
+        .min_w(0.)
         .px(14.)
         .gap(6.)
-        .flex_wrap()
+        .scroll_x()
+        .scroll_fade(rune::ScrollFade::feather(12.))
         .center_y();
     for att in &composer.attachments {
         let id = att.id;
@@ -1802,17 +1836,35 @@ fn composer_panel(
     } else {
         "Ctrl+↵"
     };
-    let inject_label = tr!(ui, "scratchpad.inject");
+    let bound = state.registered_scope(session_id).is_some();
+    let inject_label = if bound {
+        tr!(ui, "scratchpad.inject")
+    } else {
+        tr!(ui, "scratchpad.injectLocal")
+    };
 
     let target_editor_h = if tall_split {
         (ui.panel.height - 210.).max(160.)
-    } else if pad.composer_expanded {
-        (ui.panel.height * 0.56).clamp(240., 520.)
     } else {
-        pad.composer_height.min((ui.panel.height * 0.62).max(120.))
+        // Reserve space for the tab bar, timeline, controls and the optional rows.
+        let attachments = if composer.attachments.is_empty() {
+            0.
+        } else {
+            58.
+        };
+        let drop_hint = if state.scratchpad.drop_hover { 34. } else { 0. };
+        let available = (ui.panel.height - 280. - attachments - drop_hint).max(56.);
+        let desired = if pad.composer_expanded {
+            (ui.panel.height * 0.56).clamp(240., 520.)
+        } else {
+            pad.composer_height.min(ui.panel.height * 0.62)
+        };
+        desired.min(available)
     };
     let editor_rows = if tall_split {
         8
+    } else if target_editor_h < 100. {
+        2
     } else if pad.composer_expanded {
         9
     } else {
@@ -1825,7 +1877,7 @@ fn composer_panel(
                 .plain()
                 .width(None)
                 .rows(editor_rows)
-                .max_height((target_editor_h - 14.).max(80.))
+                .max_height((target_editor_h - 14.).max(40.))
                 .scroll_bar(true)
                 .return_inserts_newline(true)
                 .label(tr!(ui, "scratchpad.drafts"))
@@ -2010,7 +2062,7 @@ fn composer_panel(
     let mut inject_help = tr!(ui, "scratchpad.injectHelp").to_owned();
     if let Some(target) = session_label(ui, state, session_id) {
         inject_help.push('\n');
-        let help = if state.registered_scope(session_id).is_some() {
+        let help = if bound {
             tr!(ui, "scratchpad.targetHelp", target = target)
         } else {
             tr!(ui, "scratchpad.targetHelpLocal", target = target)
@@ -2026,12 +2078,14 @@ fn composer_panel(
         .gap(8.)
         .center_y();
 
+    let compact_footer = !split_capable || tall_split;
     if state.scratchpad.selection_quote(session_id).is_some() {
         footer = footer.child(
             button(ui, row())
                 .key("scratchpad-quote-selection")
                 .role("button")
                 .label(tr!(ui, "scratchpad.quoteSelection"))
+                .help(tr!(ui, "scratchpad.quoteSelection"))
                 .h(26.)
                 .px(8.)
                 .radius(6.)
@@ -2039,13 +2093,17 @@ fn composer_panel(
                 .fill(ui.accent.alpha(0.12))
                 .on_press(|s: &mut AppState| s.quote_terminal_selection())
                 .child(
-                    text(tr!(ui, "scratchpad.quoteSelection"))
-                        .font(label_font(11.5, 600.))
-                        .color(ui.accent),
+                    text(if compact_footer {
+                        tr!(ui, "scratchpad.quoteShort")
+                    } else {
+                        tr!(ui, "scratchpad.quoteSelection")
+                    })
+                    .font(label_font(11.5, 600.))
+                    .color(ui.accent),
                 ),
         );
     }
-    if !composer.edit.text.is_empty() {
+    if !composer.edit.text.is_empty() && !compact_footer {
         let lines = composer.edit.text.lines().count().max(1);
         let chars = composer.edit.text.chars().count();
         footer = footer.child(
@@ -2062,11 +2120,26 @@ fn composer_panel(
                 .font(label_font(11., 550.))
                 .color(ui.muted),
         );
-    } else if split_capable {
+    } else {
         footer = footer.child(
-            text(tr!(ui, "scratchpad.injectHint"))
-                .font(label_font(11., 500.))
-                .color(ui.faint),
+            button(ui, row())
+                .key("scratchpad-insert-only")
+                .role("button")
+                .label(tr!(ui, "scratchpad.insertOnly"))
+                .help(tr!(ui, "scratchpad.injectHint"))
+                .preserve_focus_on_press(true)
+                .h(30.)
+                .px(9.)
+                .center()
+                .radius(8.)
+                .fill(ui.raised)
+                .border(1., ui.hairline)
+                .on_press(|s: &mut AppState| s.inject_scratchpad_only())
+                .child(
+                    text(tr!(ui, "scratchpad.insertOnly"))
+                        .font(label_font(11.5, 550.))
+                        .color(ui.foreground),
+                ),
         );
     }
 
@@ -2076,6 +2149,7 @@ fn composer_panel(
             .role("button")
             .label(inject_label)
             .help(inject_help)
+            .preserve_focus_on_press(true)
             .h(30.)
             .px(12.)
             .gap(6.)
@@ -2089,11 +2163,11 @@ fn composer_panel(
                     .font(label_font(12., 650.))
                     .color(ui.accent_text),
             )
-            .child(
+            .children((!compact_footer).then(|| {
                 text(shortcut)
                     .font(label_font(10.5, 600.).mono())
-                    .color(ui.accent_text.alpha(0.75)),
-            ),
+                    .color(ui.accent_text.alpha(0.75))
+            })),
     );
 
     let mut panel = col()
@@ -2110,7 +2184,7 @@ fn composer_panel(
             ui.hairline,
         );
 
-    if !tall_split {
+    if !tall_split && !ui.panel.short {
         panel = panel.child(composer_resize_handle(ui, session_id));
     }
 
@@ -2192,8 +2266,8 @@ pub(super) fn view(
 
     let pad = state.scratchpad.pad(scope.session_id);
     let steps = state.scratchpad.timeline_for(&scope);
-    let selected = state.scratchpad.selected_step_for(&scope);
-    let selected_key = selected.as_ref().map(|s| s.key.as_str());
+    let selected = pad.selected_in(&steps);
+    let selected_key = selected.map(|s| s.key.as_str());
     let unread = state.scratchpad.unread_for(&scope);
     let has_agent = state.scratchpad.agent_for_scope(&scope).is_some();
     let split_capable = main_width >= SPLIT_MIN_WIDTH;
@@ -2222,7 +2296,7 @@ pub(super) fn view(
                 stage = stage.child(strip);
             }
 
-            if let Some(step) = &selected {
+            if let Some(step) = selected {
                 stage = stage.child(
                     col()
                         .key("scratchpad-step-stage")
@@ -2268,7 +2342,8 @@ pub(super) fn view(
             }
         }
         TimelineLayout::Split => {
-            let left_ratio = pad.split_ratio;
+            // Leave room for both delivery actions and a terminal selection.
+            let left_ratio = pad.split_ratio.min(1. - 320. / main_width);
             let mut left = col()
                 .key("scratchpad-timeline-pane")
                 .flex_basis(0.)
@@ -2279,7 +2354,7 @@ pub(super) fn view(
             if let Some(strip) = compact_step_strip(ui, &scope, &steps, selected_key) {
                 left = left.child(strip);
             }
-            if let Some(step) = &selected {
+            if let Some(step) = selected {
                 left = left.child(
                     col()
                         .key("scratchpad-step-stage")
@@ -2343,7 +2418,12 @@ pub(super) fn view(
                 let mut stack = col().w_full().px(18.).py(14.).gap(18.);
                 for (pos, step) in visible_steps.iter().enumerate() {
                     if pos > 0 {
-                        stack = stack.child(el().w_full().h(1.).fill(ui.hairline));
+                        stack = stack.child(
+                            el().key(format!("separator-{}", step.key))
+                                .w_full()
+                                .h(1.)
+                                .fill(ui.hairline),
+                        );
                     }
                     let is_primary = selected_key == Some(step.key.as_str());
                     stack = stack.child(step_detail_card(ui, state, &scope, step, &k, is_primary));
@@ -2414,7 +2494,7 @@ pub(super) fn view(
                 ui,
                 state,
                 &scope,
-                steps.len(),
+                &steps,
                 unread,
                 split_capable,
                 &k,

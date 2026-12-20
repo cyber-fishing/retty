@@ -1,8 +1,17 @@
 //! Desktop Shell adapter executing `AgentPadCore` effects on `AppState`.
 
-use crate::app::{AppState, Panel};
+use crate::app::AppState;
+use crate::core::agent_pad::TargetGuard;
 
 impl AppState {
+    pub(crate) fn scratchpad_interactive(&self) -> bool {
+        self.window_focused && self.scratchpad_visible()
+    }
+
+    fn scratchpad_visible(&self) -> bool {
+        self.scratchpad_open() && self.pane_unobscured() && self.scratchpad.zoom_target.is_none()
+    }
+
     pub(crate) fn terminal_snapshot(
         &self,
         id: usize,
@@ -38,7 +47,8 @@ impl AppState {
         let terminals = self.terminal_snapshots();
         let agents = self.scratchpad.agent_lease_sources();
         let focused = self.focused_id();
-        let ui_obscured = self.tools_open || !matches!(self.panel, Panel::None);
+        let ui_obscured =
+            !self.window_focused || !self.pane_unobscured() || self.terminal_composing();
         let effects = self
             .scratchpad
             .core
@@ -161,8 +171,11 @@ impl AppState {
                     }
                 }
                 Effect::SendEnter { terminal } => {
-                    if let Some(session) = self.session(terminal) {
+                    if let Some(session) = self.session(terminal).filter(|s| s.alive()) {
                         session.send(b"\r".to_vec());
+                        if self.focused_id() == Some(terminal) {
+                            self.acknowledge(tr!("scratchpad.submitted"));
+                        }
                         changed = true;
                     }
                 }
@@ -184,6 +197,14 @@ impl AppState {
                 }
                 Effect::Acknowledge(kind) => {
                     let msg = match kind {
+                        // Spawning the upload can fail synchronously. Keep that error visible.
+                        AckKind::Staging
+                            if !self
+                                .focused_id()
+                                .is_some_and(|id| self.scratchpad.is_injecting(id)) =>
+                        {
+                            continue;
+                        }
                         AckKind::Staging => tr!("scratchpad.staging"),
                         AckKind::Injected => tr!("scratchpad.injected"),
                         AckKind::InjectedFile => tr!("scratchpad.injectedFile"),
@@ -236,6 +257,7 @@ impl AppState {
             terminal,
             payload.display_text,
             payload.attachment_names,
+            text,
         );
         let follow = self
             .scratchpad
@@ -254,8 +276,7 @@ impl AppState {
 
     pub(crate) fn deliver_scratchpad(&mut self, auto_submit: bool) {
         self.sync_agent_pad_core(None);
-        let ui_ready =
-            self.scratchpad_open() && !self.tools_open && matches!(self.panel, Panel::None);
+        let ui_ready = self.scratchpad_interactive();
         if !ui_ready {
             return;
         }
@@ -296,10 +317,7 @@ impl AppState {
         self.sync_agent_pad_core(None);
         let id = done.terminal;
         let current_terminal = self.terminal_snapshot(id);
-        let ui_ready = self.focused_id() == Some(id)
-            && !self.tools_open
-            && matches!(self.panel, Panel::None)
-            && self.scratchpad.is_open(id);
+        let ui_ready = self.focused_id() == Some(id) && self.scratchpad_interactive();
         let current_payload = self.scratchpad.build_injection_payload(id).ok();
         let staged_guard = crate::core::agent_pad::TargetGuard {
             terminal: id,
@@ -346,7 +364,6 @@ impl AppState {
             match crate::scratchpad::Scratchpad::save_clipboard_png(img.png()) {
                 Ok(path) => {
                     self.drop_scratchpad_files(vec![path]);
-                    self.acknowledge(tr!("scratchpad.pastedImage"));
                     self.focus_requested = true;
                 }
                 Err(err) => self.warn(err),
@@ -366,7 +383,6 @@ impl AppState {
                     match crate::scratchpad::Scratchpad::save_clipboard_png(&bytes) {
                         Ok(path) => {
                             self.drop_scratchpad_files(vec![path]);
-                            self.acknowledge(tr!("scratchpad.pastedImage"));
                             self.focus_requested = true;
                         }
                         Err(err) => self.warn(err),
@@ -378,12 +394,31 @@ impl AppState {
         false
     }
 
+    pub(crate) fn scratchpad_picker_target(&self) -> Option<TargetGuard> {
+        // The native picker may still own OS focus when it returns the paths.
+        let id = self.focused_id().filter(|_| self.scratchpad_visible())?;
+        self.scratchpad
+            .core
+            .current_enter_guard(self.terminal_snapshot(id).as_ref())
+    }
+
+    pub(crate) fn finish_scratchpad_picker(
+        &mut self,
+        target: &TargetGuard,
+        paths: Vec<std::path::PathBuf>,
+    ) {
+        if self.scratchpad_picker_target().as_ref() == Some(target) {
+            self.drop_scratchpad_files(paths);
+            self.focus_requested = true;
+        }
+    }
+
     /// Opens the OS native multi-file dialog to attach images or arbitrary files to the
     /// active Scratchpad Composer.
     pub fn open_scratchpad_file_picker(&mut self, images_only: bool, tx: &mut rune::Tx) {
-        if !self.scratchpad_open() {
+        let Some(target) = self.scratchpad_picker_target() else {
             return;
-        }
+        };
         let mut opts = rune::FileDialogOptions {
             title: if images_only {
                 tr!("scratchpad.pickImages").into()
@@ -398,13 +433,15 @@ impl AppState {
                 &["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp"],
             );
         }
-        tx.open_files(opts, |s: &mut AppState, result, _| match result {
+        tx.open_files(opts, move |s: &mut AppState, result, _| match result {
             Ok(Some(paths)) if !paths.is_empty() => {
-                s.drop_scratchpad_files(paths);
-                s.focus_requested = true;
+                s.finish_scratchpad_picker(&target, paths);
             }
             Ok(_) => {}
-            Err(e) => s.warn(tr!("file.dialogError", error = format_args!("{e:?}"))),
+            Err(e) if s.scratchpad_picker_target().as_ref() == Some(&target) => {
+                s.warn(tr!("file.dialogError", error = format_args!("{e:?}")))
+            }
+            Err(_) => {}
         });
     }
 }

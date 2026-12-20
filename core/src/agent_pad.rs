@@ -720,8 +720,10 @@ impl AgentPadCore {
                     Some(DeliveryTransaction::StagingRemote { tx_id: id, .. }) if *id == tx_id
                 ) {
                     self.deliveries.remove(&terminal);
+                    vec![Effect::Warn(WarnKind::Custom(error))]
+                } else {
+                    Vec::new()
                 }
-                vec![Effect::Warn(WarnKind::Custom(error))]
             }
             Event::DraftStaged {
                 tx_id,
@@ -1088,15 +1090,25 @@ impl AgentPadCore {
         current_payload: Option<DeliveryPayload>,
     ) -> Vec<Effect> {
         let terminal = staged_guard.terminal;
-        if let Some(DeliveryTransaction::StagingRemote {
-            tx_id: active_id, ..
+        // Matching the current text and writer alone would allow a cancelled or
+        // already-consumed upload to paste again after the user restores the draft.
+        let Some(DeliveryTransaction::StagingRemote {
+            tx_id: active_id,
+            guard,
+            payload: original,
+            auto_submit: submit,
         }) = self.deliveries.get(&terminal)
+        else {
+            return Vec::new();
+        };
+        if *active_id != tx_id
+            || *guard != staged_guard
+            || *original != payload
+            || *submit != auto_submit
         {
-            if tx_id != 0 && *active_id != tx_id {
-                return Vec::new();
-            }
-            self.deliveries.remove(&terminal);
+            return Vec::new();
         }
+        self.deliveries.remove(&terminal);
         let path = match result {
             Ok(path) => path,
             Err(error) => return vec![Effect::Warn(WarnKind::Custom(error))],
@@ -1528,6 +1540,62 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn staged_callback_must_match_the_live_transaction_and_can_only_commit_once() {
+        let mut core = AgentPadCore::new();
+        let mut t = term(1, "pty-1");
+        t.is_remote = true;
+        t.hosted_remote = true;
+        core.step(Event::OpenPad {
+            terminal: 1,
+            selection_quote: None,
+        });
+        let draft = payload("draft");
+        let fx = core.step(Event::DeliverDraft(DeliveryRequest {
+            terminal: t.clone(),
+            ui_ready: true,
+            payload: draft.clone(),
+            deliver_as_file: true,
+            auto_submit: false,
+        }));
+        let Effect::StageRemoteDraft { tx_id, guard, .. } = &fx[0] else {
+            panic!("expected StageRemoteDraft");
+        };
+        let complete = |tx_id, auto_submit, payload: DeliveryPayload| Event::DraftStaged {
+            tx_id,
+            staged_guard: guard.clone(),
+            payload,
+            auto_submit,
+            result: Ok("'/remote/draft.md'".into()),
+            current_terminal: Some(t.clone()),
+            ui_ready: true,
+            current_payload: Some(draft.clone()),
+        };
+        for stale in [
+            complete(0, false, draft.clone()),
+            complete(*tx_id, true, draft.clone()),
+            complete(*tx_id, false, payload("different")),
+            Event::StageStartFailed {
+                terminal: 1,
+                tx_id: tx_id + 1,
+                error: "late".into(),
+            },
+        ] {
+            assert!(core.step(stale).is_empty());
+            assert!(core.is_staging_remote_for(1));
+        }
+        let valid = || complete(*tx_id, false, draft.clone());
+        assert!(matches!(
+            core.step(valid()).as_slice(),
+            [Effect::PasteAndCommit {
+                auto_submit: false,
+                ..
+            }]
+        ));
+        assert!(core.step(valid()).is_empty());
+        assert!(!core.is_staging_remote_for(1));
     }
 
     #[test]

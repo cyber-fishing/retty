@@ -17,6 +17,7 @@ use crate::core::agent_pad::{
 };
 use crate::terminal::{SharedWaker, wake};
 use rune::{Image, ImageCache, TextEdit};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -203,6 +204,9 @@ pub struct SentStep {
     pub created_at: u64,
     #[serde(default)]
     pub created_at_ms: u64,
+    /// A staged file or appended attachment paths can differ from the displayed draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pasted_digest: Option<[u8; 32]>,
     /// Paired Agent reply (`StoredNote.id`) once the Agent completes this turn.
     pub paired_note_id: Option<String>,
 }
@@ -366,6 +370,13 @@ impl SessionPad {
         self.layout != TimelineLayout::Stream
     }
 
+    pub fn selected_in<'a>(&self, steps: &'a [TimelineStep]) -> Option<&'a TimelineStep> {
+        self.selected_step
+            .as_deref()
+            .and_then(|key| steps.iter().find(|step| step.key == key))
+            .or_else(|| steps.last())
+    }
+
     fn ensure_composer_visible(&mut self) {
         if self.layout == TimelineLayout::Stream {
             self.layout = TimelineLayout::Advance;
@@ -424,7 +435,7 @@ fn prompts_match(sent: &str, captured: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    a == b || a.starts_with(b) || b.starts_with(a)
+    a == b
 }
 
 #[derive(Clone, Debug)]
@@ -879,7 +890,6 @@ impl Scratchpad {
         }
     }
 
-    #[cfg(unix)]
     pub fn notes_for<'a>(&'a self, scope: &'a SessionScope) -> Vec<&'a StoredNote> {
         self.notes.iter().filter(|n| n.belongs_to(scope)).collect()
     }
@@ -1109,26 +1119,11 @@ impl Scratchpad {
             .collect()
     }
 
-    #[cfg(unix)]
-    fn step_key_for_note(&self, scope: &SessionScope, note_id: &str) -> Option<String> {
-        self.timeline_for(scope)
-            .into_iter()
-            .find(|step| step.notes.iter().any(|n| n.id == note_id))
-            .map(|step| step.key)
-    }
-
     /// Resolves the active step in `scope` (falls back to the newest step on the timeline).
     pub fn selected_step_for(&self, scope: &SessionScope) -> Option<TimelineStep> {
-        let steps = self.timeline_for(scope);
-        if steps.is_empty() {
-            return None;
-        }
-        if let Some(key) = self.pad(scope.session_id).selected_step.as_deref()
-            && let Some(found) = steps.iter().find(|s| s.key == key)
-        {
-            return Some(found.clone());
-        }
-        steps.into_iter().last()
+        self.pad(scope.session_id)
+            .selected_in(&self.timeline_for(scope))
+            .cloned()
     }
 
     pub fn effective_as_file(&self, session_id: usize) -> bool {
@@ -1143,23 +1138,20 @@ impl Scratchpad {
     /// keeping the user's in-progress Composer untouched.
     pub fn open_for_with_quote(&mut self, scope: &SessionScope, selection_quote: Option<String>) {
         let steps = self.timeline_for(scope);
-        let target_key = steps
-            .iter()
-            .rev()
-            .find(|s| s.unread)
-            .or_else(|| steps.last())
-            .map(|s| s.key.clone());
-
         let effects = self.core.step(CoreEvent::OpenPad {
             terminal: scope.session_id,
             selection_quote,
         });
         let _ = self.apply_pad_effects(effects);
         let pad = self.pad_mut(scope.session_id);
-        if let Some(key) = target_key
-            && (pad.selected_step.is_none() || steps.iter().any(|s| s.unread && s.key == key))
+        if let Some(step) = steps.iter().rev().find(|s| s.unread) {
+            pad.selected_step = (step.index != steps.len()).then(|| step.key.clone());
+        } else if steps
+            .last()
+            .is_some_and(|s| Some(&s.key) == pad.selected_step.as_ref())
         {
-            pad.selected_step = Some(key);
+            // Older archives stored an explicit key even when following the newest turn.
+            pad.selected_step = None;
         }
         self.mark_selected_read_for(scope);
         self.prefetch_note_images_for(scope);
@@ -1188,7 +1180,8 @@ impl Scratchpad {
                     stored.read = true;
                 }
             }
-            self.pad_mut(scope.session_id).selected_step = Some(key.to_owned());
+            self.pad_mut(scope.session_id).selected_step =
+                (step.index != steps.len()).then(|| key.to_owned());
             self.zoom_target = None;
             self.prefetch_note_images_for(scope);
         }
@@ -1206,9 +1199,12 @@ impl Scratchpad {
         pad.spine_open = !pad.spine_open;
     }
 
-    pub fn toggle_pinned_only(&mut self, session_id: usize) {
-        let pad = self.pad_mut(session_id);
+    pub fn toggle_pinned_only(&mut self, scope: &SessionScope) {
+        let pad = self.pad_mut(scope.session_id);
         pad.pinned_only = !pad.pinned_only;
+        if pad.layout == TimelineLayout::Stream {
+            self.sync_visible_for(scope);
+        }
     }
 
     pub fn toggle_pin_step(&mut self, session_id: usize, key: &str) {
@@ -1225,19 +1221,22 @@ impl Scratchpad {
         session_id: usize,
         display_text: String,
         attachment_names: Vec<String>,
+        pasted: &str,
     ) -> u64 {
         let pad = self.pad_mut(session_id);
         let id = pad.next_step_id;
         pad.next_step_id += 1;
         pad.sent_steps.push(SentStep {
             id,
+            pasted_digest: (pasted.trim() != display_text.trim())
+                .then(|| Sha256::digest(pasted.trim()).into()),
             text: display_text,
             attachments: attachment_names,
             created_at: now_secs(),
             created_at_ms: now_millis_monotonic(),
             paired_note_id: None,
         });
-        pad.selected_step = Some(format!("sent:{id}"));
+        pad.selected_step = None;
         pad.composer.clear();
         id
     }
@@ -1730,21 +1729,52 @@ impl Scratchpad {
         }
     }
 
-    pub fn mark_selected_read_for(&mut self, scope: &SessionScope) {
-        if self.pad(scope.session_id).layout == TimelineLayout::Stream {
-            for note in &mut self.notes {
-                if note.belongs_to(scope) {
-                    note.read = true;
-                }
-            }
-            return;
+    fn visible_notes_for(&self, scope: &SessionScope) -> Vec<StoredNote> {
+        let pad = self.pad(scope.session_id);
+        if pad.layout != TimelineLayout::Stream {
+            return self
+                .selected_step_for(scope)
+                .map(|s| s.notes)
+                .unwrap_or_default();
         }
-        let Some(step) = self.selected_step_for(scope) else {
-            return;
-        };
-        for note in step.notes {
-            if let Some(stored) = self.notes.iter_mut().find(|n| n.id == note.id) {
-                stored.read = true;
+        if pad.pinned_only {
+            return self
+                .timeline_for(scope)
+                .into_iter()
+                .filter(|s| s.pinned)
+                .flat_map(|s| s.notes)
+                .collect();
+        }
+        self.notes_for(scope).into_iter().cloned().collect()
+    }
+
+    pub fn mark_selected_read_for(&mut self, scope: &SessionScope) {
+        let visible: HashSet<_> = self
+            .visible_notes_for(scope)
+            .into_iter()
+            .filter(|n| !n.read)
+            .map(|n| n.id)
+            .collect();
+        for note in &mut self.notes {
+            if visible.contains(&note.id) {
+                note.read = true;
+            }
+        }
+    }
+
+    fn finish_attachment(&mut self, id: u64, result: Result<String, String>) {
+        for (key, pad) in &mut self.pads {
+            if let Some(att) = pad.composer.attachments.iter_mut().find(|a| a.id == id) {
+                if att.status == AttachmentStatus::Uploading {
+                    att.status = match result {
+                        Ok(path) => AttachmentStatus::Ready(path),
+                        Err(err) => AttachmentStatus::Failed(err),
+                    };
+                    if let PadKey::Conversation(conv) = key {
+                        self.core.mark_dirty(conv.clone());
+                    }
+                }
+                break;
             }
         }
     }
@@ -1836,7 +1866,7 @@ impl Scratchpad {
                     });
                 let tx = self.tx.clone();
                 let waker = self.wake.clone();
-                std::thread::Builder::new()
+                if let Err(err) = std::thread::Builder::new()
                     .name(format!("retty-scratch-upload-{id}"))
                     .spawn(move || {
                         let result = (|| -> Result<String, String> {
@@ -1848,7 +1878,9 @@ impl Scratchpad {
                         let _ = tx.send(Event::AttachmentDone { id, result });
                         wake(&waker);
                     })
-                    .ok();
+                {
+                    self.finish_attachment(id, Err(err.to_string()));
+                }
             } else {
                 let status = match (|| -> Result<String, String> {
                     crate::upload::check_file(&file)?;
@@ -1977,15 +2009,7 @@ impl Scratchpad {
     pub fn prefetch_note_images_for(&mut self, scope: &SessionScope) {
         #[cfg(unix)]
         {
-            let notes: Vec<StoredNote> =
-                if self.pad(scope.session_id).layout == TimelineLayout::Stream {
-                    self.notes_for(scope).into_iter().cloned().collect()
-                } else {
-                    self.selected_step_for(scope)
-                        .map(|s| s.notes)
-                        .unwrap_or_default()
-                };
-            for note in notes {
+            for note in self.visible_notes_for(scope) {
                 self.prefetch_single_note_images(&note);
             }
         }
@@ -2098,6 +2122,9 @@ impl Scratchpad {
     /// Never adds boilerplate and never appends a trailing Enter.
     pub fn build_injection_payload(&self, session_id: usize) -> Result<InjectionPayload, String> {
         let composer = &self.pad(session_id).composer;
+        if composer.edit.preedit().is_some() {
+            return Err(tr!("scratchpad.composing").into());
+        }
         if composer.has_uploading_attachments() {
             return Err(tr!("scratchpad.uploadingBusy").into());
         }
@@ -2105,6 +2132,9 @@ impl Scratchpad {
         let mut extra_paths = Vec::new();
         let mut attachment_names = Vec::new();
         for att in &composer.attachments {
+            if let AttachmentStatus::Failed(_) = &att.status {
+                return Err(tr!("scratchpad.attachmentFailed", name = att.name));
+            }
             if let AttachmentStatus::Ready(path) = &att.status {
                 attachment_names.push(att.name.clone());
                 if !body.contains(path.as_str()) {
@@ -2235,42 +2265,34 @@ impl Scratchpad {
     }
 
     /// Pairs a newly arrived daemon note onto the best matching unpaired `SentStep` in `session_id`.
-    /// Returns the resulting Timeline step key (`sent:<id>` if paired, else `note:<id>`).
     #[cfg(any(unix, test))]
-    fn pair_new_note(&mut self, session_id: usize, note: &StoredNote) -> String {
+    fn pair_new_note(&mut self, session_id: usize, note: &StoredNote) {
         let pad = self.pad_mut(session_id);
-        let already_paired = pad
-            .sent_steps
-            .iter()
-            .find(|s| s.paired_note_id.as_deref() == Some(note.id.as_str()))
-            .map(|s| s.id);
-        if let Some(id) = already_paired {
-            return format!("sent:{id}");
-        }
-        // Only pair real daemon notes (never inbox-opened local files).
-        let is_file_note = note.id.starts_with("file:");
-        if !is_file_note {
-            let prompt_match = note.prompt.as_deref().and_then(|p| {
-                pad.sent_steps
-                    .iter()
-                    .rev()
-                    .find(|s| s.paired_note_id.is_none() && prompts_match(&s.text, p))
-                    .map(|s| s.id)
-            });
-            let fallback_unpaired = pad
+        if note.id.starts_with("file:")
+            || pad
                 .sent_steps
                 .iter()
-                .rev()
-                .find(|s| s.paired_note_id.is_none() && s.created_at <= note.created_at + 10)
-                .map(|s| s.id);
-            if let Some(step_id) = prompt_match.or(fallback_unpaired)
-                && let Some(step) = pad.sent_steps.iter_mut().find(|s| s.id == step_id)
-            {
-                step.paired_note_id = Some(note.id.clone());
-                return format!("sent:{step_id}");
-            }
+                .any(|s| s.paired_note_id.as_deref() == Some(&note.id))
+        {
+            return;
         }
-        format!("note:{}", note.id)
+        // A different explicit prompt belongs to another turn, even if one
+        // prompt is a prefix of the other. Only infer a match for promptless notes.
+        let prompt = note
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let digest = prompt.map(|p| <[u8; 32]>::from(Sha256::digest(p)));
+        if let Some(step) = pad.sent_steps.iter_mut().rev().find(|s| {
+            s.paired_note_id.is_none()
+                && match prompt {
+                    Some(p) => prompts_match(&s.text, p) || s.pasted_digest == digest,
+                    None => s.created_at <= note.created_at.saturating_add(10),
+                }
+        }) {
+            step.paired_note_id = Some(note.id.clone());
+        }
     }
 
     /// Drains background channels (`Agents`, `Notes`, `History`, images, uploads, staged drafts)
@@ -2340,19 +2362,7 @@ impl Scratchpad {
                         self.insert_decoded_image(key, img);
                     }
                 }
-                Event::AttachmentDone { id, result } => {
-                    self.core.mark_all_bound_dirty();
-                    for pad in self.pads.values_mut() {
-                        if let Some(att) = pad.composer.attachments.iter_mut().find(|a| a.id == id)
-                        {
-                            att.status = match result {
-                                Ok(path) => AttachmentStatus::Ready(path),
-                                Err(err) => AttachmentStatus::Failed(err),
-                            };
-                            break;
-                        }
-                    }
-                }
+                Event::AttachmentDone { id, result } => self.finish_attachment(id, result),
                 #[cfg(unix)]
                 Event::StagedDraftDone(done) => {
                     staged.push(done);
@@ -2459,11 +2469,9 @@ impl Scratchpad {
                 for arrived_note in &newly_arrived {
                     for scope in scopes {
                         if arrived_note.belongs_to(scope) {
-                            let fallback_key = self.pair_new_note(scope.session_id, arrived_note);
-                            let step_key = self
-                                .step_key_for_note(scope, &arrived_note.id)
-                                .unwrap_or(fallback_key);
-                            self.pad_mut(scope.session_id).selected_step = Some(step_key);
+                            // None follows the newest step. A reader on an older turn
+                            // keeps that selection, leaving new replies unread.
+                            self.pair_new_note(scope.session_id, arrived_note);
                         }
                     }
                 }
@@ -2547,8 +2555,7 @@ impl Scratchpad {
         };
         self.notes.insert(0, stored.clone());
         self.known_ids.insert(id.clone());
-        let step_key = self.pair_new_note(session_id, &stored);
-        self.pad_mut(session_id).selected_step = Some(step_key);
+        self.pair_new_note(session_id, &stored);
         id
     }
 }
@@ -2679,7 +2686,12 @@ mod tests {
         };
 
         // Step 1 on Tab A: user injects from Composer -> waiting for Agent.
-        sp.commit_injected_step(1, "Investigate memory leak".into(), vec!["heap.svg".into()]);
+        sp.commit_injected_step(
+            1,
+            "Investigate memory leak".into(),
+            vec!["heap.svg".into()],
+            "Investigate memory leak",
+        );
         assert!(sp.pad(1).composer.is_empty());
         let before_reply = sp.timeline_for(&scope_a);
         assert_eq!(before_reply.len(), 1);
@@ -2751,7 +2763,12 @@ mod tests {
         };
 
         // Turn 1 (Composer): user sends one prompt, AI emits 3 segments before next user input.
-        sp.commit_injected_step(1, "Push and wrap up CI".into(), Vec::new());
+        sp.commit_injected_step(
+            1,
+            "Push and wrap up CI".into(),
+            Vec::new(),
+            "Push and wrap up CI",
+        );
         sp.push_test_note_with_prompt(
             1,
             "Watching CI",

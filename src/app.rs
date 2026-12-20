@@ -1168,12 +1168,14 @@ impl AppState {
 
     /// Whether the focused pane, rather than a form or an unfocused window, owns the caret.
     pub(crate) fn terminal_active(&self) -> bool {
-        self.window_focused
-            && matches!(self.panel, Panel::None)
+        self.window_focused && self.pane_unobscured() && !self.scratchpad_open()
+    }
+
+    pub(crate) fn pane_unobscured(&self) -> bool {
+        matches!(self.panel, Panel::None)
             && self.search.is_none()
             && self.closing.is_none()
             && !self.tools_open
-            && !self.scratchpad_open()
             && self.pending_paste.is_none()
             && self.pending_file_send.is_none()
             && self.renaming.is_none()
@@ -1348,8 +1350,7 @@ impl AppState {
                     .filter_map(|s| self.session_scope(s.id))
                     .collect();
                 let active_scope = self.focused_scratchpad_scope();
-                let active_visible =
-                    self.scratchpad_open() && !self.tools_open && matches!(self.panel, Panel::None);
+                let active_visible = self.scratchpad_interactive();
                 let arrived = self.scratchpad.apply_drained_notes(
                     &mut drained,
                     &scopes,

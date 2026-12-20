@@ -1081,6 +1081,10 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
     rt.frame(0.02);
     assert!(rt.state.scratchpad_open());
     assert_eq!(rt.state.pending_submit_count(), 1);
+    assert_eq!(
+        rt.state.notice.as_ref().unwrap().message,
+        tr!("scratchpad.injected")
+    );
     assert!(rt.state.focused_session().unwrap().has_pending_input());
     assert!(wait(&mut rt, |s| {
         !s.has_pending_submits()
@@ -1088,6 +1092,10 @@ fn mode_shortcut_focuses_editor_and_never_routes_draft_keys_to_shell() {
                 .is_some_and(|sess| !sess.has_pending_input())
             && screen(s).contains("draft42!")
     }));
+    assert_eq!(
+        rt.state.notice.as_ref().unwrap().message,
+        tr!("scratchpad.submitted")
+    );
 
     // Shift+Cmd+Enter inserts without Enter and returns focus to the terminal.
     type_text(&mut rt, "insert_only_99");
@@ -1136,6 +1144,10 @@ fn delayed_auto_submit_aborts_if_terminal_input_changes_or_agent_unregisters() {
         s.session(id).unwrap().send(b"x".to_vec());
     });
     rt.frame(0.1);
+    assert_ne!(
+        rt.state.notice.as_ref().unwrap().message,
+        tr!("scratchpad.submitted")
+    );
     assert!(
         !rt.state.has_pending_submits(),
         "queued Enter must be discarded after manual input"
@@ -1203,37 +1215,63 @@ fn delayed_remote_completion_cannot_overwrite_an_edit_or_paste_into_another_tab(
         s.open_scratchpad();
         s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("Original");
     });
-    let instance = rt.state.session(a).unwrap().instance();
     let input_version = rt.state.session(a).unwrap().input_version();
-    let payload = rt.state.scratchpad.build_injection_payload(a).unwrap();
-    let completion = || crate::scratchpad::StagedInjection {
-        tx_id: 0,
-        terminal: a,
-        session_instance: instance,
-        input_version,
-        agent_id: "demo".into(),
-        payload: payload.clone(),
-        auto_submit: true,
-        result: Ok("'/remote/draft.md'".to_owned()),
+    // Exercise an active upload on every attempt. A synthetic zero transaction
+    // would be discarded before the focus, draft and input checks run.
+    let stage = |s: &mut AppState| {
+        use crate::core::agent_pad::{DeliveryRequest, Effect, Event};
+        let mut terminal = s.terminal_snapshot(a).unwrap();
+        terminal.hosted_remote = true;
+        terminal.is_remote = true;
+        let payload = s.scratchpad.build_injection_payload(a).unwrap();
+        let effects = s.scratchpad.core.step(Event::DeliverDraft(DeliveryRequest {
+            terminal,
+            ui_ready: true,
+            payload,
+            deliver_as_file: true,
+            auto_submit: true,
+        }));
+        let Effect::StageRemoteDraft {
+            tx_id,
+            guard,
+            payload,
+            auto_submit,
+        } = effects.into_iter().next().unwrap()
+        else {
+            panic!("expected an upload")
+        };
+        crate::scratchpad::StagedInjection {
+            tx_id,
+            terminal: a,
+            session_instance: guard.session_instance,
+            input_version: guard.input_version,
+            agent_id: guard.writer_id,
+            payload,
+            auto_submit,
+            result: Ok("'/remote/draft.md'".to_owned()),
+        }
     };
+    let first = stage(&mut rt.state);
     rt.update(|s, _| s.add_terminal());
     let b = rt.state.focused_id().unwrap();
     daemon.bind(&mut rt, b);
     let version_b = rt.state.session(b).unwrap().input_version();
     rt.update(|s, _| {
         s.open_scratchpad();
-        s.finish_staged_injection(completion());
+        s.finish_staged_injection(first);
         assert_eq!(s.session(b).unwrap().input_version(), version_b);
         assert_eq!(s.session(a).unwrap().input_version(), input_version);
         s.activate_terminal(a);
+        let second = stage(s);
         s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("Updated");
-        s.finish_staged_injection(completion());
+        s.finish_staged_injection(second);
         assert_eq!(s.session(a).unwrap().input_version(), input_version);
         assert_eq!(s.scratchpad.pad(a).composer.edit.text, "Updated");
         s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("Original");
+        let third = stage(s);
         s.session(a).unwrap().send(b"new input".to_vec());
         let latest = s.session(a).unwrap().input_version();
-        s.finish_staged_injection(completion());
+        s.finish_staged_injection(third);
         assert_eq!(s.session(a).unwrap().input_version(), latest);
         assert!(s.scratchpad_open());
     });
@@ -1249,9 +1287,12 @@ fn conversation_rebind_recovers_only_its_own_draft_notes_and_pins() {
     let original = daemon.identify(&mut rt, a, Some("thread-A"));
     rt.update(|s, _| {
         s.open_scratchpad();
-        let step =
-            s.scratchpad
-                .commit_injected_step(a, "question".into(), vec!["diagram.png".into()]);
+        let step = s.scratchpad.commit_injected_step(
+            a,
+            "question".into(),
+            vec!["diagram.png".into()],
+            "question",
+        );
         s.scratchpad.toggle_pin_step(a, &format!("sent:{step}"));
         s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("secret A");
     });
@@ -1327,7 +1368,7 @@ fn restart_on_a_different_pty_keeps_an_archived_conversation_after_note_eviction
         s.open_scratchpad();
         let step = s
             .scratchpad
-            .commit_injected_step(a, "question".into(), vec![]);
+            .commit_injected_step(a, "question".into(), vec![], "question");
         s.scratchpad.toggle_pin_step(a, &format!("sent:{step}"));
         s.scratchpad.pad_mut(a).composer.edit = rune::TextEdit::new("unsent");
         s.scratchpad
@@ -1679,6 +1720,228 @@ fn unbound_scratchpad_sends_first_prompt_and_seamlessly_adopts_on_agent_bind() {
 
 #[cfg(unix)]
 #[test]
+fn scratchpad_binding_during_composition_keeps_the_terminal_caret() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    rt.ime(rune::Ime::Preedit("zhong".into(), None, Vec::new()));
+    rt.frame(0.1);
+    assert_eq!(rt.state.preedit, "zhong");
+    daemon.bind(&mut rt, id);
+    assert!(rt.state.terminal_active());
+    assert_eq!(rt.state.preedit, "zhong");
+    rt.ime(rune::Ime::Commit("中".into()));
+    rt.frame(0.2);
+    assert!(rt.state.session(id).unwrap().has_pending_input());
+    assert!(!rt.state.scratchpad_open());
+}
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_failed_file_keeps_the_entire_draft_out_of_the_pty() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    daemon.bind(&mut rt, id);
+    let before = rt.state.session(id).unwrap().input_version();
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("请看附件");
+        s.scratchpad
+            .stage_dropped_files(id, vec![daemon._dir.path().join("missing.png")], None);
+        assert!(matches!(
+            s.scratchpad.pad(id).composer.attachments[0].status,
+            AttachmentStatus::Failed(_)
+        ));
+        s.inject_scratchpad();
+        assert_eq!(s.session(id).unwrap().input_version(), before);
+        assert!(
+            s.notice
+                .as_ref()
+                .is_some_and(|n| n.warning && n.message.contains("missing.png"))
+        );
+        let pad = s.scratchpad.pad(id);
+        assert!(pad.sent_steps.is_empty());
+        assert_eq!(pad.composer.edit.text, "请看附件");
+        let file = pad.composer.attachments[0].id;
+        s.scratchpad.remove_attachment(file);
+        assert!(s.scratchpad.build_injection_payload(id).is_ok());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_live_replies_follow_the_latest_but_leave_history_in_place() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    daemon.bind(&mut rt, id);
+    let scope = rt.state.session_scope(id).unwrap();
+    let sid = rt.state.session(id).unwrap().daemon_id();
+    let post = |rt: &mut Runtime<AppState>, n: usize| {
+        retty_daemon::Client::post_note_with_prompt(
+            &daemon.sock,
+            format!("Answer {n}"),
+            sid,
+            Some(format!("Question {n}")),
+            "reply",
+            &mut [],
+        )
+        .unwrap();
+        assert!(wait(rt, |s| s.scratchpad.timeline_for(&scope).len() == n));
+    };
+    post(&mut rt, 1);
+    post(&mut rt, 2);
+    assert_eq!(
+        rt.state.scratchpad.selected_step_for(&scope).unwrap().index,
+        2
+    );
+    assert_eq!(rt.state.scratchpad.unread_for(&scope), 0);
+    rt.update(|s, _| {
+        let first = s.scratchpad.timeline_for(&scope)[0].key.clone();
+        s.scratchpad.select_step(&scope, &first);
+        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("继续写");
+    });
+    post(&mut rt, 3);
+    assert_eq!(
+        rt.state.scratchpad.selected_step_for(&scope).unwrap().index,
+        1
+    );
+    assert_eq!(rt.state.scratchpad.unread_for(&scope), 1);
+    assert_eq!(rt.state.scratchpad.pad(id).composer.edit.text, "继续写");
+    rt.frame(0.2);
+    press_button(&mut rt, "scratchpad-jump-unread");
+    rt.frame(0.2);
+    assert_eq!(
+        rt.state.scratchpad.selected_step_for(&scope).unwrap().index,
+        3
+    );
+    assert!(rt.find("scratchpad-jump-unread").is_none());
+    post(&mut rt, 4);
+    assert_eq!(
+        rt.state.scratchpad.selected_step_for(&scope).unwrap().index,
+        4
+    );
+    assert_eq!(rt.state.scratchpad.unread_for(&scope), 0);
+
+    // A reply excluded by the pinned filter has not been seen.
+    rt.update(|s, _| s.scratchpad.set_layout(&scope, TimelineLayout::Stream));
+    rt.frame(0.3);
+    press_button(&mut rt, "scratchpad-pin-step");
+    rt.frame(0.3);
+    press_button(&mut rt, "scratchpad-filter-pinned");
+    rt.frame(0.3);
+    assert!(rt.state.scratchpad.pad(id).pinned_only);
+    post(&mut rt, 5);
+    assert_eq!(rt.state.scratchpad.unread_for(&scope), 1);
+    rt.frame(0.3);
+    press_button(&mut rt, "scratchpad-jump-unread");
+    rt.frame(0.3);
+    assert_eq!(rt.state.scratchpad.pad(id).layout, TimelineLayout::Advance);
+    assert_eq!(
+        rt.state.scratchpad.selected_step_for(&scope).unwrap().index,
+        5
+    );
+    assert_eq!(rt.state.scratchpad.unread_for(&scope), 0);
+    assert_eq!(rt.state.scratchpad.pad(id).composer.edit.text, "继续写");
+}
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_picker_rejects_switched_tabs_and_replaced_conversations() {
+    let (daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let a = rt.state.focused_id().unwrap();
+    daemon.identify(&mut rt, a, Some("first"));
+    let target = rt.state.scratchpad_picker_target().unwrap();
+    let file = daemon._dir.path().join("picked.txt");
+    std::fs::write(&file, "attachment").unwrap();
+    rt.update(|s, _| {
+        s.add_terminal();
+        s.open_scratchpad();
+        let b = s.focused_id().unwrap();
+        s.finish_scratchpad_picker(&target, vec![file.clone()]);
+        assert!(s.scratchpad.pad(b).composer.is_empty());
+        assert!(s.scratchpad.pad(a).composer.is_empty());
+        s.activate_terminal(a);
+    });
+    daemon.identify(&mut rt, a, Some("second"));
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        s.finish_scratchpad_picker(&target, vec![file.clone()]);
+        assert!(s.scratchpad.pad(a).composer.is_empty());
+        let current = s.scratchpad_picker_target().unwrap();
+        s.finish_scratchpad_picker(&current, vec![file.clone()]);
+        assert_eq!(
+            s.scratchpad.pad(a).composer.attachments[0].source_path,
+            file
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_composing_text_prevents_partial_send_and_allows_insert_after_commit() {
+    let (_daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    rt.update(|s, _| s.open_scratchpad());
+    rt.frame(0.2);
+    rt.frame(0.1);
+    type_text(&mut rt, "echo ");
+    rt.ime(rune::Ime::Preedit("zhong".into(), None, Vec::new()));
+    rt.frame(0.1);
+    let version = rt.state.session(id).unwrap().input_version();
+    assert!(
+        rt.state
+            .scratchpad
+            .pad(id)
+            .composer
+            .edit
+            .preedit()
+            .is_some()
+    );
+    rt.update(|s, _| s.inject_scratchpad());
+    assert_eq!(rt.state.session(id).unwrap().input_version(), version);
+    assert!(rt.state.scratchpad.pad(id).sent_steps.is_empty());
+    rt.ime(rune::Ime::Commit("中".into()));
+    rt.frame(0.1);
+    assert_eq!(rt.state.scratchpad.pad(id).composer.edit.text, "echo 中");
+    press_button(&mut rt, "scratchpad-insert-only");
+    rt.frame(0.2);
+    assert!(rt.state.terminal_active());
+    assert!(!rt.state.has_pending_submits());
+    assert!(rt.state.session(id).unwrap().has_pending_input());
+}
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_matching_distinguishes_similar_followups_and_staged_paths() {
+    let mut state = state_with_terminal();
+    let id = state.focused_id().unwrap();
+    let scope = state.session_scope(id).unwrap();
+    let pad = &mut state.scratchpad;
+    pad.commit_injected_step(id, "继续".into(), vec![], "继续");
+    pad.push_test_note_with_prompt(id, "B", "second", Some("继续检查 CI"));
+    assert_eq!(pad.timeline_for(&scope).len(), 2);
+    pad.push_test_note_with_prompt(id, "A", "first", Some("继续"));
+    assert_eq!(pad.timeline_for(&scope)[0].summary, "A");
+    pad.push_test_note_with_prompt(id, "C", "third", Some("继续检查 CI 和打包"));
+    assert_eq!(pad.timeline_for(&scope).len(), 3);
+    pad.commit_injected_step(id, "long draft".into(), vec![], "/tmp/draft.md");
+    pad.push_test_note_with_prompt(id, "D", "fourth", Some("/tmp/draft.md"));
+    let steps = pad.timeline_for(&scope);
+    assert_eq!(steps.len(), 4);
+    assert_eq!(steps[3].summary, "D");
+    assert_eq!(steps[3].user_text.as_deref(), Some("long draft"));
+}
+
+#[cfg(unix)]
+#[test]
 fn auto_open_scratchpad_opens_on_initial_bind_and_respects_setting_and_focus() {
     let (daemon, state) = managed_state();
     assert!(state.config.auto_open_scratchpad);
@@ -1739,6 +2002,62 @@ fn auto_open_scratchpad_opens_on_initial_bind_and_respects_setting_and_focus() {
         !rt.state.scratchpad_open(),
         "disabling auto_open_scratchpad must prevent auto-opening on bind"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn scratchpad_short_window_keeps_attachment_editor_and_both_actions_on_screen() {
+    let (_daemon, state) = managed_state();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let id = rt.state.focused_id().unwrap();
+    rt.update(|s, _| {
+        s.open_scratchpad();
+        let scope = s.session_scope(id).unwrap();
+        s.scratchpad
+            .open_for_with_quote(&scope, Some("selected".to_owned()));
+        s.scratchpad.pad_mut(id).composer.edit = rune::TextEdit::new("draft");
+    });
+    rt.frame(0.2);
+    for _ in 0..3 {
+        let image =
+            rune::ClipboardImage::from_png(include_bytes!("../../assets/tray-18.png").to_vec())
+                .unwrap();
+        rt.paste_content(rune::ClipboardContent::new("").with_image(image));
+        rt.frame(0.2);
+    }
+    for (w, h) in [(520., 360.), (560., 520.), (1280., 800.), (920., 400.)] {
+        if w == 920. {
+            rt.update(|s, _| {
+                let pad = s.scratchpad.pad_mut(id);
+                pad.layout = TimelineLayout::Split;
+                pad.split_ratio = 0.72;
+            });
+        }
+        rt.set_viewport((w, h), 1.);
+        rt.frame(0.4);
+        rt.frame(0.4);
+        for key in [
+            "scratchpad-editor-wrap",
+            "scratchpad-att-preview-1",
+            "scratchpad-quote-selection",
+            "scratchpad-insert-only",
+            "scratchpad-inject",
+        ] {
+            let (r, _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at {w} × {h}"));
+            assert!(
+                r[0] >= 0.
+                    && r[1] >= 0.
+                    && r[2] > 0.
+                    && r[3] > 0.
+                    && r[0] + r[2] <= w + 1.
+                    && r[1] + r[3] <= h + 1.,
+                "{key} outside {w} × {h}: {r:?}"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
