@@ -795,15 +795,16 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         }
         Request::Snapshot { id, offset } => {
             let session = find(state, id)?;
-            if offset > 0 && session.sync_deadline().is_some() {
-                wait_for_history(&session).await;
-            }
-            let frame = blocking(move || {
-                #[cfg(target_os = "linux")]
-                session.refresh_cwd();
-                Ok(session.frame(offset))
-            })
-            .await?;
+            let frame = if offset == 0 {
+                blocking(move || {
+                    #[cfg(target_os = "linux")]
+                    session.refresh_cwd();
+                    Ok(session.frame(0))
+                })
+                .await?
+            } else {
+                history_frame(session, offset).await?
+            };
             Response::Frame(Box::new(frame))
         }
         Request::Close { id } => {
@@ -880,21 +881,34 @@ async fn stream_frames(
     result
 }
 
-async fn wait_for_history(session: &Session) {
+async fn history_frame(session: Arc<Session>, offset: usize) -> io::Result<crate::Frame> {
     let mut changes = session.subscribe();
     let cap = std::time::Instant::now() + Duration::from_millis(250);
     loop {
         changes.mark_unchanged();
-        let Some(until) = session.sync_deadline() else {
-            return;
+        let target = Arc::clone(&session);
+        let result = blocking(move || {
+            #[cfg(target_os = "linux")]
+            target.refresh_cwd();
+            Ok(target.ready_frame(offset, std::time::Instant::now()))
+        })
+        .await?;
+        let until = match result {
+            Ok(frame) => return Ok(frame),
+            Err(until) => until,
         };
-        let deadline = until.min(cap);
-        if deadline <= std::time::Instant::now() {
-            return;
+        // The first update expires normally. A newer update may still be
+        // open at the request deadline. Let the client retry instead of
+        // returning half a frame or waiting indefinitely under heavy output.
+        if std::time::Instant::now() >= cap && until > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "scrollback redraw in progress",
+            ));
         }
         tokio::select! {
-            _ = sleep_until(deadline.into()) => return,
-            changed = changes.changed() => if changed.is_err() { return },
+            _ = sleep_until(until.min(cap).into()) => {},
+            _ = changes.changed() => {},
         }
     }
 }
@@ -950,7 +964,7 @@ async fn send_frames(
             if session.is_closed() {
                 return Ok(());
             }
-            let until = match session.stream_frame(std::time::Instant::now()) {
+            let until = match session.ready_frame(0, std::time::Instant::now()) {
                 Ok(frame) => break frame,
                 Err(until) => until,
             };

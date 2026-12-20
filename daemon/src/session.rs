@@ -424,11 +424,9 @@ impl Session {
         Self::build_frame(&mut term, offset)
     }
 
-    /// A snapshot may return the last committed view during a redraw. A
-    /// stream must keep its credit and send the completed frame instead.
-    /// Check and serialize under the same lock so a new redraw cannot slip
-    /// between the two and consume the next frame interval.
-    pub(crate) fn stream_frame(&self, now: Instant) -> Result<Frame, Instant> {
+    /// Only the live viewport has a frozen copy. Streams and scrolled snapshots
+    /// must check and serialize under the same lock, even after a timer wakes.
+    pub(crate) fn ready_frame(&self, offset: usize, now: Instant) -> Result<Frame, Instant> {
         let mut term = self.term();
         let replies = &mut term.parser.callbacks_mut().replies;
         replies.expire_at(now);
@@ -437,7 +435,7 @@ impl Session {
         {
             return Err(until);
         }
-        Ok(Self::build_frame(&mut term, 0))
+        Ok(Self::build_frame(&mut term, offset))
     }
 
     fn build_frame(term: &mut Term, offset: usize) -> Frame {
@@ -643,19 +641,45 @@ mod tests {
         write(status.as_bytes());
         assert_eq!(session.term().parser.screen().cursor_position(), (5, 33));
         let gap = start + Duration::from_millis(5);
-        let until = session.stream_frame(gap).unwrap_err();
+        let until = session.ready_frame(0, gap).unwrap_err();
         assert!(until > gap);
         write(b"\x1b[4Z");
-        let screen = session.stream_frame(gap).unwrap().screen().unwrap();
+        let screen = session.ready_frame(0, gap).unwrap().screen().unwrap();
         assert!(screen.contents().contains("3/4 steps"));
         assert_eq!(screen.cursor_position(), (5, 8));
         assert!(!screen.hide_cursor());
 
         // An incomplete redraw must publish even with no further PTY wake.
         write(status.as_bytes());
-        let until = session.stream_frame(start).unwrap_err();
-        let frame = session.stream_frame(until).unwrap();
+        let until = session.ready_frame(0, start).unwrap_err();
+        let frame = session.ready_frame(0, until).unwrap();
         assert_eq!(frame.screen().unwrap().cursor_position(), (5, 33));
+        session.close();
+    }
+
+    #[test]
+    fn scrolled_frame_rechecks_a_redraw_started_after_the_request() {
+        let session = Session::spawn(CreateSpec {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "sleep 30".into()],
+            size: Size { rows: 4, cols: 24 },
+            ..CreateSpec::default()
+        })
+        .unwrap();
+        let write = |bytes: &[u8]| {
+            session.update(|term| {
+                crate::queries::Replies::process(&mut term.parser, bytes, |e| &mut e.replies);
+            })
+        };
+        write(b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        let request = Instant::now();
+        assert!(session.sync_deadline().is_none());
+        write(b"\x1b[?2026h\x1b[A\rpartial");
+        assert!(session.ready_frame(1, request).unwrap_err() > request);
+        write(b"\rcomplete\x1b[?2026l");
+        let frame = session.ready_frame(1, request).unwrap();
+        assert_eq!(frame.offset, 1);
+        assert!(frame.screen().unwrap().contents().contains("complete"));
         session.close();
     }
 
