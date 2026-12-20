@@ -87,7 +87,14 @@ export RETTY_TEST_REAL_HELPER_BIN="$(pwd)/${CARGO_TARGET_DIR:-target}/$profile/r
 # the isolated fixture to the just-built native server unless testing a package.
 if test -z "${RETTY_DAEMON_DIR:-}"; then
     mkdir "$tmp/current"
-    cp "${CARGO_TARGET_DIR:-target}/$profile/retty-daemon" "$tmp/current/retty-daemon-linux-$(uname -m)"
+    payload="$tmp/current/retty-daemon-linux-$(uname -m)"
+    cp "$RETTY_TEST_RELAY_BIN" "$payload"
+    # Each new host hashes and uploads its own copy before the shell can
+    # start. Omit debug sections only from this disposable deployment copy.
+    if test "$profile" = debug && command -v strip >/dev/null; then
+        strip --strip-debug "$payload"
+        test "$("$payload" --version)" = "$("$RETTY_TEST_RELAY_BIN" --version)"
+    fi
     export RETTY_DAEMON_DIR="$tmp/current"
 fi
 # Simulate a previous build without maintaining a second source tree. Only the

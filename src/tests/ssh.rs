@@ -1125,7 +1125,11 @@ fn loopback_ssh_network_changes_reattach_each_shell_once_without_replaying_input
     cfg.save(&dir.path().join("config.json")).unwrap();
     let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
     rt.frame(0.);
-    assert!(wait(&mut rt, |s| s.focused_session().unwrap().alive()));
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().alive()),
+        "{:?}",
+        rt.state.focused_session().unwrap().status()
+    );
     rt.state.open_right();
     assert!(wait(&mut rt, |s| s.sessions.iter().all(|t| t.alive())));
     let mut client = retty_daemon::Client::connect(&base.join("daemon.sock")).unwrap();
@@ -1256,7 +1260,11 @@ fn loopback_ssh_terminal_negotiation_preserves_newlines_and_palette() {
     cfg.save(&dir.path().join("config.json")).unwrap();
     let mut rt = runtime(AppState::open(dir.path().into(), || Ok(None)));
     rt.frame(0.0);
-    assert!(wait(&mut rt, |s| s.focused_session().unwrap().alive()));
+    assert!(
+        wait(&mut rt, |s| s.focused_session().unwrap().alive()),
+        "{:?}",
+        rt.state.focused_session().unwrap().status()
+    );
     std::fs::write(
         base.join("probe.sh"),
         r#"
@@ -1673,16 +1681,22 @@ esac
         std::env::set_var("RETTY_HELPER_DIR", &mock_dir);
     }
 
-    // 1. Initial probe: helper is absent.
-    let p0 = conn.probe_remote_helper(None).unwrap();
-    assert!(!p0.helper_running);
-
-    // 2. Stage mock helper over existing ControlMaster to `~/.retty/remote/net-helper`.
+    // 1. The loopback account shares the host's /usr/local and /run. The
+    // initial probe can see a system helper even with an empty staging path.
+    assert!(!base.join("net-helper").exists());
+    assert!(!conn.probe_remote_helper(None).unwrap().staged_exists);
     let (staged, _is_root) = conn.stage_remote_helper().unwrap();
     assert_eq!(staged, base.join("net-helper"));
     assert!(staged.is_file());
     let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o755);
+
+    // 2. Staged, but not installed or running.
+    let p0 = conn.probe_remote_helper(None).unwrap();
+    assert!(p0.staged_exists);
+    assert!(!p0.installed);
+    assert!(!p0.helper_running);
+    assert!(!p0.ebpf_ready);
 
     // 3. Execute staged helper `install` via daemon CreateSpec (argv, not typed stdin)
     //    and confirm post-install `status --json` reports matching running build!
@@ -1709,6 +1723,7 @@ esac
         thread::sleep(Duration::from_millis(25));
     };
     let p1 = conn.probe_remote_helper(Some(&staged)).unwrap();
+    assert!(p1.installed);
     assert!(
         p1.helper_running,
         "p1={p1:?} marker_exists={} exit_status={exit_status:?}",
