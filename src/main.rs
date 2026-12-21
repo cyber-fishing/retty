@@ -43,6 +43,7 @@ use retty_daemon::queries;
 mod queries;
 mod render;
 mod scratchpad;
+mod shortcuts;
 #[cfg(unix)]
 use retty_daemon::shell;
 #[cfg(not(unix))]

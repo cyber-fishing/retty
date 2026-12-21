@@ -568,6 +568,9 @@ pub struct AppConfig {
     /// `None` uses the built-in localized default preset; `Some("")` explicitly disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_prefs: Option<String>,
+    /// User-customized application keyboard shortcuts (only non-default overrides are stored).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
 }
 
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
@@ -596,6 +599,7 @@ impl Default for AppConfig {
             auto_open_scratchpad: true,
             show_network_badge: true,
             reply_prefs: None,
+            shortcuts: BTreeMap::new(),
         }
     }
 }

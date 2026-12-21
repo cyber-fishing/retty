@@ -1155,6 +1155,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         actions = match form.tab {
             SettingsTab::Appearance => actions.child(settings::reset(ui)),
             SettingsTab::General => actions.child(settings::open_config(ui)),
+            SettingsTab::Shortcuts => actions.child(settings::reset_shortcuts(ui)),
             _ => actions,
         };
     }

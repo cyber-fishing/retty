@@ -301,12 +301,21 @@ impl AppState {
             return false;
         };
         let mods = event.mods;
-        if let Some(action) = crate::command_blocks::shortcut(event) {
+        if let Some(action) = crate::command_blocks::shortcut_with(event, &self.config.shortcuts) {
             self.command_action(id, action, tx);
             return true;
         }
         if self.pane_navigation(event) {
             return true;
+        }
+        if crate::shortcuts::match_action(
+            &self.config.shortcuts,
+            event,
+            crate::shortcuts::ShortcutAction::visible(),
+        )
+        .is_some()
+        {
+            return false;
         }
         if !cfg!(target_os = "macos")
             && mods.ctrl
@@ -567,36 +576,69 @@ impl AppState {
             }
             return true;
         }
+        if self.record_shortcut_event(event) {
+            return true;
+        }
         if self.tools_open {
+            use crate::shortcuts::ShortcutAction;
             if event.key == Key::Escape || event.is_command('w') {
                 self.back();
                 return true;
             }
-            if event.is_command('e') && event.mods.shift && self.scratchpad_available() {
-                self.close_drawer();
-                self.toggle_scratchpad();
-                return true;
-            }
-            if event.is_command('b') {
-                self.close_drawer();
-                return true;
-            }
-            #[cfg(unix)]
-            if event.is_command('i') && event.mods.shift {
-                if self.inbox_open() {
-                    self.close_drawer();
-                } else {
-                    self.select_drawer_tab(crate::app::DrawerTab::Inbox);
+            if let Some(action) = crate::shortcuts::match_action(
+                &self.config.shortcuts,
+                event,
+                &[
+                    ShortcutAction::ToggleScratchpad,
+                    ShortcutAction::ToggleTools,
+                    ShortcutAction::ToggleSidebar,
+                    ShortcutAction::OpenNotifications,
+                    #[cfg(unix)]
+                    ShortcutAction::OpenInbox,
+                    ShortcutAction::OpenSettings,
+                ],
+            ) {
+                match action {
+                    ShortcutAction::ToggleScratchpad if self.scratchpad_available() => {
+                        self.close_drawer();
+                        self.toggle_scratchpad();
+                        return true;
+                    }
+                    ShortcutAction::ToggleTools | ShortcutAction::ToggleSidebar => {
+                        self.close_drawer();
+                        return true;
+                    }
+                    ShortcutAction::OpenNotifications => {
+                        if self.notifications_open() {
+                            self.close_drawer();
+                        } else {
+                            self.select_drawer_tab(crate::app::DrawerTab::Notifications);
+                        }
+                        return true;
+                    }
+                    #[cfg(unix)]
+                    ShortcutAction::OpenInbox => {
+                        if self.inbox_open() {
+                            self.close_drawer();
+                        } else {
+                            self.select_drawer_tab(crate::app::DrawerTab::Inbox);
+                        }
+                        return true;
+                    }
+                    ShortcutAction::OpenSettings => {
+                        self.open_settings();
+                        return true;
+                    }
+                    _ => {}
                 }
-                return true;
-            }
-            if event.is_command(',') {
-                self.open_settings();
-                return true;
             }
             #[cfg(unix)]
             if self.inbox_open()
-                && event.is_command('f')
+                && (crate::shortcuts::matches_action(
+                    &self.config.shortcuts,
+                    ShortcutAction::Find,
+                    event,
+                ) || event.is_command('f'))
                 && !(self.inbox.entries.is_empty() && self.inbox.sent.is_empty())
             {
                 if self.inbox.filter == crate::inbox::Filter::Servers {
@@ -644,10 +686,34 @@ impl AppState {
             }
             return true;
         }
-        if self.renaming.is_some() || self.search.is_some() && !event.mods.cmd {
+        if self.renaming.is_some() {
             return false;
         }
+        if self.search.is_some() {
+            use crate::shortcuts::ShortcutAction;
+            if let Some(action) = crate::shortcuts::match_action(
+                &self.config.shortcuts,
+                event,
+                &[
+                    ShortcutAction::Find,
+                    ShortcutAction::FindNext,
+                    ShortcutAction::FindPrev,
+                ],
+            ) {
+                match action {
+                    ShortcutAction::Find => self.open_search(tx),
+                    ShortcutAction::FindNext => self.search_step(true),
+                    ShortcutAction::FindPrev => self.search_step(false),
+                    _ => {}
+                }
+                return true;
+            }
+            if !event.mods.cmd {
+                return false;
+            }
+        }
         if self.scratchpad_open() {
+            use crate::shortcuts::ShortcutAction;
             if self.scratchpad.zoom_target.is_some() {
                 if let Some(close) = self.scratchpad.lightbox.on_key(event) {
                     if close {
@@ -673,47 +739,57 @@ impl AppState {
                 }
                 return true;
             }
-            if event.is_command('e') && event.mods.shift && self.scratchpad_available() {
-                self.toggle_scratchpad();
+            if let Some(action) = crate::shortcuts::match_action(
+                &self.config.shortcuts,
+                event,
+                &[
+                    ShortcutAction::ToggleScratchpad,
+                    ShortcutAction::AddTerminal,
+                    ShortcutAction::ToggleSidebar,
+                    ShortcutAction::ToggleTools,
+                    ShortcutAction::OpenSettings,
+                    ShortcutAction::QuickSwitch,
+                    ShortcutAction::OpenNotifications,
+                    #[cfg(unix)]
+                    ShortcutAction::OpenInbox,
+                    ShortcutAction::NextTerminal,
+                    ShortcutAction::PrevTerminal,
+                ],
+            ) {
+                match action {
+                    ShortcutAction::ToggleScratchpad if self.scratchpad_available() => {
+                        self.toggle_scratchpad();
+                    }
+                    ShortcutAction::AddTerminal => self.add_terminal(),
+                    ShortcutAction::ToggleTools => self.toggle_tools(),
+                    ShortcutAction::ToggleSidebar => {
+                        self.sidebar_open = !self.sidebar_open;
+                        self.save();
+                    }
+                    ShortcutAction::OpenSettings => self.open_settings(),
+                    ShortcutAction::QuickSwitch => self.open_switcher(),
+                    ShortcutAction::OpenNotifications => self.open_notifications(),
+                    #[cfg(unix)]
+                    ShortcutAction::OpenInbox => self.open_inbox(),
+                    ShortcutAction::NextTerminal => self.cycle_terminal(1),
+                    ShortcutAction::PrevTerminal => self.cycle_terminal(-1),
+                    _ => return false,
+                }
                 return true;
             }
             let linux_shortcut = !cfg!(target_os = "macos") && event.mods.ctrl && event.mods.cmd;
-            if linux_shortcut && !event.mods.shift && !event.is_command(',') {
+            if linux_shortcut && !event.mods.shift {
                 return false;
             }
-            let shift = if linux_shortcut {
-                event.mods.alt
-            } else {
-                event.mods.shift
-            };
-            if event.is_command('t') {
-                self.add_terminal();
-            } else if event.is_command('b') {
-                if shift {
-                    self.toggle_tools();
-                } else {
-                    self.sidebar_open = !self.sidebar_open;
-                    self.save();
-                }
-            } else if event.is_command(',') {
-                self.open_settings();
-            } else if event.is_command('k') && !shift {
-                self.open_switcher();
-            } else if cfg!(unix) && event.is_command('i') && event.mods.shift {
-                self.open_inbox();
-            } else if event.is_command(']') || (shift && event.is_command('}')) {
-                self.cycle_terminal(1);
-            } else if event.is_command('[') || (shift && event.is_command('{')) {
-                self.cycle_terminal(-1);
-            } else if let rune::Key::Command(digit @ '1'..='9') = event.key {
+            if let rune::Key::Command(digit @ '1'..='9') = event.key {
                 self.activate_index(digit as usize - '1' as usize);
-            } else {
-                return false;
+                return true;
             }
-            return true;
+            return false;
         }
         if self.search.is_none()
-            && let Some(action) = crate::command_blocks::shortcut(event)
+            && let Some(action) =
+                crate::command_blocks::shortcut_with(event, &self.config.shortcuts)
         {
             if let Some(id) = self.focused_id() {
                 self.command_action(id, action, tx);
@@ -732,6 +808,74 @@ impl AppState {
             }
             return true;
         }
+        {
+            use crate::shortcuts::ShortcutAction;
+            if let Some(action) = crate::shortcuts::match_action(
+                &self.config.shortcuts,
+                event,
+                &[
+                    ShortcutAction::AddTerminal,
+                    ShortcutAction::CloseTerminal,
+                    ShortcutAction::NewPage,
+                    ShortcutAction::OpenSplit,
+                    ShortcutAction::ToggleSidebar,
+                    ShortcutAction::ToggleTools,
+                    ShortcutAction::Find,
+                    ShortcutAction::FindNext,
+                    ShortcutAction::FindPrev,
+                    ShortcutAction::ZoomIn,
+                    ShortcutAction::ZoomOut,
+                    ShortcutAction::ZoomReset,
+                    ShortcutAction::QuickSwitch,
+                    ShortcutAction::ClearHistory,
+                    ShortcutAction::OpenSettings,
+                    ShortcutAction::OpenNotifications,
+                    #[cfg(unix)]
+                    ShortcutAction::OpenInbox,
+                    ShortcutAction::ToggleScratchpad,
+                    ShortcutAction::NextTerminal,
+                    ShortcutAction::PrevTerminal,
+                ],
+            ) {
+                match action {
+                    ShortcutAction::AddTerminal => self.add_terminal(),
+                    ShortcutAction::CloseTerminal => self.close_focused(),
+                    ShortcutAction::NewPage => {
+                        let machine = self.config.active_page().machine_id.clone();
+                        self.new_page(&machine);
+                    }
+                    ShortcutAction::OpenSplit => self.open_split(),
+                    ShortcutAction::ToggleSidebar => {
+                        self.sidebar_open = !self.sidebar_open;
+                        self.save();
+                    }
+                    ShortcutAction::ToggleTools => self.toggle_tools(),
+                    ShortcutAction::Find => self.open_search(tx),
+                    ShortcutAction::FindNext => self.search_step(true),
+                    ShortcutAction::FindPrev => self.search_step(false),
+                    ShortcutAction::ZoomIn => self.zoom(1.0),
+                    ShortcutAction::ZoomOut => self.zoom(-1.0),
+                    ShortcutAction::ZoomReset => self.zoom(0.0),
+                    ShortcutAction::QuickSwitch => self.open_switcher(),
+                    ShortcutAction::ClearHistory => self.clear_history(),
+                    ShortcutAction::OpenSettings => self.open_settings(),
+                    ShortcutAction::OpenNotifications => self.open_notifications(),
+                    #[cfg(unix)]
+                    ShortcutAction::OpenInbox => self.open_inbox(),
+                    ShortcutAction::ToggleScratchpad => {
+                        if self.scratchpad_available() {
+                            self.open_scratchpad();
+                        } else {
+                            return false;
+                        }
+                    }
+                    ShortcutAction::NextTerminal => self.cycle_terminal(1),
+                    ShortcutAction::PrevTerminal => self.cycle_terminal(-1),
+                    _ => return false,
+                }
+                return true;
+            }
+        }
         let linux_shortcut = !cfg!(target_os = "macos") && event.mods.ctrl && event.mods.cmd;
         // Ctrl alone belongs to the foreground application, even with a lost tab or no pane.
         if linux_shortcut && !event.mods.shift && !event.is_command(',') {
@@ -749,49 +893,6 @@ impl AppState {
             if self.config.move_page(&page, delta) {
                 self.save();
             }
-        } else if event.is_command('t') {
-            self.add_terminal();
-        } else if event.is_command('w') {
-            self.close_focused();
-        } else if event.is_command('d') {
-            self.open_split();
-        } else if event.is_command('n') {
-            let machine = self.config.active_page().machine_id.clone();
-            self.new_page(&machine);
-        } else if event.is_command('b') {
-            if shift {
-                self.toggle_tools();
-                return true;
-            } else {
-                self.sidebar_open = !self.sidebar_open;
-            }
-            self.save();
-        } else if event.is_command('f') {
-            self.open_search(tx);
-        } else if event.is_command('g') {
-            self.search_step(!shift);
-        } else if event.is_command('=') || event.is_command('+') {
-            self.zoom(1.0);
-        } else if event.is_command('-') {
-            self.zoom(-1.0);
-        } else if event.is_command('0') {
-            self.zoom(0.0);
-        } else if event.is_command('k') {
-            if shift {
-                self.clear_history();
-            } else {
-                self.open_switcher();
-            }
-        } else if event.is_command(',') {
-            self.open_settings();
-        } else if cfg!(unix) && event.is_command('i') && event.mods.shift {
-            self.open_inbox();
-        } else if event.is_command('e') && event.mods.shift && self.scratchpad_available() {
-            self.open_scratchpad();
-        } else if event.is_command(']') || (shift && event.is_command('}')) {
-            self.cycle_terminal(1);
-        } else if event.is_command('[') || (shift && event.is_command('{')) {
-            self.cycle_terminal(-1);
         } else if event.is_command('v') && self.search.is_none() {
             // Pin delayed OS reads to the tab that requested the paste.
             if let Some(id) = self.focused_id() {

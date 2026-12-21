@@ -540,15 +540,7 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
             .child(text(label).font(label_font(13., 550.)).color(ui.body))
             .child(el().grow(1.))
     };
-    let hint = |mac: &'static str, other: &'static str| {
-        text(if cfg!(target_os = "macos") {
-            mac
-        } else {
-            other
-        })
-        .color(ui.muted)
-        .font(label_font(11.5, 550.))
-    };
+    let hint = |label: String| text(label).color(ui.muted).font(label_font(11.5, 550.));
     let mut bar = col()
         .key("sidebar")
         .w(sidebar_width(ui.panel.width))
@@ -599,7 +591,9 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
                 AppState::open_switcher,
             )
             .mt(9.)
-            .child(hint("⌘ K", "Ctrl ⇧ K")),
+            .child(hint(
+                state.shortcut_label(crate::shortcuts::ShortcutAction::QuickSwitch),
+            )),
         )
         .child(el().w_full().h(1.).mt(16.).fill(ui.foreground.alpha(0.09)))
         .child(machine_list(ui, state))
@@ -611,7 +605,9 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
                 &SETTINGS,
                 AppState::open_settings,
             )
-            .child(hint("⌘ ,", "Ctrl ,")),
+            .child(hint(
+                state.shortcut_label(crate::shortcuts::ShortcutAction::OpenSettings),
+            )),
         );
     present(state, bar, -12., 0.)
 }

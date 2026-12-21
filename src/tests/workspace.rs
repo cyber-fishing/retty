@@ -1467,3 +1467,141 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     assert!(rt.state.notify_center.records().is_empty());
     assert!(rt.find("notify-center-empty").is_some());
 }
+
+#[test]
+fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
+    use crate::shortcuts::{KeyBinding, ShortcutAction, ShortcutKey};
+
+    let mut rt = runtime(state_with_terminal());
+    rt.state.sidebar_open = true;
+    rt.frame(0.0);
+
+    // Open Settings -> Shortcuts.
+    rt.state.open_settings();
+    rt.frame(0.2);
+    press_button(&mut rt, "shortcuts-tab");
+    rt.frame(0.3);
+
+    // Scroll to ToggleSidebar if needed and click its keybind button to start recording.
+    if let Some((sx, sy)) = rt.find("settings-scroll-Shortcuts") {
+        rt.wheel(sx, sy, -260.0);
+        rt.frame(0.35);
+    }
+    assert!(rt.find("shortcut-bind-toggle_sidebar").is_some());
+    press_button(&mut rt, "shortcut-bind-toggle_sidebar");
+    rt.frame(0.4);
+
+    // Bare character without modifier is rejected with an inline error.
+    rt.key(KeyEvent::from(Key::Text("a".into())));
+    rt.frame(0.45);
+    if let app::Panel::Settings(form) = &rt.state.panel {
+        assert_eq!(form.recording_shortcut, Some(ShortcutAction::ToggleSidebar));
+        assert!(form.shortcut_error.is_some());
+    } else {
+        panic!("expected settings panel");
+    }
+
+    // Bare Ctrl+C is rejected to protect terminal SIGINT.
+    // On macOS, bare Ctrl+C arrives as Key::Text("c") + Mods::CTRL (without Cmd);
+    // off macOS, Ctrl is the primary modifier so it arrives as Key::Command('c') + CTRL|CMD.
+    let ctrl_c = if cfg!(target_os = "macos") {
+        KeyEvent {
+            key: Key::Text("c".into()),
+            mods: rune::Mods::CTRL,
+        }
+    } else {
+        KeyEvent {
+            key: Key::Command('c'),
+            mods: rune::Mods::CTRL | rune::Mods::CMD,
+        }
+    };
+    rt.key(ctrl_c);
+    rt.frame(0.5);
+    if let app::Panel::Settings(form) = &rt.state.panel {
+        assert_eq!(form.recording_shortcut, Some(ShortcutAction::ToggleSidebar));
+        assert!(form.shortcut_error.is_some());
+    }
+
+    // Recording a conflicting chord (already used by CloseTerminal) is rejected.
+    let close_default = ShortcutAction::CloseTerminal.default_binding();
+    let conflict_mods = if cfg!(target_os = "macos") {
+        rune::Mods::CMD
+    } else {
+        rune::Mods::CTRL | rune::Mods::CMD | rune::Mods::SHIFT
+    };
+    assert_eq!(close_default.key, ShortcutKey::Char('w'));
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: conflict_mods,
+    });
+    rt.frame(0.55);
+    if let app::Panel::Settings(form) = &rt.state.panel {
+        assert_eq!(form.recording_shortcut, Some(ShortcutAction::ToggleSidebar));
+        assert!(form.shortcut_error.is_some());
+    }
+
+    // Escape cancels recording without closing Settings.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.6);
+    assert!(matches!(rt.state.panel, app::Panel::Settings(_)));
+    if let app::Panel::Settings(form) = &rt.state.panel {
+        assert!(form.recording_shortcut.is_none());
+        assert!(form.shortcut_error.is_none());
+    }
+
+    // Record F2 for ToggleSidebar and save Settings.
+    press_button(&mut rt, "shortcut-bind-toggle_sidebar");
+    rt.frame(0.65);
+    rt.key(KeyEvent::from(Key::Function(2)));
+    rt.frame(0.7);
+    if let app::Panel::Settings(form) = &rt.state.panel {
+        assert!(form.recording_shortcut.is_none());
+        assert_eq!(
+            form.shortcuts.get(&ShortcutAction::ToggleSidebar).copied(),
+            Some(KeyBinding::new(
+                false,
+                false,
+                false,
+                false,
+                ShortcutKey::Function(2)
+            ))
+        );
+    }
+    assert!(rt.find("shortcut-reset-toggle_sidebar").is_some());
+    assert!(rt.state.save_settings());
+    rt.frame(0.8);
+
+    // Old default no longer toggles sidebar; F2 now toggles sidebar!
+    assert!(rt.state.sidebar_open);
+    rt.key(KeyEvent::from(Key::Command('b')));
+    rt.frame(0.9);
+    assert!(
+        rt.state.sidebar_open,
+        "old default must not trigger overridden shortcut"
+    );
+
+    rt.key(KeyEvent::from(Key::Function(2)));
+    rt.frame(1.0);
+    assert!(!rt.state.sidebar_open, "custom F2 must toggle sidebar");
+
+    rt.key(KeyEvent::from(Key::Function(2)));
+    rt.frame(1.1);
+    assert!(rt.state.sidebar_open);
+
+    // Reset all shortcuts restores defaults cleanly.
+    rt.state.open_settings();
+    if let app::Panel::Settings(form) = &mut rt.state.panel {
+        form.tab = manage::SettingsTab::Shortcuts;
+    }
+    rt.frame(0.4);
+    rt.frame(0.4);
+    press_button(&mut rt, "reset-shortcuts");
+    rt.frame(0.2);
+    assert!(rt.state.save_settings());
+    rt.frame(1.3);
+    assert!(rt.state.config.shortcuts.is_empty());
+
+    rt.key(KeyEvent::from(Key::Command('b')));
+    rt.frame(1.4);
+    assert!(!rt.state.sidebar_open);
+}
