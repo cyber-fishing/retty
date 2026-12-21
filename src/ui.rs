@@ -8,6 +8,7 @@ mod icons;
 #[cfg(unix)]
 mod inbox;
 mod net_badge;
+mod notifications;
 mod panes;
 mod scratchpad;
 mod sidebar;

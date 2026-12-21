@@ -1182,6 +1182,7 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
     use crate::app::DrawerTab;
     #[cfg(unix)]
     let inbox_count = state.inbox.unread() + state.inbox.pending();
+    let notify_count = state.notify_center.unread_count();
     let mut group = row()
         .key("drawer-tabs")
         .grow(1.)
@@ -1200,14 +1201,24 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
         DrawerTab,
         usize,
         &'static str,
-    )> = vec![(
-        "drawer-tab-connections",
-        &TOOLS,
-        tr!(ui, "tools.tabConnections"),
-        DrawerTab::Connections,
-        0usize,
-        "",
-    )];
+    )> = vec![
+        (
+            "drawer-tab-connections",
+            &TOOLS,
+            tr!(ui, "tools.tabConnections"),
+            DrawerTab::Connections,
+            0usize,
+            "",
+        ),
+        (
+            "drawer-tab-notifications",
+            &BELL,
+            tr!(ui, "notify.title"),
+            DrawerTab::Notifications,
+            notify_count,
+            "drawer-notifications-count",
+        ),
+    ];
     #[cfg(unix)]
     tabs.push((
         "drawer-tab-inbox",
@@ -1326,6 +1337,7 @@ pub(super) fn drawer_view(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> 
 
     let content = match state.drawer_tab {
         crate::app::DrawerTab::Connections => connections_body(ui, state),
+        crate::app::DrawerTab::Notifications => super::notifications::body(ui, state),
         #[cfg(unix)]
         crate::app::DrawerTab::Inbox => super::inbox::body(ui, state, overlays),
     };

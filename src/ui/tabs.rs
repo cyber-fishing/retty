@@ -786,7 +786,8 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
     let inbox_count = state.inbox.unread() + state.inbox.pending();
     #[cfg(not(unix))]
     let inbox_count = 0usize;
-    let badge = (inbox_count > 0).then(|| {
+    let total_badge = inbox_count + state.notify_center.unread_count();
+    let badge = (total_badge > 0).then(|| {
         row()
             .key("unread-count")
             .inert()
@@ -797,13 +798,13 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
             .radius(5.5)
             .fill(ui.accent.alpha(0.18))
             .child(
-                text(inbox_count.to_string())
+                text(total_badge.to_string())
                     .font(label_font(10.5, 700.))
                     .color(ui.accent),
             )
     });
-    let label = if inbox_count > 0 {
-        format!("{toggle_label} · {inbox_count}")
+    let label = if total_badge > 0 {
+        format!("{toggle_label} · {total_badge}")
     } else {
         toggle_label.to_owned()
     };
