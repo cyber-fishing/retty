@@ -127,6 +127,14 @@ pub enum NetBadgeKind {
     Unknown,
 }
 
+/// Why a terminal's spawn-time proxy binding became stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaleReason {
+    TunnelClosed,
+    UpstreamChanged,
+    HelperRestarted,
+}
+
 /// Resolved effective state of a single terminal after combining its spawn-time
 /// binding with the host's live reverse-share port/generation and helper lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +144,7 @@ pub struct ResolvedTerminalNetwork {
     pub health: TerminalNetHealth,
     pub capability: TerminalNetCapability,
     pub reason: Option<String>,
+    pub stale_reason: Option<StaleReason>,
     pub upstream_port: Option<u16>,
     pub upstream_generation: u64,
     pub cgroup_id: Option<u64>,
@@ -150,6 +159,7 @@ impl ResolvedTerminalNetwork {
             health: TerminalNetHealth::NotShared,
             capability: TerminalNetCapability::None,
             reason: None,
+            stale_reason: None,
             upstream_port: None,
             upstream_generation: 0,
             cgroup_id: None,
@@ -164,6 +174,7 @@ impl ResolvedTerminalNetwork {
             health: TerminalNetHealth::Unknown,
             capability: TerminalNetCapability::None,
             reason: None,
+            stale_reason: None,
             upstream_port: None,
             upstream_generation: 0,
             cgroup_id: None,
@@ -217,6 +228,7 @@ pub fn resolve_terminal_network(
         health: info.health,
         capability: info.capability,
         reason: info.reason.clone(),
+        stale_reason: None,
         upstream_port: info.upstream_port,
         upstream_generation: info.upstream_generation,
         cgroup_id: info.cgroup_id,
@@ -252,6 +264,11 @@ pub fn resolve_terminal_network(
 
         if port_missing || port_changed || generation_changed {
             resolved.health = TerminalNetHealth::StaleUpstream;
+            resolved.stale_reason = Some(if port_missing {
+                StaleReason::TunnelClosed
+            } else {
+                StaleReason::UpstreamChanged
+            });
             resolved.reason = Some(if port_missing {
                 "Shared network reverse tunnel is closed; proxy binding is stale".into()
             } else {
@@ -265,6 +282,7 @@ pub fn resolve_terminal_network(
             && helper_restart_generation > session_helper_generation
         {
             resolved.health = TerminalNetHealth::StaleUpstream;
+            resolved.stale_reason = Some(StaleReason::HelperRestarted);
             resolved.reason = Some(
                 "retty-net-helper was restarted or updated; open a new terminal for eBPF".into(),
             );
@@ -292,6 +310,7 @@ pub struct TerminalNetEntry {
     pub id: usize,
     pub page_name: String,
     pub title: String,
+    pub detail: String,
     pub resolved: ResolvedTerminalNetwork,
 }
 
@@ -482,7 +501,8 @@ pub struct AppNetworkState {
     pub mode_change_notice: HashMap<String, ModeChangeNotice>,
     pub helper: HashMap<String, HelperHostState>,
     pub traffic: HashMap<String, HostTrafficSampler>,
-    pub env_vars_expanded: HashSet<String>,
+    pub env_vars_expanded: bool,
+    pub terminals_expanded: HashSet<String>,
 }
 
 impl AppNetworkState {

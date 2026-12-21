@@ -82,23 +82,22 @@ fn remote_state_with_two_terminals() -> (AppState, String, String, usize, usize)
 
 #[test]
 fn issue_40_pane_safe_area_reserves_30px_and_releases_cleanly_on_hide() {
-    let (mut state, _host, _page_id, id1, _id2) = remote_state_with_two_terminals();
-    state.net_ui.session_meta.insert(
-        id1,
-        CachedTerminalNet {
-            info: TerminalNetworkInfo {
-                requested: TerminalNetRequested::Off,
-                actual_driver: TerminalNetDriver::None,
-                health: TerminalNetHealth::NotShared,
-                capability: TerminalNetCapability::None,
-                reason: None,
-                upstream_port: None,
-                upstream_generation: 0,
-                cgroup_id: None,
-            },
-            helper_generation: 0,
+    let (mut state, _host, _page_id, id1, id2) = remote_state_with_two_terminals();
+    let unshared = CachedTerminalNet {
+        info: TerminalNetworkInfo {
+            requested: TerminalNetRequested::Off,
+            actual_driver: TerminalNetDriver::None,
+            health: TerminalNetHealth::NotShared,
+            capability: TerminalNetCapability::None,
+            reason: None,
+            upstream_port: None,
+            upstream_generation: 0,
+            cgroup_id: None,
         },
-    );
+        helper_generation: 0,
+    };
+    state.net_ui.session_meta.insert(id1, unshared.clone());
+    state.net_ui.session_meta.insert(id2, unshared);
 
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -127,14 +126,37 @@ fn issue_40_pane_safe_area_reserves_30px_and_releases_cleanly_on_hide() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.tools_open);
     assert_eq!(rt.state.drawer_tab, app::DrawerTab::Connections);
+    // Duplicate badge toggle and static 8-env-var reference live in Settings, not Connections.
+    assert!(rt.find("toggle-network-badge").is_none());
+    assert!(rt.find("tools-net-env-vars-toggle").is_none());
+    // Uniform unshared terminals collapse to a single compact summary toggle without noise.
+    assert!(rt.find("tools-net-terminals-toggle").is_some());
+    assert!(rt.find("tools-net-new-only-hint").is_none());
 
-    // Scroll the drawer to bring the badge toggle into view and click it,
-    // releasing the 30px safe area cleanly in one layout update.
-    if let Some((sx, sy)) = rt.find("tool-scroll") {
-        rt.wheel(sx, sy, -400.0);
+    // Disable the network badge from Settings -> General and verify the 30px safe area releases.
+    rt.state.open_settings();
+    if let app::Panel::Settings(form) = &mut rt.state.panel {
+        form.tab = manage::SettingsTab::General;
+    }
+    rt.frame(1.0 / 60.0);
+    if let Some((sx, sy)) = rt.find("settings-scroll-General") {
+        rt.wheel(sx, sy, -500.0);
         rt.frame(1.0 / 60.0);
     }
-    press_button(&mut rt, "toggle-network-badge");
+    press_button(&mut rt, "setting-show-network-badge");
+    rt.frame(1.0 / 60.0);
+
+    // Static 8-env-var reference card lives at the bottom of Settings -> General.
+    if let Some((sx, sy)) = rt.find("settings-scroll-General") {
+        rt.wheel(sx, sy, -700.0);
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("settings-net-env-vars-toggle").is_some());
+    press_button(&mut rt, "settings-net-env-vars-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.net_ui.env_vars_expanded);
+
+    assert!(rt.state.save_settings());
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.config.show_network_badge);
@@ -219,7 +241,9 @@ fn issue_40_and_39_split_focus_rules_background_anomaly_and_drawer_details() {
     assert!(rt.find("pane-net-badge-0").is_some());
     assert!(rt.find("pane-net-badge-label-1").is_some());
 
-    // Open Connections & Ports drawer and verify #39 + #35 + #40 UI sections render cleanly.
+    // Open Connections & Ports drawer and verify stale anomaly surfaces concisely:
+    // abnormal terminal shown directly, unshared terminal folded behind toggle,
+    // no duplicate env-vars accordion or badge switch in drawer.
     rt.state
         .set_machine_network_mode(&host, NetworkShareMode::Env);
     rt.state.open_network_details_for_pane(id2);
@@ -227,13 +251,16 @@ fn issue_40_and_39_split_focus_rules_background_anomaly_and_drawer_details() {
     assert!(rt.find("tools-net-scope-notice").is_some());
     assert!(rt.find("tools-net-new-terminal").is_some());
     assert!(rt.find("tools-net-summary-counts").is_some());
-    assert!(rt.find("tools-net-env-vars-toggle").is_some());
-    assert!(rt.find("toggle-network-badge").is_some());
+    assert!(rt.find(&format!("tools-net-term-{id2}")).is_some());
+    assert!(rt.find(&format!("tools-net-term-{id1}")).is_none());
+    assert!(rt.find("tools-net-terminals-toggle").is_some());
+    assert!(rt.find("tools-net-env-vars-toggle").is_none());
+    assert!(rt.find("toggle-network-badge").is_none());
 
-    // Toggle 8 proxy env vars explanation open.
-    press_button(&mut rt, "tools-net-env-vars-toggle");
+    // Expanding shows the remaining unshared terminal too.
+    press_button(&mut rt, "tools-net-terminals-toggle");
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.net_ui.env_vars_expanded.contains(&host));
+    assert!(rt.find(&format!("tools-net-term-{id1}")).is_some());
 
     // Local panes must NOT reserve the remote network pill safe area.
     let local_rt = runtime(state_with_terminal());
