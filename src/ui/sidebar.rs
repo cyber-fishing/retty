@@ -288,8 +288,19 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
     });
     let endpoint = state.machine_endpoint(machine);
     #[cfg(unix)]
-    let route_label = if machine.has_multiple_routes() {
-        state.hosts.route_label(&machine.id)
+    let route_label = if !machine.is_local() {
+        state
+            .hosts
+            .route_id(&machine.id)
+            .and_then(|rid| machine.route_by_id(&rid))
+            .filter(|r| machine.has_multiple_routes() || !r.label.trim().is_empty())
+            .map(|r| r.display_label(ui.messages))
+            .or_else(|| {
+                machine
+                    .has_multiple_routes()
+                    .then(|| state.hosts.route_label(&machine.id))
+                    .flatten()
+            })
     } else {
         None
     };

@@ -142,16 +142,14 @@ impl ResolvedRoute {
     }
 
     pub fn display_label(&self, messages: &I18n) -> String {
-        if self.id == PRIMARY_ROUTE_ID && self.label.is_empty() {
-            tr!(@get messages, "route.primary").to_owned()
-        } else if self.label.is_empty() {
-            if let Some(relay) = &self.relay {
-                format!("{} ({})", tr!(@get messages, "route.relay"), relay.node)
-            } else {
-                self.host.clone()
-            }
-        } else {
+        if !self.label.trim().is_empty() {
             self.label.clone()
+        } else if let Some(relay) = &self.relay {
+            format!("{} ({})", tr!(@get messages, "route.relay"), relay.node)
+        } else if !self.host.is_empty() {
+            self.host.clone()
+        } else {
+            tr!(@get messages, "route.primary").to_owned()
         }
     }
 
@@ -163,6 +161,9 @@ impl ResolvedRoute {
         let mut target = self.destination();
         if let Some(port) = self.port {
             target.push_str(&format!(":{port}"));
+        }
+        if let Some(jump) = self.proxy_jump.as_deref().filter(|j| !j.is_empty()) {
+            target.push_str(&format!(" · via {jump}"));
         }
         target
     }
@@ -193,10 +194,14 @@ pub struct Machine {
     /// Auto-managed shared token when this machine acts as a Jump/Relay Server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_token: Option<String>,
-    /// Additional access routes (e.g., Tailscale IP, LAN IP, jump alias) reaching
-    /// the same logical server.
+    /// Access channels (direct LAN/public/Tailscale IP, SSH ProxyJump, or jump-server relay)
+    /// reaching this server. When `unified_routes` is true, every channel lives here as an
+    /// equal, nameable entry with no privileged primary tier.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
+    /// True once this machine's channels have been migrated into the flat equal `routes` list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unified_routes: bool,
     /// Automatic route selection strategy when multiple routes are configured.
     #[serde(default, skip_serializing_if = "RoutePolicy::is_default")]
     pub route_policy: RoutePolicy,
@@ -232,6 +237,7 @@ impl Machine {
             relay: None,
             relay_token: None,
             routes: Vec::new(),
+            unified_routes: false,
             route_policy: RoutePolicy::Priority,
             shell: None,
             cwd: None,
@@ -260,16 +266,54 @@ impl Machine {
     }
 
     pub fn is_local(&self) -> bool {
-        self.host.as_deref().is_none_or(str::is_empty)
+        self.host.as_deref().is_none_or(str::is_empty) && self.routes.is_empty()
     }
 
     pub fn has_multiple_routes(&self) -> bool {
-        !self.is_local() && !self.routes.is_empty()
+        !self.is_local() && self.all_routes().len() > 1
     }
 
-    /// Ordered access routes for this machine: the primary endpoint first,
-    /// followed by configured alternate routes with inherited defaults.
+    /// Ordered access channels for this machine. In unified mode (`unified_routes == true`),
+    /// every channel is stored equally in `self.routes` with its own optional name and order.
+    /// Legacy configs (`unified_routes == false`) continue prepending the top-level endpoint.
     pub fn all_routes(&self) -> Vec<ResolvedRoute> {
+        let fallback_host = self
+            .routes
+            .iter()
+            .find_map(|r| (!r.host.trim().is_empty()).then(|| r.host.clone()))
+            .or_else(|| self.host.as_ref().filter(|h| !h.is_empty()).cloned());
+
+        if self.unified_routes && !self.routes.is_empty() {
+            let mut list = Vec::with_capacity(self.routes.len());
+            for route in &self.routes {
+                let route_host = if !route.host.trim().is_empty() {
+                    route.host.clone()
+                } else if let Some(relay) = route.relay.as_ref().filter(|r| r.is_valid()) {
+                    fallback_host.clone().unwrap_or_else(|| relay.node.clone())
+                } else {
+                    continue;
+                };
+                list.push(ResolvedRoute {
+                    id: route.id.clone(),
+                    label: route.label.clone(),
+                    host: route_host,
+                    user: route.user.clone().or_else(|| self.user.clone()),
+                    port: route.port.or(self.port),
+                    identity_file: route
+                        .identity_file
+                        .clone()
+                        .or_else(|| self.identity_file.clone()),
+                    proxy_jump: if route.relay.is_some() {
+                        None
+                    } else {
+                        route.proxy_jump.clone().or_else(|| self.proxy_jump.clone())
+                    },
+                    relay: route.relay.clone(),
+                });
+            }
+            return list;
+        }
+
         let Some(host) = self.host.as_ref().filter(|h| !h.is_empty()) else {
             return Vec::new();
         };
@@ -339,6 +383,11 @@ impl Machine {
     }
 
     pub fn destination(&self) -> Option<String> {
+        if self.unified_routes
+            && let Some(first) = self.all_routes().into_iter().next()
+        {
+            return Some(first.destination());
+        }
         self.host
             .as_ref()
             .filter(|host| !host.is_empty())
@@ -583,13 +632,16 @@ impl AppConfig {
         for machine in &mut self.machines {
             if machine.is_local() {
                 machine.routes.clear();
+                machine.unified_routes = false;
                 machine.proxy_jump = None;
                 machine.relay = None;
                 machine.relay_token = None;
                 continue;
             }
             let mut route_ids = std::collections::HashSet::new();
-            route_ids.insert(PRIMARY_ROUTE_ID.to_owned());
+            if !machine.unified_routes {
+                route_ids.insert(PRIMARY_ROUTE_ID.to_owned());
+            }
             machine.routes.retain(|route| {
                 !route.host.trim().is_empty()
                     || route.relay.as_ref().is_some_and(RelayRoute::is_valid)
@@ -599,6 +651,9 @@ impl AppConfig {
                     route.id = unique_id("route");
                     route_ids.insert(route.id.clone());
                 }
+            }
+            if machine.unified_routes && machine.routes.is_empty() {
+                machine.unified_routes = false;
             }
         }
         let machines = &self.machines;
