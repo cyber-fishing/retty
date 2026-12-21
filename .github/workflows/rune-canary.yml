@@ -1,0 +1,372 @@
+name: Upstream Rune canary & auto-sync
+
+on:
+  schedule:
+    # Check anomalyco/rune every 6 hours; exits in ~3s when HEAD matches our pin.
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      target_rev:
+        description: "Optional 40-char anomalyco/rune commit SHA (blank = latest default branch HEAD)"
+        required: false
+        default: ""
+      auto_push:
+        description: "Automatically push verified Rune sync commit to main when all 3 OSes pass"
+        type: boolean
+        required: false
+        default: true
+      force:
+        description: "Run even if an open rune-canary issue already tracks this SHA"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: rune-canary-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TARGET_DIR: target
+
+jobs:
+  detect:
+    name: Detect upstream Rune update
+    runs-on: ubuntu-22.04
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      pinned_rev: ${{ steps.check.outputs.pinned_rev }}
+      target_rev: ${{ steps.check.outputs.target_rev }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare pinned Rune SHA against anomalyco/rune HEAD
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TARGET_REV: ${{ inputs.target_rev || '' }}
+          INPUT_FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          pinned="$(python3 -I scripts/rune_sync.py pinned)"
+          if [[ -n "$INPUT_TARGET_REV" ]]; then
+            target="$INPUT_TARGET_REV"
+          else
+            target="$(git ls-remote https://github.com/anomalyco/rune.git HEAD | awk '{print $1}')"
+          fi
+          echo "pinned_rev=$pinned" >> "$GITHUB_OUTPUT"
+          echo "target_rev=$target" >> "$GITHUB_OUTPUT"
+          echo "Pinned Rune:   $pinned"
+          echo "Upstream Rune: $target"
+
+          if [[ "$pinned" == "$target" ]]; then
+            echo "Already synced to upstream HEAD."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$INPUT_FORCE" != "true" ]]; then
+            existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --label rune-canary --state open --json body --jq '.[].body' || true)"
+            if grep -Fq "<!-- rune-canary-sha:${target} -->" <<< "$existing"; then
+              echo "Regression for $target is already reported in an open rune-canary issue; skipping duplicate run."
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    name: Prepare bumped Cargo.lock
+    needs: detect
+    if: needs.detect.outputs.changed == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Bump Rune pins and update Cargo.lock
+        run: |
+          set -euo pipefail
+          python3 -I scripts/rune_sync.py bump "${{ needs.detect.outputs.target_rev }}"
+          cargo update --package rune --package rune-kit-core --package rune-i18n
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rune-sync-lockfiles
+          path: |
+            Cargo.toml
+            Cargo.lock
+          retention-days: 3
+          if-no-files-found: error
+
+  verify-linux:
+    name: Verify Linux (Ratchet + Clippy + Layout Audit + Deep Monkey)
+    needs: [detect, prepare]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      failed_cmd: ${{ steps.gate.outputs.failed_cmd }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rune-sync-lockfiles
+          path: .
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: canary-linux
+          cache-on-failure: "true"
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang binutils linux-libc-dev \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev \
+            libx11-dev libx11-xcb-dev libxkbcommon-x11-dev
+      - name: Run full Linux verification + universal UI layout audit + deep monkey
+        id: gate
+        run: |
+          set -uo pipefail
+          run_step() {
+            local cmd="$1"
+            echo "=== Running: $cmd ==="
+            if ! bash -lc "$cmd" > /tmp/step.log 2>&1; then
+              cat /tmp/step.log
+              cp /tmp/step.log /tmp/canary-linux.log
+              echo "failed_cmd=$cmd" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            tail -n 15 /tmp/step.log
+          }
+          run_step "python3 -I -m unittest discover -s scripts -p 'test_*.py' -v"
+          run_step "python3 scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root ."
+          run_step "cargo fmt --all -- --check"
+          run_step "cargo clippy --workspace --all-targets --locked -- -D warnings"
+          run_step "cargo test --workspace --locked -- --test-threads=1"
+          run_step "RETTY_FUZZ_SEEDS=12 RETTY_FUZZ_STEPS=250 cargo test --locked --bin retty headless_ui_randomized_monkey_invariants -- --test-threads=1"
+          run_step "cargo build --bin retty --bin retty-daemon --locked"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: canary-failure-linux
+          path: /tmp/canary-linux.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  verify-macos:
+    name: Verify macOS arm64 (Clippy + Workspace + UI Audit)
+    needs: [detect, prepare]
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rune-sync-lockfiles
+          path: .
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: canary-macos
+          cache-on-failure: "true"
+      - name: Clippy and workspace tests (macOS)
+        run: |
+          set -uo pipefail
+          {
+            cargo clippy --workspace --all-targets --locked -- -D warnings &&
+            cargo test --workspace --locked -- --test-threads=1
+          } 2>&1 | tee /tmp/canary-macos.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: canary-failure-macos
+          path: /tmp/canary-macos.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  verify-windows:
+    name: Verify Windows x64 (Clippy + ConPTY + UI Audit + Build)
+    needs: [detect, prepare]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rune-sync-lockfiles
+          path: .
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: canary-windows
+          cache-on-failure: "true"
+      - name: Clippy, tests, and build (Windows)
+        shell: bash
+        run: |
+          set -uo pipefail
+          {
+            cargo clippy -p retty -p retty-core -p retty-vt -p retty-net --all-targets --locked -- -D warnings &&
+            cargo test -p retty -p retty-core -p retty-vt -p retty-net --locked -- --test-threads=1 &&
+            cargo build --bin retty --locked
+          } 2>&1 | tee "$RUNNER_TEMP/canary-windows.log"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: canary-failure-windows
+          path: ${{ runner.temp }}/canary-windows.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  auto-sync:
+    name: Auto-sync verified Rune commit to main
+    needs: [detect, prepare, verify-linux, verify-macos, verify-windows]
+    if: github.event_name != 'workflow_dispatch' || inputs.auto_push
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: actions/download-artifact@v4
+        with:
+          name: rune-sync-lockfiles
+          path: /tmp/sync-files
+      - name: Commit and push verified Rune update
+        env:
+          TARGET_REV: ${{ needs.detect.outputs.target_rev }}
+          PINNED_REV: ${{ needs.detect.outputs.pinned_rev }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          short="${TARGET_REV:0:8}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin main
+          head_before="$(git rev-parse HEAD)"
+          origin_head="$(git rev-parse origin/main)"
+          if [[ "$head_before" == "$origin_head" ]]; then
+            cp /tmp/sync-files/Cargo.toml Cargo.toml
+            cp /tmp/sync-files/Cargo.lock Cargo.lock
+          else
+            git reset --hard origin/main
+            current_pin="$(python3 -I scripts/rune_sync.py pinned)"
+            if [[ "$current_pin" == "$TARGET_REV" ]]; then
+              echo "main already synced to $TARGET_REV"
+              exit 0
+            fi
+            python3 -I scripts/rune_sync.py bump "$TARGET_REV"
+            cargo update --package rune --package rune-kit-core --package rune-i18n
+          fi
+
+          if git diff --quiet -- Cargo.toml Cargo.lock; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(deps): auto-sync upstream Rune to ${short}" \
+            -m "Verified across Linux (incl. layout_audit + deep monkey), macOS arm64, and Windows x64." \
+            -m "Compare: https://github.com/anomalyco/rune/compare/${PINNED_REV:0:10}...${TARGET_REV:0:10}"
+          git push origin main
+
+          open_issues="$(gh issue list --repo "$GITHUB_REPOSITORY" --label rune-canary --state open --json number --jq '.[].number' || true)"
+          for num in $open_issues; do
+            gh issue close "$num" --repo "$GITHUB_REPOSITORY" \
+              --comment "上游 Rune 已恢复并在三平台 CI 全绿，已自动同步至 [\`${short}\`](https://github.com/anomalyco/rune/commit/${TARGET_REV})。"
+          done
+
+  bisect-and-report:
+    name: Bisect culprit commit & open alert issue
+    needs: [detect, prepare, verify-linux, verify-macos, verify-windows]
+    if: >-
+      always() &&
+      needs.detect.outputs.changed == 'true' &&
+      (
+        needs.prepare.result == 'failure' ||
+        needs.verify-linux.result == 'failure' ||
+        needs.verify-macos.result == 'failure' ||
+        needs.verify-windows.result == 'failure'
+      )
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: canary-failure-*
+          path: /tmp/canary-logs
+          merge-multiple: true
+        continue-on-error: true
+      - name: Install Rust toolchain for Linux bisect
+        if: needs.verify-linux.result == 'failure' && needs.verify-linux.outputs.failed_cmd != ''
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        if: needs.verify-linux.result == 'failure' && needs.verify-linux.outputs.failed_cmd != ''
+        with:
+          key: canary-linux
+          cache-on-failure: "true"
+      - name: Install Linux deps for bisect
+        if: needs.verify-linux.result == 'failure' && needs.verify-linux.outputs.failed_cmd != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang binutils linux-libc-dev \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev \
+            libx11-dev libx11-xcb-dev libxkbcommon-x11-dev
+      - name: Run automatic git bisect on anomalyco/rune
+        if: needs.verify-linux.result == 'failure' && needs.verify-linux.outputs.failed_cmd != ''
+        continue-on-error: true
+        run: |
+          python3 -I scripts/rune_sync.py bisect \
+            --pinned "${{ needs.detect.outputs.pinned_rev }}" \
+            --target "${{ needs.detect.outputs.target_rev }}" \
+            --check-cmd "${{ needs.verify-linux.outputs.failed_cmd }}" \
+            --max-steps 8 \
+            --out /tmp/bisect.json
+      - name: Create or update deduplicated rune-canary issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/rune_sync.py report-issue \
+            --pinned "${{ needs.detect.outputs.pinned_rev }}" \
+            --target "${{ needs.detect.outputs.target_rev }}" \
+            --run-url "$RUN_URL" \
+            --prepare "${{ needs.prepare.result }}" \
+            --linux "${{ needs.verify-linux.result }}" \
+            --macos "${{ needs.verify-macos.result }}" \
+            --windows "${{ needs.verify-windows.result }}" \
+            --bisect-json /tmp/bisect.json \
+            --logs-dir /tmp/canary-logs \
+            --out-title /tmp/issue-title.txt \
+            --out-body /tmp/issue-body.md
+
+          cat /tmp/issue-body.md >> "$GITHUB_STEP_SUMMARY"
+
+          gh label create rune-canary --repo "$GITHUB_REPOSITORY" \
+            --description "Upstream anomalyco/rune canary & auto-sync alerts" \
+            --color D93F0B --force || true
+
+          title="$(cat /tmp/issue-title.txt)"
+          existing_num="$(gh issue list --repo "$GITHUB_REPOSITORY" --label rune-canary --state open --json number --jq '.[0].number // ""')"
+          if [[ -n "$existing_num" ]]; then
+            gh issue edit "$existing_num" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file /tmp/issue-body.md
+            gh issue comment "$existing_num" --repo "$GITHUB_REPOSITORY" \
+              --body "Canary 再次复现回归（上游 \`${{ needs.detect.outputs.target_rev }}\`），详情见正文与流水线：$RUN_URL"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label rune-canary --title "$title" --body-file /tmp/issue-body.md
+          fi
