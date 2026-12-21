@@ -168,8 +168,25 @@ impl Endpoint {
         let field = |i: usize| form.fields[i].text.trim();
         let mut machine = if form.id.is_none() {
             parse_address(field(1))?
-        } else {
+        } else if let Some(first) = form
+            .routes
+            .iter()
+            .find(|r| !r.is_relay && !r.host.text.trim().is_empty())
+        {
+            let mut m = parse_address(first.host.text.trim())?;
+            if let Ok(port) = first.port.text.trim().parse::<u16>()
+                && port > 0
+            {
+                m.port = Some(port);
+            }
+            if !first.proxy_jump.text.trim().is_empty() {
+                return None;
+            }
+            m
+        } else if !field(1).is_empty() {
             Machine::ssh("", field(1))
+        } else {
+            return None;
         };
         if !field(2).is_empty() {
             if machine.user.as_ref().is_some_and(|u| u != field(2)) {

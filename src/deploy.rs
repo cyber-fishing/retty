@@ -260,45 +260,7 @@ pub(crate) fn needs_login(error: &str) -> bool {
 
 /// Validates a comma-separated OpenSSH ProxyJump (`-J`) specification.
 pub(crate) fn valid_proxy_jump(jump: &str) -> bool {
-    !jump.is_empty()
-        && jump.len() <= 512
-        && !jump.chars().any(|c| c.is_whitespace() || c.is_control())
-        && jump.split(',').all(|hop| {
-            if hop.is_empty() || hop.starts_with('-') {
-                return false;
-            }
-            let (user, rest) = match hop.split_once('@') {
-                Some((u, r)) => (Some(u), r),
-                None => (None, hop),
-            };
-            if user.is_some_and(|u| !valid_user(u)) {
-                return false;
-            }
-            let host = if let Some(bracketed) = rest.strip_prefix('[') {
-                let Some((host, tail)) = bracketed.split_once(']') else {
-                    return false;
-                };
-                if !tail.is_empty() {
-                    let Some(port) = tail.strip_prefix(':') else {
-                        return false;
-                    };
-                    if !port.parse::<u16>().is_ok_and(|p| p > 0) {
-                        return false;
-                    }
-                }
-                host
-            } else if let Some((h, p)) = rest.rsplit_once(':')
-                && !h.contains(':')
-            {
-                if !p.parse::<u16>().is_ok_and(|port| port > 0) {
-                    return false;
-                }
-                h
-            } else {
-                rest
-            };
-            valid_host(host)
-        })
+    crate::import::valid_proxy_jump(jump)
 }
 
 /// Orders route indices according to `policy` and lightweight pre-probe results.

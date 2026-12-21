@@ -935,7 +935,7 @@ fn sidebar_shows_tab_counts_for_workspaces_and_machines() {
 
 #[test]
 fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
-    use crate::config::{Machine, PRIMARY_ROUTE_ID, RoutePolicy, WorkPage};
+    use crate::config::{Machine, RoutePolicy, WorkPage};
     use crate::manage::{ROUTE_FIELD_BASE, ROUTE_FIELD_STRIDE};
 
     let mut cfg = local_config();
@@ -950,8 +950,8 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
 
     let mut state = AppState::with_config(cfg);
     state.add_terminal();
-    // Simulate a dormant remote tab on this machine: adding backup routes must
-    // NOT be blocked by form.inUse because primary endpoint did not change.
+    // Simulate a dormant remote tab on this machine: organizing equal channels
+    // must NOT be blocked by form.inUse on hosted daemon machines.
     #[cfg(unix)]
     {
         let mut remote_tab = terminal::TerminalSession::pending(
@@ -973,74 +973,95 @@ fn multi_route_editor_and_tools_drawer_manage_routes_and_policy() {
     rt.frame(0.2);
     assert!(rt.find("machine-routes").is_some());
     assert!(rt.find("add-route").is_some());
+    // Original first channel is already in the equal channel list and cannot be removed alone.
+    assert!(rt.find("route-row-0").is_some());
+    assert!(rt.find("route-remove-0").is_none());
 
-    // Add two backup routes and scroll the form body into view like a user.
+    // Name the original first channel ("内网") and add two peer channels ("Tailscale", "公网" with ProxyJump).
+    rt.state.form_field(ROUTE_FIELD_BASE).text = "内网".into();
     press_button(&mut rt, "add-route");
     rt.frame(0.3);
     press_button(&mut rt, "add-route");
     rt.frame(0.4);
-    let (px, py) = rt.find("panel").unwrap();
-    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
-    rt.frame(0.45);
     assert!(rt.find("route-policy-fastest").is_some());
-    assert!(rt.find("route-up-1").is_some());
     assert!(rt.find("route-down-0").is_some());
+    assert!(rt.find("route-remove-0").is_some());
+    press_button(&mut rt, "route-policy-fastest");
+    rt.frame(0.45);
 
-    rt.state.form_field(ROUTE_FIELD_BASE).text = "Tailscale".into();
-    rt.state.form_field(ROUTE_FIELD_BASE + 1).text = "100.88.1.5".into();
-    rt.state.form_field(ROUTE_FIELD_BASE + 2).text = "2222".into();
     rt.state
         .form_field(ROUTE_FIELD_BASE + ROUTE_FIELD_STRIDE)
-        .text = "公网".into();
+        .text = "Tailscale".into();
     rt.state
         .form_field(ROUTE_FIELD_BASE + ROUTE_FIELD_STRIDE + 1)
+        .text = "100.88.1.5".into();
+    rt.state
+        .form_field(ROUTE_FIELD_BASE + ROUTE_FIELD_STRIDE + 2)
+        .text = "2222".into();
+    rt.state
+        .form_field(ROUTE_FIELD_BASE + 2 * ROUTE_FIELD_STRIDE)
+        .text = "公网跳板".into();
+    rt.state
+        .form_field(ROUTE_FIELD_BASE + 2 * ROUTE_FIELD_STRIDE + 1)
         .text = "ops@203.0.113.9".into();
+    rt.state
+        .form_field(ROUTE_FIELD_BASE + 2 * ROUTE_FIELD_STRIDE + 3)
+        .text = "bastion.example.com".into();
 
-    // Move route 1 ("公网") above route 0 ("Tailscale"), then select Fastest policy.
-    press_button(&mut rt, "route-up-1");
+    // Move channel 2 ("公网跳板") all the way above channel 0 ("内网"): no primary hierarchy!
+    let (px, py) = rt.find("panel").unwrap();
+    rt.wheel_event(rune::WheelEvent::new(0.0, -240.0).at(px, py));
+    rt.frame(0.48);
+    assert!(rt.find("route-up-2").is_some());
+    press_button(&mut rt, "route-up-2");
     rt.frame(0.5);
-    press_button(&mut rt, "route-policy-fastest");
+    rt.wheel_event(rune::WheelEvent::new(0.0, 240.0).at(px, py));
+    rt.frame(0.52);
+    press_button(&mut rt, "route-up-1");
     rt.frame(0.6);
     assert!(rt.state.save_machine_form());
 
     let saved = rt.state.config.machine(&host_id).unwrap().clone();
+    assert!(saved.unified_routes);
     assert_eq!(saved.route_policy, RoutePolicy::Fastest);
-    assert_eq!(saved.routes.len(), 2);
-    assert_eq!(saved.routes[0].label, "公网");
+    assert_eq!(saved.routes.len(), 3);
+    assert_eq!(saved.routes[0].label, "公网跳板");
     assert_eq!(saved.routes[0].host, "203.0.113.9");
     assert_eq!(saved.routes[0].user.as_deref(), Some("ops"));
-    assert_eq!(saved.routes[1].label, "Tailscale");
-    assert_eq!(saved.routes[1].host, "100.88.1.5");
-    assert_eq!(saved.routes[1].port, Some(2222));
+    assert_eq!(
+        saved.routes[0].proxy_jump.as_deref(),
+        Some("bastion.example.com")
+    );
+    assert_eq!(saved.routes[1].label, "内网");
+    assert_eq!(saved.routes[1].host, "10.0.0.10");
+    assert_eq!(saved.routes[2].label, "Tailscale");
+    assert_eq!(saved.routes[2].host, "100.88.1.5");
+    assert_eq!(saved.routes[2].port, Some(2222));
 
-    // Reopening the machine form surfaces the per-route user@host cleanly.
+    // Reopening the machine form surfaces the per-channel user@host and proxy_jump cleanly.
     rt.state.open_machine_form(Some(&host_id));
     rt.frame(0.7);
+    assert_eq!(rt.state.form_field(ROUTE_FIELD_BASE).text, "公网跳板");
     assert_eq!(
         rt.state.form_field(ROUTE_FIELD_BASE + 1).text,
         "ops@203.0.113.9"
     );
+    assert_eq!(
+        rt.state.form_field(ROUTE_FIELD_BASE + 3).text,
+        "bastion.example.com"
+    );
     rt.state.dismiss_panel();
     rt.frame(0.8);
 
-    // Open the tools drawer for this multi-route machine and toggle route policy live.
+    // Open the tools drawer for this multi-channel machine and toggle route policy live.
     rt.state.tools_machine = Some(host_id.clone());
     rt.state.tools_open = true;
     rt.frame(1.0);
     rt.frame(1.2);
     assert!(rt.find("tools-routes").is_some());
-    assert!(
-        rt.find(&format!("tools-route-{PRIMARY_ROUTE_ID}"))
-            .is_some()
-    );
-    assert!(
-        rt.find(&format!("tools-route-{}", saved.routes[0].id))
-            .is_some()
-    );
-    assert!(
-        rt.find(&format!("tools-route-{}", saved.routes[1].id))
-            .is_some()
-    );
+    for route in &saved.routes {
+        assert!(rt.find(&format!("tools-route-{}", route.id)).is_some());
+    }
     assert!(rt.find("tools-route-policy").is_some());
 
     press_button(&mut rt, "tools-route-policy");
@@ -1172,25 +1193,26 @@ fn relay_route_editor_copies_agent_command_and_probes_live_relay_rtt() {
     press_button(&mut rt, "add-relay-route");
     rt.frame(0.3);
     let (px, py) = rt.find("panel").unwrap();
-    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+    rt.wheel_event(rune::WheelEvent::new(0.0, -320.0).at(px, py));
     rt.frame(0.35);
 
-    rt.state.form_field(ROUTE_FIELD_BASE).text = "镜面中继".into();
-    rt.state.form_field(ROUTE_FIELD_BASE + 1).text = relay_addr.clone();
-    rt.state.form_field(ROUTE_FIELD_BASE + 2).text = "office-gpu".into();
-    rt.state.form_field(ROUTE_FIELD_BASE + 3).text = token.clone();
+    let relay_base = ROUTE_FIELD_BASE + manage::ROUTE_FIELD_STRIDE;
+    rt.state.form_field(relay_base).text = "镜面中继".into();
+    rt.state.form_field(relay_base + 1).text = relay_addr.clone();
+    rt.state.form_field(relay_base + 2).text = "office-gpu".into();
+    rt.state.form_field(relay_base + 3).text = token.clone();
     rt.frame(0.4);
 
-    // Clicking copy-relay-cmd-0 copies the one-line intranet agent command.
-    press_button(&mut rt, "copy-relay-cmd-0");
+    // Clicking copy-relay-cmd-1 copies the one-line intranet agent command.
+    press_button(&mut rt, "copy-relay-cmd-1");
     rt.frame(0.45);
     assert!(rt.state.notice.is_some());
     assert!(rt.state.save_machine_form());
 
     let saved = rt.state.config.machine(&host_id).unwrap().clone();
-    assert_eq!(saved.routes.len(), 1);
-    let relay_route_id = saved.routes[0].id.clone();
-    let saved_relay = saved.routes[0].relay.as_ref().unwrap();
+    assert_eq!(saved.routes.len(), 2);
+    let relay_route_id = saved.routes[1].id.clone();
+    let saved_relay = saved.routes[1].relay.as_ref().unwrap();
     assert_eq!(saved_relay.server, relay_addr);
     assert_eq!(saved_relay.node, "office-gpu");
     assert_eq!(saved_relay.token, token);
@@ -1232,24 +1254,28 @@ fn jump_relay_route_picks_existing_machine_and_shares_token() {
     let mut rt = runtime(state);
     rt.frame(0.0);
 
-    // Open office-gpu settings and click "经由跳板机中继".
+    // Open office-gpu settings and click "添加中继通道".
     rt.state.open_machine_form(Some(&gpu_id));
     rt.frame(0.2);
     press_button(&mut rt, "add-relay-route");
     rt.frame(0.3);
     let (px, py) = rt.find("panel").unwrap();
-    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
+    rt.wheel_event(rune::WheelEvent::new(0.0, -320.0).at(px, py));
     rt.frame(0.35);
 
-    // Automatically picked `forgets` as the Jump Server (no raw server/token inputs needed).
-    assert!(rt.find("route-jump-0").is_some());
-    assert!(rt.find("gen-relay-token-0").is_none());
+    // Automatically picked `forgets` as the Jump Server (channel 1) while still nameable.
+    assert!(rt.find("route-jump-1").is_some());
+    assert!(rt.find("gen-relay-token-1").is_none());
+    rt.state
+        .form_field(manage::ROUTE_FIELD_BASE + manage::ROUTE_FIELD_STRIDE)
+        .text = "公司跳板".into();
 
-    // Saving persists the jump relay route and stores the shared token on the jump machine.
+    // Saving persists both equal channels and stores the shared token on the jump machine.
     assert!(rt.state.save_machine_form());
     let saved_gpu = rt.state.config.machine(&gpu_id).unwrap();
-    assert_eq!(saved_gpu.routes.len(), 1);
-    let relay = saved_gpu.routes[0].relay.as_ref().unwrap();
+    assert_eq!(saved_gpu.routes.len(), 2);
+    assert_eq!(saved_gpu.routes[1].label, "公司跳板");
+    let relay = saved_gpu.routes[1].relay.as_ref().unwrap();
     assert_eq!(relay.jump_machine_id.as_deref(), Some(vps_id.as_str()));
     assert_eq!(relay.server, "203.0.113.10:7443");
     assert_eq!(relay.node, "office-gpu");
@@ -1258,16 +1284,15 @@ fn jump_relay_route_picks_existing_machine_and_shares_token() {
 
     // Cycling jump selector switches cleanly to custom mode and back.
     rt.state.open_machine_form(Some(&gpu_id));
-    rt.frame(0.5);
-    let (px, py) = rt.find("panel").unwrap();
-    rt.wheel_event(rune::WheelEvent::new(0.0, -480.0).at(px, py));
-    rt.frame(0.55);
-    press_button(&mut rt, "route-jump-0");
-    rt.frame(0.6);
-    assert!(rt.find("gen-relay-token-0").is_some());
-    press_button(&mut rt, "route-jump-0");
-    rt.frame(0.65);
-    assert!(rt.find("gen-relay-token-0").is_none());
+    rt.frame(0.3);
+    rt.frame(0.3);
+    assert!(rt.find("route-jump-1").is_some());
+    press_button(&mut rt, "route-jump-1");
+    rt.frame(0.2);
+    assert!(rt.find("gen-relay-token-1").is_some());
+    press_button(&mut rt, "route-jump-1");
+    rt.frame(0.2);
+    assert!(rt.find("gen-relay-token-1").is_none());
 }
 
 #[cfg(unix)]

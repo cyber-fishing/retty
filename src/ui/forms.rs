@@ -236,17 +236,25 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                 body = body.child(f(0, tr!(ui, "machine.nameHint")))
             }
         } else {
-            body = body.child(
-                row()
-                    .w_full()
-                    .gap(14.)
-                    .child(f(0, tr!(ui, "machine.nameHint")))
-                    .child(f(1, "dev.example.com"))
-                    .children(timing),
-            );
+            body = body
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.)
+                        .center_y()
+                        .child(f(0, tr!(ui, "machine.nameHint")))
+                        .children(timing),
+                )
+                .child(route_section(ui, state, form));
         }
         if form.advanced {
+            if form.id.is_none() {
+                body = body
+                    .child(divider(ui))
+                    .child(route_section(ui, state, form));
+            }
             body = body
+                .child(divider(ui))
                 .child(
                     row()
                         .w_full()
@@ -255,9 +263,7 @@ fn machine(ui: &Ui, state: &AppState, form: &MachineForm, local: bool) -> El {
                         .child(f(3, tr!(ui, "machine.sshHint"))),
                 )
                 .child(f(4, tr!(ui, "machine.keyHint")))
-                .child(f(5, "~"))
-                .child(divider(ui))
-                .child(route_section(ui, state, form));
+                .child(f(5, "~"));
         }
         if cfg!(unix) {
             body = body.child(divider(ui)).child(daemon);
@@ -445,51 +451,56 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
     section = section
         .child(header)
         .child(hint(ui, tr!(ui, "machine.routesHelp")));
+    let show_policy = form.routes.len() > 1
+        || (form.id.is_none() && !form.routes.is_empty() && !form.fields[1].text.trim().is_empty());
     if !form.routes.is_empty() {
-        let mut policy_bar = row()
-            .key("route-policy-bar")
-            .w_full()
-            .h(32.)
-            .px(3.)
-            .gap(2.)
-            .center_y()
-            .radius(8.)
-            .fill(ui.field_bg);
-        for (key, policy, label) in [
-            (
-                "route-policy-priority",
-                RoutePolicy::Priority,
-                tr!(ui, "route.policyPriority"),
-            ),
-            (
-                "route-policy-fastest",
-                RoutePolicy::Fastest,
-                tr!(ui, "route.policyFastest"),
-            ),
-        ] {
-            let selected = form.route_policy == policy;
-            policy_bar = policy_bar.child(
-                button(ui, row())
-                    .key(key)
-                    .role("button")
-                    .label(label)
-                    .checked(selected)
-                    .h(26.)
-                    .grow(1.)
-                    .flex_basis(0.)
-                    .center()
-                    .radius(6.)
-                    .fill(if selected { ui.raised } else { ui.field_bg })
-                    .on_press(move |s: &mut AppState| s.set_machine_route_policy(policy))
-                    .child(
-                        text(label)
-                            .font(label_font(11.5, if selected { 600. } else { 500. }))
-                            .color(if selected { ui.foreground } else { ui.muted }),
-                    ),
-            );
+        if show_policy {
+            let mut policy_bar = row()
+                .key("route-policy-bar")
+                .w_full()
+                .h(32.)
+                .px(3.)
+                .gap(2.)
+                .center_y()
+                .radius(8.)
+                .fill(ui.field_bg);
+            for (key, policy, label) in [
+                (
+                    "route-policy-priority",
+                    RoutePolicy::Priority,
+                    tr!(ui, "route.policyPriority"),
+                ),
+                (
+                    "route-policy-fastest",
+                    RoutePolicy::Fastest,
+                    tr!(ui, "route.policyFastest"),
+                ),
+            ] {
+                let selected = form.route_policy == policy;
+                policy_bar = policy_bar.child(
+                    button(ui, row())
+                        .key(key)
+                        .role("button")
+                        .label(label)
+                        .checked(selected)
+                        .h(26.)
+                        .grow(1.)
+                        .flex_basis(0.)
+                        .center()
+                        .radius(6.)
+                        .fill(if selected { ui.raised } else { ui.field_bg })
+                        .on_press(move |s: &mut AppState| s.set_machine_route_policy(policy))
+                        .child(
+                            text(label)
+                                .font(label_font(11.5, if selected { 600. } else { 500. }))
+                                .color(if selected { ui.foreground } else { ui.muted }),
+                        ),
+                );
+            }
+            section = section.child(policy_bar);
         }
-        section = section.child(policy_bar);
         let count = form.routes.len();
+        let can_remove = form.id.is_none() || count > 1;
         for (i, draft) in form.routes.iter().enumerate() {
             let base = ROUTE_FIELD_BASE + i * ROUTE_FIELD_STRIDE;
             let mut controls = row().center_y().gap(3.);
@@ -529,16 +540,18 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                     .size(24., 24.),
                 );
             }
-            controls = controls.child(
-                glyph_button(
-                    ui,
-                    format!("route-remove-{i}"),
-                    tr!(ui, "machine.routeRemove"),
-                    &CLOSE,
-                    move |s, _| s.remove_machine_route(i),
-                )
-                .size(24., 24.),
-            );
+            if can_remove {
+                controls = controls.child(
+                    glyph_button(
+                        ui,
+                        format!("route-remove-{i}"),
+                        tr!(ui, "machine.routeRemove"),
+                        &CLOSE,
+                        move |s, _| s.remove_machine_route(i),
+                    )
+                    .size(24., 24.),
+                );
+            }
             let mut card = col()
                 .key(format!("route-row-{i}"))
                 .w_full()
@@ -558,7 +571,6 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                     None => tr!(ui, "machine.relayCustom").to_owned(),
                 };
                 if jump_name.is_some() {
-                    // Upgraded Jump-Server mode: just pick the existing Retty server!
                     let summary = format!(
                         "{} · {}",
                         draft.relay_server.text.trim(),
@@ -570,36 +582,40 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                                 .w_full()
                                 .gap(8.)
                                 .center_y()
+                                .child(el().grow(1.).min_w(0.).child(route_input(
+                                    ui,
+                                    base,
+                                    &draft.label,
+                                    tr!(ui, "machine.routeLabelHint"),
+                                    false,
+                                )))
+                                .child(controls),
+                        )
+                        .child(
+                            button(ui, row())
+                                .key(format!("route-jump-{i}"))
+                                .role("button")
+                                .label(selector_label.clone())
+                                .help(tr!(ui, "machine.relayJumpCycle"))
+                                .w_full()
+                                .h(30.)
+                                .px(9.)
+                                .gap(6.)
+                                .center_y()
+                                .radius(7.)
+                                .fill(ui.raised)
+                                .border(1., ui.border)
+                                .on_press(move |s: &mut AppState| s.cycle_relay_jump_machine(i))
+                                .child(symbol(&GLOBE, 14., ui.accent))
                                 .child(
-                                    button(ui, row())
-                                        .key(format!("route-jump-{i}"))
-                                        .role("button")
-                                        .label(selector_label.clone())
-                                        .help(tr!(ui, "machine.relayJumpCycle"))
-                                        .h(30.)
-                                        .px(9.)
-                                        .gap(6.)
+                                    text(selector_label)
+                                        .font(label_font(12., 600.))
+                                        .color(ui.foreground)
                                         .grow(1.)
                                         .min_w(0.)
-                                        .center_y()
-                                        .radius(7.)
-                                        .fill(ui.raised)
-                                        .border(1., ui.border)
-                                        .on_press(move |s: &mut AppState| {
-                                            s.cycle_relay_jump_machine(i)
-                                        })
-                                        .child(symbol(&GLOBE, 14., ui.accent))
-                                        .child(
-                                            text(selector_label)
-                                                .font(label_font(12., 600.))
-                                                .color(ui.foreground)
-                                                .grow(1.)
-                                                .min_w(0.)
-                                                .truncate_fade(),
-                                        )
-                                        .child(symbol(&DOWN, 12., ui.muted)),
+                                        .truncate_fade(),
                                 )
-                                .child(controls),
+                                .child(symbol(&DOWN, 12., ui.muted)),
                         )
                         .child(
                             text(summary)
@@ -727,7 +743,14 @@ fn route_section(ui: &Ui, state: &AppState, form: &MachineForm) -> El {
                                 tr!(ui, "machine.routePort"),
                                 true,
                             ))),
-                    );
+                    )
+                    .child(route_input(
+                        ui,
+                        base + 3,
+                        &draft.proxy_jump,
+                        tr!(ui, "machine.routeProxyJumpHint"),
+                        true,
+                    ));
             }
             section = section.child(card);
         }

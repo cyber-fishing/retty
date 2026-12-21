@@ -432,43 +432,46 @@ fn routes_section(ui: &Ui, state: &AppState, machine: &crate::config::Machine, o
     #[cfg(not(unix))]
     let switching: Option<String> = None;
 
+    let routes = machine.all_routes();
     let policy_label = match machine.route_policy {
         crate::config::RoutePolicy::Priority => tr!(ui, "route.policyPriority"),
         crate::config::RoutePolicy::Fastest => tr!(ui, "route.policyFastest"),
     };
     let toggle_host = host_id.clone();
-    let mut section = col().key("tools-routes").w_full().gap(7.).pt(3.).child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.)
-            .child(
-                text(tr!(ui, "tools.routes"))
-                    .font(label_font(12., 600.))
-                    .color(ui.muted)
-                    .grow(1.),
-            )
-            .child(
-                button(ui, row())
-                    .key("tools-route-policy")
-                    .role("button")
-                    .label(format!("{}: {policy_label}", tr!(ui, "route.policy")))
-                    .h(22.)
-                    .px(7.)
-                    .center_y()
-                    .radius(5.)
-                    .fill(ui.raised)
-                    .border(1., ui.border)
-                    .on_press(move |s: &mut AppState| s.toggle_machine_route_policy(&toggle_host))
-                    .child(
-                        text(policy_label)
-                            .font(label_font(10.5, 550.))
-                            .color(ui.body),
-                    ),
-            ),
+    let mut head = row().w_full().center_y().gap(8.).child(
+        text(tr!(ui, "tools.routes"))
+            .font(label_font(12., 600.))
+            .color(ui.muted)
+            .grow(1.),
     );
+    if routes.len() > 1 {
+        head = head.child(
+            button(ui, row())
+                .key("tools-route-policy")
+                .role("button")
+                .label(format!("{}: {policy_label}", tr!(ui, "route.policy")))
+                .h(22.)
+                .px(7.)
+                .center_y()
+                .radius(5.)
+                .fill(ui.raised)
+                .border(1., ui.border)
+                .on_press(move |s: &mut AppState| s.toggle_machine_route_policy(&toggle_host))
+                .child(
+                    text(policy_label)
+                        .font(label_font(10.5, 550.))
+                        .color(ui.body),
+                ),
+        );
+    }
+    let mut section = col()
+        .key("tools-routes")
+        .w_full()
+        .gap(7.)
+        .pt(3.)
+        .child(head);
 
-    for route in machine.all_routes() {
+    for route in routes {
         let is_active = online && active_route.as_deref() == Some(route.id.as_str());
         let is_switching = switching.as_deref() == Some(route.id.as_str());
         let endpoint = crate::latency::Endpoint::route(&route);
@@ -770,7 +773,8 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                     .color(*color),
             );
         }
-        if machine.has_multiple_routes() {
+        let routes = machine.all_routes();
+        if routes.len() > 1 || routes.first().is_some_and(|r| !r.label.trim().is_empty()) {
             connection = connection.child(routes_section(ui, state, machine, online));
         }
     }

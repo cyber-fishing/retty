@@ -160,6 +160,48 @@ pub fn valid_user(user: &str) -> bool {
             .all(|c| c.is_alphanumeric() || "._-+".contains(c))
 }
 
+/// Validates an OpenSSH `-J` / `ProxyJump` hop specification (`[user@]host[:port][,...]`).
+pub fn valid_proxy_jump(jump: &str) -> bool {
+    !jump.is_empty()
+        && jump.len() <= 512
+        && !jump.chars().any(|c| c.is_whitespace() || c.is_control())
+        && jump.split(',').all(|hop| {
+            if hop.is_empty() || hop.starts_with('-') {
+                return false;
+            }
+            let (user, rest) = match hop.split_once('@') {
+                Some((u, r)) => (Some(u), r),
+                None => (None, hop),
+            };
+            if user.is_some_and(|u| !valid_user(u)) {
+                return false;
+            }
+            let host = if let Some(bracketed) = rest.strip_prefix('[') {
+                let Some((addr, after)) = bracketed.split_once(']') else {
+                    return false;
+                };
+                if let Some(port) = after.strip_prefix(':') {
+                    if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+                        return false;
+                    }
+                } else if !after.is_empty() {
+                    return false;
+                }
+                addr
+            } else if let Some((h, port)) = rest.rsplit_once(':')
+                && !h.contains(':')
+            {
+                if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+                    return false;
+                }
+                h
+            } else {
+                rest
+            };
+            valid_host(host)
+        })
+}
+
 pub fn expand_home(path: &Path) -> PathBuf {
     path.strip_prefix("~")
         .map(|rest| home_dir().join(rest))
