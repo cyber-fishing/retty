@@ -9,7 +9,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mu
     match form.tab {
         SettingsTab::Appearance => appearance(ui, state, form, overlays),
         SettingsTab::General => general(ui, state, form),
-        SettingsTab::Shortcuts => shortcuts(ui),
+        SettingsTab::Shortcuts => shortcuts(ui, form),
         SettingsTab::Servers => servers(ui, state),
     }
 }
@@ -968,6 +968,8 @@ pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
             .on_press(move |s: &mut AppState| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.tab = tab;
+                    f.recording_shortcut = None;
+                    f.shortcut_error = None;
                 }
                 s.focus_form = false;
             });
@@ -1229,50 +1231,156 @@ fn preview(ui: &Ui, form: &SettingsForm) -> El {
     )
 }
 
-fn shortcuts(ui: &Ui) -> El {
-    let mut list = col().w_full().gap(4.0);
+pub(super) fn reset_shortcuts(ui: &Ui) -> El {
+    let label = tr!(ui, "shortcuts.resetAll");
+    button(ui, row())
+        .key("reset-shortcuts")
+        .role("button")
+        .label(label)
+        .px(5.)
+        .h(32.)
+        .radius(6.)
+        .center_y()
+        .on_press(|s: &mut AppState| s.reset_all_shortcuts())
+        .child(text(label).font(label_font(12., 600.)).color(ui.muted))
+}
+
+fn shortcuts(ui: &Ui, form: &SettingsForm) -> El {
+    use crate::shortcuts::{ShortcutAction, effective_binding, is_customized};
+
+    let mut list = col().w_full().pb(12.).gap(5.0).child(
+        text(tr!(ui, "shortcuts.hint"))
+            .font(label_font(11.5, 450.))
+            .color(ui.muted)
+            .w_full()
+            .wrap_anywhere(),
+    );
+    if let Some(error) = &form.shortcut_error {
+        list = list.child(
+            row()
+                .key("shortcut-error")
+                .w_full()
+                .px(10.)
+                .py(7.)
+                .gap(7.)
+                .center_y()
+                .radius(8.)
+                .fill(ui.warning.alpha(0.12))
+                .border(1., ui.warning.alpha(0.35))
+                .child(symbol(&ALERT, 14., ui.warning))
+                .child(
+                    text(error.clone())
+                        .font(label_font(11.5, 550.))
+                        .color(ui.warning)
+                        .min_w(0.)
+                        .grow(1.)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+
+    for &action in ShortcutAction::visible() {
+        let label = action.label(ui.messages);
+        let id = action.id();
+        let recording = form.recording_shortcut == Some(action);
+        let customized = is_customized(&form.shortcuts, action);
+        let binding_text = if recording {
+            tr!(ui, "shortcuts.recording").to_owned()
+        } else {
+            effective_binding(&form.shortcuts, action).display()
+        };
+        let pill = button(ui, row())
+            .key(format!("shortcut-bind-{id}"))
+            .role("button")
+            .label(format!("{label}: {binding_text}"))
+            .h(26.)
+            .px(10.)
+            .center_y()
+            .radius(6.)
+            .fill(if recording {
+                ui.accent.alpha(0.18)
+            } else if customized {
+                ui.raised
+            } else {
+                ui.field_bg
+            })
+            .border(
+                1.,
+                if recording {
+                    ui.accent
+                } else if customized {
+                    ui.accent.alpha(0.45)
+                } else {
+                    ui.border
+                },
+            )
+            .on_press(move |s: &mut AppState| s.start_shortcut_record(action))
+            .child(
+                text(binding_text)
+                    .font(if recording {
+                        label_font(11., 600.)
+                    } else {
+                        type_::MONO_CAPTION
+                    })
+                    .color(if recording {
+                        ui.accent
+                    } else if customized {
+                        ui.foreground
+                    } else {
+                        ui.muted
+                    })
+                    .nowrap(),
+            );
+        let mut line = row()
+            .key(format!("shortcut-row-{id}"))
+            .w_full()
+            .h(34.0)
+            .gap(8.)
+            .center_y()
+            .child(
+                text(label)
+                    .font(field_font())
+                    .color(ui.foreground)
+                    .min_w(0.)
+                    .grow(1.)
+                    .truncate_fade(),
+            )
+            .child(pill);
+        if customized {
+            line = line.child(
+                glyph_button(
+                    ui,
+                    format!("shortcut-reset-{id}"),
+                    tr!(ui, "shortcuts.reset"),
+                    &RESTORE_TAB,
+                    move |s, _| s.reset_shortcut(action),
+                )
+                .size(24., 24.),
+            );
+        }
+        list = list.child(line);
+    }
+
+    list = list.child(divider(ui).mt(6.)).child(section_heading(
+        ui,
+        "shortcuts-fixed-heading",
+        tr!(ui, "shortcuts.reference"),
+    ));
     for (label, mac, linux) in [
-        (tr!(ui, "terminal.add"), "⌘ T", "Ctrl Shift T"),
-        (tr!(ui, "terminal.close"), "⌘ W", "Ctrl Shift W"),
-        (tr!(ui, "workspace.add"), "⌘ N", "Ctrl Shift N"),
-        (tr!(ui, "split.create"), "⌘ D", "Ctrl Shift D"),
         (tr!(ui, "keys.focus"), "⇧ ⌘ ← ↑ ↓ →", "Ctrl Shift ← ↑ ↓ →"),
         (
             tr!(ui, "keys.resize"),
             "⇧ ⌥ ⌘ ← ↑ ↓ →",
             "Ctrl Shift Alt ← ↑ ↓ →",
         ),
-        (tr!(ui, "switch.title"), "⌘ K", "Ctrl Shift K"),
-        (tr!(ui, "terminal.switch"), "⌘ [ / ]", "Ctrl Shift [ / ]"),
-        (tr!(ui, "search.title"), "⌘ F", "Ctrl Shift F"),
-        (tr!(ui, "commands.navigate"), "⌘ ↑ / ↓", "Ctrl Alt ↑ / ↓"),
-        (
-            tr!(ui, "commands.copyCommand"),
-            "⇧ ⌥ ⌘ C",
-            "Ctrl Shift Alt C",
-        ),
-        (
-            tr!(ui, "commands.copyOutput"),
-            "⇧ ⌥ ⌘ O",
-            "Ctrl Shift Alt O",
-        ),
-        (tr!(ui, "sidebar.toggle"), "⌘ B", "Ctrl Shift B"),
-        (tr!(ui, "tools.toggle"), "⇧ ⌘ B", "Ctrl Shift Alt B"),
-        #[cfg(unix)]
-        (tr!(ui, "inbox.title"), "⇧ ⌘ I", "Ctrl Shift I"),
-        (
-            tr!(ui, "terminal.zoom"),
-            "⌘ + / − / 0",
-            "Ctrl Shift + / − / 0",
-        ),
-        (tr!(ui, "settings.title"), "⌘ ,", "Ctrl ,"),
+        (tr!(ui, "shortcuts.tabsJump"), "⌘ 1–9", "Ctrl Shift 1–9"),
     ] {
         list = list.child(
             row()
                 .w_full()
-                .h(34.0)
+                .h(30.0)
                 .center_y()
-                .child(text(label).font(field_font()).color(ui.foreground))
+                .child(text(label).font(field_font()).color(ui.muted))
                 .child(el().grow(1.0))
                 .child(
                     text(if cfg!(target_os = "macos") {
@@ -1281,7 +1389,7 @@ fn shortcuts(ui: &Ui) -> El {
                         linux
                     })
                     .font(type_::MONO_CAPTION)
-                    .color(ui.muted),
+                    .color(ui.faint),
                 ),
         );
     }

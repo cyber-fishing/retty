@@ -3,7 +3,7 @@
 //! The daemon retains markers, not command text. This module resolves those markers against the
 //! currently retained screen and never infers a boundary from a prompt. Positions stay absolute
 //! until extraction so scrolling and reattachment cannot silently select a different command.
-use rune::{Key, KeyEvent, Tx};
+use rune::{KeyEvent, Tx};
 
 use crate::app::{AppState, Panel};
 use crate::shell::{Command, Position, State};
@@ -29,42 +29,35 @@ pub enum Action {
 }
 
 /// Application chords are claimed before terminal key encoding, including Ctrl+Alt on Linux.
+#[cfg(test)]
 pub fn shortcut(event: &KeyEvent) -> Option<Action> {
-    let mods = event.mods;
-    if cfg!(target_os = "macos") {
-        if mods.cmd && !mods.ctrl && !mods.alt && !mods.shift {
-            match event.key {
-                Key::Up => return Some(Action::Navigate(Direction::Previous)),
-                Key::Down => return Some(Action::Navigate(Direction::Next)),
-                _ => {}
-            }
-        }
-        if mods.cmd && mods.alt && mods.shift && !mods.ctrl {
-            if event.is_command('c') {
-                return Some(Action::Copy(CopyKind::Command));
-            }
-            if event.is_command('o') {
-                return Some(Action::Copy(CopyKind::Output));
-            }
-        }
-    } else {
-        if mods.ctrl && mods.alt && !mods.cmd && !mods.shift {
-            match event.key {
-                Key::Up => return Some(Action::Navigate(Direction::Previous)),
-                Key::Down => return Some(Action::Navigate(Direction::Next)),
-                _ => {}
-            }
-        }
-        if mods.ctrl && mods.alt && mods.shift && !mods.cmd {
-            if event.is_command('c') {
-                return Some(Action::Copy(CopyKind::Command));
-            }
-            if event.is_command('o') {
-                return Some(Action::Copy(CopyKind::Output));
-            }
-        }
+    shortcut_with(event, &std::collections::BTreeMap::new())
+}
+
+pub fn shortcut_with(
+    event: &KeyEvent,
+    overrides: &std::collections::BTreeMap<
+        crate::shortcuts::ShortcutAction,
+        crate::shortcuts::KeyBinding,
+    >,
+) -> Option<Action> {
+    use crate::shortcuts::ShortcutAction;
+    match crate::shortcuts::match_action(
+        overrides,
+        event,
+        &[
+            ShortcutAction::CommandPrev,
+            ShortcutAction::CommandNext,
+            ShortcutAction::CopyCommand,
+            ShortcutAction::CopyOutput,
+        ],
+    )? {
+        ShortcutAction::CommandPrev => Some(Action::Navigate(Direction::Previous)),
+        ShortcutAction::CommandNext => Some(Action::Navigate(Direction::Next)),
+        ShortcutAction::CopyCommand => Some(Action::Copy(CopyKind::Command)),
+        ShortcutAction::CopyOutput => Some(Action::Copy(CopyKind::Output)),
+        _ => None,
     }
-    None
 }
 
 /// Stable identity while OSC 133;D adds an exit status to a running command.
@@ -681,6 +674,7 @@ mod tests {
 
     #[test]
     fn command_shortcuts_are_platform_scoped_and_do_not_steal_plain_arrows() {
+        use rune::Key;
         assert_eq!(shortcut(&KeyEvent::from(Key::Up)), None);
         let mods = if cfg!(target_os = "macos") {
             Mods::CMD

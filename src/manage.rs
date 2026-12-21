@@ -36,6 +36,9 @@ pub struct SettingsForm {
     pub auto_check_updates: bool,
     pub auto_open_scratchpad: bool,
     pub show_network_badge: bool,
+    pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
+    pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
+    pub shortcut_error: Option<String>,
     pub error: Option<String>,
 }
 use crate::terminal::is_env_name;
@@ -425,6 +428,13 @@ impl AppState {
             return;
         }
         if !matches!(self.panel, Panel::None) {
+            if let Panel::Settings(form) = &mut self.panel
+                && form.recording_shortcut.is_some()
+            {
+                form.recording_shortcut = None;
+                form.shortcut_error = None;
+                return;
+            }
             self.dismiss_panel();
             return;
         }
@@ -841,8 +851,91 @@ impl AppState {
             auto_check_updates: self.config.auto_check_updates,
             auto_open_scratchpad: self.config.auto_open_scratchpad,
             show_network_badge: self.config.show_network_badge,
+            shortcuts: self.config.shortcuts.clone(),
+            recording_shortcut: None,
+            shortcut_error: None,
             error: None,
         }));
+    }
+
+    pub fn shortcut_label(&self, action: crate::shortcuts::ShortcutAction) -> String {
+        crate::shortcuts::effective_binding(&self.config.shortcuts, action).display()
+    }
+
+    pub fn start_shortcut_record(&mut self, action: crate::shortcuts::ShortcutAction) {
+        if let Panel::Settings(form) = &mut self.panel {
+            form.recording_shortcut = if form.recording_shortcut == Some(action) {
+                None
+            } else {
+                Some(action)
+            };
+            form.shortcut_error = None;
+        }
+    }
+
+    pub fn record_shortcut_event(&mut self, event: &rune::KeyEvent) -> bool {
+        let Panel::Settings(form) = &mut self.panel else {
+            return false;
+        };
+        let Some(action) = form.recording_shortcut else {
+            return false;
+        };
+        if matches!(event.key, rune::Key::Modifier { .. }) {
+            return true;
+        }
+        if event.key == rune::Key::Escape {
+            form.recording_shortcut = None;
+            form.shortcut_error = None;
+            return true;
+        }
+        let messages = form.appearance.language.messages();
+        let Some(binding) = crate::shortcuts::KeyBinding::from_event(event) else {
+            form.shortcut_error = Some(tr!(@get messages, "shortcuts.needModifier").to_owned());
+            return true;
+        };
+        match binding.validate() {
+            Ok(()) => {}
+            Err(crate::shortcuts::BindingError::NeedModifier) => {
+                form.shortcut_error = Some(tr!(@get messages, "shortcuts.needModifier").to_owned());
+                return true;
+            }
+            Err(crate::shortcuts::BindingError::ReservedForTerminal) => {
+                form.shortcut_error =
+                    Some(tr!(@get messages, "shortcuts.reservedTerminal").to_owned());
+                return true;
+            }
+        }
+        if let Some(conflict) = crate::shortcuts::find_conflict(&form.shortcuts, action, binding) {
+            let name = conflict.label(messages);
+            form.shortcut_error = Some(tr!(@get messages, "shortcuts.conflict", action = name));
+            return true;
+        }
+        if binding == action.default_binding() {
+            form.shortcuts.remove(&action);
+        } else {
+            form.shortcuts.insert(action, binding);
+        }
+        form.recording_shortcut = None;
+        form.shortcut_error = None;
+        true
+    }
+
+    pub fn reset_shortcut(&mut self, action: crate::shortcuts::ShortcutAction) {
+        if let Panel::Settings(form) = &mut self.panel {
+            form.shortcuts.remove(&action);
+            if form.recording_shortcut == Some(action) {
+                form.recording_shortcut = None;
+            }
+            form.shortcut_error = None;
+        }
+    }
+
+    pub fn reset_all_shortcuts(&mut self) {
+        if let Panel::Settings(form) = &mut self.panel {
+            form.shortcuts.clear();
+            form.recording_shortcut = None;
+            form.shortcut_error = None;
+        }
     }
 
     pub fn open_update_settings(&mut self) {
@@ -889,6 +982,7 @@ impl AppState {
             || form.auto_check_updates != self.config.auto_check_updates
             || form.auto_open_scratchpad != self.config.auto_open_scratchpad
             || form.show_network_badge != self.config.show_network_badge
+            || form.shortcuts != self.config.shortcuts
             || form.fields[0].text != self.config.font_size.to_string()
             || form.fields[1].text != self.config.forward_idle_minutes.to_string()
             || form.reply_prefs.text.trim()
@@ -951,6 +1045,7 @@ impl AppState {
         self.config.auto_open_scratchpad = form.auto_open_scratchpad;
         let badge_changed = self.config.show_network_badge != form.show_network_badge;
         self.config.show_network_badge = form.show_network_badge;
+        self.config.shortcuts = form.shortcuts.clone();
         self.scratchpad
             .core
             .set_auto_open_on_bind(form.auto_open_scratchpad);
