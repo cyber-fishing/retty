@@ -103,6 +103,7 @@ impl AppState {
     pub fn host_network_summary(&self, host: &str) -> HostNetworkSummary {
         let mut summary = HostNetworkSummary::default();
         let home = crate::config::home_dir();
+        let mut entries = Vec::new();
         for session in &self.sessions {
             let Some(page) = self.config.page(&session.page_id) else {
                 continue;
@@ -110,24 +111,46 @@ impl AppState {
             if page.machine_id != host {
                 continue;
             }
-            let title = self
+            let custom = self
                 .pages
                 .get(&session.page_id)
                 .and_then(|v| v.tab_meta.get(&session.id))
-                .and_then(|m| m.title.clone())
-                .unwrap_or_else(|| {
-                    crate::tab_title::full_title(crate::tab_title::TitleInput {
-                        shell: &session.shell_name,
-                        program: session.program_title(),
-                        cwd: session.display_cwd(),
-                        home: &home,
-                    })
-                });
+                .and_then(|m| m.title.as_deref());
+            entries.push(crate::tab_title::entry(
+                session.id,
+                crate::tab_title::TitleInput {
+                    shell: &session.shell_name,
+                    program: session.program_title(),
+                    cwd: session.display_cwd(),
+                    home: &home,
+                },
+                custom,
+            ));
+        }
+        let short_titles = crate::tab_title::titles(&entries);
+        for session in &self.sessions {
+            let Some(page) = self.config.page(&session.page_id) else {
+                continue;
+            };
+            if page.machine_id != host {
+                continue;
+            }
+            let title = short_titles
+                .get(&session.id)
+                .cloned()
+                .unwrap_or_else(|| session.shell_name.clone());
+            let detail = crate::tab_title::full_title(crate::tab_title::TitleInput {
+                shell: &session.shell_name,
+                program: session.program_title(),
+                cwd: session.display_cwd(),
+                home: &home,
+            });
             let resolved = self.terminal_network_state(session.id);
             summary.push(TerminalNetEntry {
                 id: session.id,
                 page_name: page.display_name(&crate::i18n::APP).to_owned(),
                 title,
+                detail,
                 resolved,
             });
         }
@@ -188,13 +211,6 @@ impl AppState {
             .is_some_and(|m| !m.is_local())
     }
 
-    /// Toggles the floating Pane network badge preference and triggers one clean resize (#40).
-    pub fn toggle_network_badge(&mut self) {
-        self.config.show_network_badge = !self.config.show_network_badge;
-        self.save();
-        self.fit_visible();
-    }
-
     /// Opens the existing Connections & Ports drawer for the pane's host without stealing
     /// terminal focus (#40).
     pub fn open_network_details_for_pane(&mut self, id: usize) {
@@ -220,10 +236,15 @@ impl AppState {
         self.tick_network_ui();
     }
 
-    /// Toggles the 8-proxy-env-var explanation card inside Connections & Ports (#39).
-    pub fn toggle_env_vars_help(&mut self, host: &str) {
-        if !self.net_ui.env_vars_expanded.remove(host) {
-            self.net_ui.env_vars_expanded.insert(host.to_owned());
+    /// Toggles the 8-proxy-env-var explanation card inside Settings → General.
+    pub fn toggle_env_vars_help(&mut self) {
+        self.net_ui.env_vars_expanded = !self.net_ui.env_vars_expanded;
+    }
+
+    /// Toggles the per-terminal proxy details list inside Connections & Ports.
+    pub fn toggle_terminals_network_details(&mut self, host: &str) {
+        if !self.net_ui.terminals_expanded.remove(host) {
+            self.net_ui.terminals_expanded.insert(host.to_owned());
         }
     }
 

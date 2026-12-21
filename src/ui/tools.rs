@@ -1086,11 +1086,12 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                 .key("tools-network-mode")
                 .w_full()
                 .px(12.)
-                .py(10.)
+                .py(9.)
                 .gap(7.)
                 .radius(8.)
                 .fill(ui.field_bg)
                 .border(1., ui.border)
+                .help(tr!(ui, "machine.netModeHelp"))
                 .child(
                     row()
                         .w_full()
@@ -1116,12 +1117,6 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
                             id_env,
                             NetworkShareMode::Env,
                         )),
-                )
-                .child(
-                    text(tr!(ui, "machine.netModeHelp"))
-                        .font(label_font(11., 450.))
-                        .color(ui.muted)
-                        .wrap_anywhere(),
                 );
             if is_auto {
                 card = card.child(super::tools_network::helper_status_card(
@@ -1152,7 +1147,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
     };
     let terminal_network = machine
         .filter(|m| !m.is_local())
-        .map(|m| super::tools_network::terminals_network_section(ui, state, m));
+        .and_then(|m| super::tools_network::terminals_network_section(ui, state, m));
     let traffic = machine
         .filter(|m| !m.is_local())
         .and_then(|_| super::tools_network::traffic_section(ui, state, machine_id));
