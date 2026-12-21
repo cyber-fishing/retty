@@ -936,9 +936,26 @@ mod tests {
         let (port, worker) = listener_with_reply(b"SSH-2.0-local_test\r\n");
         let started = Instant::now();
         let result = Endpoint::Ssh("demo@127.0.0.1".into(), Some(port)).measure();
-        assert!(matches!(result.reading, Reading::Timed(_)), "{result:?}");
+        let Reading::Timed(rtt) = result.reading else {
+            panic!("expected timed local SSH probe, got {result:?}");
+        };
         assert_eq!(result.service, Service::Ssh);
-        assert!(started.elapsed() < PROBE_TIMEOUT);
+        assert!(
+            rtt < CONNECT_TIMEOUT,
+            "local loopback RTT too high: {rtt:?}"
+        );
+        // Cold `ssh.exe -G` launch under Windows Defender on CI runners can exceed 4s even when
+        // the TCP probe itself completes in <1ms; allow a generous wall-clock bound on Windows.
+        let wall_limit = if cfg!(windows) {
+            Duration::from_secs(15)
+        } else {
+            PROBE_TIMEOUT
+        };
+        assert!(
+            started.elapsed() < wall_limit,
+            "probe exceeded wall-clock bound ({wall_limit:?}): {:?}",
+            started.elapsed()
+        );
         worker.join().unwrap();
 
         let (port, worker) = listener_with_reply(b"");

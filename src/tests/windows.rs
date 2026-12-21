@@ -129,27 +129,36 @@ fn windows_conpty_powershell_utf8_and_ctrl_c_work() {
     // Verify Ctrl+C interrupts a long sleep and returns control to PowerShell.
     send_line(&mut rt, "Start-Sleep -Seconds 30");
     assert!(
-        wait_secs(&mut rt, 10, |s| screen(s).contains("Start-Sleep")),
+        wait_secs(&mut rt, 10, |s| screen(s)
+            .contains("Start-Sleep -Seconds 30")),
         "Start-Sleep command was not echoed:\n{}",
         screen(&rt.state)
     );
-    std::thread::sleep(Duration::from_millis(250));
-    rt.frame(0.1);
-    rt.key(KeyEvent {
-        key: Key::Text("c".into()),
-        mods: rune::Mods::CTRL,
-    });
-    rt.frame(0.1);
-    // Wait for PowerShell's prompt to return after Ctrl+C before sending the next command;
-    // Windows ConPTY flushes type-ahead input while processing CTRL_C_EVENT.
-    assert!(
-        wait_secs(&mut rt, 10, |s| {
+    // Allow PowerShell to finish parsing and enter Start-Sleep before sending Ctrl+C;
+    // on slow CI runners an early Ctrl+C can race with PSReadLine command dispatch, so
+    // retry Ctrl+C if the prompt has not yet returned.
+    let mut interrupted = false;
+    for attempt in 0..3 {
+        std::thread::sleep(Duration::from_millis(if attempt == 0 { 500 } else { 200 }));
+        rt.frame(0.1);
+        rt.key(KeyEvent {
+            key: Key::Text("c".into()),
+            mods: rune::Mods::CTRL,
+        });
+        rt.frame(0.1);
+        if wait_secs(&mut rt, 5, |s| {
             screen(s)
                 .lines()
                 .skip_while(|line| !line.contains("Start-Sleep"))
                 .skip(1)
                 .any(is_ps_prompt)
-        }),
+        }) {
+            interrupted = true;
+            break;
+        }
+    }
+    assert!(
+        interrupted,
         "PowerShell prompt did not return after Ctrl+C:\n{}",
         screen(&rt.state)
     );
