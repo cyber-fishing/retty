@@ -191,15 +191,19 @@ fn is_floating_layer_root(el: &ElementInfo) -> bool {
         matches!(
             k,
             "overlay"
+                | "confirmation"
                 | "dialog"
                 | "drawer"
                 | "scrim"
+                | "image-preview"
                 | "tab-scratchpad-layer"
                 | "search-bar"
                 | "link-preview"
                 | "terminal-resize-hint"
                 | "notice"
         ) || k.starts_with("pane-net-badge")
+            || k.starts_with("scroll-bottom-")
+            || k.starts_with("session-status-")
             || k.starts_with("tab-active-bg-")
     })
 }
@@ -364,6 +368,33 @@ fn audit_detects_text_overflow_parent_escape_and_cross_tree_overlap() {
     assert!(
         issues.iter().any(|i| i.contains("cross-tree text overlap")),
         "expected cross-tree text overlap: {issues:?}"
+    );
+
+    // Floating pane overlays (`scroll-bottom-*`, `session-status-*`) live on their own audit plane
+    // above `terminal-output-*` and must not be flagged as colliding with terminal grid text.
+    let mut pane = ElementInfo::stub("pane-primary");
+    pane.rect = [0.0, 0.0, 320.0, 240.0];
+    pane.visible = pane.rect;
+    let mut term = ElementInfo::stub("terminal-output-0");
+    term.parent = Some(0);
+    term.role = "text";
+    term.text = Some("C:\\> echo hi".into());
+    term.rect = [0.0, 0.0, 320.0, 240.0];
+    term.visible = term.rect;
+    let mut pill = ElementInfo::stub("scroll-bottom-0");
+    pill.parent = Some(0);
+    pill.rect = [260.0, 8.0, 48.0, 24.0];
+    pill.visible = pill.rect;
+    let mut pill_text = ElementInfo::stub("scroll-count");
+    pill_text.parent = Some(2);
+    pill_text.role = "text";
+    pill_text.text = Some("12".into());
+    pill_text.rect = [280.0, 12.0, 16.0, 16.0];
+    pill_text.visible = pill_text.rect;
+    let floating_issues = layout_violations(&[pane, term, pill, pill_text], (320.0, 240.0));
+    assert!(
+        floating_issues.is_empty(),
+        "floating scroll-bottom overlay should not conflict with terminal output: {floating_issues:?}"
     );
 }
 
