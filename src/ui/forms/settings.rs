@@ -1557,7 +1557,7 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
         let [paper, side, accent, ink] = colors.map(c);
         let selected = form.appearance.theme == theme
             || (system && (if ui.dark { Theme::Dark } else { Theme::Light }) == theme);
-        let dash = |w: f32, color| el().w(w).h(3.).radius(1.5).fill(color);
+        let dash = |w: f32, color| el().w_full().max_w(w).h(3.).radius(1.5).fill(color);
         let thumb = row()
             .h(77.)
             .w_full()
@@ -1571,7 +1571,7 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
                     .w(43.)
                     .gap(6.)
                     .pt(7.)
-                    .pl(6.)
+                    .px(6.)
                     .fill(side)
                     .child(
                         row().h(8.).gap(3.).children(
@@ -1591,15 +1591,16 @@ fn themes(ui: &Ui, form: &SettingsForm) -> El {
                         row()
                             .h(17.)
                             .w_full()
-                            .pl(6.)
+                            .px(6.)
                             .center_y()
                             .fill(side)
                             .child(dash(42., ink.alpha(0.36)).h(8.).radius(4.)),
                     )
                     .child(
                         col()
+                            .w_full()
                             .pt(8.)
-                            .pl(8.)
+                            .px(8.)
                             .gap(5.)
                             .child(dash(43., accent))
                             .child(dash(88., ink))

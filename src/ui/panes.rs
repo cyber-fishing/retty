@@ -8,10 +8,19 @@ pub(super) fn search_bar(ui: &Ui, state: &AppState) -> Option<El> {
         (None, n) if n > 0 => tr!(ui, "search.matches", n = n),
         _ => tr!(ui, "search.enter").to_owned(),
     };
-    let width = (state.main_width - 32.).clamp(210., 400.);
+    let main_width = (ui.panel.width
+        - if state.sidebar_open {
+            sidebar_width(ui.panel.width)
+        } else {
+            0.
+        })
+    .max(0.);
+    let width = (main_width - 32.)
+        .clamp(210., 400.)
+        .min((main_width - 10.).max(1.));
     let bar = row()
         .key("search-bar")
-        .absolute((state.main_width - width - 16.).max(5.), 10.)
+        .absolute((main_width - width - 16.).max(5.), 10.)
         .size(width, 42.)
         .pl(12.)
         .pr(5.)
@@ -868,6 +877,21 @@ pub(super) fn workspace(ui: &Ui, state: &AppState) -> El {
         });
     let visible = state.visible_ids();
     if let Some(g) = state.active_group().filter(|_| visible.len() > 1) {
+        let cols = g.layout.columns(visible.len());
+        let avail_w = (ui.panel.width
+            - if state.sidebar_open {
+                sidebar_width(ui.panel.width)
+            } else {
+                0.
+            }
+            - cols.saturating_sub(1) as f32)
+            .max(0.);
+        let col_min_w = if cols > 1 {
+            crate::split::MIN_WIDTH.min((avail_w / cols as f32).floor().max(0.))
+        } else {
+            0.
+        };
+        let avail_h = (ui.panel.height - TITLEBAR_HEIGHT).max(0.);
         for (i, range) in g.layout.ranges(visible.len()).enumerate() {
             if i > 0 {
                 panes = panes.child(divider(
@@ -881,16 +905,14 @@ pub(super) fn workspace(ui: &Ui, state: &AppState) -> El {
             let mut column = col()
                 .key(format!("column-{i}"))
                 .motion(Spring::NONE)
-                .min_w(if g.layout.columns(visible.len()) > 1 {
-                    crate::split::MIN_WIDTH
-                } else {
-                    0.
-                })
+                .min_w(col_min_w)
                 .h_full()
                 .flex_basis(0.)
                 .grow(g.sizes.weight(Axis::Columns, i) as f32);
-            let min_height = if range.len() > 1 {
-                crate::split::MIN_HEIGHT
+            let rows = range.len();
+            let row_avail_h = (avail_h - rows.saturating_sub(1) as f32).max(0.);
+            let min_height = if rows > 1 {
+                crate::split::MIN_HEIGHT.min((row_avail_h / rows as f32).floor().max(0.))
             } else {
                 0.
             };

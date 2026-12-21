@@ -531,16 +531,29 @@ pub(super) fn sidebar(ui: &Ui, state: &AppState) -> El {
             .label(label)
             .w_full()
             .h(36.)
-            .px(11.)
+            .px(10.)
             .center_y()
-            .gap(11.)
+            .gap(8.)
             .radius(8.)
             .on_press(move |s: &mut AppState| handler(s))
-            .child(symbol(sym, 17., ui.muted))
-            .child(text(label).font(label_font(13., 550.)).color(ui.body))
-            .child(el().grow(1.))
+            .child(symbol(sym, 17., ui.muted).shrink_by(0.))
+            .child(
+                text(label)
+                    .font(label_font(13., 550.))
+                    .color(ui.body)
+                    .min_w(0.)
+                    .grow(1.)
+                    .single_line()
+                    .truncate_fade(),
+            )
     };
-    let hint = |label: String| text(label).color(ui.muted).font(label_font(11.5, 550.));
+    let hint = |label: String| {
+        text(label)
+            .color(ui.muted)
+            .font(label_font(11.5, 550.))
+            .single_line()
+            .shrink_by(0.)
+    };
     let mut bar = col()
         .key("sidebar")
         .w(sidebar_width(ui.panel.width))

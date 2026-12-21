@@ -48,7 +48,13 @@ impl Rng {
     }
 }
 
-fn assert_ui_invariants(rt: &Runtime<AppState>, seed: u64, step: usize, pointer_held: bool) {
+fn assert_ui_invariants(
+    rt: &Runtime<AppState>,
+    seed: u64,
+    step: usize,
+    pointer_held: bool,
+    vp: (f32, f32),
+) {
     let state = &rt.state;
 
     // 1. All layout & font metrics remain finite and valid.
@@ -199,6 +205,17 @@ fn assert_ui_invariants(rt: &Runtime<AppState>, seed: u64, step: usize, pointer_
     };
     check_disjoint("tabs", &tab_rects);
     check_disjoint("panes", &pane_rects);
+
+    // 7. At all valid desktop window sizes (>= min_size 520x360), enforce universal
+    //    text-overflow, parent-box containment, sibling-overlap, and cross-tree text checks.
+    if vp.0 >= 520.0 && vp.1 >= 360.0 {
+        let violations = super::layout_audit::layout_violations(&elements, vp);
+        assert!(
+            violations.is_empty(),
+            "seed={seed} step={step} vp={vp:?}: universal layout violations:\n{}",
+            violations.join("\n")
+        );
+    }
 }
 
 fn random_point(rng: &mut Rng, vp: (f32, f32), allow_outside: bool) -> (f32, f32) {
@@ -553,7 +570,7 @@ fn run_monkey_seed(seed: u64, steps: usize) {
 
         let dt = if rng.range(6) == 0 { 0.25 } else { 1.0 / 60.0 };
         rt.frame(dt);
-        assert_ui_invariants(&rt, seed, step, pointer_held);
+        assert_ui_invariants(&rt, seed, step, pointer_held, vp);
     }
 
     // Teardown checks: releasing pointer, modifiers, and IME must leave a completely clean state.
@@ -567,7 +584,7 @@ fn run_monkey_seed(seed: u64, steps: usize) {
         rt.ime(Ime::Disabled);
     }
     rt.frame(1.0 / 60.0);
-    assert_ui_invariants(&rt, seed, steps, false);
+    assert_ui_invariants(&rt, seed, steps, false, vp);
     assert!(
         rt.state.preedit.is_empty(),
         "seed={seed}: preedit not cleared on teardown"

@@ -9,6 +9,7 @@ mod drop;
 mod files;
 mod groups;
 mod input;
+mod layout_audit;
 mod monkey;
 mod network_ui;
 mod scratchpad;
