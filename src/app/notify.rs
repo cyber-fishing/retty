@@ -1,0 +1,273 @@
+//! Desktop notification orchestration: feeds `NotifyCore`, archives every alert in
+//! `NotificationCenter`, drives the floating HUD overlay, and handles jump/clear actions.
+
+use std::time::Instant;
+
+use rune::Tx;
+
+use super::{AppState, DrawerTab};
+use crate::core::notify::{
+    NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot, merge_activity,
+};
+#[cfg(unix)]
+use crate::terminal::TerminalSession;
+
+impl AppState {
+    pub(crate) fn session_activity(&self, id: usize) -> SessionActivity {
+        #[cfg(unix)]
+        let terminal = self
+            .session(id)
+            .and_then(TerminalSession::program_signal)
+            .map(|(_, state)| match state {
+                retty_daemon::program::State::Working => SessionActivity::Working,
+                retty_daemon::program::State::Done => SessionActivity::Done,
+                retty_daemon::program::State::Error => SessionActivity::Error,
+                retty_daemon::program::State::Blocked => SessionActivity::Blocked,
+            });
+        #[cfg(not(unix))]
+        let terminal = None;
+
+        let agent = self.agent_run_state(id).map(|state| match state {
+            crate::scratchpad::AgentRunState::Idle => SessionActivity::Idle,
+            crate::scratchpad::AgentRunState::Working => SessionActivity::Working,
+            crate::scratchpad::AgentRunState::Blocked => SessionActivity::Blocked,
+            crate::scratchpad::AgentRunState::Done => SessionActivity::Done,
+        });
+        merge_activity(terminal, agent)
+    }
+
+    pub(crate) fn sync_notify_policy(&mut self) {
+        let policy = NotifyPolicy {
+            hud_enabled: self.config.notify_hud,
+            sound_enabled: self.config.notify_sound,
+            only_when_unfocused: true,
+        };
+        let effects = self
+            .notify_core
+            .step(NotifyEvent::PolicyUpdated(policy), self.last_clock);
+        self.apply_notify_effects(effects, None);
+    }
+
+    pub(crate) fn notify_session_removed(&mut self, id: usize) {
+        let effects = self
+            .notify_core
+            .step(NotifyEvent::SessionRemoved(id), self.last_clock);
+        self.apply_notify_effects(effects, None);
+    }
+
+    pub fn dismiss_notification(&mut self, alert_id: u64) {
+        self.notify_center.mark_read(alert_id);
+        let effects = self
+            .notify_core
+            .step(NotifyEvent::Dismiss(alert_id), self.last_clock);
+        self.apply_notify_effects(effects, None);
+    }
+
+    pub fn activate_notification(&mut self, alert_id: u64) {
+        self.notify_center.mark_read(alert_id);
+        let archived = self
+            .notify_center
+            .find(alert_id)
+            .map(|r| (r.session_id, r.page_id.clone()));
+        let effects = self
+            .notify_core
+            .step(NotifyEvent::Activate(alert_id), self.last_clock);
+        let focused_by_core = effects
+            .iter()
+            .any(|e| matches!(e, NotifyEffect::FocusSession { .. }));
+        self.apply_notify_effects(effects, None);
+        if !focused_by_core && let Some((session_id, page_id)) = archived {
+            self.focus_notification_target(session_id, &page_id);
+        }
+        if self.notifications_open() {
+            self.close_drawer();
+        }
+    }
+
+    fn focus_notification_target(&mut self, session_id: usize, page_id: &str) {
+        self.notify_center.mark_session_read(session_id);
+        if self.config.page(page_id).is_some() {
+            self.select_page(page_id);
+        }
+        if self.session(session_id).is_some() {
+            self.activate_terminal(session_id);
+        }
+    }
+
+    pub fn open_notifications(&mut self) {
+        self.select_drawer_tab(DrawerTab::Notifications);
+    }
+
+    pub fn notifications_open(&self) -> bool {
+        self.tools_open && matches!(self.drawer_tab, DrawerTab::Notifications)
+    }
+
+    pub fn remove_notification_record(&mut self, id: u64) {
+        self.notify_center.remove(id);
+        let effects = self
+            .notify_core
+            .step(NotifyEvent::Dismiss(id), self.last_clock);
+        self.apply_notify_effects(effects, None);
+        self.refresh_notify_hud();
+    }
+
+    pub fn mark_all_notifications_read(&mut self) {
+        if self.notify_center.mark_all_read() {
+            self.refresh_notify_hud();
+        }
+    }
+
+    pub fn clear_notifications(&mut self) {
+        self.notify_center.clear();
+        let ids: Vec<u64> = self
+            .notify_core
+            .active_alerts()
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        let mut effects = Vec::new();
+        for id in ids {
+            effects.extend(
+                self.notify_core
+                    .step(NotifyEvent::Dismiss(id), self.last_clock),
+            );
+        }
+        self.apply_notify_effects(effects, None);
+        self.refresh_notify_hud();
+    }
+
+    fn refresh_notify_hud(&mut self) {
+        let dark =
+            crate::render::Palette::from_appearance(self.appearance(), self.system_dark.get()).0;
+        let lang = self.config.appearance.language.messages();
+        let alerts = self.notify_core.active_alerts();
+        let extra = self.notify_center.hidden_unread_count(alerts);
+        self.notify_hud.sync(alerts, extra, dark, lang);
+    }
+
+    fn short_notification_title(&self, id: usize, page_id: &str, home: &std::path::Path) -> String {
+        let Some(session) = self.session(id) else {
+            return String::new();
+        };
+        let custom = self
+            .pages
+            .get(page_id)
+            .and_then(|view| view.tab_meta.get(&id))
+            .and_then(|meta| meta.title.as_deref());
+        let entry = crate::tab_title::entry(
+            id,
+            crate::tab_title::TitleInput {
+                shell: &session.shell_name,
+                program: session.program_title(),
+                cwd: session.display_cwd(),
+                home,
+            },
+            custom,
+        );
+        crate::tab_title::titles(&[entry])
+            .remove(&id)
+            .unwrap_or_else(|| session.shell_name.clone())
+    }
+
+    pub(super) fn poll_notifications(&mut self, clock: f64, tx: &mut Tx) {
+        if self.window_focused
+            && let Some(sid) = self.focused_id()
+        {
+            self.notify_center.mark_session_read(sid);
+        }
+        let mut effects = self.notify_core.step(
+            NotifyEvent::FocusChanged {
+                window_focused: self.window_focused,
+                focused_session: self.focused_id(),
+            },
+            clock,
+        );
+
+        let ids_and_bells: Vec<(usize, u64)> = self
+            .sessions
+            .iter()
+            .map(|s| (s.id, s.bell_count()))
+            .collect();
+        let lang = self.config.appearance.language.messages();
+        let home = crate::config::home_dir();
+
+        for (id, bell_count) in ids_and_bells {
+            let activity = self.session_activity(id);
+            if !self.notify_core.needs_observe(id, activity, bell_count) {
+                continue;
+            }
+            let Some(session) = self.session(id) else {
+                continue;
+            };
+            let page_id = session.page_id.clone();
+            let machine_name = self
+                .config
+                .page(&page_id)
+                .and_then(|p| self.config.machine(&p.machine_id))
+                .map(|m| m.display_name(lang).to_owned())
+                .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
+            let tab_title = self.short_notification_title(id, &page_id, &home);
+            let agent_name = self
+                .session_scope(id)
+                .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
+                .map(|agent| agent.name.clone());
+            let snap = SessionSignalSnapshot {
+                session_id: id,
+                page_id,
+                machine_name,
+                tab_title,
+                agent_name,
+                activity,
+                bell_count,
+            };
+            effects.extend(
+                self.notify_core
+                    .step(NotifyEvent::SessionObserved(snap), clock),
+            );
+        }
+
+        if !self.notify_core.active_alerts().is_empty() {
+            effects.extend(self.notify_core.step(NotifyEvent::Tick, clock));
+        }
+        self.apply_notify_effects(effects, Some(tx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_notify_effects_for_test(&mut self, effects: Vec<NotifyEffect>) {
+        self.apply_notify_effects(effects, None);
+    }
+
+    pub(super) fn apply_notify_effects(
+        &mut self,
+        effects: Vec<NotifyEffect>,
+        mut tx: Option<&mut Tx>,
+    ) {
+        let dark =
+            crate::render::Palette::from_appearance(self.appearance(), self.system_dark.get()).0;
+        let now = Instant::now();
+        for effect in effects {
+            match effect {
+                NotifyEffect::SyncHud(alerts) => {
+                    self.notify_center.record_alerts(&alerts, now);
+                    let extra = self.notify_center.hidden_unread_count(&alerts);
+                    let lang = self.config.appearance.language.messages();
+                    self.notify_hud.sync(&alerts, extra, dark, lang);
+                }
+                NotifyEffect::PlayChime(kind) => {
+                    self.chime_player.play(kind);
+                }
+                NotifyEffect::FocusSession {
+                    session_id,
+                    page_id,
+                } => {
+                    self.focus_notification_target(session_id, &page_id);
+                }
+                NotifyEffect::WakeAfter(duration) => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        tx.wake_after(duration);
+                    }
+                }
+            }
+        }
+    }
+}

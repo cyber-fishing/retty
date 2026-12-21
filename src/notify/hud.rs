@@ -15,8 +15,8 @@ use rune::{
 use crate::app::AppState;
 use crate::core::notify::{AlertItem, AlertKind};
 
-const HUD_WIDTH: f32 = 344.0;
-const HUD_HEIGHT: f32 = 256.0;
+const HUD_WIDTH: f32 = 368.0;
+const HUD_HEIGHT: f32 = 432.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HudCard {
@@ -30,6 +30,7 @@ pub struct HudCard {
 #[derive(Default)]
 pub struct HudState {
     pub cards: Vec<HudCard>,
+    pub overflow_label: Option<String>,
     pub dark: bool,
     pub app: Option<AppHandle<AppState>>,
 }
@@ -42,7 +43,13 @@ pub struct NotificationHud {
 }
 
 impl NotificationHud {
-    pub fn sync(&mut self, alerts: &[AlertItem], dark: bool, messages: &rune_i18n::I18n) {
+    pub fn sync(
+        &mut self,
+        alerts: &[AlertItem],
+        extra_unread: usize,
+        dark: bool,
+        messages: &rune_i18n::I18n,
+    ) {
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
@@ -50,7 +57,10 @@ impl NotificationHud {
             if self.shown {
                 self.shown = false;
                 handle.fade_out(Duration::from_millis(140));
-                handle.update(|state, _| state.cards.clear());
+                handle.update(|state, _| {
+                    state.cards.clear();
+                    state.overflow_label = None;
+                });
             }
             return;
         }
@@ -67,17 +77,27 @@ impl NotificationHud {
                     Some(agent) if !agent.is_empty() => format!("{agent} · {}", item.machine_name),
                     _ => item.machine_name.clone(),
                 };
+                let subtitle = item
+                    .tab_title
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
                 HudCard {
                     id: item.id,
                     kind: item.kind,
                     status_label,
                     title,
-                    subtitle: item.tab_title.clone(),
+                    subtitle,
                 }
             })
             .collect();
+        let overflow_label =
+            (extra_unread > 0).then(|| tr!(@get messages, "notify.hudMore", count = extra_unread));
         handle.update(move |state, _| {
             state.cards = cards;
+            state.overflow_label = overflow_label;
             state.dark = dark;
         });
         if !self.shown {
@@ -91,8 +111,8 @@ pub fn overlay_spec() -> OverlaySpec<HudState> {
     OverlaySpec::new("retty-notify", (HUD_WIDTH, HUD_HEIGHT), view)
         .edge(ScreenEdge::Top)
         .align(Align::End)
-        .margin(16.0)
-        .inset(16.0)
+        .margin(10.0)
+        .inset(4.0)
         .interactive(true)
         .suspend_during_file_dialog(true)
         .options(OverlayOptions {
@@ -112,11 +132,62 @@ fn hud_font(size: f32, weight: f32) -> TextStyle {
 }
 
 fn view(state: &HudState, _cx: &mut Cx<HudState>) -> El {
-    let mut stack = col().w_full().gap(8.0);
+    // Generous horizontal & bottom padding ensures drop shadows never clip against
+    // the overlay edge while `OverlayInput::Regions` keeps empty areas click-through.
+    let mut stack = col().w_full().px(14.0).pt(6.0).pb(26.0).gap(8.0);
     for card in &state.cards {
         stack = stack.child(card_el(state, card));
     }
+    if let Some(label) = &state.overflow_label {
+        stack = stack.child(overflow_pill(state, label));
+    }
     stack
+}
+
+fn overflow_pill(state: &HudState, label: &str) -> El {
+    let (bg, border, fg) = if state.dark {
+        (
+            c(0x161922).alpha(0.95),
+            c(0xFFFFFF).alpha(0.14),
+            c(0xD8DEEE),
+        )
+    } else {
+        (
+            c(0xFFFFFF).alpha(0.96),
+            c(0x111827).alpha(0.12),
+            c(0x2B3140),
+        )
+    };
+    row()
+        .key("hud-overflow-pill")
+        .hit()
+        .w_full()
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(10.0)
+        .cursor(rune::Cursor::Pointer)
+        .fill(bg)
+        .border(1.0, border)
+        .box_shadow(Shadow {
+            y: 4.0,
+            blur: 14.0,
+            color: c(0x050615).alpha(0.22),
+            ..Default::default()
+        })
+        .on_press(|s: &mut HudState| {
+            if let Some(app) = s.app.as_ref() {
+                app.open();
+                app.update(|state, _| state.open_notifications());
+            }
+        })
+        .child(
+            text(label.to_owned())
+                .font(hud_font(11.5, 600.0))
+                .color(fg)
+                .nowrap()
+                .truncate_fade(),
+        )
 }
 
 fn card_el(state: &HudState, card: &HudCard) -> El {
@@ -157,7 +228,8 @@ fn card_el(state: &HudState, card: &HudCard) -> El {
         .child(
             text(card.status_label.clone())
                 .font(hud_font(11.0, 600.0))
-                .color(tone),
+                .color(tone)
+                .nowrap(),
         );
 
     let close_btn = row()
@@ -191,12 +263,14 @@ fn card_el(state: &HudState, card: &HudCard) -> El {
             text(card.title.clone())
                 .font(hud_font(13.0, 600.0))
                 .color(fg)
+                .nowrap()
                 .truncate_fade(),
         )
         .child(
             text(card.subtitle.clone())
                 .font(hud_font(11.5, 450.0))
                 .color(muted)
+                .nowrap()
                 .truncate_fade(),
         );
 
@@ -226,4 +300,48 @@ fn card_el(state: &HudState, card: &HudCard) -> El {
         })
         .child(header)
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_height_fits_three_cards_overflow_pill_and_shadows_without_clipping() {
+        let mut rt = rune::Runtime::new(
+            HudState {
+                cards: (1..=3)
+                    .map(|id| HudCard {
+                        id,
+                        kind: AlertKind::Blocked,
+                        status_label: "等待审批 / 输入".into(),
+                        title: format!("Agent {id} · gpu-box"),
+                        subtitle: "claude · long-session-title".into(),
+                    })
+                    .collect(),
+                overflow_label: Some("还有 2 条未读 · 查看全部".into()),
+                dark: true,
+                app: None,
+            },
+            view,
+            (HUD_WIDTH, HUD_HEIGHT),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        let (third, _) = rt.presented("hud-card-3").expect("3rd card drawn");
+        let (pill, _) = rt
+            .presented("hud-overflow-pill")
+            .expect("overflow pill drawn");
+        assert!(
+            third[1] + third[3] < HUD_HEIGHT - 20.0,
+            "3rd HUD card clipped: rect={third:?} height={HUD_HEIGHT}"
+        );
+        assert!(
+            pill[1] + pill[3] <= HUD_HEIGHT - 16.0,
+            "overflow pill clipped or lacks shadow room: rect={pill:?} height={HUD_HEIGHT}"
+        );
+    }
 }

@@ -1364,3 +1364,106 @@ fn dimensions_only_appear_on_resize_then_expire() {
     assert!(rt.find("tools-session-detail").is_some());
     assert!(rt.find("terminal-resize-hint").is_none());
 }
+
+#[test]
+fn notification_center_archives_bursts_jumps_to_session_and_clears() {
+    use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
+
+    let mut state = state_with_terminal();
+    let first = state.focused_id().unwrap();
+    state.add_terminal();
+    let second = state.focused_id().unwrap();
+    state.activate_terminal(first);
+    let page_id = state.active_page_id();
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Fire 5 alerts across distinct sessions (beyond HUD's 3-card limit).
+    for (idx, sid) in [second, 901, 902, 903, 904].into_iter().enumerate() {
+        let base = SessionSignalSnapshot {
+            session_id: sid,
+            page_id: page_id.clone(),
+            machine_name: "gpu-box".into(),
+            tab_title: format!("worker-{idx}\n/home/hw/work"),
+            agent_name: Some(format!("Agent-{idx}")),
+            activity: SessionActivity::Working,
+            bell_count: 0,
+        };
+        let fx0 = rt
+            .state
+            .notify_core
+            .step(NotifyEvent::SessionObserved(base.clone()), 1.0 + idx as f64);
+        rt.state.apply_notify_effects_for_test(fx0);
+        let fx1 = rt.state.notify_core.step(
+            NotifyEvent::SessionObserved(SessionSignalSnapshot {
+                activity: if idx == 0 {
+                    SessionActivity::Blocked
+                } else {
+                    SessionActivity::Done
+                },
+                ..base
+            }),
+            2.0 + idx as f64,
+        );
+        rt.state.apply_notify_effects_for_test(fx1);
+    }
+
+    // Active HUD caps at 3 cards, but NotificationCenter retains all 5 alerts cleanly.
+    assert_eq!(rt.state.notify_core.active_alerts().len(), 3);
+    assert_eq!(rt.state.notify_center.records().len(), 5);
+    assert_eq!(rt.state.notify_center.unread_count(), 5);
+    assert!(
+        rt.state
+            .notify_center
+            .records()
+            .iter()
+            .all(|r| !r.tab_title.contains('\n'))
+    );
+
+    rt.frame(10.0);
+    // Top-right Tools button badge reflects unread notifications.
+    assert!(rt.find("unread-count").is_some());
+
+    // Open the right drawer and switch to the Notifications tab.
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(10.2);
+    assert!(rt.find("drawer-tab-notifications").is_some());
+    assert!(rt.find("drawer-notifications-count").is_some());
+    press_button(&mut rt, "drawer-tab-notifications");
+    rt.frame(10.4);
+    assert!(rt.state.notifications_open());
+    assert!(rt.find("notifications-drawer").is_some());
+
+    // Clicking the notification for `second` focuses that session, marks it read, and closes drawer.
+    let second_record_id = rt
+        .state
+        .notify_center
+        .records()
+        .iter()
+        .find(|r| r.session_id == second)
+        .unwrap()
+        .id;
+    assert!(
+        rt.find(&format!("notify-item-{second_record_id}"))
+            .is_some()
+    );
+    press_button(&mut rt, &format!("notify-item-{second_record_id}"));
+    rt.frame(10.6);
+    assert_eq!(rt.state.focused_id(), Some(second));
+    assert!(!rt.state.tools_open);
+    assert_eq!(rt.state.notify_center.unread_count(), 4);
+
+    // Mark all remaining read, then clear all notifications.
+    rt.state.open_notifications();
+    rt.frame(10.8);
+    press_button(&mut rt, "notify-mark-all-read");
+    rt.frame(11.0);
+    assert_eq!(rt.state.notify_center.unread_count(), 0);
+    assert_eq!(rt.state.notify_center.records().len(), 5);
+
+    press_button(&mut rt, "notify-clear");
+    rt.frame(11.2);
+    assert!(rt.state.notify_center.records().is_empty());
+    assert!(rt.find("notify-center-empty").is_some());
+}
