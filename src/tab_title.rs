@@ -256,7 +256,42 @@ pub(crate) fn titles(entries: &[Entry]) -> HashMap<usize, String> {
             .map(|&index| {
                 let automatic = &entries[index].automatic;
                 let full = automatic.with_path_depth(max_depth);
-                (index, format!("{full} · {}", automatic.qualifier))
+                let depth = (1..=max_depth)
+                    .find(|&d| {
+                        let candidate = if d == 1 {
+                            automatic.base.clone()
+                        } else {
+                            automatic.with_path_depth(d)
+                        };
+                        group.iter().all(|&other| {
+                            let other_auto = &entries[other].automatic;
+                            other_auto.with_path_depth(max_depth) == full || {
+                                let other_cand = if d == 1 {
+                                    other_auto.base.clone()
+                                } else {
+                                    other_auto.with_path_depth(d)
+                                };
+                                other_cand != candidate
+                            }
+                        })
+                    })
+                    .unwrap_or(max_depth);
+                let base = if depth == 1 {
+                    automatic.base.clone()
+                } else {
+                    automatic.with_path_depth(depth)
+                };
+                let distinct_qualifiers = unresolved.iter().any(|&other| {
+                    let other_auto = &entries[other].automatic;
+                    other_auto.with_path_depth(max_depth) == full
+                        && other_auto.qualifier != automatic.qualifier
+                });
+                let label = if distinct_qualifiers {
+                    format!("{base} · {}", automatic.qualifier)
+                } else {
+                    base
+                };
+                (index, label)
             })
             .collect();
         let mut counts = HashMap::new();
@@ -428,5 +463,25 @@ mod tests {
         assert!(titles[&1].contains("alpha"));
         assert!(titles[&2].contains("beta"));
         assert!(titles[&3].contains("gamma"));
+    }
+
+    #[test]
+    fn identical_directory_and_shell_tabs_keep_compact_base_when_numbered() {
+        let deep = "/var/folders/lr/439_fwvd3m76p9k50d59k6500000gn/T";
+        let same_shell = titles(&[
+            make(1, "/bin/sh", None, deep, None),
+            make(2, "/bin/sh", None, deep, None),
+            make(3, "/bin/sh", None, deep, None),
+        ]);
+        assert_eq!(same_shell[&1], "sh · T");
+        assert_eq!(same_shell[&2], "sh · T · 2");
+        assert_eq!(same_shell[&3], "sh · T · 3");
+
+        let diff_shells = titles(&[
+            make(1, "/bin/zsh", Some("vim"), deep, None),
+            make(2, "/bin/bash", Some("vim"), deep, None),
+        ]);
+        assert_eq!(diff_shells[&1], "vim · T · /bin/zsh");
+        assert_eq!(diff_shells[&2], "vim · T · /bin/bash");
     }
 }

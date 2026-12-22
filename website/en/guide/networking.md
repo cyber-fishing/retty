@@ -4,13 +4,20 @@ Retty's networking layer combines `#![forbid(unsafe_code)]` crate `retty-net` wi
 
 ---
 
-## On-Demand Port Forwarding
+## On-Demand & Manual Port Forwarding
 
 When remote output prints `http://localhost:3000`, `http://127.0.0.1:8080`, `http://0.0.0.0:5173`, `http://[::1]:8000`, or an `OSC 8` hyperlink targeting loopback:
 
 1. Click the link (or `⌘/Ctrl + Click` when configured) and Retty classifies the loopback target automatically.
 2. Retty binds exclusively on desktop `127.0.0.1`, preferring the same remote port and falling back to an OS-assigned port if busy—without probing whatever local service already owns that port.
 3. Traffic tunnels over a dedicated network OpenSSH ControlMaster (separated from interactive terminal and file channels) via `ssh -W`, opening your browser to the rewritten URL while preserving path, query string, fragment, and optionally `localhost` hostname for TLS certificates and cookies.
+
+### Manual Port Forwarding (Databases, RPC & Non-HTTP Services)
+
+For services that never print a clickable URL—such as PostgreSQL (`5432`), Redis (`6379`), gRPC, or internal hosts—open **Tools → Connections → Port forwarding → + Add forward**:
+
+- Enter a remote `<port>` or `<host>:<port>` (e.g. `5432` or `10.0.0.8:6379`) plus an optional pinned local port (leave blank for auto).
+- Manual forwards start **pinned** automatically so they stay open across idle periods, and enforce strict self-loop guards against forwarding a local listener back onto itself.
 
 ### Auto-Reap Lease Policy
 

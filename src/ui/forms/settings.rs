@@ -9,9 +9,32 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mu
     match form.tab {
         SettingsTab::Appearance => appearance(ui, state, form, overlays),
         SettingsTab::General => general(ui, state, form),
-        SettingsTab::Shortcuts => shortcuts(ui, form),
+        SettingsTab::Agent => agent(ui, state, form),
         SettingsTab::Servers => servers(ui, state),
+        SettingsTab::Shortcuts => shortcuts(ui, form),
     }
+}
+
+fn agent(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
+    col()
+        .w_full()
+        .pb(12.)
+        .gap(10.)
+        .child(switch(
+            ui,
+            "setting-auto-open-scratchpad",
+            tr!(ui, "settings.autoOpenScratchpad"),
+            tr!(ui, "settings.autoOpenScratchpadHelp"),
+            form.auto_open_scratchpad,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.auto_open_scratchpad = !f.auto_open_scratchpad;
+                }
+            },
+        ))
+        .child(agent_skill_card(ui))
+        .child(reply_prefs_card(ui, form))
+        .child(registered_agents_card(ui, state))
 }
 
 fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
@@ -127,18 +150,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         ))
         .child(switch(
             ui,
-            "setting-auto-open-scratchpad",
-            tr!(ui, "settings.autoOpenScratchpad"),
-            tr!(ui, "settings.autoOpenScratchpadHelp"),
-            form.auto_open_scratchpad,
-            |s, _| {
-                if let Panel::Settings(f) = &mut s.panel {
-                    f.auto_open_scratchpad = !f.auto_open_scratchpad;
-                }
-            },
-        ))
-        .child(switch(
-            ui,
             "setting-show-network-badge",
             tr!(ui, "netState.badgeToggle"),
             tr!(ui, "netState.badgeToggleHelp"),
@@ -149,7 +160,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         ))
-        .child(agent_skill_card(ui))
         .children(cfg!(unix).then_some(switch(
             ui,
             "setting-auto-rebuild-remote",
@@ -174,8 +184,6 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         ))
-        .child(reply_prefs_card(ui, form))
-        .child(registered_agents_card(ui, state))
         .child(proxy_env_vars_card(ui, state))
 }
 
@@ -958,6 +966,12 @@ pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
             &SLIDERS,
         ),
         (
+            "agent-tab",
+            tr!(ui, "settings.agent"),
+            SettingsTab::Agent,
+            &DOCUMENT,
+        ),
+        (
             "servers-tab",
             tr!(ui, "settings.servers"),
             SettingsTab::Servers,
@@ -981,8 +995,9 @@ pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
             .flex_basis(0.)
             .min_w(0.)
             .h(30.)
+            .px(4.)
             .center()
-            .gap(7.)
+            .gap(5.)
             .radius(6.)
             .fill(if selected && ui.reduce_motion {
                 ui.raised
@@ -1011,13 +1026,16 @@ pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
                     .matched_motion(Spring::snappy(0.22, 0.04)),
             );
         }
-        if ui.panel.width > 570. {
-            item = item.child(symbol(icon, 15., color).key(format!("{key}-icon")));
+        if ui.panel.width > 600. {
+            item = item.child(symbol(icon, 14.5, color).key(format!("{key}-icon")));
         }
         bar = bar.child(
             item.child(
                 text(label)
                     .key(format!("{key}-label"))
+                    .min_w(0.)
+                    .shrink()
+                    .truncate_fade()
                     .font(label_font(12., if selected { 700. } else { 550. }))
                     .color(color),
             ),

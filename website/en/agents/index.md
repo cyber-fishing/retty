@@ -4,13 +4,18 @@ Retty gives CLI agents an **open, low-token, vendor-neutral** workspace protocol
 
 ---
 
-## Terminal & Scratchpad
+## Terminal, Side-by-Side Dock & Full Scratchpad
 
-Press `⌘ Shift E` / `Ctrl Shift E` (or click **Scratchpad** in the tab bar) from any running terminal. When an agent first registers on an idle, focused terminal, Scratchpad opens automatically (toggleable in Settings).
+Every running terminal tab switches seamlessly across three views:
+
+- **Terminal**: full-width live PTY and TUI focus.
+- **Side-by-side Dock (`⌥ ⌘ E` / `Ctrl Alt E` or **Split** in the tab bar)**: keeps the live terminal on the left beside Scratchpad on the right with a draggable divider (double-click to reset).
+- **Full Scratchpad (`⇧ ⌘ E` / `Ctrl Shift E` or **Scratchpad** in the tab bar)**: full-canvas reading and drafting for long reports, math, and diagrams. When an agent first registers on an idle, focused terminal, Scratchpad opens automatically (toggleable under **Settings → Agent**).
 
 - **Rich causal timeline**: renders GFM tables, LaTeX math (`$...$` / `$$...$$`), vector Mermaid diagrams, and local images (with zoomable lightbox) natively on the GPU. Consecutive AI notes within the same turn automatically merge into one timeline step.
-- **Submission safety (`TargetGuard`)**:
-  - Unbound terminals clearly label the button **Send to Terminal**; use **Insert only** (`⌘ Shift Enter` / `Ctrl Shift Enter`) to inspect before pressing Enter.
+- **Safe unbound defaults & empty-state onboarding (`TargetGuard`)**:
+  - When no Agent is bound to the tab, the empty Scratchpad exposes direct **Inject setup prompt** / **Copy prompt** actions, and `⌘ Enter` / `Ctrl Enter` safely defaults to **Insert only** (leaving `⇧ ⌘ Enter` / `Ctrl Shift Enter` for **Insert & run**) so prose drafts never execute unexpectedly in a raw shell.
+  - Once an Agent is bound, `⌘ Enter` / `Ctrl Enter` sends and submits (**Send to Agent**) while `⇧ ⌘ Enter` / `Ctrl Shift Enter` stays **Insert only**.
   - Drafts exceeding `2,048` UTF-8 bytes—or multiline drafts when bracketed paste is disabled—automatically save to a temporary Markdown file and paste its path instead.
   - Remote staging and delayed Enter are guarded by immutable `TargetGuard` tokens: switching tabs, typing, or resetting the shell cancels delayed Enter silently so input never leaks to the wrong target.
 - **Cross-terminal conversation recovery (Protocol 16)**: when an agent provides a stable `agent_session_id`, resuming that conversation on the same host brings back its draft, history, pinned items, and attachment refs (archived per `sha256(host \0 conversation)`; anonymous PTYs never touch disk).
@@ -50,9 +55,9 @@ Supported `--prefs-format` schemas: `auto`, `inject-steps`, `additional-context`
 
 ---
 
-## Live Reply Preferences (`PREFS.md`)
+## Live Reply Preferences (`PREFS.md`) & Dedicated Agent Settings
 
-Edit your preferred response style and review checklist in Retty Desktop; `PrefsStore` atomically syncs it to `$RETTY_PREFS` on every managed host:
+Manage auto-open Scratchpad, Agent Skill setup, global reply preferences, and registered Agents together under **Settings → Agent**. Editing your preferred response style and review checklist atomically syncs `$RETTY_PREFS` to every managed host via `PrefsStore`:
 
 - Agents wired to `retty hook turn` receive updated preferences immediately on the next turn without restarting.
 - Scripts or manual workflows can read it anytime via `retty prefs`.
@@ -80,7 +85,7 @@ retty cancel <TRANSFER_ID>
 retty inbox --json
 ```
 
-- **Desktop to remote**: choose a machine and files under **Tools → Inbox** (`rsync` preferred, falling back to `scp` and direct SSH stream; `4 GiB` per-file cap; received files are never auto-opened or executed).
+- **Desktop to remote & GUI path fetch**: choose a machine and files under **Tools → Transfers** (`rsync` preferred, falling back to `scp` and direct SSH stream; `4 GiB` per-file cap; received files are never auto-opened or executed). Click **Fetch path** at the top of Transfers to pull any remote or local file path directly into Inbox without typing `retty send`.
 - **Flow control**: file downloads run on a paced data channel separate from interactive terminal I/O.
 
 ---

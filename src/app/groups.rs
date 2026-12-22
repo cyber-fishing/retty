@@ -372,6 +372,51 @@ impl AppState {
         }
     }
 
+    /// Moves a tab (or its entire split group) one visible tab slot left (`-1`) or right (`+1`),
+    /// respecting the pinned/unpinned boundary.
+    pub fn move_tab_unit(&mut self, id: usize, dir: isize) -> bool {
+        if dir == 0 {
+            return false;
+        }
+        let Some(view) = self.pages.get(&self.config.active_page_id) else {
+            return false;
+        };
+        let unit_id = view.group_of(id).map_or(id, |g| g.focus);
+        let units = view.units();
+        let Some(pos) = units.iter().position(|&u| u == unit_id) else {
+            return false;
+        };
+        let Some(next_pos) = pos.checked_add_signed(dir) else {
+            return false;
+        };
+        if next_pos >= units.len() {
+            return false;
+        }
+        if self.tab_group_pinned(units[pos]) != self.tab_group_pinned(units[next_pos]) {
+            return false;
+        }
+        let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {
+            return false;
+        };
+        let mut blocks: Vec<Vec<usize>> = units
+            .iter()
+            .map(|&u| {
+                if let Some(group) = view.group_of(u) {
+                    view.tabs
+                        .iter()
+                        .copied()
+                        .filter(|t| group.members.contains(t))
+                        .collect()
+                } else {
+                    vec![u]
+                }
+            })
+            .collect();
+        blocks.swap(pos, next_pos);
+        view.tabs = blocks.into_iter().flatten().collect();
+        true
+    }
+
     /// Tab drops only pair independent tabs. Already grouped tabs are never stolen.
     pub fn drop_tab(&mut self, id: usize, window_x: f32) {
         let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {

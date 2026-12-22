@@ -250,7 +250,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
             if state
                 .tab_drag
                 .as_ref()
-                .is_some_and(|d| d.terminal == id && d.dy > TAB_DROP_DISTANCE)
+                .is_some_and(|d| d.terminal == id && !d.reordered && d.dy > TAB_DROP_DISTANCE)
             {
                 0.55
             } else {
@@ -260,19 +260,38 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
         .on_press(move |s: &mut AppState| s.activate_terminal(id))
         .on_secondary_press(move |s: &mut AppState, _, _| s.open_terminal_menu(id))
         .on_drag(move |s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+            const TAB_REORDER_STEP: f32 = 56.;
             let [window_x, _] = drag.window_point();
             match drag.phase {
                 Phase::Down => {
                     s.tab_drag = Some(TabDrag {
                         terminal: id,
+                        anchor_x: window_x,
                         window_x,
                         dy: 0.,
-                    })
+                        reordered: false,
+                    });
                 }
                 Phase::Move => {
+                    let mut step = 0isize;
                     if let Some(d) = s.tab_drag.as_mut() {
                         d.window_x = window_x;
-                        d.dy = drag.dy
+                        d.dy = drag.dy;
+                        if d.dy.abs() <= TAB_DROP_DISTANCE {
+                            let dx = window_x - d.anchor_x;
+                            if dx >= TAB_REORDER_STEP {
+                                step = 1;
+                            } else if dx <= -TAB_REORDER_STEP {
+                                step = -1;
+                            }
+                        }
+                    }
+                    if step != 0
+                        && s.move_tab_unit(id, step)
+                        && let Some(d) = s.tab_drag.as_mut()
+                    {
+                        d.anchor_x = window_x;
+                        d.reordered = true;
                     }
                 }
                 Phase::Up => {
@@ -280,7 +299,11 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
                     if drag.cancelled() {
                         return;
                     }
-                    if dropped.is_some_and(|d| d.dy > TAB_DROP_DISTANCE) {
+                    if dropped.as_ref().is_some_and(|d| d.reordered) {
+                        tx.animated();
+                        s.activate_terminal(id);
+                        s.save();
+                    } else if dropped.is_some_and(|d| d.dy > TAB_DROP_DISTANCE) {
                         s.drop_tab(id, window_x)
                     } else if drag.dx.abs() < 4. && drag.dy.abs() < 4. {
                         tx.animated();
@@ -1002,8 +1025,13 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
 
 pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
     let preview = state.link_preview()?;
-    let max_w = (state.main_width * 0.45).clamp(140., 420.);
-    let bottom = (ui.panel.height - TITLEBAR_HEIGHT - 34.).max(8.);
+    let has_net_footer = state
+        .visible_ids()
+        .iter()
+        .any(|&vid| state.show_network_badge_for_pane(vid));
+    let max_w = (state.main_width - 24.).clamp(96., 420.);
+    let bottom =
+        (ui.panel.height - TITLEBAR_HEIGHT - if has_net_footer { 64. } else { 34. }).max(8.);
     Some(
         row()
             .key("link-preview-pill")
