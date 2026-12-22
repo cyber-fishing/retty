@@ -28,6 +28,87 @@ pub(super) fn titles(state: &AppState) -> std::collections::HashMap<usize, Strin
     crate::tab_title::titles(&entries)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SignalBadge {
+    Working,
+    Done,
+    Network,
+    Error,
+    Blocked,
+}
+
+pub(crate) fn signal_badge_for(
+    state: &AppState,
+    ids: impl Iterator<Item = usize>,
+) -> Option<SignalBadge> {
+    ids.filter_map(|id| {
+        let mut best: Option<SignalBadge> = None;
+        #[cfg(unix)]
+        if let Some((seq, status)) = state.session(id)?.program_signal() {
+            use retty_daemon::program::State;
+            let seen = state.signals_seen.get(&id) == Some(&seq);
+            let badge = match status {
+                State::Done if seen => None,
+                State::Error if seen => None,
+                State::Working if state.focused_id() == Some(id) => None,
+                State::Working => Some(SignalBadge::Working),
+                State::Done => Some(SignalBadge::Done),
+                State::Error => Some(SignalBadge::Error),
+                State::Blocked => Some(SignalBadge::Blocked),
+            };
+            best = best.max(badge);
+        }
+        if let Some(run_state) = state.agent_run_state(id) {
+            use crate::scratchpad::AgentRunState;
+            let badge = match run_state {
+                AgentRunState::Blocked => Some(SignalBadge::Blocked),
+                AgentRunState::Working if state.focused_id() != Some(id) => {
+                    Some(SignalBadge::Working)
+                }
+                AgentRunState::Done
+                    if state.focused_id() != Some(id)
+                        && state
+                            .notify_core
+                            .active_alerts()
+                            .iter()
+                            .any(|a| a.session_id == id) =>
+                {
+                    Some(SignalBadge::Done)
+                }
+                _ => None,
+            };
+            best = best.max(badge);
+        }
+        if state.focused_id() != Some(id)
+            && state
+                .notify_core
+                .active_alerts()
+                .iter()
+                .any(|a| a.session_id == id && a.kind == crate::core::notify::AlertKind::Error)
+        {
+            best = best.max(Some(SignalBadge::Error));
+        }
+        if state.tab_has_network_anomaly(id) {
+            best = best.max(Some(SignalBadge::Network));
+        }
+        best
+    })
+    .max()
+}
+
+fn signal_visuals(
+    ui: &Ui,
+    status: SignalBadge,
+) -> (&'static rune::Icon, rune::Color, &'static str) {
+    match status {
+        SignalBadge::Blocked => (&CIRCLE_HELP, ui.warning, tr!(ui, "program.blocked")),
+        SignalBadge::Error => (&ALERT, ui.danger, tr!(ui, "program.error")),
+        SignalBadge::Network => (&UNPLUG, ui.warning, tr!(ui, "program.networkAnomaly")),
+        SignalBadge::Done => (&CHECK, ui.online, tr!(ui, "program.done")),
+        SignalBadge::Working => unreachable!(),
+    }
+}
+
 // One small cue per destination, including grouped tabs. The program chooses
 // its state, but all icon shapes and wording are owned by the desktop.
 pub(super) fn signal(
@@ -36,68 +117,8 @@ pub(super) fn signal(
     ids: impl Iterator<Item = usize>,
     key: String,
 ) -> Option<El> {
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum Badge {
-        Working,
-        Done,
-        Error,
-        Blocked,
-    }
-    let status = ids
-        .filter_map(|id| {
-            let mut best: Option<Badge> = None;
-            #[cfg(unix)]
-            if let Some((seq, status)) = state.session(id)?.program_signal() {
-                use retty_daemon::program::State;
-                let seen = state.signals_seen.get(&id) == Some(&seq);
-                let badge = match status {
-                    State::Done if seen => None,
-                    State::Error if seen => None,
-                    State::Working if state.focused_id() == Some(id) => None,
-                    State::Working => Some(Badge::Working),
-                    State::Done => Some(Badge::Done),
-                    State::Error => Some(Badge::Error),
-                    State::Blocked => Some(Badge::Blocked),
-                };
-                best = best.max(badge);
-            }
-            if let Some(run_state) = state.agent_run_state(id) {
-                use crate::scratchpad::AgentRunState;
-                let badge = match run_state {
-                    AgentRunState::Blocked => Some(Badge::Blocked),
-                    AgentRunState::Working if state.focused_id() != Some(id) => {
-                        Some(Badge::Working)
-                    }
-                    AgentRunState::Done
-                        if state.focused_id() != Some(id)
-                            && state
-                                .notify_core
-                                .active_alerts()
-                                .iter()
-                                .any(|a| a.session_id == id) =>
-                    {
-                        Some(Badge::Done)
-                    }
-                    _ => None,
-                };
-                best = best.max(badge);
-            }
-            if state.focused_id() != Some(id)
-                && state
-                    .notify_core
-                    .active_alerts()
-                    .iter()
-                    .any(|a| a.session_id == id && a.kind == crate::core::notify::AlertKind::Error)
-            {
-                best = best.max(Some(Badge::Error));
-            }
-            if state.tab_has_network_anomaly(id) {
-                best = best.max(Some(Badge::Error));
-            }
-            best
-        })
-        .max()?;
-    if status == Badge::Working {
+    let status = signal_badge_for(state, ids)?;
+    if status == SignalBadge::Working {
         return Some(
             spinner(ui, 13., ui.accent)
                 .key(key)
@@ -105,12 +126,7 @@ pub(super) fn signal(
                 .help(tr!(ui, "program.working")),
         );
     }
-    let (icon, color, label) = match status {
-        Badge::Blocked => (&INFO, ui.warning, tr!(ui, "program.blocked")),
-        Badge::Error => (&ALERT, ui.warning, tr!(ui, "program.error")),
-        Badge::Done => (&CHECK, ui.online, tr!(ui, "program.done")),
-        Badge::Working => unreachable!(),
-    };
+    let (icon, color, label) = signal_visuals(ui, status);
     Some(symbol(icon, 13., color).key(key).label(label).help(label))
 }
 
@@ -167,7 +183,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     ) {
         indicator
     } else if members.iter().any(|&member| state.tab_has_bell(member)) {
-        let mut bell = dot(ui.online).key(format!("tab-bell-{id}"));
+        let mut bell = dot(ui.accent).key(format!("tab-bell-{id}"));
         if !ui.reduce_motion {
             bell = bell.cycle(BREATHE_CYCLE);
         }
@@ -866,4 +882,150 @@ pub(super) fn link_preview(ui: &Ui, state: &AppState) -> Option<El> {
                     .color(ui.muted),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_badges_have_clear_precedence_and_distinct_visuals() {
+        assert!(SignalBadge::Blocked > SignalBadge::Error);
+        assert!(SignalBadge::Error > SignalBadge::Network);
+        assert!(SignalBadge::Network > SignalBadge::Done);
+        assert!(SignalBadge::Done > SignalBadge::Working);
+
+        let state = AppState::with_config(crate::config::AppConfig::default());
+        let panel = PanelLayout {
+            chrome: rune::ChromeInsets::default(),
+            width: 1280.0,
+            height: 800.0,
+            short: false,
+        };
+        for dark in [true, false] {
+            let ui = Ui::new(&state, dark, panel);
+            let (blk_icon, blk_color, blk_label) = signal_visuals(&ui, SignalBadge::Blocked);
+            let (err_icon, err_color, err_label) = signal_visuals(&ui, SignalBadge::Error);
+            let (net_icon, net_color, net_label) = signal_visuals(&ui, SignalBadge::Network);
+            let (done_icon, done_color, done_label) = signal_visuals(&ui, SignalBadge::Done);
+
+            assert_eq!(blk_icon.name, CIRCLE_HELP.name);
+            assert_eq!(err_icon.name, ALERT.name);
+            assert_eq!(net_icon.name, UNPLUG.name);
+            assert_eq!(done_icon.name, CHECK.name);
+
+            assert_eq!(blk_color, ui.warning);
+            assert_eq!(err_color, ui.danger);
+            assert_eq!(net_color, ui.warning);
+            assert_eq!(done_color, ui.online);
+            assert_ne!(blk_color, err_color);
+
+            assert_ne!(blk_label, err_label);
+            assert_ne!(err_label, net_label);
+            assert_ne!(net_label, done_label);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_badge_for_separates_network_from_error_and_respects_precedence() {
+        use crate::core::network_mode::NetworkShareMode;
+        use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
+        use crate::network_state::{
+            CachedTerminalNet, HelperDeployStatus, TerminalNetCapability, TerminalNetDriver,
+            TerminalNetHealth, TerminalNetRequested, TerminalNetworkInfo,
+        };
+
+        let mut cfg = crate::config::AppConfig::default();
+        let mut machine = crate::config::Machine::ssh("gpu-box", "gpu-box.invalid");
+        machine.share_network = true;
+        machine.network_share_mode = NetworkShareMode::Auto;
+        let host = machine.id.clone();
+        let page = crate::config::WorkPage::new("work", &machine);
+        let page_id = page.id.clone();
+        cfg.active_page_id = page_id.clone();
+        cfg.upsert_machine(machine);
+        cfg.pages.push(page);
+
+        let mut state = AppState::with_config(cfg);
+        let s1 = crate::terminal::TerminalSession::pending(
+            1,
+            page_id.clone(),
+            "/tmp".into(),
+            "ssh".into(),
+            None,
+        );
+        let s2 = crate::terminal::TerminalSession::pending(
+            2,
+            page_id.clone(),
+            "/tmp".into(),
+            "ssh".into(),
+            None,
+        );
+        state.sessions.push(s1);
+        state.sessions.push(s2);
+        let view = state.pages.entry(page_id.clone()).or_default();
+        view.tabs = vec![1, 2];
+        view.active = Some(1);
+
+        // Background tab 2 has stale upstream network anomaly -> Network badge (not Error).
+        state.net_ui.session_meta.insert(
+            2,
+            CachedTerminalNet {
+                info: TerminalNetworkInfo {
+                    requested: TerminalNetRequested::EnvOnly,
+                    actual_driver: TerminalNetDriver::Env,
+                    health: TerminalNetHealth::Working,
+                    capability: TerminalNetCapability::DualStack,
+                    reason: None,
+                    upstream_port: Some(21000),
+                    upstream_generation: 1,
+                    cgroup_id: None,
+                },
+                helper_generation: 0,
+            },
+        );
+        state.net_ui.helper.entry(host).or_default().status = HelperDeployStatus::Missing;
+        assert_eq!(
+            signal_badge_for(&state, [2].into_iter()),
+            Some(SignalBadge::Network)
+        );
+
+        // Seed baseline then transition unfocused tab 2 to Error -> Error outranks Network.
+        state.notify_core.step(
+            NotifyEvent::FocusChanged {
+                window_focused: true,
+                focused_session: Some(1),
+            },
+            1.0,
+        );
+        state.notify_core.step(
+            NotifyEvent::SessionObserved(SessionSignalSnapshot {
+                session_id: 2,
+                page_id: page_id.clone(),
+                machine_name: "gpu-box".into(),
+                tab_title: "ssh".into(),
+                agent_name: None,
+                activity: SessionActivity::Working,
+                bell_count: 0,
+            }),
+            1.5,
+        );
+        state.notify_core.step(
+            NotifyEvent::SessionObserved(SessionSignalSnapshot {
+                session_id: 2,
+                page_id,
+                machine_name: "gpu-box".into(),
+                tab_title: "ssh".into(),
+                agent_name: None,
+                activity: SessionActivity::Error,
+                bell_count: 0,
+            }),
+            2.0,
+        );
+        assert_eq!(
+            signal_badge_for(&state, [2].into_iter()),
+            Some(SignalBadge::Error)
+        );
+    }
 }

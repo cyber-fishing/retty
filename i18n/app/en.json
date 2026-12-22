@@ -445,6 +445,7 @@
   "program.blocked": "Waiting for input",
   "program.done": "Done",
   "program.error": "Program error",
+  "program.networkAnomaly": "Network issue",
   "program.working": "Working",
   "restore.recreated.one": "Recreated {{count}} terminal",
   "restore.recreated.other": "Recreated {{count}} terminals",

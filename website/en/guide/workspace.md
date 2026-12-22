@@ -56,14 +56,15 @@ Splits in Retty are dynamic combinations of existing tabs rather than rigid cont
 
 ### Page, Tab & Machine Status Badges
 
-Inactive sidebar pages and top tabs share a prioritized status cue (`Blocked > Error > Done > Working`; only the highest-priority badge is shown):
+Inactive sidebar pages, the `⌘K` page overview, and top tabs share a 5-level prioritized status cue (`Blocked > Error > Network > Done > Working`; only the highest-priority badge is shown), aligned with Notification Center colors:
 
 | Location | Visual cue | Meaning | Cleared when |
 | --- | --- | --- | --- |
 | Page row / Tab | Violet spinner | Background session or agent is running (`Working`) | Focused or finished |
-| Page row / Tab | Green check | Background task or agent reply finished (`Done`, unread) | Session is focused |
-| Page row / Tab | Amber warning triangle | Program error (`Error`) or session network anomaly | Seen or recovered |
-| Page row / Tab | Amber info circle | Program or agent blocked awaiting user input/approval (`Blocked`, highest priority) | User responds, work resumes, or cleared |
-| Tab only | Pulsing green dot | Unfocused tab received terminal `BEL` | Tab is focused |
+| Page row / Tab | Green check (`✓`) | Background task or agent reply finished (`Done`, unread) | Session is focused |
+| Page row / Tab | Amber unplug icon | Session remote proxy or network channel anomaly (`Network`) | Recovered or terminal recreated |
+| Page row / Tab | Red warning triangle (`!`) | Program error (`Error`) | Seen or recovered |
+| Page row / Tab | Amber question circle (`?`) | Program or agent blocked awaiting user input/approval (`Blocked`, highest priority) | User responds, work resumes, or cleared |
+| Tab only | Pulsing violet dot | Unfocused tab received terminal `BEL` | Tab is focused |
 | Tab only | Solid amber dot | Session exited, disconnected, or missing (not connecting) | Rebuilt or closed |
 | Sidebar machine row | Green / Amber / Red / Gray dot | Online (`<200ms`) / Connecting or high RTT (`≥200ms`) / Timeout or unreachable / No live terminals | Updated live by probes |
