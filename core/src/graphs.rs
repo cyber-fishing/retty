@@ -1264,5 +1264,176 @@ pub fn architecture_mermaid_blocks() -> Vec<(&'static str, String)> {
         ("recovery_core", recovery_core_graph().to_mermaid()),
         ("overlay_core", overlay_core_graph().to_mermaid()),
         ("network_mode", network_mode_graph().to_mermaid()),
+        ("freeze_core", freeze_core_graph().to_mermaid()),
     ]
+}
+
+// ---------------------------------------------------------------------------
+// 9. FreezeCore: Agent-First Workspace Freeze / Thaw Graph
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FreezeNode {
+    Idle,
+    Confirming,
+    Draining,
+    Frozen,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FreezeEdge {
+    BeginFreeze,
+    CancelFreeze,
+    ConfirmFreeze,
+    CommitSucceeded,
+    CommitFailedCorrupt,
+    ThawOrDismiss,
+    LoadHealthyOrEmergency,
+    LoadCorruptSnapshot,
+    RepairCleared,
+}
+
+pub const ALL_FREEZE_EDGES: [FreezeEdge; 9] = [
+    FreezeEdge::BeginFreeze,
+    FreezeEdge::CancelFreeze,
+    FreezeEdge::ConfirmFreeze,
+    FreezeEdge::CommitSucceeded,
+    FreezeEdge::CommitFailedCorrupt,
+    FreezeEdge::ThawOrDismiss,
+    FreezeEdge::LoadHealthyOrEmergency,
+    FreezeEdge::LoadCorruptSnapshot,
+    FreezeEdge::RepairCleared,
+];
+
+pub fn freeze_core_graph() -> GraphSpec<FreezeNode, FreezeEdge> {
+    GraphSpec {
+        name: "FreezeCore",
+        nodes: vec![
+            NodeSpec {
+                node: FreezeNode::Idle,
+                label: "Idle",
+                allowed_writes: &[StoreKind::LocalUi],
+                forbidden_writes: &[
+                    StoreKind::DeskConfig,
+                    StoreKind::PtyBytes,
+                    StoreKind::RemoteNetwork,
+                ],
+            },
+            NodeSpec {
+                node: FreezeNode::Confirming,
+                label: "Confirming",
+                allowed_writes: &[StoreKind::LocalUi],
+                forbidden_writes: &[
+                    StoreKind::DeskConfig,
+                    StoreKind::PtyBytes,
+                    StoreKind::RemoteNetwork,
+                ],
+            },
+            NodeSpec {
+                node: FreezeNode::Draining,
+                label: "Draining",
+                allowed_writes: &[
+                    StoreKind::LocalUi,
+                    StoreKind::DeskConfig,
+                    StoreKind::PtyBytes,
+                    StoreKind::RemoteNetwork,
+                ],
+                forbidden_writes: &[StoreKind::DeskScratchpadArchive, StoreKind::DeskInbox],
+            },
+            NodeSpec {
+                node: FreezeNode::Frozen,
+                label: "Frozen",
+                allowed_writes: &[
+                    StoreKind::LocalUi,
+                    StoreKind::DeskConfig,
+                    StoreKind::PtyBytes,
+                    StoreKind::RemoteNetwork,
+                ],
+                forbidden_writes: &[StoreKind::DeskScratchpadArchive, StoreKind::DeskInbox],
+            },
+            NodeSpec {
+                node: FreezeNode::Blocked,
+                label: "Blocked",
+                allowed_writes: &[StoreKind::LocalUi],
+                forbidden_writes: &[
+                    StoreKind::DeskConfig,
+                    StoreKind::PtyBytes,
+                    StoreKind::RemoteNetwork,
+                ],
+            },
+        ],
+        edges: vec![
+            EdgeSpec {
+                from: FreezeNode::Idle,
+                edge: FreezeEdge::BeginFreeze,
+                label: "BeginFreeze -> Confirming checklist",
+                to: FreezeNode::Confirming,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: FreezeNode::Idle,
+                edge: FreezeEdge::LoadHealthyOrEmergency,
+                label: "LoadSnapshot(Ok) / EmergencyCommitted",
+                to: FreezeNode::Frozen,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: FreezeNode::Idle,
+                edge: FreezeEdge::LoadCorruptSnapshot,
+                label: "LoadSnapshot(Err) -> refuse overwrite",
+                to: FreezeNode::Blocked,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: FreezeNode::Confirming,
+                edge: FreezeEdge::CancelFreeze,
+                label: "CancelFreeze -> Idle",
+                to: FreezeNode::Idle,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: FreezeNode::Confirming,
+                edge: FreezeEdge::ConfirmFreeze,
+                label: "ConfirmFreeze -> graceful SIGTERM/SIGHUP drain",
+                to: FreezeNode::Draining,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: FreezeNode::Draining,
+                edge: FreezeEdge::CancelFreeze,
+                label: "CancelFreeze -> abort before commit",
+                to: FreezeNode::Idle,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: FreezeNode::Draining,
+                edge: FreezeEdge::CommitSucceeded,
+                label: "AllDrained/CommitNow + CommitResult(Ok)",
+                to: FreezeNode::Frozen,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: FreezeNode::Draining,
+                edge: FreezeEdge::CommitFailedCorrupt,
+                label: "CommitResult(Err) -> Blocked",
+                to: FreezeNode::Blocked,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: FreezeNode::Frozen,
+                edge: FreezeEdge::ThawOrDismiss,
+                label: "Thaw (restore env + resume) / Dismiss -> Archive",
+                to: FreezeNode::Idle,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: FreezeNode::Blocked,
+                edge: FreezeEdge::RepairCleared,
+                label: "RepairCleared / LoadSnapshot(Ok(None))",
+                to: FreezeNode::Idle,
+                is_fault: false,
+            },
+        ],
+    }
 }

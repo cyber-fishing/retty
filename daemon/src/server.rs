@@ -613,7 +613,7 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         Request::RegisterAgent { profile, ensure } => {
             let live = running_sessions(state).await?;
             let state = state.clone();
-            let registered = blocking(move || state.agents.upsert(profile, ensure, &live)).await?;
+            let registered = blocking(move || state.agents.upsert(*profile, ensure, &live)).await?;
             Response::Agent(registered)
         }
         Request::Agents { watch: false } => active_agents(state).await?,
@@ -812,6 +812,10 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
                 (state.sessions.lock().unwrap().remove(&id)).ok_or_else(|| not_found(id))?;
             session.close();
             forget_agent(state, id).await;
+            Response::Ack
+        }
+        Request::Signal { id, signal } => {
+            find(state, id)?.signal(signal);
             Response::Ack
         }
         Request::Interval { .. } | Request::Credit => {

@@ -44,6 +44,7 @@ mod queries;
 mod render;
 mod scratchpad;
 mod shortcuts;
+mod shutdown;
 #[cfg(unix)]
 use retty_daemon::shell;
 #[cfg(not(unix))]

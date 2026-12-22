@@ -49,8 +49,25 @@ When a local computer or remote server actually reboots, OS processes and PTYs a
   - Remote tabs reported as `Missing` after a server reboot rebuild **in place**—preserving tab order, split group slot, custom title/pin state, and last directory—via the bottom **Rebuild** button (or automatically when you opt into **Auto-rebuild remote sessions after reboot** in **Settings → Behavior**).
 - **Tier 2 (explicit, opt-in process resume)**:
   - **Per-tab reboot command**: right-click a tab → **Rename tab** to set an optional single-line **Reboot resume command** (e.g. `tmux attach || tmux`, ≤512 bytes, control characters rejected).
-  - **Agent self-reported `resume_cmd`**: Protocol 16 agents can report a single-line resume command via `retty register --resume-cmd` or canonical `resume_cmd` / `resumeCommand` hook payloads.
+  - **Agent self-reported `resume_cmd`**: Protocol 16/17 agents can report a single-line resume command via `retty register --resume-cmd` or canonical `resume_cmd` / `resumeCommand` hook payloads.
   - **Manual one-click by default**: after reboot recreation, Retty displays a non-intrusive bottom **Resume / Dismiss** pill. Enable **Auto-run saved resume commands** in **Settings → Behavior** if you prefer automatic launch.
+
+### Agent-First Graceful Freeze & One-Click Thaw
+
+Before shutting down your workstation or rebooting a remote server for maintenance, trigger **Freeze** to snapshot live Agent environments and stop processes cleanly:
+
+- **How to trigger**:
+  - **Desktop UI**: open `⌘K` / `Ctrl K` → **Freeze workspace before shutdown**, or right-click any local/remote machine in the sidebar → **Freeze machine before reboot**;
+  - **CLI**: run `retty freeze [--timeout 8] [--force]` before reboot and `retty thaw [--no-resume] [--json]` afterward;
+  - **OS shutdown fallback**: on Linux desktops, Retty listens to `systemd-logind`'s `PrepareForShutdown` signal to commit an emergency `freeze.json` if you forget to freeze manually.
+- **Accurate env/PATH capture with strict secret redaction**:
+  - Because `retty hook` / `retty register` executes as a child of the running Agent, it captures the Agent's real `cwd` and non-sensitive runtime env delta (`path_prepend` such as `.venv/bin`, `VIRTUAL_ENV`, `CONDA_PREFIX`, `KUBECONFIG`, plus optional hook payload `"env": {...}`);
+  - Credential-like keys (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`, `*PRIVATE*`, `*COOKIE*`, `JWT`, `BEARER`, `DATABASE_URL`), `RETTY_*` internals, ephemeral proxy ports, and session-transient vars are **never written to disk**.
+- **Graceful stop without silent `SIGKILL`**:
+  - The Freeze sheet highlights any `Working`/`Blocked` Agents so you can wait or skip them; confirming sends `SIGTERM` to Agents and `SIGHUP` to idle shells. If a process does not exit within the grace period, Retty prompts (**Wait +8s / Save snapshot now / Cancel**) instead of force-killing.
+- **One-click Thaw**:
+  - **Agent tabs**: recreate in place, inject restored env vars & `PATH` entries, launch `resume_cmd`, and automatically reconnect Protocol 16 Scratchpad timelines & drafts;
+  - **Plain tabs**: recreate at saved `cwd` and display a clean **Restored from freeze** notice pill (dismisses on click or typing) without guessing or replaying arbitrary commands.
 
 ---
 

@@ -20,9 +20,9 @@ use crate::agents::{
     validate_resume_cmd,
 };
 use crate::capture::{
-    clamp_body, clamp_prompt, extract_conversation_id, extract_hook_run_state, extract_resume_cmd,
-    has_explicit_user_input, infer_capture_title, is_subagent_hook_event, parse_hook_payload,
-    post_if_new, read_hook_input,
+    clamp_body, clamp_prompt, extract_conversation_id, extract_hook_cwd, extract_hook_env,
+    extract_hook_run_state, extract_resume_cmd, has_explicit_user_input, infer_capture_title,
+    is_subagent_hook_event, parse_hook_payload, post_if_new, read_hook_input,
 };
 use crate::client::Client;
 use crate::notes::sanitize_title;
@@ -470,10 +470,10 @@ pub(crate) fn execute_hook(
             run_state,
             emit_prefs: maybe_prefs,
         } => {
-            let payload_resume = payload_val
-                .as_ref()
-                .and_then(Value::as_object)
-                .and_then(extract_resume_cmd);
+            let payload_obj = payload_val.as_ref().and_then(Value::as_object);
+            let payload_resume = payload_obj.and_then(extract_resume_cmd);
+            let payload_cwd = payload_obj.and_then(extract_hook_cwd);
+            let payload_env = payload_obj.and_then(extract_hook_env);
             let _ = execute_ensure(
                 args,
                 sock,
@@ -482,6 +482,8 @@ pub(crate) fn execute_hook(
                 if_unbound,
                 run_state,
                 payload_resume,
+                payload_cwd,
+                payload_env,
             );
             match maybe_prefs {
                 Some(format) => emit_prefs(args, sock, format, payload_val.as_ref()),
@@ -512,6 +514,7 @@ fn emit_prefs(
     format_prefs_hook_output(&prefs, format, args.event_override.as_deref(), payload_val)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ensure(
     args: &HookArgs,
     socket: &Path,
@@ -520,6 +523,8 @@ fn execute_ensure(
     if_unbound: bool,
     run_state: AgentRunState,
     payload_resume: Option<String>,
+    payload_cwd: Option<String>,
+    payload_env: Option<std::collections::BTreeMap<String, String>>,
 ) -> io::Result<()> {
     let mut client = Client::connect(socket)?;
     let info = client.hello()?;
@@ -559,6 +564,19 @@ fn execute_ensure(
         .clone()
         .or(payload_resume)
         .or_else(|| same_pty.and_then(|a| a.resume_cmd.clone()));
+    let cwd = args
+        .cwd_override
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or(payload_cwd)
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .or_else(|| same_pty.and_then(|a| a.cwd.clone()));
+    let runtime_env = crate::freeze::capture_current_runtime_env(payload_env.as_ref())
+        .or_else(|| same_pty.and_then(|a| a.runtime_env.clone()));
     let capabilities = if !args.capabilities.is_empty() {
         args.capabilities.clone()
     } else if let Some(prev) = same_pty
@@ -590,6 +608,8 @@ fn execute_ensure(
         checks,
         run_state: Some(run_state),
         resume_cmd,
+        cwd,
+        runtime_env,
         updated_at: now_secs(),
     }
     .sanitize_and_validate()?;
@@ -1052,6 +1072,8 @@ mod tests {
                     }],
                     run_state: None,
                     resume_cmd: None,
+                    cwd: None,
+                    runtime_env: None,
                     updated_at: 1,
                 },
                 false,

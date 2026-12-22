@@ -1,6 +1,6 @@
 //! A PTY-backed shell owned by the daemon. Output is parsed continuously, attached or not.
 use crate::events::Events;
-use crate::protocol::{Frame, SessionId, SessionInfo, Size, Status};
+use crate::protocol::{Frame, SessionId, SessionInfo, SessionSignal, Size, Status};
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -531,6 +531,38 @@ impl Session {
             term.info.size = size;
         });
         Ok(())
+    }
+
+    /// Delivers a graceful POSIX signal to the session without ever scheduling a forced `SIGKILL`.
+    pub(crate) fn signal(&self, sig: SessionSignal) {
+        if self.reaped.load(Ordering::SeqCst) || self.info().status != Status::Running {
+            return;
+        }
+        let posix = match sig {
+            SessionSignal::SigTerm => Signal::SIGTERM,
+            SessionSignal::SigHup => Signal::SIGHUP,
+            SessionSignal::SigInt => Signal::SIGINT,
+        };
+        let shell_pid = Pid::from_raw(self.info().pid as i32);
+        if matches!(sig, SessionSignal::SigTerm | SessionSignal::SigInt)
+            && let Some(pgid) = lock(&self.master).process_group_leader().filter(|&p| p > 0)
+        {
+            let target = Pid::from_raw(pgid);
+            if target != shell_pid {
+                let _ = killpg(target, posix);
+                let _ = kill(shell_pid, Signal::SIGHUP);
+                return;
+            }
+            // Interactive shells ignore SIGTERM per POSIX; deliver SIGHUP so an idle shell
+            // flushes history and exits cleanly when no foreground child is running.
+            if sig == SessionSignal::SigTerm {
+                let _ = killpg(shell_pid, Signal::SIGHUP);
+                let _ = kill(shell_pid, Signal::SIGHUP);
+                return;
+            }
+        }
+        let _ = killpg(shell_pid, posix);
+        let _ = kill(shell_pid, posix);
     }
 
     /// Hangs up the shell's process group, then kills the shell if it is still alive after a grace period.

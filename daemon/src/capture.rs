@@ -440,6 +440,25 @@ pub(crate) fn extract_resume_cmd(obj: &serde_json::Map<String, Value>) -> Option
     None
 }
 
+/// Extracts an optional `"env": { "KEY": "VALUE", ... }` map from a hook JSON payload.
+pub(crate) fn extract_hook_env(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let map = obj.get("env").and_then(Value::as_object)?;
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in map {
+        if let Some(s) = v.as_str() {
+            out.insert(k.clone(), s.to_owned());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Extracts a working directory path from a hook JSON payload (`cwd` or first `workspace_paths`).
+pub(crate) fn extract_hook_cwd(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    extract_cwd(obj).map(|p| p.to_string_lossy().into_owned())
+}
+
 /// Returns `true` when the hook payload carries a non-empty user prompt.
 pub(crate) fn has_explicit_user_input(obj: &serde_json::Map<String, Value>) -> bool {
     extract_prompt_from_object(obj).is_some()

@@ -49,6 +49,8 @@ impl PadDaemon {
                 checks: vec![],
                 run_state: None,
                 resume_cmd: None,
+                cwd: None,
+                runtime_env: None,
                 updated_at: 0,
             })
             .unwrap();
@@ -727,6 +729,8 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
             }],
             run_state: None,
             resume_cmd: None,
+            cwd: None,
+            runtime_env: None,
             updated_at: 0,
         })
         .unwrap();
@@ -797,6 +801,7 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
             hook_path: None,
             capabilities: vec!["note".into()],
             resume_cmd: None,
+            freeze: None,
             checks: vec![
                 crate::scratchpad::AgentCheck {
                     name: "note_delivery".into(),

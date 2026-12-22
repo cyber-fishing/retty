@@ -4,6 +4,7 @@
 mod commands;
 mod confirm;
 mod forms;
+mod freeze;
 mod icons;
 #[cfg(unix)]
 mod inbox;
@@ -522,7 +523,9 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         chrome.leading = 0.
     }
     let mut overlays = Vec::new();
-    let overlay = if let Some(prompt) = confirm::view(ui, state) {
+    let overlay = if let Some(prompt) = freeze::modal(ui, state) {
+        Some(prompt)
+    } else if let Some(prompt) = confirm::view(ui, state) {
         Some(prompt)
     } else if state.tools_open && matches!(state.panel, Panel::None) {
         Some(drawer(ui, state, drawer_view(ui, state, &mut overlays)))
@@ -556,6 +559,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .motion(Spring::NONE)
         .child(tab_bar(ui, state, sidebar_visible, chrome, bar_width))
+        .children(freeze::banner(ui, state))
         .child(main);
     let mut layout = row()
         .key("layout")

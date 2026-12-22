@@ -46,7 +46,7 @@ retty verify --json
 
 `--prefs-format` 原生适配多种宿主输出契约：`auto`、`inject-steps`、`additional-context`、`plain` 与 `none`。对于不支持钩子的 Agent，可直接按精简 `SKILL.md` 降级使用 `retty register --ensure` 与 `retty note`。
 
-- **重启恢复声明（可选）**：协议 16 支持在 `retty hook` JSON 负载中附带 `resume_cmd` / `resumeCommand`（或通过 `retty register --resume-cmd "<cmd>"` 注册单行恢复命令，≤512 字节且拒绝控制字符）。当主机重启导致 PTY 重建时，Retty 会在终端底部提供一键「恢复」按钮，并在恢复后重新接管原对话草稿本。
+- **重启恢复与关机冻结声明（可选）**：协议 17 支持在 `retty hook` JSON 负载中附带 `resume_cmd` / `resumeCommand`（单行 ≤512 字节且拒绝控制字符）及可选 `"env": {...}` 补充变量（或通过 `retty register --resume-cmd "<cmd>"` 注册）；`retty hook` / `retty register` 同时会自动从 Agent 进程捕获脱敏后的 `cwd` 与 `PATH`/工具链环境增量（凭据类变量绝不落盘）。关机前执行 `retty freeze` 或在桌面端点击「冻结工作区」，重启后一键「解冻工作区」即可原位注入环境、拉起 Agent 并接回原对话草稿本。
 
 ---
 
