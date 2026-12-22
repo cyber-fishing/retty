@@ -707,18 +707,57 @@ pub(super) fn tab_bar(
             move |s, _| s.restore_tab(id),
         ));
     }
+    let avail_w = width - chrome.leading - chrome.trailing;
+    let attention = state.attention_candidates();
+    let notify_unread = state.notify_center.unread_count();
+    if let Some(&(priority, _, _)) = attention.first()
+        && avail_w > 600.
+    {
+        let count = attention.len();
+        let tint = match priority {
+            0 => ui.warning,
+            1 => ui.danger,
+            _ => ui.accent,
+        };
+        let label = tr!(ui, "notify.attentionJump", count = count);
+        bar = bar.child(
+            button(ui, row())
+                .key("top-attention-jump")
+                .role("button")
+                .label(label.clone())
+                .help(tr!(ui, "notify.attentionJumpHelp"))
+                .h(26.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(7.)
+                .fill(tint.alpha(0.14))
+                .border(1., tint.alpha(0.32))
+                .on_press(|s: &mut AppState| {
+                    s.jump_next_attention();
+                })
+                .child(dot(tint))
+                .child(
+                    text(label)
+                        .font(label_font(11.5, 650.))
+                        .color(tint)
+                        .nowrap(),
+                ),
+        );
+    }
     if state.scratchpad_available() {
-        bar = bar.child(tab_view_switch(
-            ui,
-            state,
-            width - chrome.leading - chrome.trailing > 640.,
-        ));
+        bar = bar.child(tab_view_switch(ui, state, avail_w > 640., avail_w >= 680.));
+    }
+    if avail_w > 560. || notify_unread > 0 || !attention.is_empty() {
+        bar = bar.child(notifications_toggle_button(ui, state, notify_unread));
     }
     bar.child(tools_toggle_button(ui, state))
 }
 
-fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool) -> El {
+fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool, show_dock: bool) -> El {
     let sp_open = state.scratchpad_open();
+    let dock_open = !sp_open && state.scratchpad_dock_visible();
+    let term_active = !sp_open && !dock_open;
     let unread = state
         .focused_scratchpad_scope()
         .map_or(0, |scope| state.scratchpad.unread_for(&scope));
@@ -726,7 +765,7 @@ fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool) -> El {
     let mut term_btn = button(ui, row())
         .key("tab-view-terminal")
         .role("tab")
-        .checked(!sp_open)
+        .checked(term_active)
         .label(tr!(ui, "scratchpad.terminalView"))
         .help(tr!(ui, "scratchpad.terminalView"))
         .h(24.)
@@ -734,7 +773,7 @@ fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool) -> El {
         .gap(4.)
         .center_y()
         .radius(6.)
-        .fill(if !sp_open {
+        .fill(if term_active {
             ui.raised
         } else {
             rune::Color::TRANSPARENT
@@ -743,15 +782,48 @@ fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool) -> El {
         .child(symbol(
             &PROMPT,
             12.5,
-            if !sp_open { ui.accent } else { ui.muted },
+            if term_active { ui.accent } else { ui.muted },
         ));
     if show_labels {
         term_btn = term_btn.child(
             text(tr!(ui, "scratchpad.terminalView"))
-                .font(label_font(11.5, if !sp_open { 650. } else { 500. }))
-                .color(if !sp_open { ui.foreground } else { ui.muted }),
+                .font(label_font(11.5, if term_active { 650. } else { 500. }))
+                .color(if term_active { ui.foreground } else { ui.muted }),
         );
     }
+
+    let dock_btn = show_dock.then(|| {
+        let mut btn = button(ui, row())
+            .key("tab-view-dock")
+            .role("tab")
+            .checked(dock_open)
+            .label(tr!(ui, "scratchpad.dockView"))
+            .help(tr!(ui, "scratchpad.dockToggleHelp"))
+            .h(24.)
+            .px(if show_labels { 7. } else { 6. })
+            .gap(4.)
+            .center_y()
+            .radius(6.)
+            .fill(if dock_open {
+                ui.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(|s: &mut AppState| s.open_scratchpad_dock())
+            .child(symbol(
+                &SPLIT,
+                12.5,
+                if dock_open { ui.accent } else { ui.muted },
+            ));
+        if show_labels {
+            btn = btn.child(
+                text(tr!(ui, "scratchpad.dockView"))
+                    .font(label_font(11.5, if dock_open { 650. } else { 500. }))
+                    .color(if dock_open { ui.foreground } else { ui.muted }),
+            );
+        }
+        btn
+    });
 
     let mut sp_btn = button(ui, row())
         .key("tab-view-scratchpad")
@@ -811,7 +883,63 @@ fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool) -> El {
         .fill(ui.field_bg)
         .border(1., ui.hairline)
         .child(term_btn)
+        .children(dock_btn)
         .child(sp_btn)
+}
+
+fn notifications_toggle_button(ui: &Ui, state: &AppState, unread: usize) -> El {
+    let active = state.notifications_open();
+    let ink = if active || unread > 0 {
+        ui.accent
+    } else {
+        ui.body
+    };
+    let label = if unread > 0 {
+        format!("{} · {unread}", tr!(ui, "notify.openDrawer"))
+    } else {
+        tr!(ui, "notify.openDrawer").to_owned()
+    };
+    let badge = (unread > 0).then(|| {
+        row()
+            .key("notifications-badge")
+            .inert()
+            .min_w(16.)
+            .px(4.)
+            .h(16.)
+            .center()
+            .radius(5.5)
+            .fill(ui.accent.alpha(0.18))
+            .child(
+                text(unread.to_string())
+                    .font(label_font(10., 700.))
+                    .color(ui.accent),
+            )
+    });
+    button(ui, row())
+        .key("toggle-notifications")
+        .role("button")
+        .label(label)
+        .help(tr!(ui, "notify.openDrawer"))
+        .h(28.)
+        .min_w(28.)
+        .px(if unread > 0 { 6. } else { 5. })
+        .gap(4.)
+        .center()
+        .radius(7.)
+        .fill(if active {
+            ui.selected_bg
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .on_press(|s: &mut AppState| {
+            if s.notifications_open() {
+                s.close_drawer();
+            } else {
+                s.open_notifications();
+            }
+        })
+        .child(symbol(&BELL, 15., ink))
+        .children(badge)
 }
 
 fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
@@ -824,8 +952,7 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
     let inbox_count = state.inbox.unread() + state.inbox.pending();
     #[cfg(not(unix))]
     let inbox_count = 0usize;
-    let total_badge = inbox_count + state.notify_center.unread_count();
-    let badge = (total_badge > 0).then(|| {
+    let badge = (inbox_count > 0).then(|| {
         row()
             .key("unread-count")
             .inert()
@@ -836,17 +963,18 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
             .radius(5.5)
             .fill(ui.accent.alpha(0.18))
             .child(
-                text(total_badge.to_string())
+                text(inbox_count.to_string())
                     .font(label_font(10.5, 700.))
                     .color(ui.accent),
             )
     });
-    let label = if total_badge > 0 {
-        format!("{toggle_label} · {total_badge}")
+    let label = if inbox_count > 0 {
+        format!("{toggle_label} · {inbox_count}")
     } else {
         toggle_label.to_owned()
     };
-    let ink = if state.tools_open { ui.accent } else { ui.body };
+    let active = state.tools_open && !state.notifications_open();
+    let ink = if active { ui.accent } else { ui.body };
     button(ui, row())
         .key("toggle-tools")
         .role("button")
@@ -857,7 +985,7 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
         .gap(6.)
         .center_y()
         .radius(7.)
-        .fill(if state.tools_open {
+        .fill(if active {
             ui.selected_bg
         } else {
             rune::Color::TRANSPARENT

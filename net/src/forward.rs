@@ -954,6 +954,24 @@ impl ForwardManager {
         host: &str,
         port: u16,
     ) -> io::Result<Mapping> {
+        self.ensure_custom(machine_id, connector, host, port, None, false)
+    }
+
+    /// Returns or creates a mapping for (`machine_id`, `host`, `port`) with an
+    /// optional explicit local port and initial `pinned` state.
+    ///
+    /// When `preferred_local_port` is `Some(lp)`, binds `127.0.0.1:lp` strictly
+    /// (failing with `AddrInUse` if occupied rather than silently choosing an
+    /// ephemeral port) and rejects local self-forwarding loops.
+    pub fn ensure_custom(
+        &self,
+        machine_id: &str,
+        connector: Arc<dyn Connector>,
+        host: &str,
+        port: u16,
+        preferred_local_port: Option<u16>,
+        pinned: bool,
+    ) -> io::Result<Mapping> {
         if port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -961,21 +979,63 @@ impl ForwardManager {
             ));
         }
         let host = host
+            .trim()
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "remote host must not be empty",
+            ));
+        }
+        if let Some(lp) = preferred_local_port {
+            if lp == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "local port must not be 0",
+                ));
+            }
+            if connector.is_local()
+                && lp == port
+                && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "local port cannot match remote loopback port on the local machine",
+                ));
+            }
+        }
         let key = (machine_id.to_string(), host.clone(), port);
         let mut state = lock(&self.inner.state);
         if state.shut_down {
             return Err(io::Error::other("forward manager has been shut down"));
         }
         if let Some(mapping) = state.by_key.get(&key).and_then(|id| state.mappings.get(id)) {
-            *lock(&mapping.connector) = connector;
-            lock(&mapping.stats).last_used = Instant::now();
-            return Ok(mapping.snapshot());
+            if preferred_local_port.is_none_or(|lp| lp == mapping.local_port) {
+                *lock(&mapping.connector) = connector;
+                {
+                    let mut stats = lock(&mapping.stats);
+                    stats.last_used = Instant::now();
+                    if pinned {
+                        stats.pinned = true;
+                    }
+                }
+                return Ok(mapping.snapshot());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "target {host}:{port} is already forwarded on local port {}",
+                    mapping.local_port
+                ),
+            ));
         }
 
-        let listener = bind_local(port, !connector.is_local())?;
+        let listener = match preferred_local_port {
+            Some(lp) => bind_exact_local(lp)?,
+            None => bind_local(port, !connector.is_local())?,
+        };
         let local_port = listener.local_addr()?.port();
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let mapping = Arc::new(MapState {
@@ -992,7 +1052,7 @@ impl ForwardManager {
                 active: 0,
                 total: 0,
                 last_used: Instant::now(),
-                pinned: false,
+                pinned,
                 last_error: None,
                 conns: HashMap::new(),
             }),
@@ -1147,6 +1207,24 @@ fn reaper_loop(inner: Weak<Inner>, signal: Arc<ReaperSignal>, interval: Duration
 /// wildcard address with an unbound bind (never listen or connect) first.
 /// Probing with connect would send unsolicited connections to unrelated
 /// services on this machine.
+fn bind_exact_local(port: u16) -> io::Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    #[cfg(windows)]
+    {
+        let probe = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        let wild = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        probe.set_exclusive_address(true)?;
+        probe.bind(&wild.into())?;
+    }
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    #[cfg(windows)]
+    socket.set_exclusive_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
 fn bind_local(preferred: u16, try_preferred: bool) -> io::Result<TcpListener> {
     if try_preferred {
         use socket2::{Domain, Socket, Type};
@@ -1336,5 +1414,90 @@ mod tests {
             .ensure("m", Arc::new(TcpConnector), "localhost", 0)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn ensure_custom_respects_local_port_pinning_and_loop_guard() {
+        let manager = ForwardManager::with_reap_interval(Duration::ZERO, None);
+        // Reject local self-forwarding loop.
+        let err = manager
+            .ensure_custom(
+                "local",
+                Arc::new(TcpConnector),
+                "127.0.0.1",
+                5432,
+                Some(5432),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Reject empty host and zero local port.
+        assert_eq!(
+            manager
+                .ensure_custom("m", Arc::new(TcpConnector), " ", 5432, None, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            manager
+                .ensure_custom(
+                    "m",
+                    Arc::new(TcpConnector),
+                    "127.0.0.1",
+                    5432,
+                    Some(0),
+                    true
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Bind a busy port and verify ensure_custom fails instead of silently rebinding.
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        assert!(
+            manager
+                .ensure_custom(
+                    "m",
+                    Arc::new(TcpConnector),
+                    "127.0.0.1",
+                    5432,
+                    Some(busy_port),
+                    true
+                )
+                .is_err()
+        );
+        drop(busy);
+
+        // Free port succeeds with exact local_port and pinned=true surviving reap().
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let chosen = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mapped = manager
+            .ensure_custom(
+                "m",
+                Arc::new(TcpConnector),
+                "127.0.0.1",
+                5432,
+                Some(chosen),
+                true,
+            )
+            .unwrap();
+        assert_eq!(mapped.local_port, chosen);
+        assert!(mapped.pinned);
+        // Re-ensuring the same key must reuse without deadlocking and preserve pinned state.
+        let reused = manager
+            .ensure_custom("m", Arc::new(TcpConnector), "127.0.0.1", 5432, None, false)
+            .unwrap();
+        assert_eq!(reused.id, mapped.id);
+        assert_eq!(reused.local_port, chosen);
+        assert!(reused.pinned);
+        assert!(
+            manager.reap().is_empty(),
+            "pinned forward must not be reaped"
+        );
     }
 }

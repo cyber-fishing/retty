@@ -503,6 +503,10 @@ pub struct AppNetworkState {
     pub traffic: HashMap<String, HostTrafficSampler>,
     pub env_vars_expanded: bool,
     pub terminals_expanded: HashSet<String>,
+    pub forward_form_open: bool,
+    pub forward_remote: rune::TextEdit,
+    pub forward_local: rune::TextEdit,
+    pub forward_error: Option<String>,
 }
 
 impl AppNetworkState {

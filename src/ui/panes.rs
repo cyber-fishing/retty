@@ -799,7 +799,10 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 [0., 0., 1., 0.],
                 if focused { ui.accent } else { ui.hairline },
             )
-            .on_press(move |s: &mut AppState| s.activate_terminal(id))
+            .on_press(move |s: &mut AppState| {
+                s.focus_terminal_from_dock();
+                s.activate_terminal(id);
+            })
             .on_double_press(move |s: &mut AppState| s.toggle_zoom(id));
         if focused {
             let indicator = dot(ui.accent).key(format!("pane-focus-{id}"));
@@ -946,7 +949,10 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             .px(6.)
             .py(4.)
             .motion(Spring::NONE)
-            .on_press(move |s: &mut AppState| s.focus_slot(slot))
+            .on_press(move |s: &mut AppState| {
+                s.focus_terminal_from_dock();
+                s.focus_slot(slot);
+            })
             .child(grid(ui, state, slot, id))
             .children(super::net_badge::pane_network_footer(ui, state, slot, id)),
     )

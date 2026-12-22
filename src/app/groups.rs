@@ -93,6 +93,7 @@ impl AppState {
         if activate {
             self.cancel_ime();
             self.scratchpad.clear_pad_ui_state();
+            self.scratchpad.dock.editor_focused = false;
             self.mouse_report = None;
             self.wheel_accum = 0.;
             if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
@@ -101,7 +102,7 @@ impl AppState {
             self.save();
         }
         if let Some(scope) = self.session_scope(id)
-            && self.scratchpad_open()
+            && (self.scratchpad_open() || self.scratchpad_dock_visible())
         {
             self.scratchpad.sync_visible_for(&scope);
         }

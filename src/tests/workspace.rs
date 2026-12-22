@@ -1422,16 +1422,16 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     );
 
     rt.frame(10.0);
-    // Top-right Tools button badge reflects unread notifications.
-    assert!(rt.find("unread-count").is_some());
+    // Dedicated top-bar Notification bell reflects unread notifications without inflating Tools badge.
+    assert!(rt.find("toggle-notifications").is_some());
+    assert!(rt.find("notifications-badge").is_some());
+    assert!(rt.find("unread-count").is_none());
 
-    // Open the right drawer and switch to the Notifications tab.
-    press_button(&mut rt, "toggle-tools");
+    // Open the right drawer directly to Notifications via the bell button.
+    press_button(&mut rt, "toggle-notifications");
     rt.frame(10.2);
     assert!(rt.find("drawer-tab-notifications").is_some());
     assert!(rt.find("drawer-notifications-count").is_some());
-    press_button(&mut rt, "drawer-tab-notifications");
-    rt.frame(10.4);
     assert!(rt.state.notifications_open());
     assert!(rt.find("notifications-drawer").is_some());
 
@@ -1786,4 +1786,58 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
     assert!(rt.state.jump_next_attention());
     assert_eq!(rt.state.active_page_id(), p1_id);
     assert_eq!(rt.state.focused_id(), Some(origin));
+
+    // Trigger a real bell on unfocused `err_tab` (Unix) or synthetic Bell alert and click the top-bar pill.
+    #[cfg(unix)]
+    {
+        rt.state
+            .session(err_tab)
+            .unwrap()
+            .send(b"printf '\\007'\r".to_vec());
+        assert!(wait(&mut rt, |s| {
+            s.session(err_tab).is_some_and(|sess| sess.bell_count() > 0)
+        }));
+        rt.frame(0.2);
+        rt.frame(0.2);
+        assert!(rt.find("top-attention-jump").is_some());
+        press_button(&mut rt, "top-attention-jump");
+        rt.frame(0.2);
+        assert_eq!(rt.state.focused_id(), Some(err_tab));
+    }
+}
+
+#[test]
+fn manual_port_forward_form_creates_pinned_mapping_and_validates_errors() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+
+    press_button(&mut rt, "toggle-tools");
+    rt.frame(0.2);
+    assert!(rt.find("tools-add-forward-toggle").is_some());
+    press_button(&mut rt, "tools-add-forward-toggle");
+    rt.frame(0.3);
+    assert!(rt.find("tools-add-forward-form").is_some());
+
+    // Invalid target sets error without creating a mapping.
+    rt.state.net_ui.forward_remote = rune::TextEdit::new("bad:target:abc");
+    press_button(&mut rt, "tools-forward-submit");
+    rt.frame(0.4);
+    assert!(rt.find("tools-forward-error").is_some());
+    assert!(rt.state.forwards.list().is_empty());
+
+    // Valid target (using a free ephemeral port) creates a pinned mapping cleanly.
+    let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let local_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    rt.state.net_ui.forward_remote = rune::TextEdit::new("127.0.0.1:5432");
+    rt.state.net_ui.forward_local = rune::TextEdit::new(local_port.to_string());
+    press_button(&mut rt, "tools-forward-submit");
+    rt.frame(0.5);
+    assert!(rt.state.net_ui.forward_error.is_none());
+    assert!(!rt.state.net_ui.forward_form_open);
+    let mappings = rt.state.forwards.list();
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].remote_port, 5432);
+    assert_eq!(mappings[0].local_port, local_port);
+    assert!(mappings[0].pinned);
 }

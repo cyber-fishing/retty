@@ -426,10 +426,20 @@ impl AppState {
                 self.inbox.clear_search();
                 return;
             }
+            if self.inbox.fetch_open {
+                self.inbox.fetch_open = false;
+                self.inbox.fetch_error = None;
+                return;
+            }
             self.close_drawer();
             return;
         }
         if self.tools_open {
+            if self.net_ui.forward_form_open {
+                self.net_ui.forward_form_open = false;
+                self.net_ui.forward_error = None;
+                return;
+            }
             self.close_drawer();
             return;
         }
@@ -442,6 +452,15 @@ impl AppState {
                 return;
             }
             self.dismiss_panel();
+            return;
+        }
+        if self.scratchpad_dock_captures_input() {
+            if self.scratchpad.zoom_target.is_some() {
+                self.scratchpad.close_zoom();
+                return;
+            }
+            self.scratchpad.dock.editor_focused = false;
+            self.focus_requested = true;
             return;
         }
         if self.scratchpad_open() {
@@ -629,6 +648,8 @@ impl AppState {
             self.drawer_tab = DrawerTab::Inbox;
             self.inbox.select(crate::inbox::Filter::All);
             self.inbox.search_open = false;
+            self.inbox.fetch_open = false;
+            self.inbox.fetch_error = None;
             self.inbox.clear_search();
         }
     }
@@ -645,12 +666,13 @@ impl AppState {
         self.focus_form = false;
         self.panel = Panel::None;
         let selection = self.selected_text().filter(|v| !v.trim().is_empty());
+        self.scratchpad.dock.editor_focused = false;
         self.scratchpad.open_for_with_quote(&scope, selection);
         self.focus_requested = true;
     }
 
     pub fn quote_terminal_selection(&mut self) {
-        if !self.scratchpad_open() {
+        if !(self.scratchpad_open() || self.scratchpad_dock_visible()) {
             return;
         }
         let Some(id) = self.focused_id() else { return };
@@ -669,7 +691,9 @@ impl AppState {
     pub fn close_scratchpad(&mut self) {
         if let Some(id) = self.focused_id() {
             self.scratchpad.close_for(id);
+            self.scratchpad.dock.set_open(id, false);
         }
+        self.scratchpad.dock.editor_focused = false;
         self.focus_requested = true;
     }
 
@@ -682,7 +706,7 @@ impl AppState {
     }
 
     pub fn accepts_scratchpad_drop(&self, paths: &[std::path::PathBuf]) -> bool {
-        if !self.scratchpad_open() || paths.is_empty() {
+        if !(self.scratchpad_open() || self.scratchpad_dock_visible()) || paths.is_empty() {
             return false;
         }
         #[cfg(unix)]

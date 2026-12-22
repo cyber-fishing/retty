@@ -534,24 +534,78 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     let toast_over_panel = overlay.is_some();
     let tab_scratchpad = scratchpad::view(ui, state, bar_width, &mut overlays);
+    let dock_visible = state.scratchpad_dock_visible();
     let panes = panes::workspace(ui, state);
     let panes = if tab_scratchpad.is_some() {
         panes.inert()
     } else {
         panes
     };
-    let main = col()
-        .key("main")
-        .grow(1.)
-        .min_h(0.)
-        .min_w(0.)
-        .w_full()
-        .motion(Spring::NONE)
-        .fill(c(ui.terminal.background))
-        .child(panes)
-        .children(link_preview(ui, state))
-        .children(search_bar(ui, state))
-        .children(tab_scratchpad);
+    let main = if dock_visible && let Some(focused_id) = state.focused_id() {
+        let ratio = state.scratchpad.dock.ratio(focused_id);
+        let dock_width = (bar_width * ratio).max(280.);
+        let docked_pad = scratchpad::docked_view(ui, state, dock_width, &mut overlays);
+        let left_terminal = col()
+            .key("main")
+            .flex_basis(0.)
+            .grow(1.0 - ratio)
+            .min_w(260.)
+            .min_h(0.)
+            .h_full()
+            .motion(Spring::NONE)
+            .fill(c(ui.terminal.background))
+            .child(panes)
+            .children(link_preview(ui, state))
+            .children(search_bar(ui, state));
+        let divider = el()
+            .key("scratchpad-dock-divider")
+            .w(9.)
+            .mx(-4.)
+            .h_full()
+            .motion(Spring::NONE)
+            .center()
+            .hover(ui.accent.alpha(0.16))
+            .press(ui.accent.alpha(0.22))
+            .cursor(rune::Cursor::ResizeColumn)
+            .preserve_focus_on_press(true)
+            .help(tr!(ui, "scratchpad.dockResize"))
+            .on_drag(move |s: &mut AppState, drag: &mut Drag, _: &mut Tx| {
+                s.scratchpad.dock.resize_divider(focused_id, drag);
+            })
+            .child(el().w(1.).h_full().fill(ui.border));
+        let right_dock = col()
+            .flex_basis(0.)
+            .grow(ratio)
+            .min_w(280.)
+            .min_h(0.)
+            .h_full()
+            .motion(Spring::NONE)
+            .children(docked_pad);
+        row()
+            .key("workspace-dock-split")
+            .grow(1.)
+            .min_h(0.)
+            .min_w(0.)
+            .w_full()
+            .motion(Spring::NONE)
+            .on_layout(|s: &mut AppState, r| s.scratchpad.dock.container_width = r[2])
+            .child(left_terminal)
+            .child(divider)
+            .child(right_dock)
+    } else {
+        col()
+            .key("main")
+            .grow(1.)
+            .min_h(0.)
+            .min_w(0.)
+            .w_full()
+            .motion(Spring::NONE)
+            .fill(c(ui.terminal.background))
+            .child(panes)
+            .children(link_preview(ui, state))
+            .children(search_bar(ui, state))
+            .children(tab_scratchpad)
+    };
     let workspace = col()
         .key("workspace")
         .min_w(0.)
@@ -573,7 +627,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let app_root = col()
         .key("app")
         .on_paste_content(|s: &mut AppState, content, _| {
-            if s.scratchpad_open()
+            if (s.scratchpad_open() || s.scratchpad_dock_captures_input())
                 && let Some(id) = s.focused_id()
             {
                 let _ = s.paste_into_scratchpad(id, content);

@@ -2336,3 +2336,169 @@ fn scratchpad_composer_toolbar_shortcuts_list_enter_and_resize_work_end_to_end()
         "- first item\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn docked_scratchpad_coexists_with_live_pty_routes_focus_safely_and_resizes_cleanly() {
+    let (_daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
+    let tab_id = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(0.2);
+
+    let full_cols = rt.state.grid[0].1;
+    assert!(rt.find("tab-view-dock").is_some());
+
+    // Enter side-by-side Docked mode: live PTY on left, Scratchpad on right.
+    press_button(&mut rt, "tab-view-dock");
+    rt.frame(0.3);
+    rt.frame(0.3);
+    assert!(rt.state.scratchpad_dock_visible());
+    assert!(!rt.state.scratchpad_open());
+    assert!(rt.find("workspace-dock-split").is_some());
+    assert!(rt.find("tab-scratchpad-dock").is_some());
+    assert!(rt.find("scratchpad-dock-divider").is_some());
+    let docked_cols = rt.state.grid[0].1;
+    assert!(
+        docked_cols < full_cols,
+        "docked PTY should reflow to left column ({docked_cols} < {full_cols})"
+    );
+
+    // Default dock focus stays on the live PTY: typing runs directly in the left shell!
+    assert!(!rt.state.scratchpad_dock_captures_input());
+    type_text(&mut rt, "echo DOCK_$((4+5))");
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| has_result_line(&screen(s), "DOCK_9")));
+
+    // Focusing the docked Scratchpad Composer prevents any keystroke leakage to the PTY.
+    let pty_ver = rt.state.session(tab_id).unwrap().input_version();
+    rt.state.scratchpad.dock.editor_focused = true;
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad_dock_captures_input());
+    assert!(!rt.state.overlay_snapshot().allows_terminal_keystrokes());
+    assert!(!rt.state.overlay_snapshot().can_paste_to_terminal());
+    rt.key(KeyEvent::from(Key::Text("x".into())));
+    rt.frame(0.1);
+    assert_eq!(rt.state.session(tab_id).unwrap().input_version(), pty_ver);
+
+    // Escape returns focus from docked Composer to the left PTY without closing the dock.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert!(rt.state.scratchpad_dock_visible());
+    assert!(!rt.state.scratchpad_dock_captures_input());
+    assert!(rt.state.overlay_snapshot().allows_terminal_keystrokes());
+
+    // Dragging the dock divider right shrinks the Scratchpad ratio and widens the PTY.
+    let before_ratio = rt.state.scratchpad.dock.ratio(tab_id);
+    let (dx, dy) = rt.find("scratchpad-dock-divider").unwrap();
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.pointer_move(dx + 120.0, dy);
+    rt.pointer_up(dx + 120.0, dy);
+    rt.frame(0.3);
+    assert!(rt.state.scratchpad.dock.ratio(tab_id) < before_ratio - 0.05);
+
+    // Return cleanly to Terminal-only view.
+    press_button(&mut rt, "tab-view-terminal");
+    rt.frame(0.3);
+    assert!(!rt.state.scratchpad_dock_visible());
+    assert!(rt.find("tab-scratchpad-dock").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn unbound_scratchpad_offers_direct_setup_and_defaults_cmd_enter_to_insert_only() {
+    let (_daemon, mut state) = managed_state();
+    state.config.auto_open_scratchpad = false;
+    state.scratchpad.core.set_auto_open_on_bind(false);
+    let tab_id = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Open Scratchpad on an unbound terminal: direct onboarding buttons are visible immediately.
+    press_button(&mut rt, "tab-view-scratchpad");
+    rt.frame(0.3);
+    assert!(rt.find("scratchpad-inject-setup").is_some());
+    assert!(rt.find("scratchpad-copy-setup").is_some());
+    assert!(rt.find("scratchpad-insert-only").is_some());
+    assert!(rt.find("scratchpad-inject").is_some());
+
+    // Pressing Cmd+Enter on an unbound terminal safely runs Insert Only (no auto-submit Enter!).
+    rt.update(|s, _| {
+        s.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new("echo SAFE_UNBOUND");
+    });
+    rt.frame(0.2);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: rune::Mods::CMD,
+    });
+    rt.frame(0.2);
+    assert!(
+        !rt.state.scratchpad_open(),
+        "insert-only should return to terminal for manual review"
+    );
+    assert!(!rt.state.has_pending_submits());
+    assert!(rt.state.session(tab_id).unwrap().has_pending_input());
+
+    // Clear pending line, open a fresh unbound tab (empty timeline), and test direct Setup Inject.
+    rt.update(|s, _| s.session(tab_id).unwrap().send(b"\x15".to_vec()));
+    rt.update(|s, _| s.add_terminal());
+    rt.frame(0.2);
+    press_button(&mut rt, "tab-view-scratchpad");
+    rt.frame(0.2);
+    press_button(&mut rt, "scratchpad-inject-setup");
+    rt.frame(0.2);
+    assert!(!rt.state.scratchpad_open());
+    assert!(
+        wait(&mut rt, |s| screen(s).contains("RETTY_SKILL")),
+        "direct setup button must paste onboarding prompt into terminal"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inbox_gui_path_fetch_queues_file_without_touching_foreground_pty() {
+    let (_daemon, state) = managed_state();
+    let tab_id = state.focused_id().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let report = tmp.path().join("summary.txt");
+    std::fs::write(&report, b"fetched via gui path bar").unwrap();
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let pty_ver_before = rt.state.session(tab_id).unwrap().input_version();
+
+    rt.state.open_inbox();
+    rt.frame(0.2);
+    assert!(rt.find("inbox-fetch-toggle").is_some());
+    press_button(&mut rt, "inbox-fetch-toggle");
+    rt.frame(0.2);
+    assert!(rt.find("inbox-fetch-bar").is_some());
+
+    // Empty submission shows validation error.
+    press_button(&mut rt, "inbox-fetch-submit");
+    rt.frame(0.2);
+    assert!(rt.find("inbox-fetch-error").is_some());
+
+    // Submitting a real path queues and delivers it into Inbox without touching the PTY.
+    rt.state.inbox.fetch_path = rune::TextEdit::new(report.to_string_lossy().as_ref());
+    press_button(&mut rt, "inbox-fetch-submit");
+    rt.frame(0.2);
+    assert!(!rt.state.inbox.fetch_open);
+    assert!(
+        wait(&mut rt, |s| {
+            s.inbox
+                .entries
+                .iter()
+                .any(|e| e.record.file.name == "summary.txt")
+        }),
+        "fetched file did not arrive in inbox"
+    );
+    assert_eq!(
+        rt.state.session(tab_id).unwrap().input_version(),
+        pty_ver_before,
+        "GUI inbox fetch must never type into the active foreground PTY"
+    );
+}

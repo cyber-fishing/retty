@@ -945,6 +945,124 @@ impl AppState {
         }
     }
 
+    /// Pulls a remote or local file by path directly from the Inbox drawer into Retty's
+    /// outbox/inbox pipeline on a background thread, without typing into the foreground PTY.
+    #[cfg(unix)]
+    pub fn submit_inbox_fetch(&mut self) -> bool {
+        self.inbox.fetch_error = None;
+        let raw = self.inbox.fetch_path.text.trim().to_owned();
+        if raw.is_empty() {
+            self.inbox.fetch_error = Some(tr!("inbox.fetchEmpty").to_owned());
+            return false;
+        }
+        let target_host = self
+            .inbox
+            .fetch_host
+            .clone()
+            .filter(|id| {
+                self.config
+                    .machine(id)
+                    .is_some_and(|m| m.is_local() || (m.remote_daemon && self.hosts.connected(id)))
+            })
+            .unwrap_or_else(|| self.config.active_page().machine_id.clone());
+        let Some(machine) = self.config.machine(&target_host).cloned() else {
+            self.inbox.fetch_error = Some(tr!("machine.missing").to_owned());
+            return false;
+        };
+        let remote = !machine.is_local();
+        let resolved = self
+            .focused_id()
+            .filter(|&sid| {
+                self.session(sid)
+                    .and_then(|s| self.config.page(&s.page_id))
+                    .is_some_and(|p| p.machine_id == machine.id)
+            })
+            .and_then(|sid| self.resolve_session_file(sid, &raw))
+            .or_else(|| {
+                let home = if remote {
+                    self.hosts.home(&machine.id)
+                } else {
+                    std::env::var_os("HOME").map(std::path::PathBuf::from)
+                };
+                crate::file_links::resolve_file_path(&raw, home.as_deref(), home.as_deref())
+            });
+        let Some((path, file_name)) = resolved else {
+            self.inbox.fetch_error = Some(tr!("links.fileBadPath").to_owned());
+            return false;
+        };
+        let machine_name = machine
+            .display_name(self.appearance().language.messages())
+            .to_owned();
+        let tx = self.file_send_tx.clone();
+        let waker = self.wake.clone();
+
+        if remote {
+            if !machine.remote_daemon {
+                self.inbox.fetch_error = Some(tr!("links.fileNeedsDaemon").to_owned());
+                return false;
+            }
+            let target = match crate::upload::Target::new(&machine, self.hosts.control(&machine.id))
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    self.inbox.fetch_error = Some(err);
+                    return false;
+                }
+            };
+            self.inbox.fetch_path = TextEdit::new("");
+            self.inbox.fetch_open = false;
+            self.inbox.fetch_error = None;
+            self.acknowledge(tr!("links.fileSending", name = file_name));
+            let spawn = std::thread::Builder::new()
+                .name("retty-file-send".into())
+                .spawn(move || {
+                    let result = target.queue_remote_file(&path).map(|_| ());
+                    let _ = tx.send(crate::app::FileSendOutcome {
+                        name: file_name,
+                        machine: machine_name,
+                        result,
+                    });
+                    crate::terminal::wake(&waker);
+                });
+            if let Err(err) = spawn {
+                self.warn(tr!("links.fileSendFailed", name = raw, error = err));
+                return false;
+            }
+            true
+        } else {
+            let Some(identity) = self.local_daemon_identity() else {
+                self.inbox.fetch_error = Some(tr!("links.fileNeedsLocalDaemon").to_owned());
+                return false;
+            };
+            let socket = identity.socket.clone();
+            self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Connected {
+                host: machine.id.clone(),
+                machine_name: machine_name.clone(),
+                identity,
+            });
+            self.inbox.fetch_path = TextEdit::new("");
+            self.inbox.fetch_open = false;
+            self.inbox.fetch_error = None;
+            self.acknowledge(tr!("links.fileSending", name = file_name));
+            let spawn = std::thread::Builder::new()
+                .name("retty-file-send".into())
+                .spawn(move || {
+                    let result = queue_local_file(&socket, &path, &file_name);
+                    let _ = tx.send(crate::app::FileSendOutcome {
+                        name: file_name,
+                        machine: machine_name,
+                        result,
+                    });
+                    crate::terminal::wake(&waker);
+                });
+            if let Err(err) = spawn {
+                self.warn(tr!("links.fileSendFailed", name = raw, error = err));
+                return false;
+            }
+            true
+        }
+    }
+
     /// Complete or cancel a pending clicked-file transfer confirmation.
     pub fn finish_file_send(&mut self, accept: bool) {
         let Some(pending) = self.pending_file_send.take() else {
