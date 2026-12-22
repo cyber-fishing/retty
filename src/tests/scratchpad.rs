@@ -635,8 +635,8 @@ fn settings_agent_skill_card_and_live_daemon_note_never_overwrite_user_drafts() 
         posted.id
     );
 
-    // Agent Skill setup in Settings -> Behavior injects onboarding prompt and returns to terminal.
-    rt.update(|s, _| s.open_update_settings());
+    // Agent Skill setup in Settings -> Agent injects onboarding prompt and returns to terminal.
+    rt.update(|s, _| s.open_agent_settings());
     rt.frame(0.2);
     rt.frame(0.4);
     let (px, py) = rt.find("panel").expect("Settings panel");
@@ -683,9 +683,9 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    // Editing reply preferences in Settings -> General saves and live-syncs to daemon.
+    // Editing reply preferences in Settings -> Agent saves and live-syncs to daemon.
     rt.update(|s, _| {
-        s.open_update_settings();
+        s.open_agent_settings();
         if let crate::app::Panel::Settings(form) = &mut s.panel {
             form.reply_prefs = rune::TextEdit::new("1. 结论先行\n2. 说人话、不谄媚");
         }
@@ -828,7 +828,7 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
     assert!(rt.state.scratchpad_open());
 
     rt.update(|s, _| {
-        s.open_update_settings();
+        s.open_agent_settings();
         if let crate::app::Panel::Settings(form) = &mut s.panel {
             form.reply_prefs = rune::TextEdit::new("Custom brief style");
         }
@@ -1990,12 +1990,9 @@ fn auto_open_scratchpad_opens_on_initial_bind_and_respects_setting_and_focus() {
     rt.frame(0.3);
     assert!(!rt.state.scratchpad_open());
 
-    // 4. Turning off the Settings -> General switch disables auto-open on new binds.
-    rt.update(|s, _| s.open_update_settings());
+    // 4. Turning off the Settings -> Agent switch disables auto-open on new binds.
+    rt.update(|s, _| s.open_agent_settings());
     rt.frame(0.3);
-    let (px, py) = rt.find("panel").expect("Settings panel");
-    rt.wheel_event(rune::WheelEvent::new(0.0, -360.0).at(px, py));
-    rt.frame(0.2);
     assert!(rt.find("setting-auto-open-scratchpad").is_some());
     press_button(&mut rt, "setting-auto-open-scratchpad");
     rt.frame(0.2);

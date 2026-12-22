@@ -128,15 +128,19 @@ All shortcuts can be searched, rebound, and conflict-checked in **Settings → S
 | Action | macOS | Linux / Windows |
 | --- | --- | --- |
 | Settings | `⌘ ,` | `Ctrl ,` |
-| Page overview | `⌘ K` | `Ctrl Shift K` |
+| Page overview & command palette | `⌘ K` | `Ctrl Shift K` |
+| Clear terminal scrollback | `⇧ ⌘ K` | `Ctrl Alt K` |
 | New page | `⌘ N` | `Ctrl Shift N` |
 | New / close terminal | `⌘ T` / `⌘ W` | `Ctrl Shift T` / `W` |
 | Switch tabs | `⌘ [` / `]` | `Ctrl Shift [` / `]` |
+| Direct split right / split down | `⌘ \` / `⇧ ⌘ \` | `Ctrl Shift \` / `Ctrl Alt \` |
 | Combine or adjust split panes | `⌘ D` | `Ctrl Shift D` |
 | Move pane focus / resize divider | `⌘ Shift Arrows` / `⌘ Shift ⌥ Arrows` | `Ctrl Shift Arrows` / `Ctrl Shift Alt Arrows` |
+| Toggle sidebar / tools drawer | `⌘ B` / `⇧ ⌘ B` | `Ctrl Shift B` / `Ctrl Alt B` |
+| Notifications / jump to next attention | `⇧ ⌘ M` / `⇧ ⌘ U` | `Ctrl Shift M` / `Ctrl Shift U` |
 | Paste text, screenshot, or file | `⌘ V` | `Ctrl Shift V` |
-| Find in scrollback / search Inbox | `⌘ F` | `Ctrl Shift F` |
-| Toggle Terminal and Scratchpad | `⌘ Shift E` | `Ctrl Shift E` |
-| Send & submit / insert only | `⌘ Enter` / `⌘ Shift Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
-| Open Inbox (Unix) | `⌘ Shift I` | `Ctrl Shift I` |
+| Find / next & previous match | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |
+| Full Scratchpad / side-by-side Dock | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
+| Scratchpad primary / alternate submit (safe unbound default) | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
+| Open Transfers / Inbox (Unix) | `⇧ ⌘ I` | `Ctrl Shift I` |
 | Command blocks: jump / copy command or output | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |

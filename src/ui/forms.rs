@@ -1137,13 +1137,20 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             form.error.as_ref(),
             state.config.pages.len() > 1,
         ),
-        Panel::Settings(form) => (
-            tr!(ui, "settings.title"),
-            settings::view(ui, state, form, overlays),
-            tr!(ui, "settings.done").into(),
-            form.error.as_ref(),
-            false,
-        ),
+        Panel::Settings(form) => {
+            let dirty = form.is_dirty(&state.config);
+            (
+                tr!(ui, "settings.title"),
+                settings::view(ui, state, form, overlays),
+                if dirty {
+                    tr!(ui, "form.save").into()
+                } else {
+                    tr!(ui, "settings.done").into()
+                },
+                form.error.as_ref(),
+                false,
+            )
+        }
         Panel::Import(form) => (
             tr!(ui, "machine.add"),
             import(ui, form),
@@ -1163,6 +1170,16 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         ),
     };
     let mut actions = row().key("form-actions").w_full().gap(9.0).center_y();
+    let settings_dirty =
+        matches!(&state.panel, Panel::Settings(form) if form.is_dirty(&state.config));
+    let new_remote_machine = matches!(&state.panel, Panel::Machine(form) if form.id.is_none());
+    let import_can_connect = matches!(
+        &state.panel,
+        Panel::Import(form)
+            if form.previewed == form.input.text
+                && form.pending.is_none()
+                && form.rows.iter().any(|c| c.selected)
+    );
     if let Panel::Settings(form) = &state.panel {
         use crate::manage::SettingsTab;
         actions = match form.tab {
@@ -1186,22 +1203,71 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                 .child(symbol(&TRASH, 17., ui.danger)),
         );
     }
-    actions = actions
-        .child(el().grow(1.0))
-        .child(text_button(
+    actions = actions.child(el().grow(1.0));
+    if settings_dirty {
+        actions = actions.child(
+            row()
+                .key("settings-dirty-pill")
+                .inert()
+                .h(24.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(ui.warning.alpha(0.14))
+                .border(1., ui.warning.alpha(0.32))
+                .child(dot(ui.warning))
+                .child(
+                    text(tr!(ui, "settings.unsaved"))
+                        .font(label_font(11., 600.))
+                        .color(ui.warning)
+                        .nowrap(),
+                ),
+        );
+    }
+    if import_can_connect {
+        actions = actions.child(text_button(
             ui,
-            "form-cancel",
-            tr!(ui, "form.cancel"),
+            "form-import-connect",
+            tr!(ui, "import.importAndConnect"),
             false,
-            |s: &mut AppState, _: &mut Tx| s.dismiss_panel(),
-        ))
-        .child(text_button(
+            |s: &mut AppState, _: &mut Tx| s.import_and_connect_selected(),
+        ));
+    }
+    actions = actions.child(text_button(
+        ui,
+        "form-cancel",
+        tr!(ui, "form.cancel"),
+        false,
+        |s: &mut AppState, _: &mut Tx| s.dismiss_panel(),
+    ));
+    if new_remote_machine {
+        actions = actions
+            .child(text_button(
+                ui,
+                "form-save",
+                save,
+                false,
+                |s: &mut AppState, _: &mut Tx| s.submit_form(),
+            ))
+            .child(text_button(
+                ui,
+                "form-save-connect",
+                tr!(ui, "machine.saveAndConnect"),
+                true,
+                |s: &mut AppState, _: &mut Tx| {
+                    s.save_and_connect_machine_form();
+                },
+            ));
+    } else {
+        actions = actions.child(text_button(
             ui,
             "form-save",
             save,
             true,
             |s: &mut AppState, _: &mut Tx| s.submit_form(),
         ));
+    }
     let (icon, width, height) = match &state.panel {
         Panel::Settings(_) => (&SETTINGS, 622., 630.),
         Panel::Import(_) => (&SERVER, 530., 552.),

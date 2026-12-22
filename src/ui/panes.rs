@@ -543,27 +543,36 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 .h(25.),
             );
             if remote {
-                status = status
-                    .child(
-                        glyph_button(
-                            ui,
-                            format!("plain-{slot}"),
-                            tr!(ui, "terminal.ssh"),
-                            &PROMPT,
-                            |s, _| s.plain_ssh(),
-                        )
-                        .size(24., 24.),
+                let plain_btn = if needs_login {
+                    text_button(
+                        ui,
+                        format!("plain-{slot}"),
+                        tr!(ui, "terminal.interactiveLogin"),
+                        true,
+                        |s, _| s.plain_ssh(),
                     )
-                    .child(
-                        glyph_button(
-                            ui,
-                            format!("edit-host-{slot}"),
-                            tr!(ui, "machine.settings"),
-                            &EDIT,
-                            move |s, _| s.open_machine_form(Some(&host)),
-                        )
-                        .size(24., 24.),
-                    );
+                    .px(8.)
+                    .h(25.)
+                } else {
+                    glyph_button(
+                        ui,
+                        format!("plain-{slot}"),
+                        tr!(ui, "terminal.ssh"),
+                        &PROMPT,
+                        |s, _| s.plain_ssh(),
+                    )
+                    .size(24., 24.)
+                };
+                status = status.child(plain_btn).child(
+                    glyph_button(
+                        ui,
+                        format!("edit-host-{slot}"),
+                        tr!(ui, "machine.settings"),
+                        &EDIT,
+                        move |s, _| s.open_machine_form(Some(&host)),
+                    )
+                    .size(24., 24.),
+                );
             } else {
                 status = status.child(
                     glyph_button(

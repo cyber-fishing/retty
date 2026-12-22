@@ -15,8 +15,9 @@ pub enum SettingsTab {
     #[default]
     Appearance,
     General,
-    Shortcuts,
+    Agent,
     Servers,
+    Shortcuts,
 }
 
 pub struct SettingsForm {
@@ -42,6 +43,32 @@ pub struct SettingsForm {
     pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
     pub shortcut_error: Option<String>,
     pub error: Option<String>,
+}
+
+impl SettingsForm {
+    pub fn is_dirty(&self, config: &crate::config::AppConfig) -> bool {
+        self.appearance != config.appearance
+            || self.persist != config.persist_sessions
+            || self.reduce_motion != config.reduce_motion
+            || self.show_tray != config.show_tray
+            || self.notify_hud != config.notify_hud
+            || self.notify_sound != config.notify_sound
+            || self.allow_clipboard != config.allow_clipboard
+            || self.confirm_paste != config.confirm_paste
+            || self.auto_receive != config.auto_receive
+            || self.auto_check_updates != config.auto_check_updates
+            || self.auto_open_scratchpad != config.auto_open_scratchpad
+            || self.show_network_badge != config.show_network_badge
+            || self.auto_rebuild_missing_remote != config.auto_rebuild_missing_remote
+            || self.auto_resume_sessions != config.auto_resume_sessions
+            || self.shortcuts != config.shortcuts
+            || self.fields[0].text != config.font_size.to_string()
+            || self.fields[1].text != config.forward_idle_minutes.to_string()
+            || self.reply_prefs.text.trim()
+                != config
+                    .effective_reply_prefs(config.appearance.language.messages())
+                    .trim()
+    }
 }
 use crate::terminal::is_env_name;
 
@@ -978,6 +1005,14 @@ impl AppState {
         }
     }
 
+    pub fn open_agent_settings(&mut self) {
+        self.open_settings();
+        self.focus_form = false;
+        if let Panel::Settings(form) = &mut self.panel {
+            form.tab = SettingsTab::Agent;
+        }
+    }
+
     pub fn check_for_updates(&mut self) {
         self.updater
             .check_now(true, std::sync::Arc::clone(&self.wake));
@@ -1002,28 +1037,7 @@ impl AppState {
         let Panel::Settings(form) = &self.panel else {
             return;
         };
-        let dirty = form.appearance != self.config.appearance
-            || form.persist != self.config.persist_sessions
-            || form.reduce_motion != self.config.reduce_motion
-            || form.show_tray != self.config.show_tray
-            || form.notify_hud != self.config.notify_hud
-            || form.notify_sound != self.config.notify_sound
-            || form.allow_clipboard != self.config.allow_clipboard
-            || form.confirm_paste != self.config.confirm_paste
-            || form.auto_receive != self.config.auto_receive
-            || form.auto_check_updates != self.config.auto_check_updates
-            || form.auto_open_scratchpad != self.config.auto_open_scratchpad
-            || form.show_network_badge != self.config.show_network_badge
-            || form.auto_rebuild_missing_remote != self.config.auto_rebuild_missing_remote
-            || form.auto_resume_sessions != self.config.auto_resume_sessions
-            || form.shortcuts != self.config.shortcuts
-            || form.fields[0].text != self.config.font_size.to_string()
-            || form.fields[1].text != self.config.forward_idle_minutes.to_string()
-            || form.reply_prefs.text.trim()
-                != self
-                    .config
-                    .effective_reply_prefs(self.config.appearance.language.messages())
-                    .trim();
+        let dirty = form.is_dirty(&self.config);
         let draft = std::mem::replace(&mut self.panel, Panel::None);
         self.connect_machine(id);
         if dirty {

@@ -1841,3 +1841,108 @@ fn manual_port_forward_form_creates_pinned_mapping_and_validates_errors() {
     assert_eq!(mappings[0].local_port, local_port);
     assert!(mappings[0].pinned);
 }
+
+#[test]
+fn add_server_save_and_connect_offline_sidebar_and_settings_agent_tab() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+
+    // 1. Add Server exposes both Save (secondary) and Save & Connect (primary).
+    rt.state.open_machine_form(None);
+    rt.state.form_field(1).text = "ops@gpu-a.invalid".into();
+    rt.frame(0.2);
+    assert!(rt.find("form-save").is_some());
+    assert!(rt.find("form-save-connect").is_some());
+    press_button(&mut rt, "form-save");
+    rt.frame(0.2);
+    let gpu_a = rt
+        .state
+        .config
+        .machines
+        .iter()
+        .find(|m| m.host.as_deref() == Some("gpu-a.invalid"))
+        .expect("gpu-a saved")
+        .id
+        .clone();
+    assert_eq!(rt.state.config.active_page().machine_id, "local");
+
+    // Offline server appears under the collapsible bottom sidebar section (collapsed by default).
+    assert!(rt.find("saved-machines-toggle").is_some());
+    assert!(rt.find(&format!("saved-machine-{gpu_a}")).is_none());
+    press_button(&mut rt, "saved-machines-toggle");
+    rt.frame(0.2);
+    assert!(rt.find(&format!("saved-machine-{gpu_a}")).is_some());
+
+    // 2. Save & Connect creates the server and switches to its root page immediately.
+    rt.state.open_machine_form(None);
+    rt.state.form_field(1).text = "ops@gpu-b.invalid".into();
+    rt.frame(0.2);
+    press_button(&mut rt, "form-save-connect");
+    rt.frame(0.2);
+    let gpu_b = rt
+        .state
+        .config
+        .machines
+        .iter()
+        .find(|m| m.host.as_deref() == Some("gpu-b.invalid"))
+        .expect("gpu-b saved")
+        .id
+        .clone();
+    assert_eq!(rt.state.config.active_page().machine_id, gpu_b);
+
+    // 3. Dedicated Settings -> Agent tab and dirty unsaved-changes pill.
+    rt.state.open_agent_settings();
+    rt.frame(0.2);
+    assert!(rt.find("agent-tab").is_some());
+    assert!(rt.find("setting-auto-open-scratchpad").is_some());
+    assert!(rt.find("settings-agent-skill-card").is_some());
+    assert!(rt.find("settings-dirty-pill").is_none());
+
+    press_button(&mut rt, "setting-auto-open-scratchpad");
+    rt.frame(0.2);
+    assert!(rt.find("settings-dirty-pill").is_some());
+
+    // Escape discards uncommitted changes without persisting.
+    rt.state.dismiss_panel();
+    rt.frame(0.2);
+    assert!(rt.state.config.auto_open_scratchpad);
+}
+
+#[test]
+fn horizontal_tab_drag_reorders_units_and_respects_pin_boundary() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let t1 = rt.state.focused_id().unwrap();
+    rt.state.add_terminal();
+    let t2 = rt.state.focused_id().unwrap();
+    rt.state.split_right();
+    let t4 = rt.state.focused_id().unwrap();
+    rt.state.add_terminal();
+    let t3 = rt.state.focused_id().unwrap();
+    rt.frame(0.2);
+    assert_eq!(rt.state.active_view().units(), vec![t1, t4, t3]);
+
+    // Moving the split group unit left swaps [t2, t4] before t1 without breaking the group.
+    assert!(rt.state.move_tab_unit(t4, -1));
+    assert_eq!(rt.state.active_view().units(), vec![t4, t1, t3]);
+    assert_eq!(rt.state.active_view().tabs, vec![t2, t4, t1, t3]);
+
+    // Pinning the split group locks the pinned/unpinned boundary.
+    rt.state.toggle_terminal_pin(t4);
+    assert!(!rt.state.move_tab_unit(t4, 1));
+    assert!(!rt.state.move_tab_unit(t1, -1));
+
+    // Horizontal pointer drag reorders unpinned t1 right past t3 without triggering split drop.
+    rt.frame(0.2);
+    let (x, y) = rt
+        .find(&format!("terminal-tab-{t1}"))
+        .expect("tab t1 visible");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 70.0, y + 2.0);
+    rt.frame(0.05);
+    rt.pointer_up(x + 70.0, y + 2.0);
+    rt.frame(0.1);
+    assert_eq!(rt.state.active_view().units(), vec![t4, t3, t1]);
+    assert_eq!(rt.state.active_view().groups.len(), 1);
+}

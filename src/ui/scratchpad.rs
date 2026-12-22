@@ -545,7 +545,7 @@ fn workspace_bar(
                 .fill(ui.raised)
                 .border(1., ui.hairline)
                 .hover_border(ui.border)
-                .on_press(|s: &mut AppState| s.open_update_settings())
+                .on_press(|s: &mut AppState| s.open_agent_settings())
                 .child(el().size(6.5, 6.5).radius(4.).fill(dot_color))
                 .child(
                     text(badge_text)
@@ -1353,7 +1353,7 @@ fn empty_timeline_view(ui: &Ui, has_agent: bool) -> El {
                         .radius(8.)
                         .fill(ui.raised)
                         .border(1., ui.border)
-                        .on_press(|s: &mut AppState| s.open_update_settings())
+                        .on_press(|s: &mut AppState| s.open_agent_settings())
                         .child(
                             text(tr!(ui, "scratchpad.openSkillSettings"))
                                 .font(label_font(12., 550.))

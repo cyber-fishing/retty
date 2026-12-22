@@ -508,6 +508,7 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
             |s, _| s.open_connection_picker(),
         ));
     list = list.child(heading);
+    let mut offline = Vec::new();
     for m in &state.config.machines {
         if m.is_local()
             || state.machine_active(&m.id)
@@ -515,7 +516,78 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
             || ui.mappings.iter().any(|row| row.machine_id == m.id)
         {
             list = list.child(machine_group(ui, state, m));
+        } else {
+            offline.push(m);
         }
+    }
+    if !offline.is_empty() {
+        let label = tr!(ui, "sidebar.savedOffline", count = offline.len());
+        let expanded = state.saved_machines_open;
+        let mut section = col().key("saved-machines").w_full().gap(2.).pt(4.).child(
+            button(ui, row())
+                .key("saved-machines-toggle")
+                .role("button")
+                .checked(expanded)
+                .label(label.clone())
+                .w_full()
+                .h(26.)
+                .px(10.)
+                .gap(6.)
+                .center_y()
+                .radius(6.)
+                .on_press(|s: &mut AppState| s.saved_machines_open = !s.saved_machines_open)
+                .child(symbol(&RIGHT, 12., ui.muted).icon_rotation(if expanded {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                }))
+                .child(
+                    text(label)
+                        .font(label_font(11.5, 600.))
+                        .color(ui.muted)
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate_fade(),
+                ),
+        );
+        if expanded {
+            for m in offline {
+                let id = m.id.clone();
+                let menu_id = id.clone();
+                let name = m.display_name(ui.messages).to_owned();
+                let help = m.destination().unwrap_or_else(|| name.clone());
+                section = section.child(
+                    button(ui, row())
+                        .key(format!("saved-machine-{id}"))
+                        .role("button")
+                        .label(name.clone())
+                        .help(help)
+                        .w_full()
+                        .h(30.)
+                        .pl(24.)
+                        .pr(8.)
+                        .gap(7.)
+                        .center_y()
+                        .radius(7.)
+                        .on_press(move |s: &mut AppState| s.connect_machine(&id))
+                        .on_secondary_press(move |s: &mut AppState, _, _| {
+                            s.begin_panel();
+                            s.focus_form = false;
+                            s.panel = Panel::MachineMenu(menu_id.clone());
+                        })
+                        .child(dot(ui.faint))
+                        .child(
+                            text(name)
+                                .font(label_font(12.5, 500.))
+                                .color(ui.body)
+                                .min_w(0.)
+                                .grow(1.)
+                                .truncate_fade(),
+                        ),
+                );
+            }
+        }
+        list = list.child(section);
     }
     list
 }

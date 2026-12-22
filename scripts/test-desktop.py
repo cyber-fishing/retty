@@ -139,7 +139,7 @@ def remote_delivery(ui, home, config, env):
     assert not path.exists()
     ui.keys("Control_L", "comma")
     time.sleep(0.35)
-    ui.click(708, 166)  # Servers
+    ui.click(754, 166)  # Servers
     ui.click(507, 215)  # Import SSH config
     ui.capture("import")
     ui.click(836, 644)

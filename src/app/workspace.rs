@@ -697,6 +697,39 @@ impl AppState {
         }
     }
 
+    /// Saves the machine form and immediately connects to the newly created server.
+    pub fn save_and_connect_machine_form(&mut self) -> bool {
+        let existing: HashSet<String> = self.config.machines.iter().map(|m| m.id.clone()).collect();
+        if !self.save_machine_form() {
+            return false;
+        }
+        if let Some(new_id) = self
+            .config
+            .machines
+            .iter()
+            .find(|m| !existing.contains(&m.id))
+            .map(|m| m.id.clone())
+        {
+            self.connect_machine(&new_id);
+        }
+        true
+    }
+
+    /// Imports selected SSH hosts and connects to the first newly saved server.
+    pub fn import_and_connect_selected(&mut self) {
+        let existing: HashSet<String> = self.config.machines.iter().map(|m| m.id.clone()).collect();
+        self.import_selected();
+        if let Some(new_id) = self
+            .config
+            .machines
+            .iter()
+            .find(|m| !existing.contains(&m.id))
+            .map(|m| m.id.clone())
+        {
+            self.connect_machine(&new_id);
+        }
+    }
+
     pub fn remove_page(&mut self, page_id: &str) {
         if self.config.pages.len() <= 1 {
             self.warn(tr!("workspace.required"));

@@ -130,9 +130,9 @@ cd retty
 ## 首次使用：3 分钟跑通工作流
 
 1. **打开本机终端**：启动后默认进入本机终端，无需任何配置即可开始工作。
-2. **接入第一台服务器**：按 `⌘ ,` / `Ctrl ,` 打开 **设置 → 服务器**，直接导入 `~/.ssh/config`（支持 `Include`）或手动添加主机；点击侧栏「机器」旁的 **+** 连接，Retty 会自动校验并部署远端 `retty-daemon`。
-3. **组织页面与分屏**：右键机器创建项目页面（指定常用根目录与环境变量），按 `⌘ T` / `Ctrl Shift T` 新建标签，按 `⌘ D` / `Ctrl Shift D` 将标签组合成左右/上下分屏。
-4. **接入 CLI Agent**：在 Retty 终端内让你的 Agent 读取内置 Skill（`retty skill --setup`）即可完成一次自举接入，随后按 `⌘ Shift E` / `Ctrl Shift E` 随时在终端与草稿本之间切换。
+2. **接入第一台服务器**：按 `⌘ ,` / `Ctrl ,` 打开 **设置 → 服务器**，输入地址点击 **保存并连接**，或直接扫描导入 `~/.ssh/config`（支持 `Include`，提供 **导入并连接**）；已保存但离线的主机可在侧栏底部「已保存离线」折叠区或点击 **+** 一键连接，Retty 会自动校验并部署远端 `retty-daemon`。
+3. **组织页面与分屏**：右键机器创建项目页面（指定常用根目录与环境变量），按 `⌘ T` / `Ctrl Shift T` 新建标签，按 `⌘ \` / `Ctrl Shift \` 直接向右分屏（`⇧ ⌘ \` / `Ctrl Alt \` 向下分屏），或按 `⌘ D` / `Ctrl Shift D` 编排多窗格布局。
+4. **接入 CLI Agent**：在草稿本空态或 **设置 → Agent** 中点击 **注入引导词**（或运行 `retty skill --setup`）完成一次自举接入，随后按 `⌥ ⌘ E` / `Ctrl Alt E` 开启终端+草稿本双栏并排，或按 `⇧ ⌘ E` / `Ctrl Shift E` 切入全屏草稿本。
 
 ---
 
@@ -143,15 +143,19 @@ cd retty
 | 操作 | macOS | Linux / Windows |
 | --- | --- | --- |
 | 打开设置 | `⌘ ,` | `Ctrl ,` |
-| 页面总览 | `⌘ K` | `Ctrl Shift K` |
+| 页面总览 / 命令面板 | `⌘ K` | `Ctrl Shift K` |
+| 清空终端输出 | `⇧ ⌘ K` | `Ctrl Alt K` |
 | 新建页面 | `⌘ N` | `Ctrl Shift N` |
 | 新建 / 关闭终端 | `⌘ T` / `⌘ W` | `Ctrl Shift T` / `W` |
 | 切换标签 | `⌘ [` / `]` | `Ctrl Shift [` / `]` |
+| 向右 / 向下直接分屏 | `⌘ \` / `⇧ ⌘ \` | `Ctrl Shift \` / `Ctrl Alt \` |
 | 组合或调整分屏 | `⌘ D` | `Ctrl Shift D` |
 | 切换窗格 / 调整分隔线 | `⌘ Shift 方向键` / `⌘ Shift ⌥ 方向键` | `Ctrl Shift 方向键` / `Ctrl Shift Alt 方向键` |
+| 切换侧栏 / 工具抽屉 | `⌘ B` / `⇧ ⌘ B` | `Ctrl Shift B` / `Ctrl Alt B` |
+| 打开通知中心 / 跳往下一个待处理会话 | `⇧ ⌘ M` / `⇧ ⌘ U` | `Ctrl Shift M` / `Ctrl Shift U` |
 | 粘贴文本、截图或文件 | `⌘ V` | `Ctrl Shift V` |
-| 查找历史 / 搜索收发箱 | `⌘ F` | `Ctrl Shift F` |
-| 切换终端与草稿本 | `⌘ Shift E` | `Ctrl Shift E` |
-| 草稿本发送并回车 / 仅插入终端 | `⌘ Enter` / `⌘ Shift Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
-| 打开收发箱（Unix） | `⌘ Shift I` | `Ctrl Shift I` |
+| 查找历史 / 上下匹配项 | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |
+| 全屏草稿本 / 终端+草稿本双栏并排 | `⇧ ⌘ E` / `⌥ ⌘ E` | `Ctrl Shift E` / `Ctrl Alt E` |
+| 草稿本发送或仅插入（已绑定 vs 未绑定安全默认） | `⌘ Enter` / `⇧ ⌘ Enter` | `Ctrl Enter` / `Ctrl Shift Enter` |
+| 打开收发箱（Unix） | `⇧ ⌘ I` | `Ctrl Shift I` |
 | 命令块导航 / 复制命令或输出（OSC 133） | `⌘ ↑/↓` · `⇧⌥⌘ C/O` | `Ctrl Alt ↑/↓` · `Ctrl Shift Alt C/O` |

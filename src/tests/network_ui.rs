@@ -175,6 +175,49 @@ fn issue_40_pane_safe_area_reserves_30px_and_releases_cleanly_on_hide() {
 }
 
 #[test]
+fn link_preview_pill_clears_remote_network_safe_area() {
+    let (mut state, _host, _page_id, id1, _id2) = remote_state_with_two_terminals();
+    state.net_ui.session_meta.insert(
+        id1,
+        CachedTerminalNet {
+            info: TerminalNetworkInfo {
+                requested: TerminalNetRequested::Off,
+                actual_driver: TerminalNetDriver::None,
+                health: TerminalNetHealth::NotShared,
+                capability: TerminalNetCapability::None,
+                reason: None,
+                upstream_port: None,
+                upstream_generation: 0,
+                cgroup_id: None,
+            },
+            helper_generation: 0,
+        },
+    );
+    state.link_hover = Some(crate::interact::LinkHover {
+        id: id1,
+        row: 0,
+        cols: 0..24,
+        flash_until: None,
+        preview: Some("https://example.com/very/long/path/for/narrow/pane".into()),
+        is_file: false,
+    });
+    let mut rt = runtime(state);
+    rt.set_viewport((620.0, 500.0), 1.0);
+    rt.frame(0.0);
+    rt.frame(0.1);
+    let (safe_rect, _) = rt
+        .presented("pane-net-safe-area-0")
+        .expect("safe area drawn");
+    let (pill_rect, _) = rt
+        .presented("link-preview-pill")
+        .expect("link preview drawn");
+    assert!(
+        pill_rect[1] + pill_rect[3] <= safe_rect[1] + 0.5,
+        "link-preview-pill must sit above pane-net-safe-area-0: pill={pill_rect:?} safe={safe_rect:?}"
+    );
+}
+
+#[test]
 fn issue_40_and_39_split_focus_rules_background_anomaly_and_drawer_details() {
     let (mut state, host, page_id, id1, id2) = remote_state_with_two_terminals();
 

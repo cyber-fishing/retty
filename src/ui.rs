@@ -442,7 +442,7 @@ fn notice(ui: &Ui, state: &AppState, modal: bool) -> Option<El> {
     let dragging = state
         .tab_drag
         .as_ref()
-        .is_some_and(|d| d.dy > TAB_DROP_DISTANCE);
+        .is_some_and(|d| !d.reordered && d.dy > TAB_DROP_DISTANCE);
     let (value, icon, ink) = if dragging {
         (tr!(ui, "split.drop"), &SPLIT, ui.accent)
     } else {

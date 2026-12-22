@@ -197,6 +197,7 @@ pub struct AppState {
     #[cfg(unix)]
     pub(crate) close_probe: Option<(crate::manage::CloseRequest, std::sync::mpsc::Receiver<bool>)>,
     pub sidebar_open: bool,
+    pub saved_machines_open: bool,
     pub collapsed: HashSet<String>,
     pub window_width: f32,
     window_height: Option<f32>,
@@ -371,8 +372,10 @@ pub struct Search {
 
 pub struct TabDrag {
     pub terminal: usize,
+    pub anchor_x: f32,
     pub window_x: f32,
     pub dy: f32,
+    pub reordered: bool,
 }
 
 pub struct TerminalRename {
@@ -603,6 +606,7 @@ impl AppState {
             #[cfg(unix)]
             close_probe: None,
             sidebar_open: true,
+            saved_machines_open: false,
             collapsed: HashSet::new(),
             window_width: 1280.0,
             window_height: None,
