@@ -4,12 +4,75 @@ use crate::app::AppState;
 use crate::core::agent_pad::TargetGuard;
 
 impl AppState {
+    pub const DOCK_MIN_WORKSPACE_WIDTH: f32 = 680.0;
+
+    pub fn scratchpad_dock_enabled(&self) -> bool {
+        self.focused_id().is_some_and(|id| {
+            self.scratchpad.dock.is_open(id) && self.session(id).is_some_and(|s| s.alive())
+        })
+    }
+
+    pub fn scratchpad_dock_visible(&self) -> bool {
+        let workspace_w = self.window_width
+            - if self.sidebar_open {
+                crate::ui::sidebar_width(self.window_width)
+            } else {
+                0.0
+            };
+        !self.scratchpad_open()
+            && self.scratchpad_dock_enabled()
+            && workspace_w >= Self::DOCK_MIN_WORKSPACE_WIDTH
+    }
+
+    pub fn scratchpad_dock_captures_input(&self) -> bool {
+        self.scratchpad_dock_visible()
+            && (self.scratchpad.dock.editor_focused || self.scratchpad.zoom_target.is_some())
+    }
+
+    pub fn open_scratchpad_dock(&mut self) {
+        self.sync_agent_pad_core(None);
+        let Some(scope) = self
+            .focused_id()
+            .and_then(|id| self.live_scratchpad_scope(id))
+        else {
+            return;
+        };
+        let id = scope.session_id;
+        self.begin_panel();
+        self.focus_form = false;
+        self.panel = crate::app::Panel::None;
+        self.scratchpad.close_for(id);
+        self.scratchpad.dock.set_open(id, true);
+        self.scratchpad.dock.editor_focused = false;
+        self.scratchpad.sync_visible_for(&scope);
+        self.focus_requested = true;
+    }
+
+    pub fn toggle_scratchpad_dock(&mut self) {
+        if self.scratchpad_open() {
+            self.open_scratchpad_dock();
+        } else if self.scratchpad_dock_enabled() {
+            self.close_scratchpad();
+        } else {
+            self.open_scratchpad_dock();
+        }
+    }
+
+    pub fn focus_terminal_from_dock(&mut self) {
+        if self.scratchpad.dock.editor_focused {
+            self.scratchpad.dock.editor_focused = false;
+            self.focus_requested = true;
+        }
+    }
+
     pub(crate) fn scratchpad_interactive(&self) -> bool {
         self.window_focused && self.scratchpad_visible()
     }
 
     fn scratchpad_visible(&self) -> bool {
-        self.scratchpad_open() && self.pane_unobscured() && self.scratchpad.zoom_target.is_none()
+        (self.scratchpad_open() || self.scratchpad_dock_visible())
+            && self.pane_unobscured()
+            && self.scratchpad.zoom_target.is_none()
     }
 
     pub(crate) fn terminal_snapshot(
@@ -309,6 +372,10 @@ impl AppState {
                 },
             ));
         self.apply_agent_pad_effects(effects, None);
+        if !auto_submit && self.scratchpad_dock_visible() {
+            self.scratchpad.dock.editor_focused = false;
+            self.focus_requested = true;
+        }
     }
 
     /// Recheck the entire destination after a potentially slow remote file upload.
@@ -316,6 +383,7 @@ impl AppState {
     pub(crate) fn finish_staged_injection(&mut self, done: crate::scratchpad::StagedInjection) {
         self.sync_agent_pad_core(None);
         let id = done.terminal;
+        let auto_submit = done.auto_submit;
         let current_terminal = self.terminal_snapshot(id);
         let ui_ready = self.focused_id() == Some(id) && self.scratchpad_interactive();
         let current_payload = self.scratchpad.build_injection_payload(id).ok();
@@ -340,6 +408,10 @@ impl AppState {
                 current_payload,
             });
         self.apply_agent_pad_effects(effects, None);
+        if !auto_submit && self.scratchpad_dock_visible() {
+            self.scratchpad.dock.editor_focused = false;
+            self.focus_requested = true;
+        }
     }
 
     /// Handles clipboard paste inside the Scratchpad Composer:
@@ -351,7 +423,9 @@ impl AppState {
         session_id: usize,
         content: &rune::ClipboardContent,
     ) -> bool {
-        if !self.scratchpad_open() || self.focused_id() != Some(session_id) {
+        if !(self.scratchpad_open() || self.scratchpad_dock_captures_input())
+            || self.focused_id() != Some(session_id)
+        {
             return false;
         }
         if !content.files().is_empty() {

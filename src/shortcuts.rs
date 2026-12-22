@@ -34,6 +34,7 @@ pub enum ShortcutAction {
     NextAttention,
     OpenInbox,
     ToggleScratchpad,
+    ToggleScratchpadDock,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -69,6 +70,7 @@ impl ShortcutAction {
                 Self::NextAttention,
                 Self::OpenInbox,
                 Self::ToggleScratchpad,
+                Self::ToggleScratchpadDock,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -100,6 +102,7 @@ impl ShortcutAction {
                 Self::OpenNotifications,
                 Self::NextAttention,
                 Self::ToggleScratchpad,
+                Self::ToggleScratchpadDock,
                 Self::ZoomIn,
                 Self::ZoomOut,
                 Self::ZoomReset,
@@ -133,6 +136,7 @@ impl ShortcutAction {
             Self::NextAttention => "next_attention",
             Self::OpenInbox => "open_inbox",
             Self::ToggleScratchpad => "toggle_scratchpad",
+            Self::ToggleScratchpadDock => "toggle_scratchpad_dock",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::ZoomReset => "zoom_reset",
@@ -165,6 +169,7 @@ impl ShortcutAction {
             Self::NextAttention => tr!(@get messages, "notify.nextAttention"),
             Self::OpenInbox => tr!(@get messages, "inbox.title"),
             Self::ToggleScratchpad => tr!(@get messages, "scratchpad.title"),
+            Self::ToggleScratchpadDock => tr!(@get messages, "scratchpad.dockToggleHelp"),
             Self::ZoomIn => tr!(@get messages, "settings.larger"),
             Self::ZoomOut => tr!(@get messages, "settings.smaller"),
             Self::ZoomReset => tr!(@get messages, "shortcuts.zoomReset"),
@@ -176,6 +181,7 @@ impl ShortcutAction {
     pub fn mac_default(self) -> KeyBinding {
         use ShortcutKey as K;
         let cmd = |key| KeyBinding::new(true, false, false, false, key);
+        let cmd_alt = |key| KeyBinding::new(true, false, true, false, key);
         let cmd_shift = |key| KeyBinding::new(true, false, false, true, key);
         let cmd_alt_shift = |key| KeyBinding::new(true, false, true, true, key);
         match self {
@@ -202,6 +208,7 @@ impl ShortcutAction {
             Self::NextAttention => cmd_shift(K::Char('u')),
             Self::OpenInbox => cmd_shift(K::Char('i')),
             Self::ToggleScratchpad => cmd_shift(K::Char('e')),
+            Self::ToggleScratchpadDock => cmd_alt(K::Char('e')),
             Self::ZoomIn => cmd(K::Char('=')),
             Self::ZoomOut => cmd(K::Char('-')),
             Self::ZoomReset => cmd(K::Char('0')),
@@ -240,6 +247,7 @@ impl ShortcutAction {
             Self::NextAttention => ctrl_shift(K::Char('u')),
             Self::OpenInbox => ctrl_shift(K::Char('i')),
             Self::ToggleScratchpad => ctrl_shift(K::Char('e')),
+            Self::ToggleScratchpadDock => ctrl_alt(K::Char('e')),
             Self::ZoomIn => ctrl_shift(K::Char('=')),
             Self::ZoomOut => ctrl_shift(K::Char('-')),
             Self::ZoomReset => ctrl_shift(K::Char('0')),

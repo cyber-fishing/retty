@@ -357,6 +357,7 @@ fn session_label(ui: &Ui, state: &AppState, sess_id: usize) -> Option<String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn workspace_bar(
     ui: &Ui,
     state: &AppState,
@@ -364,6 +365,7 @@ fn workspace_bar(
     steps: &[TimelineStep],
     unread: usize,
     split_capable: bool,
+    docked: bool,
     k: &rune_kit_core::Kit,
 ) -> El {
     let pad = state.scratchpad.pad(scope.session_id);
@@ -582,6 +584,28 @@ fn workspace_bar(
                 ),
         );
     }
+
+    let dock_label = if docked {
+        tr!(ui, "scratchpad.dockFull")
+    } else {
+        tr!(ui, "scratchpad.dockSide")
+    };
+    bar = bar.child(
+        glyph_button(
+            ui,
+            "scratchpad-dock-btn",
+            dock_label,
+            if docked { &EXPAND } else { &SPLIT },
+            move |s, _| {
+                if docked {
+                    s.open_scratchpad();
+                } else {
+                    s.open_scratchpad_dock();
+                }
+            },
+        )
+        .size(26., 26.),
+    );
 
     bar
 }
@@ -1286,22 +1310,55 @@ fn empty_timeline_view(ui: &Ui, has_agent: bool) -> El {
         .wrap_anywhere(),
     );
     if !has_agent {
+        let prompt_copy = crate::scratchpad::agent_onboarding_prompt(ui.messages);
         inner = inner.child(
-            button(ui, row())
-                .key("scratchpad-open-skill-settings")
-                .role("button")
-                .label(tr!(ui, "scratchpad.openSkillSettings"))
-                .h(30.)
-                .px(12.)
+            row()
+                .w_full()
                 .center()
-                .radius(8.)
-                .fill(ui.raised)
-                .border(1., ui.border)
-                .on_press(|s: &mut AppState| s.open_update_settings())
+                .flex_wrap()
+                .gap(8.)
                 .child(
-                    text(tr!(ui, "scratchpad.openSkillSettings"))
-                        .font(label_font(12., 600.))
-                        .color(ui.foreground),
+                    text_button(
+                        ui,
+                        "scratchpad-inject-setup",
+                        tr!(ui, "scratchpad.setupInject"),
+                        true,
+                        |s, _| s.inject_agent_setup_prompt(),
+                    )
+                    .h(30.)
+                    .px(12.),
+                )
+                .child(
+                    text_button(
+                        ui,
+                        "scratchpad-copy-setup",
+                        tr!(ui, "scratchpad.setupCopy"),
+                        false,
+                        move |s, tx| {
+                            tx.copy(prompt_copy.clone());
+                            s.acknowledge(tr!("scratchpad.setupCopied"));
+                        },
+                    )
+                    .h(30.)
+                    .px(10.),
+                )
+                .child(
+                    button(ui, row())
+                        .key("scratchpad-open-skill-settings")
+                        .role("button")
+                        .label(tr!(ui, "scratchpad.openSkillSettings"))
+                        .h(30.)
+                        .px(10.)
+                        .center()
+                        .radius(8.)
+                        .fill(ui.raised)
+                        .border(1., ui.border)
+                        .on_press(|s: &mut AppState| s.open_update_settings())
+                        .child(
+                            text(tr!(ui, "scratchpad.openSkillSettings"))
+                                .font(label_font(12., 550.))
+                                .color(ui.muted),
+                        ),
                 ),
         );
     }
@@ -1883,6 +1940,9 @@ fn composer_panel(
                 .label(tr!(ui, "scratchpad.drafts"))
                 .placeholder(tr!(ui, "scratchpad.placeholder"))
                 .on_edit(move |s: &mut AppState| {
+                    if s.scratchpad_dock_visible() {
+                        s.scratchpad.dock.editor_focused = true;
+                    }
                     &mut s.scratchpad.pad_mut(session_id).composer.edit
                 })
                 .on_input_paste(
@@ -1898,7 +1958,11 @@ fn composer_panel(
                         && let Some(id) = s.focused_id()
                         && s.scratchpad.can_shortcut_inject(id)
                     {
-                        s.inject_scratchpad_only();
+                        if s.registered_scope(id).is_some() {
+                            s.inject_scratchpad_only();
+                        } else {
+                            s.inject_scratchpad();
+                        }
                         return true;
                     }
                     if !ev.mods.alt && !ev.mods.shift && ev.is_command('b') {
@@ -1932,7 +1996,13 @@ fn composer_panel(
                     }
                     false
                 })
-                .on_submit(|s: &mut AppState, _| s.inject_scratchpad())
+                .on_submit(move |s: &mut AppState, _| {
+                    if s.registered_scope(session_id).is_some() {
+                        s.inject_scratchpad();
+                    } else {
+                        s.inject_scratchpad_only();
+                    }
+                })
                 .build(k)
                 .key("scratchpad-editor");
 
@@ -1951,6 +2021,11 @@ fn composer_panel(
                         ui.border
                     },
                 )
+                .on_press(|s: &mut AppState| {
+                    if s.scratchpad_dock_visible() {
+                        s.scratchpad.dock.editor_focused = true;
+                    }
+                })
                 .child(area);
             if tall_split {
                 box_el = box_el.flex_basis(0.).grow(1.).min_h(0.);
@@ -2059,15 +2134,26 @@ fn composer_panel(
         }
     };
 
-    let mut inject_help = tr!(ui, "scratchpad.injectHelp").to_owned();
+    let mut inject_help = if bound {
+        tr!(ui, "scratchpad.injectHelp").to_owned()
+    } else {
+        tr!(ui, "scratchpad.injectLocalRunHelp").to_owned()
+    };
+    let mut insert_help = if bound {
+        tr!(ui, "scratchpad.injectHint").to_owned()
+    } else {
+        tr!(ui, "scratchpad.injectLocalHelp").to_owned()
+    };
     if let Some(target) = session_label(ui, state, session_id) {
-        inject_help.push('\n');
         let help = if bound {
             tr!(ui, "scratchpad.targetHelp", target = target)
         } else {
             tr!(ui, "scratchpad.targetHelpLocal", target = target)
         };
+        inject_help.push('\n');
         inject_help.push_str(&help);
+        insert_help.push('\n');
+        insert_help.push_str(&help);
     }
     let mut footer = row()
         .key("scratchpad-composer-footer")
@@ -2114,61 +2200,117 @@ fn composer_panel(
     }
     footer = footer.child(el().grow(1.));
 
+    let run_label = if bound {
+        inject_label
+    } else {
+        tr!(ui, "scratchpad.injectLocalRun")
+    };
+
     if state.scratchpad.is_injecting(session_id) {
         footer = footer.child(
             text(tr!(ui, "scratchpad.staging"))
                 .font(label_font(11., 550.))
                 .color(ui.muted),
         );
-    } else {
-        footer = footer.child(
-            button(ui, row())
-                .key("scratchpad-insert-only")
-                .role("button")
-                .label(tr!(ui, "scratchpad.insertOnly"))
-                .help(tr!(ui, "scratchpad.injectHint"))
-                .preserve_focus_on_press(true)
-                .h(30.)
-                .px(9.)
-                .center()
-                .radius(8.)
-                .fill(ui.raised)
-                .border(1., ui.hairline)
-                .on_press(|s: &mut AppState| s.inject_scratchpad_only())
-                .child(
-                    text(tr!(ui, "scratchpad.insertOnly"))
-                        .font(label_font(11.5, 550.))
-                        .color(ui.foreground),
-                ),
-        );
-    }
-
-    footer = footer.child(
-        button(ui, row())
-            .key("scratchpad-inject")
-            .role("button")
-            .label(inject_label)
-            .help(inject_help)
-            .preserve_focus_on_press(true)
-            .h(30.)
-            .px(12.)
-            .gap(6.)
-            .center()
-            .radius(8.)
-            .fill(ui.accent)
-            .on_press(|s: &mut AppState| s.inject_scratchpad())
-            .child(symbol(&SEND, 13., ui.accent_text))
+    } else if bound {
+        footer = footer
             .child(
-                text(inject_label)
-                    .font(label_font(12., 650.))
-                    .color(ui.accent_text),
+                button(ui, row())
+                    .key("scratchpad-insert-only")
+                    .role("button")
+                    .label(tr!(ui, "scratchpad.insertOnly"))
+                    .help(insert_help)
+                    .preserve_focus_on_press(true)
+                    .h(30.)
+                    .px(9.)
+                    .center()
+                    .radius(8.)
+                    .fill(ui.raised)
+                    .border(1., ui.hairline)
+                    .on_press(|s: &mut AppState| s.inject_scratchpad_only())
+                    .child(
+                        text(tr!(ui, "scratchpad.insertOnly"))
+                            .font(label_font(11.5, 550.))
+                            .color(ui.foreground),
+                    ),
             )
-            .children((!compact_footer).then(|| {
-                text(shortcut)
-                    .font(label_font(10.5, 600.).mono())
-                    .color(ui.accent_text.alpha(0.75))
-            })),
-    );
+            .child(
+                button(ui, row())
+                    .key("scratchpad-inject")
+                    .role("button")
+                    .label(run_label)
+                    .help(inject_help)
+                    .preserve_focus_on_press(true)
+                    .h(30.)
+                    .px(12.)
+                    .gap(6.)
+                    .center()
+                    .radius(8.)
+                    .fill(ui.accent)
+                    .on_press(|s: &mut AppState| s.inject_scratchpad())
+                    .child(symbol(&SEND, 13., ui.accent_text))
+                    .child(
+                        text(run_label)
+                            .font(label_font(12., 650.))
+                            .color(ui.accent_text),
+                    )
+                    .children((!compact_footer).then(|| {
+                        text(shortcut)
+                            .font(label_font(10.5, 600.).mono())
+                            .color(ui.accent_text.alpha(0.75))
+                    })),
+            );
+    } else {
+        // Unbound plain terminal: Insert Only is the safe primary action; Insert & Run is explicit secondary.
+        footer = footer
+            .child(
+                button(ui, row())
+                    .key("scratchpad-inject")
+                    .role("button")
+                    .label(run_label)
+                    .help(inject_help)
+                    .preserve_focus_on_press(true)
+                    .h(30.)
+                    .px(9.)
+                    .gap(5.)
+                    .center()
+                    .radius(8.)
+                    .fill(ui.raised)
+                    .border(1., ui.hairline)
+                    .on_press(|s: &mut AppState| s.inject_scratchpad())
+                    .child(symbol(&SEND, 12.5, ui.muted))
+                    .child(
+                        text(run_label)
+                            .font(label_font(11.5, 550.))
+                            .color(ui.foreground),
+                    ),
+            )
+            .child(
+                button(ui, row())
+                    .key("scratchpad-insert-only")
+                    .role("button")
+                    .label(tr!(ui, "scratchpad.insertOnly"))
+                    .help(insert_help)
+                    .preserve_focus_on_press(true)
+                    .h(30.)
+                    .px(12.)
+                    .gap(6.)
+                    .center()
+                    .radius(8.)
+                    .fill(ui.accent)
+                    .on_press(|s: &mut AppState| s.inject_scratchpad_only())
+                    .child(
+                        text(tr!(ui, "scratchpad.insertOnly"))
+                            .font(label_font(12., 650.))
+                            .color(ui.accent_text),
+                    )
+                    .children((!compact_footer).then(|| {
+                        text(shortcut)
+                            .font(label_font(10.5, 600.).mono())
+                            .color(ui.accent_text.alpha(0.75))
+                    })),
+            );
+    }
 
     let mut panel = col()
         .key("scratchpad-composer")
@@ -2261,6 +2403,32 @@ pub(super) fn view(
     if !state.scratchpad_open() {
         return None;
     }
+    Some(render_surface(
+        ui, state, scope, main_width, false, overlays,
+    ))
+}
+
+pub(super) fn docked_view(
+    ui: &Ui,
+    state: &AppState,
+    dock_width: f32,
+    overlays: &mut Vec<El>,
+) -> Option<El> {
+    let scope = state.focused_scratchpad_scope()?;
+    if !state.scratchpad_dock_visible() {
+        return None;
+    }
+    Some(render_surface(ui, state, scope, dock_width, true, overlays))
+}
+
+fn render_surface(
+    ui: &Ui,
+    state: &AppState,
+    scope: SessionScope,
+    surface_width: f32,
+    docked: bool,
+    overlays: &mut Vec<El>,
+) -> El {
     let k = ui_kit(ui);
     push_zoom_overlay(ui, state, &k, overlays);
 
@@ -2270,7 +2438,7 @@ pub(super) fn view(
     let selected_key = selected.map(|s| s.key.as_str());
     let unread = state.scratchpad.unread_for(&scope);
     let has_agent = state.scratchpad.agent_for_scope(&scope).is_some();
-    let split_capable = main_width >= SPLIT_MIN_WIDTH;
+    let split_capable = !docked && surface_width >= SPLIT_MIN_WIDTH;
     let next_num = steps.len() + 1;
     let prev_index = steps.last().map(|s| s.index);
 
@@ -2343,7 +2511,7 @@ pub(super) fn view(
         }
         TimelineLayout::Split => {
             // Leave room for both delivery actions and a terminal selection.
-            let left_ratio = pad.split_ratio.min(1. - 320. / main_width);
+            let left_ratio = pad.split_ratio.min(1. - 320. / surface_width.max(360.));
             let mut left = col()
                 .key("scratchpad-timeline-pane")
                 .flex_basis(0.)
@@ -2478,27 +2646,34 @@ pub(super) fn view(
         }
     };
 
-    Some(
-        col()
-            .key("tab-scratchpad-layer")
-            .absolute(0., 0.)
-            .w_full()
-            .h_full()
-            .fill(ui.panel_bg)
-            .accepts_drag(|s: &AppState, paths| s.accepts_scratchpad_drop(paths))
-            .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.scratchpad.drop_hover = over)
-            .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
-                s.drop_scratchpad_files(files.to_vec())
-            })
-            .child(workspace_bar(
-                ui,
-                state,
-                &scope,
-                &steps,
-                unread,
-                split_capable,
-                &k,
-            ))
-            .child(content),
-    )
+    let surface = col()
+        .key(if docked {
+            "tab-scratchpad-dock"
+        } else {
+            "tab-scratchpad-layer"
+        })
+        .w_full()
+        .h_full()
+        .fill(ui.panel_bg)
+        .accepts_drag(|s: &AppState, paths| s.accepts_scratchpad_drop(paths))
+        .on_drop_hover(|s: &mut AppState, over, _: &mut Tx| s.scratchpad.drop_hover = over)
+        .on_drop_files(|s: &mut AppState, files, _: &mut Tx| {
+            s.drop_scratchpad_files(files.to_vec())
+        })
+        .child(workspace_bar(
+            ui,
+            state,
+            &scope,
+            &steps,
+            unread,
+            split_capable,
+            docked,
+            &k,
+        ))
+        .child(content);
+    if docked {
+        surface.border_sides([0., 0., 0., 1.], ui.border)
+    } else {
+        surface.absolute(0., 0.)
+    }
 }

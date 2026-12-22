@@ -313,6 +313,16 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
                 target: Target::Action(|s, _| s.toggle_scratchpad()),
             });
         }
+        let dock_title = tr!(ui, "scratchpad.dockToggleHelp");
+        let dock_detail = state.shortcut_label(ShortcutAction::ToggleScratchpadDock);
+        if matches(dock_title, &format!("{dock_detail} dock split 双栏")) {
+            list.push(Choice {
+                icon: &SPLIT,
+                title: dock_title.into(),
+                detail: dock_detail,
+                target: Target::Action(|s, _| s.toggle_scratchpad_dock()),
+            });
+        }
     }
     for &(icon, action, run) in action_items {
         let title = action.label(ui.messages);

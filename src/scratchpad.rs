@@ -7,6 +7,7 @@
 mod adopt;
 mod archive;
 mod bridge;
+pub(crate) mod dock;
 pub mod editor;
 pub mod lightbox;
 mod svg;
@@ -16,6 +17,7 @@ use crate::core::agent_pad::{
     AgentLeaseSource, AgentPadCore, DeliveryPayload, Event as CoreEvent, PadKey,
 };
 use crate::terminal::{SharedWaker, wake};
+use dock::{summarize_text, truncate_chars};
 use rune::{Image, ImageCache, TextEdit};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -384,51 +386,6 @@ impl SessionPad {
     }
 }
 
-fn clean_heading_line(line: &str) -> String {
-    let mut s = line.trim();
-    loop {
-        if let Some(rest) = s.strip_prefix('#') {
-            s = rest.trim_start();
-        } else if let Some(rest) = s.strip_prefix('>') {
-            s = rest.trim_start();
-        } else if let Some(rest) = s.strip_prefix("- [ ] ") {
-            s = rest.trim_start();
-        } else if let Some(rest) = s.strip_prefix("- [x] ") {
-            s = rest.trim_start();
-        } else if let Some(rest) = s.strip_prefix("- [X] ") {
-            s = rest.trim_start();
-        } else if let Some(rest) = s.strip_prefix("- ") {
-            s = rest.trim_start();
-        } else if let Some(rest) = s.strip_prefix("* ") {
-            s = rest.trim_start();
-        } else {
-            break;
-        }
-    }
-    s.trim().to_owned()
-}
-
-fn summarize_text(text: &str, limit: usize) -> String {
-    if let Some(first) = text
-        .lines()
-        .map(clean_heading_line)
-        .find(|line| !line.is_empty())
-    {
-        return truncate_chars(&first, limit);
-    }
-    String::new()
-}
-
-fn truncate_chars(s: &str, limit: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
 fn prompts_match(sent: &str, captured: &str) -> bool {
     let a = sent.trim();
     let b = captured.trim();
@@ -741,6 +698,7 @@ struct NoteSource {
 
 pub struct Scratchpad {
     pub(crate) core: AgentPadCore,
+    pub(crate) dock: dock::DockState,
     archive: archive::Archive,
     pads: HashMap<PadKey, SessionPad>,
     default_pad: SessionPad,
@@ -784,6 +742,7 @@ impl Scratchpad {
         let image_cache = Self::make_image_cache(waker.clone(), Arc::clone(&image_ready));
         Self {
             core: AgentPadCore::new(),
+            dock: dock::DockState::default(),
             archive: archive::Archive::default(),
             pads: HashMap::new(),
             default_pad: SessionPad::new(),
@@ -873,6 +832,7 @@ impl Scratchpad {
     }
 
     pub fn remove_session(&mut self, session_id: usize) {
+        self.dock.remove_session(session_id);
         let effects = self.core.step(CoreEvent::TerminalClosed {
             terminal: session_id,
         });

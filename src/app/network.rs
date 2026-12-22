@@ -328,4 +328,116 @@ impl AppState {
     pub fn tab_has_network_anomaly(&self, id: usize) -> bool {
         self.focused_id() != Some(id) && self.terminal_network_state(id).has_background_anomaly()
     }
+
+    pub fn toggle_manual_forward_form(&mut self) {
+        self.net_ui.forward_form_open = !self.net_ui.forward_form_open;
+        self.net_ui.forward_error = None;
+    }
+
+    /// Parses a user-entered remote forward target: bare port (`5432` -> `127.0.0.1:5432`),
+    /// `host:port`, or bracketed IPv6 `[::1]:8000`.
+    pub fn parse_forward_target(raw: &str) -> Option<(String, u16)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(port) = trimmed.parse::<u16>() {
+            return (port > 0).then(|| ("127.0.0.1".to_owned(), port));
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let (host, tail) = rest.split_once("]:")?;
+            let port = tail.trim().parse::<u16>().ok().filter(|&p| p > 0)?;
+            return (!host.trim().is_empty()).then(|| (host.trim().to_owned(), port));
+        }
+        let (host, port_str) = trimmed.rsplit_once(':')?;
+        let host = host.trim();
+        if host.is_empty() || host.contains(char::is_whitespace) || host.contains(':') {
+            return None;
+        }
+        let port = port_str.trim().parse::<u16>().ok().filter(|&p| p > 0)?;
+        Some((host.to_owned(), port))
+    }
+
+    /// Creates a pinned manual port forward for `machine_id` from the Connections drawer form.
+    pub fn submit_manual_forward(&mut self, machine_id: &str) -> bool {
+        use retty_net::forward::{Connector, SshConnector, TcpConnector};
+        use std::sync::Arc;
+
+        self.net_ui.forward_error = None;
+        let Some((remote_host, remote_port)) =
+            Self::parse_forward_target(&self.net_ui.forward_remote.text)
+        else {
+            self.net_ui.forward_error = Some(tr!("tools.forwardInvalidTarget").to_owned());
+            return false;
+        };
+        let local_raw = self.net_ui.forward_local.text.trim();
+        let local_port = if local_raw.is_empty() {
+            None
+        } else {
+            match local_raw.parse::<u16>().ok().filter(|&p| p > 0) {
+                Some(p) => Some(p),
+                None => {
+                    self.net_ui.forward_error = Some(tr!("tools.forwardInvalidLocal").to_owned());
+                    return false;
+                }
+            }
+        };
+        let Some(machine) = self.config.machine(machine_id).cloned() else {
+            self.net_ui.forward_error = Some(tr!("machine.missing").to_owned());
+            return false;
+        };
+        let connector: Arc<dyn Connector> = if machine.is_local() {
+            Arc::new(TcpConnector)
+        } else {
+            #[cfg(unix)]
+            let hosted = machine
+                .remote_daemon
+                .then(|| self.hosts.network(&machine.id))
+                .flatten();
+            #[cfg(not(unix))]
+            let hosted: Option<Arc<dyn Connector>> = None;
+            if let Some(net) = hosted {
+                net
+            } else if let Some(destination) = machine.destination() {
+                Arc::new(SshConnector {
+                    destination,
+                    port: machine.port,
+                    identity_file: machine.identity_file.clone(),
+                    control_path: machine.control_path(),
+                })
+            } else {
+                self.net_ui.forward_error = Some(tr!("deploy.destination").to_owned());
+                return false;
+            }
+        };
+        match self.forwards.ensure_custom(
+            &machine.id,
+            connector,
+            &remote_host,
+            remote_port,
+            local_port,
+            true,
+        ) {
+            Ok(mapping) => {
+                let url = format!("http://127.0.0.1:{}/", mapping.local_port);
+                self.forward_urls.insert(mapping.id, url);
+                self.net_ui.forward_remote = rune::TextEdit::new("");
+                self.net_ui.forward_local = rune::TextEdit::new("");
+                self.net_ui.forward_form_open = false;
+                self.net_ui.forward_error = None;
+                self.acknowledge(tr!(
+                    "links.forwarded",
+                    name = machine.name,
+                    host = remote_host,
+                    port = remote_port,
+                    local = mapping.local_port
+                ));
+                true
+            }
+            Err(error) => {
+                self.net_ui.forward_error = Some(tr!("links.forwardError", error = error));
+                false
+            }
+        }
+    }
 }

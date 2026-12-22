@@ -887,16 +887,184 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         connection = connection.child(actions);
     }
     let mut forwards = col().w_full().gap(8.0).child(
-        text(tr!(ui, "tools.forwards"))
-            .font(label_font(12., 650.))
-            .color(ui.muted),
+        row()
+            .w_full()
+            .center_y()
+            .gap(6.)
+            .child(
+                text(tr!(ui, "tools.forwards"))
+                    .font(label_font(12., 650.))
+                    .color(ui.muted)
+                    .min_w(0.)
+                    .grow(1.),
+            )
+            .child(
+                button(ui, row())
+                    .key("tools-add-forward-toggle")
+                    .role("button")
+                    .label(tr!(ui, "tools.addForward"))
+                    .h(24.)
+                    .px(8.)
+                    .gap(4.)
+                    .center_y()
+                    .radius(6.)
+                    .fill(if state.net_ui.forward_form_open {
+                        ui.accent.alpha(0.16)
+                    } else {
+                        ui.field_bg
+                    })
+                    .border(
+                        1.,
+                        if state.net_ui.forward_form_open {
+                            ui.accent.alpha(0.45)
+                        } else {
+                            ui.border
+                        },
+                    )
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.toggle_manual_forward_form();
+                        if s.net_ui.forward_form_open {
+                            tx.focus("tools-forward-remote", false);
+                        }
+                    })
+                    .child(symbol(
+                        &PLUS,
+                        12.,
+                        if state.net_ui.forward_form_open {
+                            ui.accent
+                        } else {
+                            ui.body
+                        },
+                    ))
+                    .child(
+                        text(tr!(ui, "tools.addForward"))
+                            .font(label_font(11.5, 600.))
+                            .color(if state.net_ui.forward_form_open {
+                                ui.accent
+                            } else {
+                                ui.body
+                            }),
+                    ),
+            ),
     );
+    if state.net_ui.forward_form_open {
+        let submit_mid = machine_id.to_owned();
+        let submit_mid_local = submit_mid.clone();
+        let submit_mid_btn = submit_mid.clone();
+        let mut form_card = col()
+            .key("tools-add-forward-form")
+            .w_full()
+            .px(11.)
+            .py(10.)
+            .gap(8.)
+            .radius(9.)
+            .fill(ui.field_bg)
+            .border(1., ui.border)
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(
+                        text(tr!(ui, "tools.forwardRemote"))
+                            .font(label_font(11., 600.))
+                            .color(ui.muted),
+                    )
+                    .child(
+                        text_input(&state.net_ui.forward_remote, field_font().mono())
+                            .key("tools-forward-remote")
+                            .label(tr!(ui, "tools.forwardRemote"))
+                            .placeholder(tr!(ui, "tools.forwardRemoteHint"), ui.faint)
+                            .single_line()
+                            .w_full()
+                            .h(32.)
+                            .px(9.)
+                            .py(6.)
+                            .radius(6.)
+                            .fill(ui.raised)
+                            .border(1., ui.border)
+                            .color(ui.foreground)
+                            .on_edit(|s: &mut AppState| &mut s.net_ui.forward_remote)
+                            .on_submit(move |s: &mut AppState, _: &mut Tx| {
+                                s.submit_manual_forward(&submit_mid);
+                            })
+                            .on_escape(|s: &mut AppState, _: &mut Tx| {
+                                s.net_ui.forward_form_open = false;
+                                s.net_ui.forward_error = None;
+                            }),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.)
+                    .center_y()
+                    .child(
+                        col()
+                            .min_w(0.)
+                            .grow(1.)
+                            .gap(4.)
+                            .child(
+                                text(tr!(ui, "tools.forwardLocal"))
+                                    .font(label_font(11., 600.))
+                                    .color(ui.muted),
+                            )
+                            .child(
+                                text_input(&state.net_ui.forward_local, field_font().mono())
+                                    .key("tools-forward-local")
+                                    .label(tr!(ui, "tools.forwardLocal"))
+                                    .placeholder(tr!(ui, "tools.forwardLocalHint"), ui.faint)
+                                    .single_line()
+                                    .w_full()
+                                    .h(32.)
+                                    .px(9.)
+                                    .py(6.)
+                                    .radius(6.)
+                                    .fill(ui.raised)
+                                    .border(1., ui.border)
+                                    .color(ui.foreground)
+                                    .on_edit(|s: &mut AppState| &mut s.net_ui.forward_local)
+                                    .on_submit(move |s: &mut AppState, _: &mut Tx| {
+                                        s.submit_manual_forward(&submit_mid_local);
+                                    })
+                                    .on_escape(|s: &mut AppState, _: &mut Tx| {
+                                        s.net_ui.forward_form_open = false;
+                                        s.net_ui.forward_error = None;
+                                    }),
+                            ),
+                    )
+                    .child(
+                        text_button(
+                            ui,
+                            "tools-forward-submit",
+                            tr!(ui, "tools.forwardSubmit"),
+                            true,
+                            move |s, _| {
+                                s.submit_manual_forward(&submit_mid_btn);
+                            },
+                        )
+                        .h(32.)
+                        .mt(18.)
+                        .px(12.),
+                    ),
+            );
+        if let Some(error) = &state.net_ui.forward_error {
+            form_card = form_card.child(
+                text(error.clone())
+                    .key("tools-forward-error")
+                    .font(label_font(11.5, 500.))
+                    .color(ui.warning)
+                    .w_full()
+                    .wrap_anywhere(),
+            );
+        }
+        forwards = forwards.child(form_card);
+    }
     let mappings: Vec<_> = ui
         .mappings
         .iter()
         .filter(|m| m.machine_id == machine_id)
         .collect();
-    let show_forwards = !mappings.is_empty() || machine.is_some_and(|m| !m.is_local());
+    let show_forwards = true;
     if mappings.is_empty() {
         forwards = forwards.child(
             text(if cfg!(target_os = "macos") {

@@ -807,12 +807,76 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
         .grow(1.)
         .child(page.child(list(ui, state)));
     if !sending {
+        if inbox.fetch_open {
+            let mut fetch_bar = col()
+                .key("inbox-fetch-bar")
+                .w_full()
+                .px(14.)
+                .py(10.)
+                .gap(7.)
+                .fill(ui.field_bg)
+                .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.08))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .center_y()
+                        .child(
+                            text_input(&inbox.fetch_path, field_font().mono())
+                                .key("inbox-fetch-input")
+                                .label(tr!(ui, "inbox.fetch"))
+                                .placeholder(tr!(ui, "inbox.fetchHint"), ui.faint)
+                                .single_line()
+                                .min_w(0.)
+                                .grow(1.)
+                                .h(32.)
+                                .px(9.)
+                                .py(6.)
+                                .radius(6.)
+                                .fill(ui.raised)
+                                .border(1., ui.border)
+                                .color(ui.foreground)
+                                .on_edit(|s: &mut AppState| &mut s.inbox.fetch_path)
+                                .on_submit(|s: &mut AppState, _: &mut Tx| {
+                                    s.submit_inbox_fetch();
+                                })
+                                .on_escape(|s: &mut AppState, _: &mut Tx| {
+                                    s.inbox.fetch_open = false;
+                                    s.inbox.fetch_error = None;
+                                }),
+                        )
+                        .child(
+                            text_button(
+                                ui,
+                                "inbox-fetch-submit",
+                                tr!(ui, "inbox.fetchSubmit"),
+                                true,
+                                |s, _| {
+                                    s.submit_inbox_fetch();
+                                },
+                            )
+                            .h(32.)
+                            .px(10.),
+                        ),
+                );
+            if let Some(err) = &inbox.fetch_error {
+                fetch_bar = fetch_bar.child(
+                    text(err.clone())
+                        .key("inbox-fetch-error")
+                        .font(label_font(11.5, 500.))
+                        .color(ui.warning)
+                        .w_full()
+                        .wrap_anywhere(),
+                );
+            }
+            body = body.child(fetch_bar);
+        }
         let mut footer = row()
             .h(if ui.panel.short { 48. } else { 58. })
             .w_full()
             .px(14.)
             .center_y()
-            .gap(8.)
+            .gap(6.)
             .border_sides([1., 0., 0., 0.], ui.foreground.alpha(0.075))
             .fill(ui.raised)
             .child(
@@ -832,6 +896,22 @@ pub(super) fn body(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> El {
                             .color(ui.body)
                             .font(label_font(12., 600.)),
                     ),
+            )
+            .child(
+                glyph_button(
+                    ui,
+                    "inbox-fetch-toggle",
+                    tr!(ui, "inbox.fetch"),
+                    &IMPORT,
+                    |s, tx| {
+                        s.inbox.fetch_open = !s.inbox.fetch_open;
+                        s.inbox.fetch_error = None;
+                        if s.inbox.fetch_open {
+                            tx.focus("inbox-fetch-input", false);
+                        }
+                    },
+                )
+                .size(30., 30.),
             )
             .child(el().grow(1.));
         type ClearAction = (&'static str, fn(&mut AppState));

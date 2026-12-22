@@ -29,7 +29,7 @@ impl AppState {
             tools_open: self.tools_open,
             search_open: self.search.is_some(),
             renaming: self.renaming.is_some(),
-            scratchpad_open: self.scratchpad_open(),
+            scratchpad_open: self.scratchpad_open() || self.scratchpad_dock_captures_input(),
             preedit_active: !self.preedit.is_empty(),
         }
     }
@@ -251,7 +251,7 @@ impl AppState {
     /// Handles a key pressed in a terminal pane. Returns whether it was consumed.
     pub fn pane_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         // Ignore any late key events routed to the pane while its editor takes focus.
-        if self.scratchpad_open() {
+        if self.scratchpad_open() || self.scratchpad_dock_captures_input() {
             return false;
         }
         if self.closing.is_some() {
@@ -625,6 +625,7 @@ impl AppState {
                 event,
                 &[
                     ShortcutAction::ToggleScratchpad,
+                    ShortcutAction::ToggleScratchpadDock,
                     ShortcutAction::ToggleTools,
                     ShortcutAction::ToggleSidebar,
                     ShortcutAction::OpenNotifications,
@@ -638,6 +639,11 @@ impl AppState {
                     ShortcutAction::ToggleScratchpad if self.scratchpad_available() => {
                         self.close_drawer();
                         self.toggle_scratchpad();
+                        return true;
+                    }
+                    ShortcutAction::ToggleScratchpadDock if self.scratchpad_available() => {
+                        self.close_drawer();
+                        self.toggle_scratchpad_dock();
                         return true;
                     }
                     ShortcutAction::ToggleTools | ShortcutAction::ToggleSidebar => {
@@ -752,7 +758,7 @@ impl AppState {
                 return false;
             }
         }
-        if self.scratchpad_open() {
+        if self.scratchpad_open() || self.scratchpad_dock_captures_input() {
             use crate::shortcuts::ShortcutAction;
             if self.scratchpad.zoom_target.is_some() {
                 if let Some(close) = self.scratchpad.lightbox.on_key(event) {
@@ -772,10 +778,16 @@ impl AppState {
                 && let Some(id) = self.focused_id()
                 && self.scratchpad.can_shortcut_inject(id)
             {
-                if event.mods.shift {
-                    self.inject_scratchpad_only();
+                let bound = self.registered_scope(id).is_some();
+                let auto_submit = if bound {
+                    !event.mods.shift
                 } else {
+                    event.mods.shift
+                };
+                if auto_submit {
                     self.inject_scratchpad();
+                } else {
+                    self.inject_scratchpad_only();
                 }
                 return true;
             }
@@ -784,6 +796,7 @@ impl AppState {
                 event,
                 &[
                     ShortcutAction::ToggleScratchpad,
+                    ShortcutAction::ToggleScratchpadDock,
                     ShortcutAction::AddTerminal,
                     ShortcutAction::ToggleSidebar,
                     ShortcutAction::ToggleTools,
@@ -800,6 +813,9 @@ impl AppState {
                 match action {
                     ShortcutAction::ToggleScratchpad if self.scratchpad_available() => {
                         self.toggle_scratchpad();
+                    }
+                    ShortcutAction::ToggleScratchpadDock if self.scratchpad_available() => {
+                        self.toggle_scratchpad_dock();
                     }
                     ShortcutAction::AddTerminal => self.add_terminal(),
                     ShortcutAction::ToggleTools => self.toggle_tools(),
@@ -880,6 +896,7 @@ impl AppState {
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
                     ShortcutAction::ToggleScratchpad,
+                    ShortcutAction::ToggleScratchpadDock,
                     ShortcutAction::NextTerminal,
                     ShortcutAction::PrevTerminal,
                 ],
@@ -917,6 +934,13 @@ impl AppState {
                     ShortcutAction::ToggleScratchpad => {
                         if self.scratchpad_available() {
                             self.open_scratchpad();
+                        } else {
+                            return false;
+                        }
+                    }
+                    ShortcutAction::ToggleScratchpadDock => {
+                        if self.scratchpad_available() {
+                            self.toggle_scratchpad_dock();
                         } else {
                             return false;
                         }
