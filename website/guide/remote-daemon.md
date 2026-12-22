@@ -1,6 +1,6 @@
 # 远端托管、协议 16 与无感升级
 
-Retty 解决远程开发「一断网就丢现场」的核心部件是 **`retty-daemon`**（当前协议版本 **`16`**）。本机 GUI 通过 `retty --daemon` 在后台运行本机守护进程，远端服务器则自动部署单文件静态 musl 二进制 `~/.retty/remote/daemon`。
+Retty 解决远程开发「一断网就丢现场」的核心部件是 **`retty-daemon`**（当前协议版本 **`17`**）。本机 GUI 通过 `retty --daemon` 在后台运行本机守护进程，远端服务器则自动部署单文件静态 musl 二进制 `~/.retty/remote/daemon`。
 
 ---
 

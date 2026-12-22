@@ -1,6 +1,6 @@
 # Retty 架构与状态约束
 
-本文定义 Retty（当前版本 `1.4.0`，Daemon 协议 `16`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
+本文定义 Retty（当前版本 `1.5.0`，Daemon 协议 `17`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
@@ -61,7 +61,7 @@ flowchart TB
   DeskDB["Desktop 持久化目录 (~/.config/retty 或 %LOCALAPPDATA%\\Retty)"]
 
   subgraph Remote["本地 / 远端主机 (Unix Socket / SSH 转发隧道 / Mesh Relay)"]
-    Daemon["4. Retty Daemon (daemon/ · 协议 16 · pty-holder 进程池)"]
+    Daemon["4. Retty Daemon (daemon/ · 协议 17 · pty-holder 进程池)"]
     DaemonDB["Daemon 持久化目录 (~/.retty/remote/ · agents.json · PREFS.md · notes · outbox · cache)"]
   end
 
@@ -76,7 +76,7 @@ flowchart TB
 
   DiskIO -- "唯一写者" --> DeskDB
   HostRT <-- "SSH ControlMaster / 独立 Forward & SOCKS 通道" --> Daemon
-  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 16)" --> Daemon
+  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 17)" --> Daemon
   TermRT <-- "PTY 帧流 / 输入字节" --> Daemon
 
   Daemon -- "唯一写者" --> DaemonDB
@@ -308,7 +308,7 @@ Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon �
 | [`vt/`](../vt/src/lib.rs) (`retty-vt`) | 零 UI 依赖的 VT100/ANSI/OSC 解析器、逻辑行软折行重排、DEC 2027 字素簇、DEC 2026 同步刷新 | 全平台 |
 | [`net/`](../net/src/lib.rs) (`retty-net`) | `#![forbid(unsafe_code)]`；URL 识别与回环重写、按需 SSH 端口转发（含 Windows `0.0.0.0` 独占探活）、反向 SOCKS/HTTP 混合代理、Fake-IP DNS 与透明桥接、Mesh Relay | 全平台 |
 | [`net-helper/`](../net-helper/src/main.rs) (`retty-net-helper`) | 可选、隔离的 Linux cgroup v2 eBPF 透明网络辅助进程（显式 `sudo retty-net-helper install` 启用、`SO_PEERCRED` 鉴权、零全局路由/DNS 污染） | Linux（其余平台编译为轻量存根） |
-| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `16` 会话守护进程、`pty-holder` 进程池、`AgentRegistry`、Notes 历史存储、`outbox`/`cache`、无特权网络驱动客户端、CLI 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
+| [`daemon/`](../daemon/src/lib.rs) (`retty-daemon`) | 协议 `17` 会话守护进程、`pty-holder` 进程池、`AgentRegistry`、Notes 历史存储、`outbox`/`cache`、无特权网络驱动客户端、CLI 入口 | Unix（macOS / Linux，支持静态 musl 嵌入桌面端） |
 
 ---
 
