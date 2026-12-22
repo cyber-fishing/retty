@@ -13,7 +13,7 @@ default-members = [".", "daemon"]
 exclude = ["fuzz"]
 
 [workspace.dependencies]
-rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "747f3315eb952a766d54e8f50f378b5ae21e9bcf", default-features = false }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "688189a3ef8f1d99d3c7352d1447922685af9d8d", default-features = false }
 
 [build-dependencies]
 rune-i18n = { workspace = true, features = ["codegen"] }
@@ -26,8 +26,8 @@ ttf-parser = "0.25.1"
 [dependencies]
 retty-core = { path = "core" }
 rune-i18n = { workspace = true, features = ["runtime"] }
-rune-kit-core = { default-features = false, features = ["markdown", "syntax", "mermaid", "math", "zoom-pan"], git = "https://github.com/anomalyco/rune", rev = "747f3315eb952a766d54e8f50f378b5ae21e9bcf" }
-rune = { features = ["tooling", "native-file-dialog", "svg-text"], git = "https://github.com/anomalyco/rune", rev = "747f3315eb952a766d54e8f50f378b5ae21e9bcf" }
+rune-kit-core = { default-features = false, features = ["markdown", "syntax", "mermaid", "math", "zoom-pan"], git = "https://github.com/anomalyco/rune", rev = "688189a3ef8f1d99d3c7352d1447922685af9d8d" }
+rune = { features = ["tooling", "native-file-dialog", "svg-text"], git = "https://github.com/anomalyco/rune", rev = "688189a3ef8f1d99d3c7352d1447922685af9d8d" }
 portable-pty = "0.9.0"
 retty-vt = { path = "vt" }
 serde = { version = "1", features = ["derive"] }
