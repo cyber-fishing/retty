@@ -6,18 +6,35 @@ use rune::Key;
 #[derive(Clone)]
 enum Target {
     Page(String),
+    Session {
+        page_id: String,
+        session_id: usize,
+    },
     Machine(String),
     #[cfg(unix)]
     Disconnect(String),
-    Action(fn(&mut AppState)),
+    Action(fn(&mut AppState, &mut Tx)),
 }
 
 impl Target {
-    fn open(&self, state: &mut AppState) {
+    fn open(&self, state: &mut AppState, tx: &mut Tx) {
         match self {
             Self::Page(id) if state.config.page(id).is_some() => {
                 state.sidebar_open = true;
                 state.select_page(id);
+            }
+            Self::Session {
+                page_id,
+                session_id,
+            } => {
+                state.close_panel();
+                if state.config.page(page_id).is_some() {
+                    state.sidebar_open = true;
+                    state.select_page(page_id);
+                }
+                if state.session(*session_id).is_some() {
+                    state.activate_terminal(*session_id);
+                }
             }
             Self::Machine(id) => state.connect_machine(id),
             #[cfg(unix)]
@@ -27,7 +44,7 @@ impl Target {
             }
             Self::Action(run) => {
                 state.close_panel();
-                run(state)
+                run(state, tx);
             }
             _ => {}
         }
@@ -100,73 +117,184 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
     if query.is_empty() {
         return list;
     }
-    type Action = (
+
+    // 2. Individual live terminal tabs & bound Agents across all pages.
+    let home = crate::config::home_dir();
+    for machine in &state.config.machines {
+        let machine_name = machine.display_name(ui.messages);
+        for page in state.config.pages_of(&machine.id) {
+            let Some(view) = state.pages.get(&page.id) else {
+                continue;
+            };
+            let page_name = if page.is_root() {
+                machine_name
+            } else {
+                page.display_name(ui.messages)
+            };
+            let entries: Vec<_> = view
+                .tabs
+                .iter()
+                .filter_map(|&sid| {
+                    let session = state.session(sid)?;
+                    let custom = view.tab_meta.get(&sid).and_then(|m| m.title.as_deref());
+                    Some(crate::tab_title::entry(
+                        sid,
+                        crate::tab_title::TitleInput {
+                            shell: &session.shell_name,
+                            program: session.program_title(),
+                            cwd: session.display_cwd(),
+                            home: &home,
+                        },
+                        custom,
+                    ))
+                })
+                .collect();
+            let short_titles = crate::tab_title::titles(&entries);
+            for &sid in &view.tabs {
+                let Some(session) = state.session(sid) else {
+                    continue;
+                };
+                let tab_title = short_titles
+                    .get(&sid)
+                    .cloned()
+                    .unwrap_or_else(|| session.shell_name.clone());
+                let agent_name = state
+                    .session_scope(sid)
+                    .and_then(|scope| state.scratchpad.agent_for_scope(&scope))
+                    .map(|a| a.name.clone());
+                let cwd = session.display_cwd().to_string_lossy();
+                let program = session.program_title().unwrap_or("");
+                let activity_tag = match state.session_activity(sid) {
+                    crate::core::notify::SessionActivity::Blocked => {
+                        Some(tr!(ui, "program.blocked"))
+                    }
+                    crate::core::notify::SessionActivity::Error => Some(tr!(ui, "program.error")),
+                    crate::core::notify::SessionActivity::Done => Some(tr!(ui, "program.done")),
+                    _ => None,
+                };
+                let title = match &agent_name {
+                    Some(agent) => format!("{agent} · {tab_title}"),
+                    None => tab_title.clone(),
+                };
+                let mut detail_parts = vec![page_name.to_owned()];
+                if !page.is_root() {
+                    detail_parts.push(machine_name.to_owned());
+                }
+                if let Some(tag) = activity_tag {
+                    detail_parts.push(tag.to_owned());
+                }
+                let detail = detail_parts.join(" · ");
+                let keywords = format!(
+                    "{title} {detail} {cwd} {program} {}",
+                    agent_name.as_deref().unwrap_or("")
+                );
+                // Avoid duplicating a lone root-page tab unless the query specifically matches
+                // its tab title / cwd / agent / program beyond just the machine name.
+                let lone_identical = view.tabs.len() == 1
+                    && page.is_root()
+                    && agent_name.is_none()
+                    && matches(page_name, machine_name)
+                    && !matches(&tab_title, &format!("{cwd} {program}"));
+                if !lone_identical && matches(&title, &keywords) {
+                    list.push(Choice {
+                        title,
+                        detail,
+                        icon: if agent_name.is_some() {
+                            &DOCUMENT
+                        } else {
+                            &PROMPT
+                        },
+                        target: Target::Session {
+                            page_id: page.id.clone(),
+                            session_id: sid,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Saved-but-disconnected SSH servers (browsing never starts SSH; Enter connects).
+    for machine in &state.config.machines {
+        if machine.is_local() || state.machine_active(&machine.id) {
+            continue;
+        }
+        let name = machine.display_name(ui.messages);
+        let address = machine.destination().unwrap_or_default();
+        let keywords = format!("{name} {address} ssh connect 连接");
+        if matches(name, &keywords) {
+            let detail = if address.is_empty() || address == name {
+                tr!(ui, "switch.connectServer").to_owned()
+            } else {
+                tr!(ui, "switch.connectDetail", address = address)
+            };
+            list.push(Choice {
+                title: name.to_owned(),
+                detail,
+                icon: &LINK,
+                target: Target::Machine(machine.id.clone()),
+            });
+        }
+    }
+
+    // 4. All workspace commands & customizable shortcuts with live bindings.
+    use crate::shortcuts::ShortcutAction;
+    type ActionSpec = (
         &'static rune::Icon,
-        &'static str,
-        &'static str,
-        &'static str,
-        fn(&mut AppState),
+        ShortcutAction,
+        fn(&mut AppState, &mut Tx),
     );
-    let actions: &[Action] = &[
-        (
-            &PLUS,
-            tr!(ui, "terminal.add"),
-            "⌘ T",
-            "Ctrl Shift T",
-            AppState::add_terminal,
-        ),
-        (
-            &SPLIT,
-            tr!(ui, "terminal.toggleSplit"),
-            "⌘ D",
-            "Ctrl Shift D",
-            AppState::open_split,
-        ),
+    let action_items: &[ActionSpec] = &[
+        (&PLUS, ShortcutAction::AddTerminal, |s, _| s.add_terminal()),
+        (&CLOSE, ShortcutAction::CloseTerminal, |s, _| {
+            s.close_focused()
+        }),
+        (&ADD_PAGE, ShortcutAction::NewPage, |s, _| {
+            let machine = s.config.active_page().machine_id.clone();
+            s.new_page(&machine);
+        }),
+        (&SPLIT, ShortcutAction::SplitRight, |s, _| s.split_right()),
+        (&SPLIT, ShortcutAction::SplitDown, |s, _| s.split_down()),
+        (&SPLIT, ShortcutAction::OpenSplit, |s, _| s.open_split()),
+        (&BELL, ShortcutAction::NextAttention, |s, _| {
+            s.jump_next_attention();
+        }),
+        (&BELL, ShortcutAction::OpenNotifications, |s, _| {
+            s.open_notifications()
+        }),
         #[cfg(unix)]
-        (
-            &INBOX,
-            tr!(ui, "inbox.title"),
-            "⇧ ⌘ I",
-            "Ctrl Shift I",
-            AppState::open_inbox,
-        ),
-        (
-            &LINK,
-            tr!(ui, "sidebar.connectMachine"),
-            "SSH",
-            "SSH",
-            AppState::open_connection_picker,
-        ),
-        (
-            &SETTINGS,
-            tr!(ui, "settings.title"),
-            "⌘ ,",
-            "Ctrl ,",
-            AppState::open_settings,
-        ),
-        (
-            &TOOLS,
-            tr!(ui, "tools.title"),
-            "⇧ ⌘ B",
-            "Ctrl Shift Alt B",
-            AppState::toggle_tools,
-        ),
-        (
-            &RESTORE_TAB,
-            tr!(ui, "freeze.command"),
-            "Freeze",
-            "Freeze",
-            AppState::begin_workspace_freeze,
-        ),
+        (&INBOX, ShortcutAction::OpenInbox, |s, _| s.open_inbox()),
+        (&TOOLS, ShortcutAction::ToggleTools, |s, _| s.toggle_tools()),
+        (&SIDE, ShortcutAction::ToggleSidebar, |s, _| {
+            s.sidebar_open = !s.sidebar_open;
+            s.save();
+        }),
+        (&FIND, ShortcutAction::Find, |s, tx| s.open_search(tx)),
+        (&TRASH, ShortcutAction::ClearHistory, |s, _| {
+            s.clear_history()
+        }),
+        (&LEFT, ShortcutAction::PrevTerminal, |s, _| {
+            s.cycle_terminal(-1)
+        }),
+        (&RIGHT, ShortcutAction::NextTerminal, |s, _| {
+            s.cycle_terminal(1)
+        }),
+        (&PLUS, ShortcutAction::ZoomIn, |s, _| s.zoom(1.0)),
+        (&MINUS, ShortcutAction::ZoomOut, |s, _| s.zoom(-1.0)),
+        (&RESTORE_TAB, ShortcutAction::ZoomReset, |s, _| s.zoom(0.0)),
+        (&SETTINGS, ShortcutAction::OpenSettings, |s, _| {
+            s.open_settings()
+        }),
     ];
+
     if state.freeze_core.phase() == crate::core::freeze::FreezePhase::Frozen {
         let title = tr!(ui, "freeze.thawAction");
-        if matches(title, "Thaw") {
+        if matches(title, "Thaw 解冻") {
             list.push(Choice {
                 icon: &RESTORE_TAB,
                 title: title.into(),
                 detail: "Thaw".into(),
-                target: Target::Action(AppState::thaw_workspace),
+                target: Target::Action(|s, _| s.thaw_workspace()),
             });
         }
     }
@@ -176,31 +304,47 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
         } else {
             tr!(ui, "scratchpad.title")
         };
-        let detail = if cfg!(target_os = "macos") {
-            "⇧ ⌘ E"
-        } else {
-            "Ctrl Shift E"
-        };
-        if matches(title, detail) {
+        let detail = state.shortcut_label(ShortcutAction::ToggleScratchpad);
+        if matches(title, &detail) {
             list.push(Choice {
                 icon: &DOCUMENT,
                 title: title.into(),
-                detail: detail.into(),
-                target: Target::Action(AppState::toggle_scratchpad),
+                detail,
+                target: Target::Action(|s, _| s.toggle_scratchpad()),
             });
         }
     }
-    for &(icon, title, mac, other, run) in actions {
-        let hint = if cfg!(target_os = "macos") {
-            mac
-        } else {
-            other
-        };
-        if matches(title, hint) {
+    for &(icon, action, run) in action_items {
+        let title = action.label(ui.messages);
+        let hint = state.shortcut_label(action);
+        if matches(title, &format!("{hint} {}", action.id())) {
             list.push(Choice {
                 icon,
                 title: title.into(),
-                detail: hint.into(),
+                detail: hint,
+                target: Target::Action(run),
+            });
+        }
+    }
+    for &(icon, title, detail, run) in &[
+        (
+            &LINK,
+            tr!(ui, "sidebar.connectMachine"),
+            "SSH",
+            (|s, _| s.open_connection_picker()) as fn(&mut AppState, &mut Tx),
+        ),
+        (
+            &RESTORE_TAB,
+            tr!(ui, "freeze.command"),
+            "Freeze",
+            (|s, _| s.begin_workspace_freeze()) as fn(&mut AppState, &mut Tx),
+        ),
+    ] {
+        if matches(title, detail) {
+            list.push(Choice {
+                icon,
+                title: title.into(),
+                detail: detail.into(),
                 target: Target::Action(run),
             });
         }
@@ -243,7 +387,7 @@ fn option(ui: &Ui, state: &AppState, item: &Choice, index: usize, selected: bool
         } else {
             rune::Color::TRANSPARENT
         })
-        .on_press(move |s: &mut AppState| target.open(s))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| target.open(s, tx))
         .child(symbol(
             item.icon,
             16.,
@@ -396,7 +540,7 @@ fn card(
             },
         )
         .hover_border(ui.accent.alpha(0.65))
-        .on_press(move |s: &mut AppState| target.open(s))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| target.open(s, tx))
         .child(preview)
         .child(title);
     present(state, card, 0., 5.)
@@ -540,9 +684,9 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
             }
             true
         })
-        .on_submit(move |s: &mut AppState, _: &mut Tx| {
+        .on_submit(move |s: &mut AppState, tx: &mut Tx| {
             if let Some(item) = &choice {
-                item.open(s)
+                item.open(s, tx)
             }
         })
         .on_escape(|s: &mut AppState, _: &mut Tx| s.close_panel());

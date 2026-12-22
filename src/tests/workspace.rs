@@ -1605,3 +1605,185 @@ fn custom_shortcuts_record_validate_conflicts_apply_and_reset() {
     rt.frame(1.4);
     assert!(!rt.state.sidebar_open);
 }
+
+#[test]
+fn terminal_context_menu_hides_unused_osc133_items_and_runs_core_actions() {
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    rt.frame(0.2);
+    let first = rt.state.focused_id().unwrap();
+
+    // Plain shell without OSC 133 markers: right-click shows standard actions and hides OSC 133 rows.
+    let (x, y) = rt.find(app::PRIMARY_PANE).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.4);
+    assert!(rt.find("command-block-menu").is_some());
+    assert!(rt.find("ctx-copy").is_some());
+    assert!(rt.find("ctx-paste").is_some());
+    assert!(rt.find("ctx-split-right").is_some());
+    assert!(rt.find("ctx-split-down").is_some());
+    assert!(rt.find("ctx-scratchpad").is_some());
+    assert!(rt.find("ctx-find").is_some());
+    assert!(rt.find("ctx-clear").is_some());
+    assert!(
+        rt.find("command-previous").is_none(),
+        "plain shell without OSC 133 must not show disabled command-block items"
+    );
+
+    // Split right directly from right-click menu.
+    press_button(&mut rt, "ctx-split-right");
+    rt.frame(0.5);
+    assert!(matches!(rt.state.panel, app::Panel::None));
+    assert_eq!(rt.state.visible_ids().len(), 2);
+    assert_eq!(rt.state.visible_ids()[0], first);
+
+    // Right-click again and open Find.
+    let (x2, y2) = rt.find(app::PRIMARY_PANE).unwrap();
+    rt.secondary_down(x2, y2);
+    rt.secondary_up(x2, y2);
+    rt.frame(0.7);
+    press_button(&mut rt, "ctx-find");
+    rt.frame(0.8);
+    assert!(rt.state.search.is_some());
+}
+
+#[test]
+fn unified_switcher_finds_offline_servers_tabs_agents_and_commands_without_connecting() {
+    let mut cfg = local_config();
+    let offline = config::Machine::ssh("gpu-cluster", "ops@gpu-cluster.invalid");
+    let offline_id = offline.id.clone();
+    cfg.upsert_machine(offline);
+    let local_machine = cfg.machines[0].clone();
+    let p2 = config::WorkPage::new("Backend", &local_machine);
+    let p2_id = p2.id.clone();
+    cfg.pages.push(p2);
+
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let t1 = state.focused_id().unwrap();
+    state.select_page(&p2_id);
+    state.add_terminal();
+    let t2 = state.focused_id().unwrap();
+    state
+        .pages
+        .get_mut(&p2_id)
+        .unwrap()
+        .tab_meta
+        .entry(t2)
+        .or_default()
+        .title = Some("trainer-log".into());
+    state.select_page(&state.config.pages[0].id.clone());
+    assert_eq!(state.focused_id(), Some(t1));
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Searching a saved-but-disconnected SSH server finds it without connecting.
+    rt.state.open_switcher();
+    rt.frame(0.2);
+    type_text(&mut rt, "gpu-cluster");
+    rt.frame(0.3);
+    assert!(rt.find("switch-item-0").is_some());
+    assert!(!rt.state.machine_active(&offline_id));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.4);
+    assert!(!rt.state.machine_active(&offline_id));
+
+    // Searching an individual tab title on another page jumps directly to that tab.
+    rt.state.open_switcher();
+    rt.frame(0.5);
+    type_text(&mut rt, "trainer-log");
+    rt.frame(0.6);
+    assert!(rt.find("switch-item-0").is_some());
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.7);
+    assert_eq!(rt.state.active_page_id(), p2_id);
+    assert_eq!(rt.state.focused_id(), Some(t2));
+}
+
+#[test]
+fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
+    use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
+
+    let mut cfg = local_config();
+    let local_machine = cfg.machines[0].clone();
+    let p1_id = cfg.pages[0].id.clone();
+    let p2 = config::WorkPage::new("Alerts Page", &local_machine);
+    let p2_id = p2.id.clone();
+    cfg.pages.push(p2);
+
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let origin = state.focused_id().unwrap();
+    state.add_terminal();
+    let err_tab = state.focused_id().unwrap();
+    state.select_page(&p2_id);
+    state.add_terminal();
+    let blocked_tab = state.focused_id().unwrap();
+    state.select_page(&p1_id);
+    state.activate_terminal(origin);
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // Seed Error on err_tab (page 1) and Blocked on blocked_tab (page 2).
+    let observe = |rt: &mut Runtime<AppState>,
+                   sid: usize,
+                   pid: &str,
+                   activity: SessionActivity,
+                   clock: f64| {
+        let fx = rt.state.notify_core.step(
+            NotifyEvent::SessionObserved(SessionSignalSnapshot {
+                session_id: sid,
+                page_id: pid.to_owned(),
+                machine_name: "Local".into(),
+                tab_title: format!("tab-{sid}"),
+                agent_name: Some("Agent".into()),
+                activity,
+                bell_count: 0,
+            }),
+            clock,
+        );
+        rt.state.apply_notify_effects_for_test(fx);
+    };
+    observe(&mut rt, err_tab, &p1_id, SessionActivity::Working, 1.0);
+    observe(&mut rt, err_tab, &p1_id, SessionActivity::Error, 2.0);
+    observe(&mut rt, blocked_tab, &p2_id, SessionActivity::Working, 1.0);
+    observe(&mut rt, blocked_tab, &p2_id, SessionActivity::Blocked, 3.0);
+
+    // First jump goes to Blocked (priority 0) even though Error was earlier.
+    assert!(rt.state.jump_next_attention());
+    assert_eq!(rt.state.active_page_id(), p2_id);
+    assert_eq!(rt.state.focused_id(), Some(blocked_tab));
+
+    // Dismissing blocked alert and jumping again visits Error (priority 1).
+    let blocked_alert = rt
+        .state
+        .notify_core
+        .active_alerts()
+        .iter()
+        .find(|a| a.session_id == blocked_tab)
+        .map(|a| a.id);
+    if let Some(aid) = blocked_alert {
+        rt.state.dismiss_notification(aid);
+    }
+    assert!(rt.state.jump_next_attention());
+    assert_eq!(rt.state.active_page_id(), p1_id);
+    assert_eq!(rt.state.focused_id(), Some(err_tab));
+
+    // Once all attention alerts are cleared, pressing jump again returns to `origin`!
+    let err_alert = rt
+        .state
+        .notify_core
+        .active_alerts()
+        .iter()
+        .find(|a| a.session_id == err_tab)
+        .map(|a| a.id);
+    if let Some(aid) = err_alert {
+        rt.state.dismiss_notification(aid);
+    }
+    assert!(rt.state.jump_next_attention());
+    assert_eq!(rt.state.active_page_id(), p1_id);
+    assert_eq!(rt.state.focused_id(), Some(origin));
+}

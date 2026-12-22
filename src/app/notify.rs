@@ -102,6 +102,128 @@ impl AppState {
         self.tools_open && matches!(self.drawer_tab, DrawerTab::Notifications)
     }
 
+    /// Priority-ordered attention sessions across all pages (excluding the currently focused tab):
+    /// `0` = Blocked (approval/input needed), `1` = Error or background network anomaly,
+    /// `2` = Unread Scratchpad reply or Done/active alert, `3` = Unseen terminal bell.
+    pub fn attention_candidates(&self) -> Vec<(u8, String, usize)> {
+        let focused = self.focused_id();
+        let active_page = self.active_page_id();
+
+        // Build deterministic workspace ordering starting immediately after current focus.
+        let mut ordered: Vec<(String, usize)> = Vec::new();
+        for machine in &self.config.machines {
+            for page in self.config.pages_of(&machine.id) {
+                if let Some(view) = self.pages.get(&page.id) {
+                    for &sid in &view.tabs {
+                        ordered.push((page.id.clone(), sid));
+                    }
+                }
+            }
+        }
+        if let Some(pos) = ordered
+            .iter()
+            .position(|(pid, sid)| *pid == active_page && Some(*sid) == focused)
+        {
+            let shift = (pos + 1) % ordered.len().max(1);
+            ordered.rotate_left(shift);
+        }
+
+        let mut ranked: Vec<(u8, usize, String, usize)> = Vec::new();
+        for (order_idx, (page_id, sid)) in ordered.into_iter().enumerate() {
+            if Some(sid) == focused {
+                continue;
+            }
+            let Some(session) = self.session(sid) else {
+                continue;
+            };
+            if !session.alive() {
+                continue;
+            }
+            let activity = self.session_activity(sid);
+            let alert_kind = self
+                .notify_core
+                .active_alerts()
+                .iter()
+                .find(|a| a.session_id == sid)
+                .map(|a| a.kind);
+            let has_unread_pad = self
+                .registered_scope(sid)
+                .is_some_and(|scope| self.scratchpad.unread_for(&scope) > 0);
+            let has_unseen_bell =
+                session.bell_count() > self.bells_seen.get(&sid).copied().unwrap_or(0);
+            #[cfg(unix)]
+            let has_unseen_done = session.program_signal().is_some_and(|(seq, st)| {
+                matches!(st, retty_daemon::program::State::Done)
+                    && seq > self.signals_seen.get(&sid).copied().unwrap_or(0)
+            });
+            #[cfg(not(unix))]
+            let has_unseen_done = false;
+
+            let priority = if activity == SessionActivity::Blocked
+                || alert_kind == Some(crate::core::notify::AlertKind::Blocked)
+            {
+                Some(0)
+            } else if activity == SessionActivity::Error
+                || alert_kind == Some(crate::core::notify::AlertKind::Error)
+                || self.tab_has_network_anomaly(sid)
+            {
+                Some(1)
+            } else if has_unread_pad
+                || has_unseen_done
+                || alert_kind == Some(crate::core::notify::AlertKind::Done)
+            {
+                Some(2)
+            } else if has_unseen_bell || alert_kind == Some(crate::core::notify::AlertKind::Bell) {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(p) = priority {
+                ranked.push((p, order_idx, page_id, sid));
+            }
+        }
+        ranked.sort_by_key(|(p, order_idx, _, _)| (*p, *order_idx));
+        ranked
+            .into_iter()
+            .map(|(p, _, page_id, sid)| (p, page_id, sid))
+            .collect()
+    }
+
+    /// Jumps to the highest-priority unfocused session needing attention (`Blocked > Error/Net > Unread/Done > Bell`).
+    /// When no attention sessions remain, returns to the saved origin session if still live.
+    pub fn jump_next_attention(&mut self) -> bool {
+        let candidates = self.attention_candidates();
+        if let Some((_, page_id, target_id)) = candidates.into_iter().next() {
+            if let Some(current_id) = self.focused_id() {
+                let current_page = self.active_page_id();
+                if self.attention_return.is_none() {
+                    self.attention_return = Some((current_page, current_id));
+                }
+            }
+            if !matches!(self.panel, crate::app::Panel::None) {
+                self.close_panel();
+            }
+            if self.tools_open {
+                self.close_drawer();
+            }
+            self.focus_notification_target(target_id, &page_id);
+            return true;
+        }
+        if let Some((ret_page, ret_id)) = self.attention_return.take()
+            && self.config.page(&ret_page).is_some()
+            && self.session(ret_id).is_some()
+            && (self.active_page_id() != ret_page || self.focused_id() != Some(ret_id))
+        {
+            if !matches!(self.panel, crate::app::Panel::None) {
+                self.close_panel();
+            }
+            self.focus_notification_target(ret_id, &ret_page);
+            return true;
+        }
+        self.acknowledge(tr!("notify.noAttention"));
+        false
+    }
+
     pub fn remove_notification_record(&mut self, id: u64) {
         self.notify_center.remove(id);
         let effects = self

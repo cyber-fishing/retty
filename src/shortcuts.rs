@@ -15,6 +15,8 @@ pub enum ShortcutAction {
     CloseTerminal,
     NewPage,
     OpenSplit,
+    SplitRight,
+    SplitDown,
     QuickSwitch,
     ClearHistory,
     PrevTerminal,
@@ -29,6 +31,7 @@ pub enum ShortcutAction {
     ToggleSidebar,
     ToggleTools,
     OpenNotifications,
+    NextAttention,
     OpenInbox,
     ToggleScratchpad,
     ZoomIn,
@@ -47,6 +50,8 @@ impl ShortcutAction {
                 Self::CloseTerminal,
                 Self::NewPage,
                 Self::OpenSplit,
+                Self::SplitRight,
+                Self::SplitDown,
                 Self::QuickSwitch,
                 Self::ClearHistory,
                 Self::PrevTerminal,
@@ -61,6 +66,7 @@ impl ShortcutAction {
                 Self::ToggleSidebar,
                 Self::ToggleTools,
                 Self::OpenNotifications,
+                Self::NextAttention,
                 Self::OpenInbox,
                 Self::ToggleScratchpad,
                 Self::ZoomIn,
@@ -76,6 +82,8 @@ impl ShortcutAction {
                 Self::CloseTerminal,
                 Self::NewPage,
                 Self::OpenSplit,
+                Self::SplitRight,
+                Self::SplitDown,
                 Self::QuickSwitch,
                 Self::ClearHistory,
                 Self::PrevTerminal,
@@ -90,6 +98,7 @@ impl ShortcutAction {
                 Self::ToggleSidebar,
                 Self::ToggleTools,
                 Self::OpenNotifications,
+                Self::NextAttention,
                 Self::ToggleScratchpad,
                 Self::ZoomIn,
                 Self::ZoomOut,
@@ -105,6 +114,8 @@ impl ShortcutAction {
             Self::CloseTerminal => "close_terminal",
             Self::NewPage => "new_page",
             Self::OpenSplit => "open_split",
+            Self::SplitRight => "split_right",
+            Self::SplitDown => "split_down",
             Self::QuickSwitch => "quick_switch",
             Self::ClearHistory => "clear_history",
             Self::PrevTerminal => "prev_terminal",
@@ -119,6 +130,7 @@ impl ShortcutAction {
             Self::ToggleSidebar => "toggle_sidebar",
             Self::ToggleTools => "toggle_tools",
             Self::OpenNotifications => "open_notifications",
+            Self::NextAttention => "next_attention",
             Self::OpenInbox => "open_inbox",
             Self::ToggleScratchpad => "toggle_scratchpad",
             Self::ZoomIn => "zoom_in",
@@ -134,6 +146,8 @@ impl ShortcutAction {
             Self::CloseTerminal => tr!(@get messages, "terminal.close"),
             Self::NewPage => tr!(@get messages, "workspace.add"),
             Self::OpenSplit => tr!(@get messages, "split.create"),
+            Self::SplitRight => tr!(@get messages, "split.right"),
+            Self::SplitDown => tr!(@get messages, "split.down"),
             Self::QuickSwitch => tr!(@get messages, "switch.title"),
             Self::ClearHistory => tr!(@get messages, "shortcuts.clearHistory"),
             Self::PrevTerminal => tr!(@get messages, "shortcuts.prevTerminal"),
@@ -148,6 +162,7 @@ impl ShortcutAction {
             Self::ToggleSidebar => tr!(@get messages, "sidebar.toggle"),
             Self::ToggleTools => tr!(@get messages, "tools.toggle"),
             Self::OpenNotifications => tr!(@get messages, "notify.title"),
+            Self::NextAttention => tr!(@get messages, "notify.nextAttention"),
             Self::OpenInbox => tr!(@get messages, "inbox.title"),
             Self::ToggleScratchpad => tr!(@get messages, "scratchpad.title"),
             Self::ZoomIn => tr!(@get messages, "settings.larger"),
@@ -168,6 +183,8 @@ impl ShortcutAction {
             Self::CloseTerminal => cmd(K::Char('w')),
             Self::NewPage => cmd(K::Char('n')),
             Self::OpenSplit => cmd(K::Char('d')),
+            Self::SplitRight => cmd(K::Char('\\')),
+            Self::SplitDown => cmd_shift(K::Char('\\')),
             Self::QuickSwitch => cmd(K::Char('k')),
             Self::ClearHistory => cmd_shift(K::Char('k')),
             Self::PrevTerminal => cmd(K::Char('[')),
@@ -182,6 +199,7 @@ impl ShortcutAction {
             Self::ToggleSidebar => cmd(K::Char('b')),
             Self::ToggleTools => cmd_shift(K::Char('b')),
             Self::OpenNotifications => cmd_shift(K::Char('m')),
+            Self::NextAttention => cmd_shift(K::Char('u')),
             Self::OpenInbox => cmd_shift(K::Char('i')),
             Self::ToggleScratchpad => cmd_shift(K::Char('e')),
             Self::ZoomIn => cmd(K::Char('=')),
@@ -203,20 +221,23 @@ impl ShortcutAction {
             Self::CloseTerminal => ctrl_shift(K::Char('w')),
             Self::NewPage => ctrl_shift(K::Char('n')),
             Self::OpenSplit => ctrl_shift(K::Char('d')),
+            Self::SplitRight => ctrl_shift(K::Char('\\')),
+            Self::SplitDown => ctrl_alt(K::Char('\\')),
             Self::QuickSwitch => ctrl_shift(K::Char('k')),
-            Self::ClearHistory => ctrl_alt_shift(K::Char('k')),
+            Self::ClearHistory => ctrl_alt(K::Char('k')),
             Self::PrevTerminal => ctrl_shift(K::Char('[')),
             Self::NextTerminal => ctrl_shift(K::Char(']')),
             Self::Find => ctrl_shift(K::Char('f')),
             Self::FindNext => ctrl_shift(K::Char('g')),
-            Self::FindPrev => ctrl_alt_shift(K::Char('g')),
+            Self::FindPrev => ctrl_alt(K::Char('g')),
             Self::CommandPrev => ctrl_alt(K::Up),
             Self::CommandNext => ctrl_alt(K::Down),
             Self::CopyCommand => ctrl_alt_shift(K::Char('c')),
             Self::CopyOutput => ctrl_alt_shift(K::Char('o')),
             Self::ToggleSidebar => ctrl_shift(K::Char('b')),
-            Self::ToggleTools => ctrl_alt_shift(K::Char('b')),
+            Self::ToggleTools => ctrl_alt(K::Char('b')),
             Self::OpenNotifications => ctrl_shift(K::Char('m')),
+            Self::NextAttention => ctrl_shift(K::Char('u')),
             Self::OpenInbox => ctrl_shift(K::Char('i')),
             Self::ToggleScratchpad => ctrl_shift(K::Char('e')),
             Self::ZoomIn => ctrl_shift(K::Char('=')),
@@ -687,5 +708,34 @@ mod tests {
             ShortcutAction::Find,
             &KeyEvent::from(Key::Function(3))
         ));
+    }
+
+    #[test]
+    fn all_default_bindings_are_unique_and_valid_on_both_platforms() {
+        let mut mac_seen = std::collections::HashMap::new();
+        let mut non_mac_seen = std::collections::HashMap::new();
+        for &action in ShortcutAction::visible() {
+            let mac = action.mac_default();
+            assert!(
+                mac.validate_for(true).is_ok(),
+                "invalid mac default for {action:?}: {mac:?}"
+            );
+            assert_eq!(
+                mac_seen.insert(mac, action),
+                None,
+                "duplicate mac default {mac:?} for {action:?}"
+            );
+
+            let non_mac = action.non_mac_default();
+            assert!(
+                non_mac.validate_for(false).is_ok(),
+                "invalid non-mac default for {action:?}: {non_mac:?}"
+            );
+            assert_eq!(
+                non_mac_seen.insert(non_mac, action),
+                None,
+                "duplicate non-mac default {non_mac:?} for {action:?}"
+            );
+        }
     }
 }

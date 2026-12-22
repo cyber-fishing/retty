@@ -308,6 +308,13 @@ impl AppState {
         }
     }
 
+    pub fn has_any_command_block(&self, id: usize) -> bool {
+        self.command_available(id, Action::Navigate(Direction::Previous))
+            || self.command_available(id, Action::Navigate(Direction::Next))
+            || self.command_available(id, Action::Copy(CopyKind::Command))
+            || self.command_available(id, Action::Copy(CopyKind::Output))
+    }
+
     pub fn open_command_menu(&mut self, id: usize, x: f32, y: f32) {
         if self.session(id).is_none() {
             return;
