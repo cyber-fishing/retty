@@ -141,6 +141,8 @@ jobs:
     needs: package
     if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
     runs-on: ubuntu-22.04
+    outputs:
+      release_tag: ${{ steps.publish.outputs.tag }}
     permissions:
       contents: write
       actions: read
@@ -170,6 +172,7 @@ jobs:
           )
 
       - name: Create or update GitHub Release
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           REF_TYPE: ${{ github.ref_type }}
@@ -189,6 +192,7 @@ jobs:
             v[0-9]*) ;;
             *) echo "Invalid release tag: $tag (expected vX.Y.Z)" >&2; exit 1 ;;
           esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/release/* --clobber
           else
@@ -203,3 +207,48 @@ jobs:
             cat dist/release/SHA256SUMS.txt
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap Cask
+    needs: release
+    if: startsWith(needs.release.outputs.release_tag, 'v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download macOS DMG SHA-256 sidecars from published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release.outputs.release_tag }}
+        run: |
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" \
+            --pattern 'Retty-*-*.dmg.sha256' \
+            --dir release-assets
+
+      - name: Render and push Casks/retty.rb to cyber-fishing/homebrew-tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.release.outputs.release_tag }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping automated Homebrew tap sync."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/cyber-fishing/homebrew-tap.git" tap
+          mkdir -p tap/Casks
+          python3 -I scripts/render_homebrew_cask.py "$RELEASE_TAG" release-assets > tap/Casks/retty.rb
+          cd tap
+          if git diff --quiet Casks/retty.rb; then
+            echo "Casks/retty.rb already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/retty.rb
+          git commit -m "chore(retty): update cask to ${RELEASE_TAG}"
+          git push origin HEAD:main

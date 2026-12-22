@@ -2,3 +2,6 @@
 .DS_Store
 __pycache__/
 *.pyc
+website/node_modules/
+website/.vitepress/dist/
+website/.vitepress/cache/
