@@ -214,3 +214,50 @@ fn picker_digits_select_by_position_without_typing_into_a_shell() {
     assert!(!rt.state.session(c).unwrap().contents().contains("3219"));
     assert_eq!(rt.state.sessions.len(), 3);
 }
+
+#[test]
+fn direct_split_right_down_and_pane_header_popout_close_preserve_siblings() {
+    let mut rt = tabs(1);
+    let first = rt.state.focused_id().unwrap();
+
+    // 1-step Split Right creates Columns group directly and focuses new pane.
+    rt.state.split_right();
+    rt.frame(0.5);
+    let second = rt.state.focused_id().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(rt.state.visible_ids(), &[first, second]);
+    assert_eq!(rt.state.active_group().unwrap().layout, Layout::Columns);
+    assert!(rt.find(&format!("pane-unsplit-{second}")).is_some());
+    assert!(rt.find(&format!("pane-close-{second}")).is_some());
+
+    // Splitting down inside a Columns group upgrades to 3-pane Grid.
+    rt.state.split_down();
+    rt.frame(0.6);
+    let third = rt.state.focused_id().unwrap();
+    assert_eq!(rt.state.visible_ids(), &[first, second, third]);
+    assert_eq!(rt.state.active_group().unwrap().layout, Layout::Grid);
+
+    // Pop out middle pane (`second`) via pane header button without killing its PTY.
+    tap(&mut rt, &format!("pane-unsplit-{second}"));
+    assert_eq!(rt.state.visible_ids(), &[first, third]);
+    assert!(rt.state.session(second).is_some());
+    assert_eq!(rt.state.sessions.len(), 3);
+
+    // Close `third` via pane header close button -> leaves `first` intact and dissolves 2-pane group.
+    tap(&mut rt, &format!("pane-close-{third}"));
+    if rt.state.closing.is_some() {
+        rt.state.confirm_removal();
+        rt.frame(0.2);
+    }
+    assert!(rt.state.session(third).is_none());
+    assert!(rt.state.active_group().is_none());
+    assert_eq!(rt.state.visible_ids(), &[first]);
+    assert!(rt.state.session(second).is_some());
+
+    // Direct Split Down from a standalone tab creates a Rows group.
+    rt.state.split_down();
+    rt.frame(0.8);
+    let fourth = rt.state.focused_id().unwrap();
+    assert_eq!(rt.state.visible_ids(), &[first, fourth]);
+    assert_eq!(rt.state.active_group().unwrap().layout, Layout::Rows);
+}

@@ -139,6 +139,35 @@ impl AppState {
         self.apply_paste_effects(effects);
     }
 
+    pub fn has_selection(&self, id: usize) -> bool {
+        self.selections.get(&id).is_some_and(|sel| !sel.is_empty())
+    }
+
+    pub fn copy_selection_of(&mut self, id: usize, tx: &mut Tx) {
+        self.activate_terminal(id);
+        #[cfg(unix)]
+        if let Some(sel) = self.selections.get(&id).filter(|sel| !sel.is_empty()) {
+            let range = sel.range();
+            if let Some(session) = self.session(id)
+                && (range.0.0 < session.top_line()
+                    || range.1.0 >= session.top_line() + usize::from(session.size().0))
+                && self.request_text(id, crate::history::Action::Copy(range))
+            {
+                return;
+            }
+        }
+        if let Some(text) = self.selected_text()
+            && !text.is_empty()
+        {
+            tx.copy(text);
+        }
+    }
+
+    pub fn paste_from_clipboard_into(&mut self, id: usize, tx: &mut Tx) {
+        self.activate_terminal(id);
+        tx.read_clipboard(move |s: &mut AppState, data, _| s.paste_clipboard(id, data));
+    }
+
     pub fn paste_clipboard(&mut self, id: usize, content: &ClipboardContent) {
         if !self.can_paste(id) {
             return;
@@ -599,6 +628,7 @@ impl AppState {
                     ShortcutAction::ToggleTools,
                     ShortcutAction::ToggleSidebar,
                     ShortcutAction::OpenNotifications,
+                    ShortcutAction::NextAttention,
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
                     ShortcutAction::OpenSettings,
@@ -620,6 +650,10 @@ impl AppState {
                         } else {
                             self.select_drawer_tab(crate::app::DrawerTab::Notifications);
                         }
+                        return true;
+                    }
+                    ShortcutAction::NextAttention => {
+                        self.jump_next_attention();
                         return true;
                     }
                     #[cfg(unix)]
@@ -756,6 +790,7 @@ impl AppState {
                     ShortcutAction::OpenSettings,
                     ShortcutAction::QuickSwitch,
                     ShortcutAction::OpenNotifications,
+                    ShortcutAction::NextAttention,
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
                     ShortcutAction::NextTerminal,
@@ -775,6 +810,9 @@ impl AppState {
                     ShortcutAction::OpenSettings => self.open_settings(),
                     ShortcutAction::QuickSwitch => self.open_switcher(),
                     ShortcutAction::OpenNotifications => self.open_notifications(),
+                    ShortcutAction::NextAttention => {
+                        self.jump_next_attention();
+                    }
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox => self.open_inbox(),
                     ShortcutAction::NextTerminal => self.cycle_terminal(1),
@@ -824,6 +862,8 @@ impl AppState {
                     ShortcutAction::CloseTerminal,
                     ShortcutAction::NewPage,
                     ShortcutAction::OpenSplit,
+                    ShortcutAction::SplitRight,
+                    ShortcutAction::SplitDown,
                     ShortcutAction::ToggleSidebar,
                     ShortcutAction::ToggleTools,
                     ShortcutAction::Find,
@@ -836,6 +876,7 @@ impl AppState {
                     ShortcutAction::ClearHistory,
                     ShortcutAction::OpenSettings,
                     ShortcutAction::OpenNotifications,
+                    ShortcutAction::NextAttention,
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox,
                     ShortcutAction::ToggleScratchpad,
@@ -851,6 +892,8 @@ impl AppState {
                         self.new_page(&machine);
                     }
                     ShortcutAction::OpenSplit => self.open_split(),
+                    ShortcutAction::SplitRight => self.split_right(),
+                    ShortcutAction::SplitDown => self.split_down(),
                     ShortcutAction::ToggleSidebar => {
                         self.sidebar_open = !self.sidebar_open;
                         self.save();
@@ -866,6 +909,9 @@ impl AppState {
                     ShortcutAction::ClearHistory => self.clear_history(),
                     ShortcutAction::OpenSettings => self.open_settings(),
                     ShortcutAction::OpenNotifications => self.open_notifications(),
+                    ShortcutAction::NextAttention => {
+                        self.jump_next_attention();
+                    }
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox => self.open_inbox(),
                     ShortcutAction::ToggleScratchpad => {

@@ -852,6 +852,21 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 );
         }
         if group.zoomed || state.visible_ids().len() > 1 {
+            let visible_len = state.visible_ids().len();
+            let cols = group.layout.columns(visible_len).max(1) as f32;
+            let approx_pane_w = state.main_width / cols;
+            if !group.zoomed && visible_len > 1 && approx_pane_w >= 210. {
+                header = header.child(
+                    glyph_button(
+                        ui,
+                        format!("pane-unsplit-{id}"),
+                        tr!(ui, "split.removePane"),
+                        &OPEN,
+                        move |s, _| s.remove_from_split(id),
+                    )
+                    .size(24., 24.),
+                );
+            }
             header = header.child(
                 glyph_button(
                     ui,
@@ -866,6 +881,18 @@ fn pane(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 )
                 .size(24., 24.),
             );
+            if !group.zoomed && visible_len > 1 {
+                header = header.child(
+                    glyph_button(
+                        ui,
+                        format!("pane-close-{id}"),
+                        tr!(ui, "terminal.close"),
+                        &CLOSE,
+                        move |s, _| s.request_close(id),
+                    )
+                    .size(24., 24.),
+                );
+            }
         }
         if focused && !ui.reduce_motion {
             header = header

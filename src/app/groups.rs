@@ -269,6 +269,96 @@ impl AppState {
         }
     }
 
+    /// Removes only `id` from its split group, returning it to a standalone tab without closing its PTY.
+    /// Dissolves the group if fewer than two members remain.
+    pub fn remove_from_split(&mut self, id: usize) {
+        let Some(view) = self.pages.get_mut(&self.config.active_page_id) else {
+            return;
+        };
+        let Some(index) = view.groups.iter().position(|g| g.members.contains(&id)) else {
+            return;
+        };
+        if view.groups[index].members.len() <= 2 {
+            view.groups.remove(index);
+        } else {
+            view.groups[index].remove(id);
+            if view.active == Some(id) {
+                view.active = Some(view.groups[index].focus);
+            }
+        }
+        self.close_panel();
+        self.save();
+    }
+
+    /// 1-key direct horizontal split (spawns a new terminal side-by-side to the right).
+    pub fn split_right(&mut self) {
+        self.split_direct(false);
+    }
+
+    /// 1-key direct vertical split (spawns a new terminal stacked below).
+    pub fn split_down(&mut self) {
+        self.split_direct(true);
+    }
+
+    fn split_direct(&mut self, down: bool) {
+        if !matches!(self.panel, Panel::None) {
+            self.close_panel();
+        }
+        if self.scratchpad_open() {
+            self.close_scratchpad();
+        }
+        let Some(focused) = self.current_view().and_then(|v| v.active) else {
+            self.add_terminal();
+            return;
+        };
+        let page = self.active_page_id();
+        let size = self
+            .grid
+            .first()
+            .copied()
+            .unwrap_or((INITIAL_ROWS, INITIAL_COLS));
+        let new_id = match self.spawn_terminal(&page, size, StartDirectory::Current) {
+            Ok(id) => id,
+            Err(error) => {
+                self.warn(error);
+                return;
+            }
+        };
+        let Some(view) = self.pages.get_mut(&page) else {
+            return;
+        };
+        let insert_tab_at = view
+            .tabs
+            .iter()
+            .position(|&t| t == focused)
+            .map_or(view.tabs.len(), |i| i + 1);
+        view.tabs.insert(insert_tab_at, new_id);
+        if let Some(group) = view
+            .groups
+            .iter_mut()
+            .find(|g| g.members.contains(&focused))
+        {
+            let pos = group
+                .members
+                .iter()
+                .position(|&m| m == focused)
+                .map_or(group.members.len(), |i| i + 1);
+            group.members.insert(pos, new_id);
+            if (group.layout == Layout::Rows && !down) || (group.layout == Layout::Columns && down)
+            {
+                group.layout = Layout::Grid;
+            }
+            group.sizes = crate::split::Sizes::default();
+            group.zoomed = false;
+            group.focus = new_id;
+        } else {
+            let layout = if down { Layout::Rows } else { Layout::Columns };
+            view.groups
+                .push(Group::new(vec![focused, new_id], new_id, layout));
+        }
+        self.activate_terminal(new_id);
+    }
+
     pub fn toggle_zoom(&mut self, id: usize) {
         if let Some(view) = self.pages.get_mut(&self.config.active_page_id)
             && let Some(group) = view.group_mut().filter(|g| g.members.contains(&id))

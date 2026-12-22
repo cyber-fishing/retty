@@ -462,6 +462,28 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
         .child(menu_item(
             ui,
             id,
+            "tab-menu-split-right".into(),
+            tr!(ui, "split.right"),
+            &SPLIT,
+            |s, id, _| {
+                s.activate_terminal(id);
+                s.split_right();
+            },
+        ))
+        .child(menu_item(
+            ui,
+            id,
+            "tab-menu-split-down".into(),
+            tr!(ui, "split.down"),
+            &SPLIT,
+            |s, id, _| {
+                s.activate_terminal(id);
+                s.split_down();
+            },
+        ))
+        .child(menu_item(
+            ui,
+            id,
             "toggle-right".into(),
             if grouped {
                 tr!(ui, "split.edit")
