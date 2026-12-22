@@ -519,7 +519,7 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         if !connecting {
             let missing = matches!(session.status(), SessionStatus::Missing);
             let restart = if missing {
-                tr!(ui, "terminal.add")
+                tr!(ui, "terminal.rebuild")
             } else if remote {
                 tr!(ui, "terminal.reconnect")
             } else {
@@ -533,9 +533,9 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     false,
                     move |s, _| {
                         if missing {
-                            s.add_terminal()
+                            let _ = s.rebuild_missing_remote_terminal(id, true);
                         } else {
-                            s.restart_terminal(id)
+                            s.restart_terminal(id);
                         }
                     },
                 )
@@ -614,6 +614,66 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             pill = pill.backdrop_blur(rune::BackdropBlur::new(10.0).saturate(1.25));
         }
         body = body.child(present(state, pill, 0., -8.));
+    }
+    if AppState::status_label(session).is_none()
+        && session.alive()
+        && let Some(resume) = state.pending_resumes.get(&id)
+    {
+        let summary = match resume.label.as_deref() {
+            Some(name) => tr!(
+                ui,
+                "terminal.resumeLabel",
+                name = name,
+                cmd = resume.command.as_str()
+            ),
+            None => tr!(ui, "terminal.resumePrompt", cmd = resume.command.as_str()),
+        };
+        let bar = row()
+            .key(format!("session-resume-{slot}"))
+            .absolute(6., (h - 40.).max(0.))
+            .h(34.)
+            .max_w((w - 12.).max(120.))
+            .px(7.)
+            .gap(6.)
+            .center_y()
+            .radius(8.)
+            .fill(ui.raised)
+            .border(1., ui.foreground.alpha(0.1))
+            .help(resume.command.clone())
+            .child(symbol(&RESTORE_TAB, 14., ui.accent))
+            .child(
+                text(summary)
+                    .font(label_font(12., 550.))
+                    .color(ui.body)
+                    .max_w(280.)
+                    .min_w(0.)
+                    .shrink()
+                    .truncate_fade(),
+            )
+            .child(
+                text_button(
+                    ui,
+                    format!("resume-session-{slot}"),
+                    tr!(ui, "terminal.resumeAction"),
+                    true,
+                    move |s, _| {
+                        let _ = s.run_pending_resume(id);
+                    },
+                )
+                .px(8.)
+                .h(24.),
+            )
+            .child(
+                glyph_button(
+                    ui,
+                    format!("dismiss-resume-{slot}"),
+                    tr!(ui, "terminal.resumeDismiss"),
+                    &CLOSE,
+                    move |s, _| s.dismiss_pending_resume(id),
+                )
+                .size(24., 24.),
+            );
+        body = body.child(present(state, bar, 0., 3.));
     }
     body
 }

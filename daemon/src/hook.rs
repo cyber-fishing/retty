@@ -17,9 +17,10 @@
 use crate::agents::{
     AgentProfile, AgentRunState, PrefsHookFormat, format_prefs_hook_output, load_live_prefs,
     now_secs, parse_prefs_format, register_session_with_guard, resolve_optional_socket, slugify_id,
+    validate_resume_cmd,
 };
 use crate::capture::{
-    clamp_body, clamp_prompt, extract_conversation_id, extract_hook_run_state,
+    clamp_body, clamp_prompt, extract_conversation_id, extract_hook_run_state, extract_resume_cmd,
     has_explicit_user_input, infer_capture_title, is_subagent_hook_event, parse_hook_payload,
     post_if_new, read_hook_input,
 };
@@ -35,7 +36,7 @@ const VERIFY_PROBE_CONVERSATION_ID: &str = "retty-verify";
 
 const USAGE: &str = "usage: retty hook <start|turn|stop|end> --id ID|--name NAME [--version VER] \
     [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] \
-    [--capabilities a,b] [--prefs-format auto|plain|inject-steps|additional-context|none] \
+    [--resume-cmd CMD] [--capabilities a,b] [--prefs-format auto|plain|inject-steps|additional-context|none] \
     [--event NAME] [--state idle|working|blocked|done] [--cwd DIR] [--title TITLE] [JSON_PAYLOAD]";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,6 +92,7 @@ pub(crate) struct HookArgs {
     pub prefs_mode: String,
     pub skill_path: Option<String>,
     pub hook_path: Option<String>,
+    pub resume_cmd: Option<String>,
     pub capabilities: Vec<String>,
     pub prefs_format: HookPrefsMode,
     pub event_override: Option<String>,
@@ -277,6 +279,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = OsString>) -> io::Result
     let mut prefs_mode_override: Option<String> = None;
     let mut skill_path: Option<String> = None;
     let mut hook_path: Option<String> = None;
+    let mut resume_cmd: Option<String> = None;
     let mut capabilities: Vec<String> = Vec::new();
     let mut prefs_format_override: Option<HookPrefsMode> = None;
     let mut event_override: Option<String> = None;
@@ -316,6 +319,10 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = OsString>) -> io::Result
             hook_path = Some(next_utf8(&mut args, "--hook-path")?);
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--hook-path=")) {
             hook_path = Some(v.to_owned());
+        } else if arg == "--resume-cmd" {
+            resume_cmd = validate_resume_cmd(&next_utf8(&mut args, "--resume-cmd")?)?;
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--resume-cmd=")) {
+            resume_cmd = validate_resume_cmd(v)?;
         } else if arg == "--capabilities" {
             let raw = next_utf8(&mut args, "--capabilities")?;
             capabilities.extend(
@@ -412,6 +419,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = OsString>) -> io::Result
         prefs_mode,
         skill_path,
         hook_path,
+        resume_cmd,
         capabilities,
         prefs_format,
         event_override,
@@ -462,7 +470,19 @@ pub(crate) fn execute_hook(
             run_state,
             emit_prefs: maybe_prefs,
         } => {
-            let _ = execute_ensure(args, sock, sid, conversation_id, if_unbound, run_state);
+            let payload_resume = payload_val
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(extract_resume_cmd);
+            let _ = execute_ensure(
+                args,
+                sock,
+                sid,
+                conversation_id,
+                if_unbound,
+                run_state,
+                payload_resume,
+            );
             match maybe_prefs {
                 Some(format) => emit_prefs(args, sock, format, payload_val.as_ref()),
                 None => args.empty_output(),
@@ -499,6 +519,7 @@ fn execute_ensure(
     conversation_id: Option<String>,
     if_unbound: bool,
     run_state: AgentRunState,
+    payload_resume: Option<String>,
 ) -> io::Result<()> {
     let mut client = Client::connect(socket)?;
     let info = client.hello()?;
@@ -533,6 +554,11 @@ fn execute_ensure(
         .hook_path
         .clone()
         .or_else(|| same_pty.and_then(|a| a.hook_path.clone()));
+    let resume_cmd = args
+        .resume_cmd
+        .clone()
+        .or(payload_resume)
+        .or_else(|| same_pty.and_then(|a| a.resume_cmd.clone()));
     let capabilities = if !args.capabilities.is_empty() {
         args.capabilities.clone()
     } else if let Some(prev) = same_pty
@@ -563,6 +589,7 @@ fn execute_ensure(
         capabilities,
         checks,
         run_state: Some(run_state),
+        resume_cmd,
         updated_at: now_secs(),
     }
     .sanitize_and_validate()?;
@@ -974,6 +1001,7 @@ mod tests {
             prefs_mode: "hook-inject".into(),
             skill_path: None,
             hook_path: None,
+            resume_cmd: None,
             capabilities: vec![
                 "capture".into(),
                 "prefs".into(),
@@ -1023,6 +1051,7 @@ mod tests {
                         fix_hint: None,
                     }],
                     run_state: None,
+                    resume_cmd: None,
                     updated_at: 1,
                 },
                 false,
@@ -1242,7 +1271,7 @@ mod tests {
             Some(AgentRunState::Idle)
         );
 
-        // 11. Self-healing on `hook turn` if binding was removed/displaced.
+        // 11. Self-healing on `hook turn` if binding was removed/displaced, including canonical `resumeCommand`.
         client
             .unregister_binding("demo-agent", pty_a, Some(main_bid))
             .unwrap();
@@ -1251,16 +1280,34 @@ mod tests {
             &make_args(HookPhase::Turn, HookPrefsMode::None),
             Some(&sock),
             Some(pty_a),
-            Some(r#"{"conversation_id":"conv-main"}"#),
+            Some(
+                r#"{"conversation_id":"conv-main","resumeCommand":"demo-agent --resume conv-main"}"#,
+            ),
         );
         let healed = client.agents().unwrap();
         assert_eq!(healed.len(), 1);
         assert_eq!(healed[0].agent_session_id.as_deref(), Some("conv-main"));
         assert_eq!(healed[0].run_state, Some(AgentRunState::Working));
+        assert_eq!(
+            healed[0].resume_cmd.as_deref(),
+            Some("demo-agent --resume conv-main")
+        );
         assert_ne!(
             healed[0].binding_id,
             Some(main_bid),
             "re-binding after deletion mints a fresh daemon binding_id"
+        );
+
+        // Subsequent turn with malformed control-char `resume_cmd` fails open and preserves prior valid command.
+        execute_hook(
+            &make_args(HookPhase::Turn, HookPrefsMode::None),
+            Some(&sock),
+            Some(pty_a),
+            Some("{\"conversation_id\":\"conv-main\",\"resume_cmd\":\"bad\\ncmd\"}"),
+        );
+        assert_eq!(
+            client.agents().unwrap()[0].resume_cmd.as_deref(),
+            Some("demo-agent --resume conv-main")
         );
 
         // 12. Superseded conversation `hook end` MUST NOT delete the active `conv-main` binding;

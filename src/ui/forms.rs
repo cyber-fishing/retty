@@ -1077,7 +1077,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             tr!(ui, "terminal.rename"),
             col()
                 .w_full()
-                .gap(16.)
+                .gap(14.)
                 .child(hint(ui, tr!(ui, "terminal.renameHelp")))
                 .child(labeled_field(
                     ui,
@@ -1089,6 +1089,19 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
                         &form.edit,
                         false,
                         tr!(ui, "terminal.nameHint"),
+                    )
+                    .on_submit(|s: &mut AppState, _: &mut Tx| s.submit_form()),
+                ))
+                .child(labeled_field(
+                    ui,
+                    tr!(ui, "terminal.restartCmd"),
+                    field_input(
+                        ui,
+                        tr!(ui, "terminal.restartCmd"),
+                        1,
+                        &form.restart_cmd,
+                        false,
+                        tr!(ui, "terminal.restartCmdHint"),
                     )
                     .on_submit(|s: &mut AppState, _: &mut Tx| s.submit_form()),
                 )),
@@ -1196,7 +1209,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
             (&SERVER, 530., if f.error.is_some() { 466. } else { 406. })
         }
         Panel::Page(_) => (&PAGE, 544., 596.),
-        Panel::RenameTerminal(_) => (&EDIT, 420., 238.),
+        Panel::RenameTerminal(_) => (&EDIT, 436., 326.),
         _ => (&SERVER, 548., 592.),
     };
     let mut wrap = col()

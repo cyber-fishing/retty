@@ -267,3 +267,256 @@ fn duplicate_is_a_clean_independent_shell_and_falls_back_from_a_deleted_cwd() {
             .contains("COPY_INIT=unset")
     );
 }
+
+#[test]
+fn issue_52_tab_restart_cmd_resume_pill_and_settings_toggles() {
+    let state = state_with_terminal();
+    let first = state.focused_id().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // 1. Open Rename dialog and set only `restart_cmd` (field 1) without altering the title:
+    //    auto-title remains unfrozen while `restart_cmd` is persisted.
+    secondary_click(&mut rt, &format!("terminal-tab-{first}"));
+    press_button(&mut rt, &format!("rename-tab-{first}"));
+    rt.frame(0.4);
+    assert!(matches!(&rt.state.panel, app::Panel::RenameTerminal(f) if f.terminal == first));
+    if let app::Panel::RenameTerminal(form) = &mut rt.state.panel {
+        form.restart_cmd = rune::TextEdit::new("echo RESUME_BAD\nrm -rf /");
+    }
+    assert!(!rt.state.save_terminal_rename());
+    assert!(matches!(&rt.state.panel, app::Panel::RenameTerminal(f) if f.error.is_some()));
+
+    if let app::Panel::RenameTerminal(form) = &mut rt.state.panel {
+        form.restart_cmd = rune::TextEdit::new("printf 'RESUMED_OK\\n'");
+    }
+    assert!(rt.state.save_terminal_rename());
+    assert_eq!(rt.state.custom_tab_title(first), None);
+    assert_eq!(
+        rt.state.custom_tab_restart_cmd(first),
+        Some("printf 'RESUMED_OK\\n'")
+    );
+
+    // 2. Manual Resume pill appears when `pending_resumes` is set and runs command on click.
+    rt.state.pending_resumes.insert(
+        first,
+        config::SessionResume {
+            command: "printf 'REBOOT_RESUMED_MARKER\\n'".into(),
+            label: Some("Demo Agent".into()),
+        },
+    );
+    rt.frame(0.6);
+    assert!(rt.find("session-resume-0").is_some());
+    assert!(rt.find("resume-session-0").is_some());
+    assert!(rt.find("dismiss-resume-0").is_some());
+    press_button(&mut rt, "resume-session-0");
+    rt.frame(0.8);
+    assert!(!rt.state.pending_resumes.contains_key(&first));
+    assert!(wait(&mut rt, |s| {
+        has_result_line(
+            &s.session(first).unwrap().contents(),
+            "REBOOT_RESUMED_MARKER",
+        )
+    }));
+
+    // 3. Dismiss clears the pill without running the command.
+    rt.state.pending_resumes.insert(
+        first,
+        config::SessionResume {
+            command: "printf 'SHOULD_NOT_RUN\\n'".into(),
+            label: None,
+        },
+    );
+    rt.frame(1.0);
+    assert!(rt.find("dismiss-resume-0").is_some());
+    press_button(&mut rt, "dismiss-resume-0");
+    rt.frame(1.2);
+    assert!(rt.state.pending_resumes.is_empty());
+    assert!(
+        !rt.state
+            .session(first)
+            .unwrap()
+            .contents()
+            .contains("SHOULD_NOT_RUN")
+    );
+
+    // 4. Settings -> Behavior exposes both opt-in reboot recovery toggles (default false).
+    assert!(!rt.state.config.auto_rebuild_missing_remote);
+    assert!(!rt.state.config.auto_resume_sessions);
+    rt.state.open_settings();
+    if let app::Panel::Settings(form) = &mut rt.state.panel {
+        form.tab = crate::manage::SettingsTab::General;
+    }
+    rt.frame(1.4);
+    rt.frame(1.6);
+    rt.update(|_, tx| tx.scroll_into_view("setting-auto-resume-sessions"));
+    rt.frame(1.8);
+    assert!(rt.find("setting-auto-resume-sessions").is_some());
+    press_button(&mut rt, "setting-auto-resume-sessions");
+    rt.frame(2.0);
+    #[cfg(unix)]
+    {
+        rt.update(|_, tx| tx.scroll_into_view("setting-auto-rebuild-remote"));
+        rt.frame(2.2);
+        assert!(rt.find("setting-auto-rebuild-remote").is_some());
+        press_button(&mut rt, "setting-auto-rebuild-remote");
+        rt.frame(2.4);
+    }
+    assert!(rt.state.save_settings());
+    assert!(rt.state.config.auto_resume_sessions);
+    #[cfg(unix)]
+    assert!(rt.state.config.auto_rebuild_missing_remote);
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_52_reboot_restore_recovers_last_cwd_and_rebuilds_missing_remote_in_place() {
+    use std::path::PathBuf;
+
+    // Part A: Local reboot restore uses persisted per-tab `session_cwds` (falling back when deleted)
+    // and populates `pending_resumes` (manual by default, auto-run when `auto_resume_sessions` is on).
+    let root = tempfile::tempdir().unwrap();
+    let page_dir = root.path().join("workspace");
+    let sub_dir = page_dir.join("subproject");
+    let gone_dir = page_dir.join("deleted");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let page_dir = std::fs::canonicalize(&page_dir).unwrap();
+    let sub_dir = std::fs::canonicalize(&sub_dir).unwrap();
+
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let sock = cfg_dir.path().join("daemon.sock");
+    let srv_sock = sock.clone();
+    let daemon_thread = std::thread::spawn(move || {
+        let _ = retty_daemon::run_blocking(&srv_sock);
+    });
+
+    let mut cfg = local_config();
+    cfg.persist_sessions = true;
+    cfg.pages[0].cwd = page_dir.clone();
+    let page_id = cfg.pages[0].id.clone();
+    cfg.save(&cfg_dir.path().join("config.json")).unwrap();
+
+    let mut saved_runtime = config::RuntimeState::default();
+    let mut pr = config::PageRuntime {
+        sessions: vec!["dead-local-1".into(), "dead-local-2".into()],
+        active: Some("dead-local-1".into()),
+        ..Default::default()
+    };
+    pr.session_cwds
+        .insert("dead-local-1".into(), sub_dir.clone());
+    pr.session_cwds.insert("dead-local-2".into(), gone_dir);
+    pr.session_resumes.insert(
+        "dead-local-1".into(),
+        config::SessionResume {
+            command: "printf 'LOCAL_REBOOT_RESUME\\n'".into(),
+            label: Some("Demo".into()),
+        },
+    );
+    saved_runtime.pages.insert(page_id.clone(), pr);
+    saved_runtime
+        .save(&cfg_dir.path().join("state.json"))
+        .unwrap();
+
+    let connect_sock = sock.clone();
+    let state = AppState::open(cfg_dir.path().to_path_buf(), || {
+        for _ in 0..200 {
+            if let Ok(link) = remote::DaemonLink::connect(connect_sock.clone()) {
+                return Ok(Some(link));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Err("daemon did not start".into())
+    });
+
+    let tabs = state.pages.get(&page_id).unwrap().tabs.clone();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(state.session(tabs[0]).unwrap().cwd, sub_dir);
+    assert_eq!(state.session(tabs[1]).unwrap().cwd, page_dir);
+    assert_eq!(
+        state
+            .pending_resumes
+            .get(&tabs[0])
+            .map(|r| r.command.as_str()),
+        Some("printf 'LOCAL_REBOOT_RESUME\\n'")
+    );
+    assert!(!state.pending_resumes.contains_key(&tabs[1]));
+
+    // Part B: Remote `SessionStatus::Missing` in-place rebuild preserves tab index, split group,
+    // `tab_meta`, last `cwd`, and carries `pending_resumes` to the rebuilt tab.
+    let mut remote_cfg = local_config();
+    let machine = config::Machine::ssh("gpu", "gpu.invalid");
+    let rpage = config::WorkPage::new("train", &machine);
+    let rpage_id = rpage.id.clone();
+    remote_cfg.active_page_id = rpage_id.clone();
+    remote_cfg.upsert_machine(machine);
+    remote_cfg.pages.push(rpage);
+    let mut rstate = AppState::with_config(remote_cfg);
+    let mut s1 = terminal::TerminalSession::pending(
+        10,
+        rpage_id.clone(),
+        PathBuf::from("/srv/a"),
+        "ssh gpu".into(),
+        Some(retty_daemon::SessionId::new_v4()),
+    );
+    let mut s2 = terminal::TerminalSession::pending(
+        11,
+        rpage_id.clone(),
+        PathBuf::from("/srv/b"),
+        "ssh gpu".into(),
+        Some(retty_daemon::SessionId::new_v4()),
+    );
+    s1.disconnect(terminal::SessionStatus::Missing);
+    s2.disconnect(terminal::SessionStatus::Missing);
+    rstate.sessions.push(s1);
+    rstate.sessions.push(s2);
+    rstate.next_id = 12;
+    let rview = rstate.pages.entry(rpage_id.clone()).or_default();
+    rview.tabs = vec![10, 11];
+    rview.active = Some(10);
+    rview
+        .groups
+        .push(split::Group::new(vec![10, 11], 10, split::Layout::Columns));
+    rview.tab_meta.insert(
+        10,
+        config::TabMetadata {
+            title: Some("Trainer".into()),
+            pinned: true,
+            restart_cmd: Some("tmux attach -t train".into()),
+        },
+    );
+    rstate.pending_resumes.insert(
+        10,
+        config::SessionResume {
+            command: "tmux attach -t train".into(),
+            label: None,
+        },
+    );
+
+    let rebuilt = rstate.rebuild_missing_remote_terminal(10, true).unwrap();
+    assert_ne!(rebuilt, 10);
+    let rview = rstate.pages.get(&rpage_id).unwrap();
+    assert_eq!(rview.tabs, vec![rebuilt, 11]);
+    assert_eq!(rview.active, Some(rebuilt));
+    assert_eq!(rview.groups[0].members, vec![rebuilt, 11]);
+    assert_eq!(rview.groups[0].focus, rebuilt);
+    assert_eq!(rstate.custom_tab_title(rebuilt), Some("Trainer"));
+    assert_eq!(
+        rstate.custom_tab_restart_cmd(rebuilt),
+        Some("tmux attach -t train")
+    );
+    assert!(rstate.tab_pinned(rebuilt));
+    assert_eq!(
+        rstate.session(rebuilt).unwrap().cwd,
+        PathBuf::from("/srv/a")
+    );
+    assert_eq!(
+        rstate
+            .pending_resumes
+            .get(&rebuilt)
+            .map(|r| r.command.as_str()),
+        Some("tmux attach -t train")
+    );
+
+    let _ = retty_daemon::Client::connect(&sock).and_then(|mut c| c.shutdown(true));
+    let _ = daemon_thread.join();
+}

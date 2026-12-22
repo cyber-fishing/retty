@@ -564,6 +564,10 @@ pub struct AppConfig {
     pub auto_open_scratchpad: bool,
     /// Show the non-intrusive bottom-right network status floating pill inside remote terminal panes.
     pub show_network_badge: bool,
+    /// Automatically rebuild remote sessions reported as missing after a remote host reboot.
+    pub auto_rebuild_missing_remote: bool,
+    /// Automatically run saved reboot resume commands instead of showing a manual Resume button.
+    pub auto_resume_sessions: bool,
     /// User's live Reply Preferences synced to local & remote daemons (`PREFS.md`).
     /// `None` uses the built-in localized default preset; `Some("")` explicitly disables it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -598,6 +602,8 @@ impl Default for AppConfig {
             auto_check_updates: true,
             auto_open_scratchpad: true,
             show_network_badge: true,
+            auto_rebuild_missing_remote: false,
+            auto_resume_sessions: false,
             reply_prefs: None,
             shortcuts: BTreeMap::new(),
         }
@@ -823,8 +829,35 @@ impl AppConfig {
     }
 }
 
-/// User-owned presentation state for one terminal. Automatic OSC titles and
-/// working directories remain runtime data and are deliberately not persisted.
+pub const MAX_RESUME_CMD_BYTES: usize = 512;
+
+/// Validates an optional single-line shell command used to resume a terminal after a reboot.
+/// Rejects control characters (including `\r`, `\n`, `\0`, ESC) and commands exceeding 512 bytes.
+pub fn sanitize_resume_cmd(raw: &str) -> Result<Option<String>, &'static str> {
+    if raw.chars().any(char::is_control) {
+        return Err("control");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_RESUME_CMD_BYTES {
+        return Err("length");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Persisted single-line command that can safely resume a recreated terminal after a reboot.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionResume {
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// User-owned presentation state for one terminal. Automatic OSC titles remain
+/// runtime data and are deliberately not persisted.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TabMetadata {
@@ -832,6 +865,9 @@ pub struct TabMetadata {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// Optional explicit single-line shell command to resume this tab after a reboot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_cmd: Option<String>,
 }
 
 impl TabMetadata {
@@ -851,9 +887,15 @@ pub struct PageRuntime {
     pub active: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::split::Group<String>>,
-    /// Custom titles and pin state, keyed like `sessions` by daemon id.
+    /// Custom titles, pin state, and optional reboot commands, keyed like `sessions` by daemon id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tab_meta: BTreeMap<String, TabMetadata>,
+    /// Last known working directory per saved session id, used to recreate tabs in place after a reboot.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_cwds: BTreeMap<String, PathBuf>,
+    /// Optional safe resume command per saved session id (from tab `restart_cmd` or Agent `resume_cmd`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_resumes: BTreeMap<String, SessionResume>,
     // Fields written by two-pane releases, kept for migration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary: Option<String>,
@@ -1104,6 +1146,7 @@ mod tests {
                     TabMetadata {
                         title: Some("发布 🚀".into()),
                         pinned: true,
+                        restart_cmd: None,
                     },
                 )]),
                 ..PageRuntime::default()
@@ -1309,5 +1352,45 @@ mod tests {
             let env = decoded_env.network_share_env();
             assert!(env.iter().any(|(k, v)| k == "RETTY_NET_MODE" && v == "env"));
         }
+    }
+
+    #[test]
+    fn page_runtime_persists_session_cwds_resumes_and_validates_commands() {
+        assert_eq!(sanitize_resume_cmd("   "), Ok(None));
+        assert_eq!(
+            sanitize_resume_cmd("  tmux attach || tmux  "),
+            Ok(Some("tmux attach || tmux".into()))
+        );
+        assert!(sanitize_resume_cmd("echo hi\nrm -rf /").is_err());
+        assert!(sanitize_resume_cmd("echo hi\r").is_err());
+        assert!(sanitize_resume_cmd(&"x".repeat(MAX_RESUME_CMD_BYTES + 1)).is_err());
+
+        let mut rt = PageRuntime::default();
+        rt.sessions.push("remote:abc".into());
+        rt.tab_meta.insert(
+            "remote:abc".into(),
+            TabMetadata {
+                title: Some("API".into()),
+                pinned: true,
+                restart_cmd: Some("tmux attach -t api".into()),
+            },
+        );
+        rt.session_cwds
+            .insert("remote:abc".into(), PathBuf::from("/srv/api"));
+        rt.session_resumes.insert(
+            "remote:abc".into(),
+            SessionResume {
+                command: "demo-agent --resume conv-1".into(),
+                label: Some("Demo Agent".into()),
+            },
+        );
+        let json = serde_json::to_string(&rt).unwrap();
+        let decoded: PageRuntime = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, rt);
+
+        // Legacy JSON without new fields deserializes cleanly with safe defaults (`false`).
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.auto_rebuild_missing_remote);
+        assert!(!cfg.auto_resume_sessions);
     }
 }

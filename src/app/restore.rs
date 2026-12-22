@@ -44,6 +44,47 @@ impl AppState {
             {
                 continue;
             }
+            let mut session_cwds = std::collections::BTreeMap::new();
+            let mut session_resumes = std::collections::BTreeMap::new();
+            let page_ids_iter = view.tabs.iter().chain(
+                self.parked
+                    .iter()
+                    .filter(|&&id| self.session(id).is_some_and(|t| &t.page_id == page_id)),
+            );
+            for &id in page_ids_iter {
+                let Some(key) = daemon_id(Some(id)) else {
+                    continue;
+                };
+                if let Some(session) = self.session(id) {
+                    let cwd = session.current_cwd().unwrap_or_else(|| session.cwd.clone());
+                    if !cwd.as_os_str().is_empty() {
+                        session_cwds.insert(key.clone(), cwd);
+                    }
+                }
+                let resume = view
+                    .tab_meta
+                    .get(&id)
+                    .and_then(|meta| meta.restart_cmd.as_deref())
+                    .and_then(|cmd| crate::config::sanitize_resume_cmd(cmd).ok().flatten())
+                    .map(|command| crate::config::SessionResume {
+                        command,
+                        label: None,
+                    })
+                    .or_else(|| {
+                        let scope = self.live_scratchpad_scope(id)?;
+                        let agent = self.scratchpad.agent_for_scope(&scope)?;
+                        let cmd = agent.resume_cmd.as_deref()?;
+                        let command = crate::config::sanitize_resume_cmd(cmd).ok().flatten()?;
+                        Some(crate::config::SessionResume {
+                            command,
+                            label: Some(agent.name.clone()),
+                        })
+                    })
+                    .or_else(|| self.pending_resumes.get(&id).cloned());
+                if let Some(resume) = resume {
+                    session_resumes.insert(key, resume);
+                }
+            }
             state.pages.insert(
                 page_id.clone(),
                 PageRuntime {
@@ -75,6 +116,8 @@ impl AppState {
                         .filter(|(_, meta)| !meta.is_default())
                         .filter_map(|(&id, meta)| Some((daemon_id(Some(id))?, meta.clone())))
                         .collect(),
+                    session_cwds,
+                    session_resumes,
                     ..Default::default()
                 },
             );
@@ -174,15 +217,33 @@ impl AppState {
                     {
                         let id = self.next_id;
                         self.next_id += 1;
+                        let start_cwd = runtime
+                            .session_cwds
+                            .get(daemon_id)
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| page.cwd.clone());
                         self.sessions.push(TerminalSession::pending(
                             id,
                             page_id.clone(),
-                            page.cwd.clone(),
+                            start_cwd,
                             machine.target().display_name(),
                             Some(previous),
                         ));
                         self.pages.entry(page_id.clone()).or_default().tabs.push(id);
                         by_daemon_id.insert(daemon_id.clone(), id);
+                        if let Some(resume) = runtime.session_resumes.get(daemon_id)
+                            && let Ok(Some(command)) =
+                                crate::config::sanitize_resume_cmd(&resume.command)
+                        {
+                            self.pending_resumes.insert(
+                                id,
+                                crate::config::SessionResume {
+                                    command,
+                                    label: resume.label.clone(),
+                                },
+                            );
+                        }
                     }
                     continue;
                 }
@@ -206,13 +267,32 @@ impl AppState {
                             continue;
                         }
                         // The daemon restarted (or the machine rebooted): rebuild the terminal
-                        // from the page definition in the same place.
+                        // from its last known directory (falling back to the page root) in the same place.
                         lost += 1;
-                        if let Ok(id) =
-                            self.spawn_terminal(page_id, self.grid[0], StartDirectory::Page)
-                        {
+                        let start_dir = runtime
+                            .session_cwds
+                            .get(daemon_id)
+                            .filter(|path| path.is_dir())
+                            .cloned()
+                            .map_or(StartDirectory::Page, StartDirectory::Path);
+                        if let Ok(id) = self.spawn_terminal(page_id, self.grid[0], start_dir) {
                             self.pages.entry(page_id.clone()).or_default().tabs.push(id);
                             by_daemon_id.insert(daemon_id.clone(), id);
+                            if let Some(resume) = runtime.session_resumes.get(daemon_id)
+                                && let Ok(Some(command)) =
+                                    crate::config::sanitize_resume_cmd(&resume.command)
+                            {
+                                self.pending_resumes.insert(
+                                    id,
+                                    crate::config::SessionResume {
+                                        command,
+                                        label: resume.label.clone(),
+                                    },
+                                );
+                                if self.config.auto_resume_sessions {
+                                    self.run_pending_resume(id);
+                                }
+                            }
                         }
                     }
                 }

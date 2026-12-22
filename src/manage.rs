@@ -36,6 +36,8 @@ pub struct SettingsForm {
     pub auto_check_updates: bool,
     pub auto_open_scratchpad: bool,
     pub show_network_badge: bool,
+    pub auto_rebuild_missing_remote: bool,
+    pub auto_resume_sessions: bool,
     pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
     pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
     pub shortcut_error: Option<String>,
@@ -233,7 +235,11 @@ impl AppState {
                 }
             }
             Panel::Page(form) if index < form.fields.len() => &mut form.fields[index],
-            Panel::RenameTerminal(form) if index == 0 => &mut form.edit,
+            Panel::RenameTerminal(form) => match index {
+                0 => &mut form.edit,
+                1 => &mut form.restart_cmd,
+                _ => &mut self.scratch,
+            },
             _ => &mut self.scratch,
         }
     }
@@ -851,6 +857,8 @@ impl AppState {
             auto_check_updates: self.config.auto_check_updates,
             auto_open_scratchpad: self.config.auto_open_scratchpad,
             show_network_badge: self.config.show_network_badge,
+            auto_rebuild_missing_remote: self.config.auto_rebuild_missing_remote,
+            auto_resume_sessions: self.config.auto_resume_sessions,
             shortcuts: self.config.shortcuts.clone(),
             recording_shortcut: None,
             shortcut_error: None,
@@ -982,6 +990,8 @@ impl AppState {
             || form.auto_check_updates != self.config.auto_check_updates
             || form.auto_open_scratchpad != self.config.auto_open_scratchpad
             || form.show_network_badge != self.config.show_network_badge
+            || form.auto_rebuild_missing_remote != self.config.auto_rebuild_missing_remote
+            || form.auto_resume_sessions != self.config.auto_resume_sessions
             || form.shortcuts != self.config.shortcuts
             || form.fields[0].text != self.config.font_size.to_string()
             || form.fields[1].text != self.config.forward_idle_minutes.to_string()
@@ -1045,6 +1055,8 @@ impl AppState {
         self.config.auto_open_scratchpad = form.auto_open_scratchpad;
         let badge_changed = self.config.show_network_badge != form.show_network_badge;
         self.config.show_network_badge = form.show_network_badge;
+        self.config.auto_rebuild_missing_remote = form.auto_rebuild_missing_remote;
+        self.config.auto_resume_sessions = form.auto_resume_sessions;
         self.config.shortcuts = form.shortcuts.clone();
         self.scratchpad
             .core
@@ -2018,12 +2030,17 @@ impl AppState {
         }
         let Some(old) = self.session(id) else { return };
         #[cfg(unix)]
-        if old.hosted_remote && !matches!(old.status(), crate::terminal::SessionStatus::Exited(_)) {
+        if old.hosted_remote
+            && !matches!(
+                old.status(),
+                crate::terminal::SessionStatus::Exited(_) | crate::terminal::SessionStatus::Missing
+            )
+        {
             self.connect_remote(id);
             return;
         }
         let page_id = old.page_id.clone();
-        let cwd = old.cwd.clone();
+        let cwd = old.current_cwd().unwrap_or_else(|| old.cwd.clone());
         let size = old.size();
         let new_id =
             match self.spawn_terminal(&page_id, size, crate::app::StartDirectory::Path(cwd)) {
@@ -2053,6 +2070,9 @@ impl AppState {
             if let Some(meta) = view.tab_meta.remove(&id) {
                 view.tab_meta.insert(new_id, meta);
             }
+        }
+        if let Some(resume) = self.pending_resumes.remove(&id) {
+            self.pending_resumes.insert(new_id, resume);
         }
         self.selections.remove(&id);
         self.bells_seen.remove(&id);

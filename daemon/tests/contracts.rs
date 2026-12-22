@@ -104,6 +104,7 @@ fn agent_profile(id: &str, name: &str, sid: SessionId, conv: &str) -> AgentProfi
             fix_hint: None,
         }],
         run_state: Some(AgentRunState::Working),
+        resume_cmd: None,
         updated_at: 0,
     }
 }

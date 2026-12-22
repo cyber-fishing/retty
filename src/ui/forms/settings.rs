@@ -150,6 +150,30 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             },
         ))
         .child(agent_skill_card(ui))
+        .children(cfg!(unix).then_some(switch(
+            ui,
+            "setting-auto-rebuild-remote",
+            tr!(ui, "settings.autoRebuildRemote"),
+            tr!(ui, "settings.autoRebuildRemoteHelp"),
+            form.auto_rebuild_missing_remote,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.auto_rebuild_missing_remote = !f.auto_rebuild_missing_remote;
+                }
+            },
+        )))
+        .child(switch(
+            ui,
+            "setting-auto-resume-sessions",
+            tr!(ui, "settings.autoResumeSessions"),
+            tr!(ui, "settings.autoResumeSessionsHelp"),
+            form.auto_resume_sessions,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.auto_resume_sessions = !f.auto_resume_sessions;
+                }
+            },
+        ))
         .child(reply_prefs_card(ui, form))
         .child(registered_agents_card(ui, state))
         .child(proxy_env_vars_card(ui, state))

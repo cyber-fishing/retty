@@ -539,6 +539,7 @@ pub struct RegisteredAgent {
     pub hook_path: Option<String>,
     #[cfg_attr(not(unix), allow(dead_code))]
     pub capabilities: Vec<String>,
+    pub resume_cmd: Option<String>,
     pub checks: Vec<AgentCheck>,
     #[cfg_attr(not(unix), allow(dead_code))]
     pub run_state: Option<AgentRunState>,
@@ -600,6 +601,7 @@ fn convert_agent(
         skill_path: profile.skill_path,
         hook_path: profile.hook_path,
         capabilities: profile.capabilities,
+        resume_cmd: profile.resume_cmd,
         checks: profile
             .checks
             .into_iter()

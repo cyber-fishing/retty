@@ -37,7 +37,7 @@ description: >
 
 - Require inherited `RETTY_SOCKET`, executable `RETTY_CLI`, and `RETTY_SESSION_ID` together. Never invent or borrow IDs, sockets, or executables across shells. Without a complete context, continue normally in chat without posting to a Scratchpad.
 - **With lifecycle hooks wired (`"$RETTY_CLI" hook <start|turn|stop|end>`)**: `retty-daemon` automatically owns binding, subagent filtering, live run state (`idle`/`working`/`blocked`/`done`), Reply Preferences injection, turn-end capture, and cleanup—**zero client-side binding cache files** and zero extra tokens.
-- **Without lifecycle hooks (manual fallback)**: once per terminal session, run `"$RETTY_CLI" register --ensure --name "YOUR_AGENT_NAME" --json` (adding `--agent-session-id "$THREAD"` on protocol 16 when you have a stable native conversation ID, and reusing the returned `--binding-id "$BINDING"` on manual `note` and `agents --delete`). Verify `session_id` matches `RETTY_SESSION_ID`. Repeating `--ensure` preserves existing checks.
+- **Without lifecycle hooks (manual fallback)**: once per terminal session, run `"$RETTY_CLI" register --ensure --name "YOUR_AGENT_NAME" --json` (adding `--agent-session-id "$THREAD"` on protocol 16 when you have a stable native conversation ID, optionally `--resume-cmd "YOUR_RESUME_CMD"` for one-click post-reboot session recovery, and reusing the returned `--binding-id "$BINDING"` on manual `note` and `agents --delete`). Verify `session_id` matches `RETTY_SESSION_ID`. Repeating `--ensure` preserves existing checks.
 - If registration fails, keep the answer in chat and inspect `"$RETTY_CLI" context --json`. Never claim delivery or silently edit harness configuration. Use `"$RETTY_CLI" skill --setup` only for one-time setup or repair.
 
 ## Live Reply Preferences & Pre-Reply Self-Review
@@ -148,6 +148,7 @@ sh -c '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook stop -
 | `last_assistant_message` | `last-assistant-message`, `prompt_response`, `response`, `message`, `content` | Direct turn-end reply capture |
 | `transcript_path` | `transcriptPath` | Fallback JSONL transcript extractor (auto-prefers sibling `transcript_full.jsonl`) |
 | `cwd` | `workspace_paths`, `workspacePaths` | Base directory for resolving relative Markdown image paths |
+| `resume_cmd` | `resumeCommand`, `resume_command` | Optional single-line command (≤512 B, no control chars) Retty offers to re-run after a host reboot |
 | `invocation_num` | `invocationNum` | Intra-turn re-invocation counter (`> 0` debounces automatically unless `state` is set) |
 
 Only if your harness uses proprietary key names or private subagent env/transcript markers not listed above, write a minimal stdin→stdout JSON translator (or pre-check) that detects your harness's private subagent signal and either skips invoking `retty hook` or sets `"is_subagent": true` before piping into `"$RETTY_CLI" hook <phase> ...`. **Never maintain client-side binding cache files**—`retty-daemon` is the sole authority for `binding_id`.

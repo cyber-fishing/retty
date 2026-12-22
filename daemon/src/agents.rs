@@ -25,6 +25,25 @@ pub const MAX_PREFS_BYTES: usize = 32 * 1024;
 pub const MAX_REGISTERED_AGENTS: usize = 32;
 pub const MAX_AGENT_CAPABILITIES: usize = 32;
 pub const MAX_AGENT_CHECKS: usize = 24;
+pub const MAX_RESUME_CMD_BYTES: usize = 512;
+
+/// Validates an optional single-line shell command used to resume an Agent session after a reboot.
+/// Rejects control characters (including `\r`, `\n`, `\0`, ESC) and commands exceeding 512 bytes.
+pub fn validate_resume_cmd(raw: &str) -> io::Result<Option<String>> {
+    if raw.chars().any(char::is_control) {
+        return Err(invalid_input(
+            "resume_cmd must be a single line without control characters",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_RESUME_CMD_BYTES {
+        return Err(invalid_input("resume_cmd exceeds 512 bytes"));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
 
 const MAX_HOOK_STDIN_BYTES: u64 = 1024 * 1024;
 
@@ -129,6 +148,9 @@ pub struct AgentProfile {
     /// Live lifecycle runtime state (`idle` / `working` / `blocked` / `done`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_state: Option<AgentRunState>,
+    /// Optional explicit single-line shell command to resume this Agent session after a reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_cmd: Option<String>,
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -197,6 +219,10 @@ impl AgentProfile {
             .hook_path
             .map(|v| sanitize_single_line(&v, 256))
             .filter(|v| !v.is_empty());
+        self.resume_cmd = match self.resume_cmd.take() {
+            Some(raw) => validate_resume_cmd(&raw)?,
+            None => None,
+        };
 
         let mut caps = Vec::new();
         for cap in self.capabilities {
@@ -408,11 +434,19 @@ impl AgentRegistry {
                 && a.fail_count() == 0
         });
         if ensure && let Some(current) = existing {
-            if clean.run_state.is_none() || clean.run_state == current.run_state {
+            let state_changed = clean.run_state.is_some() && clean.run_state != current.run_state;
+            let resume_changed =
+                clean.resume_cmd.is_some() && clean.resume_cmd != current.resume_cmd;
+            if !state_changed && !resume_changed {
                 return Ok(current.clone());
             }
             let mut updated = current.clone();
-            updated.run_state = clean.run_state;
+            if state_changed {
+                updated.run_state = clean.run_state;
+            }
+            if resume_changed {
+                updated.resume_cmd = clean.resume_cmd;
+            }
             updated.updated_at = now_secs();
             let mut next = state.items.clone();
             if let Some(slot) = next.iter_mut().find(|a| {
@@ -428,6 +462,9 @@ impl AgentRegistry {
         }
         if clean.run_state.is_none() {
             clean.run_state = existing.and_then(|a| a.run_state);
+        }
+        if clean.resume_cmd.is_none() {
+            clean.resume_cmd = existing.and_then(|a| a.resume_cmd.clone());
         }
         // Never accept a binding token chosen by the registering client.
         clean.binding_id = clean.agent_session_id.as_ref().map(|_| {
@@ -836,7 +873,7 @@ pub fn register_cli(
     mut args: impl Iterator<Item = OsString>,
     explicit_socket: Option<&Path>,
 ) -> io::Result<()> {
-    let usage = "usage: retty register --name NAME [--id ID] [--agent-session-id ID] [--ensure] [--hook-stdin] [--if-unbound] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
+    let usage = "usage: retty register --name NAME [--id ID] [--agent-session-id ID] [--resume-cmd CMD] [--ensure] [--hook-stdin] [--if-unbound] [--version VER] [--hook-mode MODE] [--prefs-mode MODE] [--skill-path PATH] [--hook-path PATH] [--capabilities a,b] [--verify-json PATH|-] [--json]";
     let mut id = String::new();
     let mut name = String::new();
     let mut version: Option<String> = None;
@@ -849,6 +886,7 @@ pub fn register_cli(
     let mut hook_stdin = false;
     let mut if_unbound = false;
     let mut agent_session_id = None;
+    let mut resume_cmd: Option<String> = None;
     let mut run_state: Option<AgentRunState> = None;
     let mut verify_source: Option<String> = None;
     let mut json_mode = false;
@@ -863,6 +901,10 @@ pub fn register_cli(
             .and_then(|s| s.strip_prefix("--agent-session-id="))
         {
             agent_session_id = Some(v.to_owned());
+        } else if arg == "--resume-cmd" {
+            resume_cmd = Some(next_utf8(&mut args, "--resume-cmd")?);
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--resume-cmd=")) {
+            resume_cmd = Some(v.to_owned());
         } else if arg == "--ensure" {
             ensure = true;
         } else if arg == "--hook-stdin" {
@@ -1017,6 +1059,7 @@ pub fn register_cli(
         capabilities,
         checks,
         run_state,
+        resume_cmd,
         updated_at: now_secs(),
     }
     .sanitize_and_validate()?;
@@ -1373,6 +1416,7 @@ mod tests {
                         fix_hint: None,
                     }],
                     run_state: None,
+                    resume_cmd: None,
                     updated_at: 0,
                 },
                 false,
@@ -1432,6 +1476,7 @@ mod tests {
                     fix_hint: None,
                 }],
                 run_state: None,
+                resume_cmd: None,
                 updated_at: 0,
             }
         }
@@ -1723,6 +1768,7 @@ mod tests {
             capabilities: vec!["conversation-binding".into()],
             checks: vec![],
             run_state: None,
+            resume_cmd: None,
             updated_at: 1,
         };
 
@@ -1840,6 +1886,7 @@ mod tests {
             capabilities: vec!["hook".into()],
             checks: vec![],
             run_state: Some(AgentRunState::Idle),
+            resume_cmd: None,
             updated_at: 0,
         };
         assert!(reg.upsert(profile, false, &[sid]).is_err());
@@ -2030,6 +2077,7 @@ mod tests {
             capabilities: vec!["conversation-binding".into()],
             checks: vec![],
             run_state: Some(AgentRunState::Idle),
+            resume_cmd: None,
             updated_at: 0,
         };
 
@@ -2243,5 +2291,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resume_cmd_validation_rejects_control_chars_and_preserves_across_ensure() {
+        assert_eq!(validate_resume_cmd("   ").unwrap(), None);
+        assert_eq!(
+            validate_resume_cmd("  my-agent --resume abc-123  ").unwrap(),
+            Some("my-agent --resume abc-123".into())
+        );
+        assert!(validate_resume_cmd("echo hi\nrm -rf /").is_err());
+        assert!(validate_resume_cmd("echo hi\r").is_err());
+        assert!(validate_resume_cmd("echo \x00 hi").is_err());
+        assert!(validate_resume_cmd(&"a".repeat(MAX_RESUME_CMD_BYTES + 1)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let reg = AgentRegistry::open(&sock);
+        let sid = SessionId::new_v4();
+        let base = |resume_cmd: Option<&str>, run_state: Option<AgentRunState>| AgentProfile {
+            id: "demo".into(),
+            name: "Demo".into(),
+            version: None,
+            session_id: Some(sid),
+            agent_session_id: Some("conv-1".into()),
+            binding_id: None,
+            hook_mode: "turn-end-hook".into(),
+            prefs_mode: "hook-inject".into(),
+            skill_path: None,
+            hook_path: None,
+            capabilities: vec!["hook".into()],
+            checks: vec![],
+            run_state,
+            resume_cmd: resume_cmd.map(str::to_owned),
+            updated_at: 0,
+        };
+
+        let first = reg
+            .upsert(
+                base(Some("demo --resume conv-1"), Some(AgentRunState::Idle)),
+                true,
+                &[sid],
+            )
+            .unwrap();
+        assert_eq!(first.resume_cmd.as_deref(), Some("demo --resume conv-1"));
+
+        // Subsequent `--ensure` without `resume_cmd` preserves it while updating `run_state`.
+        let second = reg
+            .upsert(base(None, Some(AgentRunState::Working)), true, &[sid])
+            .unwrap();
+        assert_eq!(second.resume_cmd.as_deref(), Some("demo --resume conv-1"));
+        assert_eq!(second.run_state, Some(AgentRunState::Working));
+
+        // Updating `resume_cmd` via `--ensure` persists the new value.
+        let third = reg
+            .upsert(
+                base(Some("demo --resume conv-1 --fast"), None),
+                true,
+                &[sid],
+            )
+            .unwrap();
+        assert_eq!(
+            third.resume_cmd.as_deref(),
+            Some("demo --resume conv-1 --fast")
+        );
+        assert_eq!(third.run_state, Some(AgentRunState::Working));
+
+        // Reloading from disk preserves `resume_cmd`.
+        let reloaded = AgentRegistry::open(&sock);
+        assert_eq!(
+            reloaded.list()[0].resume_cmd.as_deref(),
+            Some("demo --resume conv-1 --fast")
+        );
     }
 }
