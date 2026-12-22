@@ -445,6 +445,7 @@
   "program.blocked": "等待输入",
   "program.done": "已完成",
   "program.error": "程序报错",
+  "program.networkAnomaly": "网络异常",
   "program.working": "正在运行",
   "restore.recreated.one": "已重建 {{count}} 个终端",
   "restore.recreated.other": "已重建 {{count}} 个终端",
