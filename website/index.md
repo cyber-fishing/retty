@@ -31,8 +31,10 @@ features:
 ---
 
 <div class="retty-install-strip">
-  <div class="retty-install-label">macOS 零成本一键安装 / 原地更新（HTTPS + SHA-256 校验，免 Gatekeeper 弹窗，不中断后台持久会话）</div>
-  <pre><code>curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash</code></pre>
+  <div class="retty-install-label">macOS 安装与升级（Homebrew Cask 推荐，或零依赖一键脚本 · SHA-256 校验，免 Gatekeeper 弹窗）</div>
+  <pre><code>brew install --cask cyber-fishing/tap/retty
+# 或不依赖 Homebrew 直接安装 / 原地更新：
+curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash</code></pre>
 </div>
 
 <div class="vp-doc" style="max-width: 1152px; margin: 0 auto; padding: 0 24px 64px;">

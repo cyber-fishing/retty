@@ -10,11 +10,27 @@ Retty ships native installers and portable archives for **macOS (`arm64` / `x86_
 
 ---
 
-## macOS (One-Line Install & In-Place Update)
+## macOS (Homebrew Recommended / One-Line Script)
 
 macOS releases currently use ad-hoc local signing (unnotarized). Downloading a `.dmg` in a browser attaches `com.apple.quarantine` and triggers Gatekeeper warnings.
 
-**Recommended: install or update in place with the public installer script:**
+### Option 1: Homebrew Cask (Recommended)
+
+Install from the official tap [cyber-fishing/homebrew-tap](https://github.com/cyber-fishing/homebrew-tap). Homebrew verifies the pinned dual-arch SHA-256, installs `/Applications/Retty.app`, links the `retty` CLI onto your `PATH`, and clears quarantine after verification:
+
+```bash
+brew install --cask cyber-fishing/tap/retty
+
+# Upgrade later
+brew upgrade --cask retty
+
+# Uninstall (leaves settings, scratchpads, and background daemons untouched)
+brew uninstall --cask retty
+```
+
+### Option 2: Zero-Dependency Installer Script
+
+If you do not use Homebrew, install or update in place with the public script:
 
 ```bash
 curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash

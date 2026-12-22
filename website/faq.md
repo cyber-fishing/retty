@@ -6,9 +6,11 @@
 
 当前 macOS 发布包使用本机 ad-hoc 签名（未做 Apple Developer 公证）。通过浏览器下载的 `.dmg` 会被系统附带 `com.apple.quarantine` 标记。
 
-最省心的方式是使用终端一键脚本安装或更新（通过 HTTPS + SHA-256 严格校验后直接安装，不附带浏览器 quarantine 标记）：
+最省心的方式是通过 Homebrew Cask 或终端一键脚本安装与更新（均在严格校验 SHA-256 后自动处理 quarantine 标记）：
 
 ```bash
+brew install --cask cyber-fishing/tap/retty
+# 或无需 Homebrew：
 curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
 ```
 

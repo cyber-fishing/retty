@@ -31,8 +31,10 @@ features:
 ---
 
 <div class="retty-install-strip">
-  <div class="retty-install-label">macOS zero-cost one-line install / in-place update (HTTPS + SHA-256 verified, no Gatekeeper prompt, keeps background shells alive)</div>
-  <pre><code>curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash</code></pre>
+  <div class="retty-install-label">macOS install & upgrade (Homebrew Cask recommended, or zero-dep installer script · SHA-256 verified, no Gatekeeper prompt)</div>
+  <pre><code>brew install --cask cyber-fishing/tap/retty
+# Or without Homebrew (install or update in place):
+curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash</code></pre>
 </div>
 
 <div class="vp-doc" style="max-width: 1152px; margin: 0 auto; padding: 0 24px 64px;">

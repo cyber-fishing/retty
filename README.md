@@ -26,6 +26,17 @@ Linux 原生窗口示例：[在线文档站](https://cyber-fishing.github.io/ret
 
 ## 下载与安装
 
+### macOS（Homebrew 推荐 / 一键脚本）
+
+```sh
+# 方式一：Homebrew Cask（推荐，安装与升级一步到位，自动装好 Retty.app 与 retty CLI）
+brew install --cask cyber-fishing/tap/retty
+# 后续升级：brew upgrade --cask retty
+
+# 方式二：零成本终端一键脚本（HTTPS + SHA-256 校验，免 Gatekeeper 弹窗）
+curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
+```
+
 正式版可在 [GitHub Releases](https://github.com/cyber-fishing/retty/releases) 下载，开发期产物可在 [Desktop installers](https://github.com/cyber-fishing/retty/actions/workflows/desktop-packages.yml) Artifacts 获取。每个平台均附带安装包、便携包与 SHA-256 校验文件。
 
 | 平台 | 架构 | 安装包 | 便携包 | 支持范围 |

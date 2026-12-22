@@ -6,9 +6,11 @@
 
 macOS releases currently use ad-hoc local signing (unnotarized). Downloading a `.dmg` in a browser attaches `com.apple.quarantine`, causing Gatekeeper to block launch.
 
-Install or update with the one-line terminal script (HTTPS + strict SHA-256 verification, no browser quarantine attribute):
+Install or update via Homebrew Cask or the one-line terminal script (both verify SHA-256 strictly before clearing quarantine):
 
 ```bash
+brew install --cask cyber-fishing/tap/retty
+# Or without Homebrew:
 curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
 ```
 

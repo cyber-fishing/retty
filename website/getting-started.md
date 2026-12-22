@@ -10,11 +10,27 @@ Retty 为 **macOS（Apple Silicon / Intel）**、**Linux（`x86_64` / `arm64`）
 
 ---
 
-## macOS（一键安装与原地更新）
+## macOS（Homebrew 推荐 / 一键脚本）
 
 macOS 发布包当前采用本机临时签名（未经过 Apple Developer 公证）。浏览器直接下载的 `.dmg` 会附带 `com.apple.quarantine` 扩展属性导致 Gatekeeper 拦截。
 
-**推荐使用终端一键安装脚本（安装与后续原地升级共用同一条命令）：**
+### 方式一：Homebrew Cask（推荐）
+
+通过官方 Tap [cyber-fishing/homebrew-tap](https://github.com/cyber-fishing/homebrew-tap) 安装，自动校验双架构 SHA-256、安装 `/Applications/Retty.app`、将 `retty` CLI 链接到 `PATH` 并清除校验后的 quarantine 标记：
+
+```bash
+brew install --cask cyber-fishing/tap/retty
+
+# 后续升级
+brew upgrade --cask retty
+
+# 卸载（不删除配置、草稿本与后台 daemon）
+brew uninstall --cask retty
+```
+
+### 方式二：零依赖终端一键脚本（安装与原地更新）
+
+如果没有安装 Homebrew，可直接运行官方公开脚本（安装与后续升级共用同一条命令）：
 
 ```bash
 curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
