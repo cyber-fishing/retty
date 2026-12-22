@@ -195,6 +195,14 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/release/* --clobber
+          elif [ "$REF_TYPE" = "tag" ] || gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/$tag" >/dev/null 2>&1; then
+            # Existing git tag: omit --target, which triggers GitHub's workflow-scope
+            # check (HTTP 403 for GITHUB_TOKEN) whenever .github/workflows/ changed
+            # since the previous release.
+            gh release create "$tag" dist/release/* \
+              --verify-tag \
+              --title "Retty $tag" \
+              --generate-notes
           else
             gh release create "$tag" dist/release/* \
               --target "$COMMIT_SHA" \
