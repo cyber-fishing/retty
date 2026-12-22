@@ -693,6 +693,12 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 },
                 &SLIDERS,
                 |s, id, _| s.open_machine_form(Some(id)),
+            ))
+            .child(item(
+                format!("machine-freeze-{id}"),
+                tr!(ui, "freeze.hostAction"),
+                &RESTORE_TAB,
+                |s, id, _| s.begin_host_freeze(id),
             ));
         #[cfg(unix)]
         #[cfg(unix)]

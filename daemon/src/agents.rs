@@ -151,6 +151,12 @@ pub struct AgentProfile {
     /// Optional explicit single-line shell command to resume this Agent session after a reboot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_cmd: Option<String>,
+    /// Last known working directory of the Agent process (captured at hook/register time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Sanitized non-sensitive runtime environment delta (PATH prepend + toolchain/project vars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_env: Option<crate::freeze::CapturedEnv>,
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -223,6 +229,15 @@ impl AgentProfile {
             Some(raw) => validate_resume_cmd(&raw)?,
             None => None,
         };
+        self.cwd = self
+            .cwd
+            .take()
+            .map(|v| sanitize_single_line(&v, 1024))
+            .filter(|v| !v.is_empty());
+        self.runtime_env = self
+            .runtime_env
+            .take()
+            .and_then(crate::freeze::CapturedEnv::sanitize_and_validate);
 
         let mut caps = Vec::new();
         for cap in self.capabilities {
@@ -437,7 +452,10 @@ impl AgentRegistry {
             let state_changed = clean.run_state.is_some() && clean.run_state != current.run_state;
             let resume_changed =
                 clean.resume_cmd.is_some() && clean.resume_cmd != current.resume_cmd;
-            if !state_changed && !resume_changed {
+            let cwd_changed = clean.cwd.is_some() && clean.cwd != current.cwd;
+            let env_changed =
+                clean.runtime_env.is_some() && clean.runtime_env != current.runtime_env;
+            if !state_changed && !resume_changed && !cwd_changed && !env_changed {
                 return Ok(current.clone());
             }
             let mut updated = current.clone();
@@ -446,6 +464,12 @@ impl AgentRegistry {
             }
             if resume_changed {
                 updated.resume_cmd = clean.resume_cmd;
+            }
+            if cwd_changed {
+                updated.cwd = clean.cwd;
+            }
+            if env_changed {
+                updated.runtime_env = clean.runtime_env;
             }
             updated.updated_at = now_secs();
             let mut next = state.items.clone();
@@ -465,6 +489,12 @@ impl AgentRegistry {
         }
         if clean.resume_cmd.is_none() {
             clean.resume_cmd = existing.and_then(|a| a.resume_cmd.clone());
+        }
+        if clean.cwd.is_none() {
+            clean.cwd = existing.and_then(|a| a.cwd.clone());
+        }
+        if clean.runtime_env.is_none() {
+            clean.runtime_env = existing.and_then(|a| a.runtime_env.clone());
         }
         // Never accept a binding token chosen by the registering client.
         clean.binding_id = clean.agent_session_id.as_ref().map(|_| {
@@ -1060,6 +1090,10 @@ pub fn register_cli(
         checks,
         run_state,
         resume_cmd,
+        cwd: std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned()),
+        runtime_env: crate::freeze::capture_current_runtime_env(None),
         updated_at: now_secs(),
     }
     .sanitize_and_validate()?;
@@ -1417,6 +1451,8 @@ mod tests {
                     }],
                     run_state: None,
                     resume_cmd: None,
+                    cwd: None,
+                    runtime_env: None,
                     updated_at: 0,
                 },
                 false,
@@ -1477,6 +1513,8 @@ mod tests {
                 }],
                 run_state: None,
                 resume_cmd: None,
+                cwd: None,
+                runtime_env: None,
                 updated_at: 0,
             }
         }
@@ -1769,6 +1807,8 @@ mod tests {
             checks: vec![],
             run_state: None,
             resume_cmd: None,
+            cwd: None,
+            runtime_env: None,
             updated_at: 1,
         };
 
@@ -1887,6 +1927,8 @@ mod tests {
             checks: vec![],
             run_state: Some(AgentRunState::Idle),
             resume_cmd: None,
+            cwd: None,
+            runtime_env: None,
             updated_at: 0,
         };
         assert!(reg.upsert(profile, false, &[sid]).is_err());
@@ -2078,6 +2120,8 @@ mod tests {
             checks: vec![],
             run_state: Some(AgentRunState::Idle),
             resume_cmd: None,
+            cwd: None,
+            runtime_env: None,
             updated_at: 0,
         };
 
@@ -2324,6 +2368,15 @@ mod tests {
             checks: vec![],
             run_state,
             resume_cmd: resume_cmd.map(str::to_owned),
+            cwd: Some("/srv/project".into()),
+            runtime_env: Some(crate::freeze::CapturedEnv {
+                path_prepend: vec!["/srv/project/.venv/bin".into()],
+                vars: std::collections::BTreeMap::from([(
+                    "VIRTUAL_ENV".into(),
+                    "/srv/project/.venv".into(),
+                )]),
+                redacted_count: 1,
+            }),
             updated_at: 0,
         };
 

@@ -47,6 +47,7 @@ flowchart TB
     RecoveryCore["RecoveryCore (recovery.rs · 退避重连 / 休眠偏斜 / 代际探活)"]
     OverlayCore["OverlayCore (overlay.rs · 多层模态叠加 / PTY 零泄漏隔离)"]
     NetworkCore["NetworkModeCore (network_mode.rs · eBPF -> Env 优雅降级 / 显式 TUN 预留)"]
+    FreezeCore["FreezeCore (freeze.rs · Agent 优先关机冻结 / 优雅退出 / 解冻)"]
   end
 
   subgraph Shell["3. Desktop Shell (src/app.rs · manage.rs · hosts.rs · storage.rs)"]
@@ -96,7 +97,7 @@ flowchart TB
 
 | 持久化文件 / 目录 | 位置 | 唯一写者 | 约束 |
 | :--- | :--- | :--- | :--- |
-| `config.json` / `state.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录唯一临时文件 `fsync` + 原子替换 + 父目录 `fsync`；配置损坏时切临时工作区，不覆盖用户原文件 |
+| `config.json` / `state.json` / `freeze.json` | Desktop 配置目录 | [`src/storage.rs`](../src/storage.rs) | 后台合并写入，同目录唯一临时文件 `fsync` + 原子替换 + 父目录 `fsync`；配置损坏时切临时工作区，`freeze.json` 损坏时进入 `Blocked` 不覆盖用户原文件 |
 | `scratchpads/<sha256>.json` | Desktop 配置目录 | [`src/scratchpad/archive.rs`](../src/scratchpad/archive.rs) | 主键为 `sha256(host \0 conversation)`；匿名 PTY 永不落盘；加载损坏时标记 `Blocked` 拒绝空稿覆写 |
 | `inbox/<id>/receipt.json`、`sent.json` | Desktop 收发目录 | [`src/inbox/disk.rs`](../src/inbox/disk.rs) / [`src/inbox/changes.rs`](../src/inbox/changes.rs) | 仅响应收发流程写入；收件后强制校验字节长度与 SHA-256；`sent.json` 损坏时标 `sent_blocked` 拒绝静默覆写 |
 | `agents.json`、`PREFS.md`、`daemon.sock.notes/`、`outbox/`、`cache/` | 各机 Daemon 目录 | [`daemon/src/agents.rs`](../daemon/src/agents.rs) / [`notes.rs`](../daemon/src/notes.rs) / [`transfer.rs`](../daemon/src/transfer.rs) | 桌面端只能通过协议 16 RPC 与订阅读写；`PrefsStore`/`AgentRegistry` 全程锁内使用唯一 0600 临时文件 + 文件与父目录 `fsync` 原子替换；损坏或超限时进入 `blocked` 拒写原文件 |
@@ -114,9 +115,9 @@ flowchart TB
 
 ---
 
-## 3. 已落地的七大零 I/O 核心状态机（`core/src/` · `retty-core`）
+## 3. 已落地的八大零 I/O 核心状态机（`core/src/` · `retty-core`）
 
-桌面端最易出现竞态、串台、重连失步、模态穿透、透明网络驱动降级与通知轰炸的 7 条链路已全部收敛到独立零依赖 crate [`retty-core`](../core/src/lib.rs)，所有模块均配备声明式 `GraphSpec`（Tarjan `SCC=1` 死胡同机检 + 节点级 Store 权限 + Mermaid 零漂移校验）、覆盖引导随机行走（90% 合法/故障边 + 10% 非法边全覆盖）与严格 1-minimal `ddmin` 自动缩减。
+桌面端最易出现竞态、串台、重连失步、模态穿透、透明网络驱动降级、通知轰炸与关机冻结/解冻的 8 条链路已全部收敛到独立零依赖 crate [`retty-core`](../core/src/lib.rs)，所有模块均配备声明式 `GraphSpec`（Tarjan `SCC=1` 死胡同机检 + 节点级 Store 权限 + Mermaid 零漂移校验）、覆盖引导随机行走（90% 合法/故障边 + 10% 非法边全覆盖）与严格 1-minimal `ddmin` 自动缩减。
 
 ### 3.1 `AgentPadCore`（[`core/src/agent_pad.rs`](../core/src/agent_pad.rs)）
 
@@ -260,7 +261,32 @@ stateDiagram-v2
 ```
 <!-- END GENERATED MERMAID: network_mode -->
 
-### 3.8 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
+### 3.8 `FreezeCore`（[`core/src/freeze.rs`](../core/src/freeze.rs)）· Agent 优先关机冻结与一键解冻
+
+关机或重启远端主机前，由用户主动触发冻结（或由系统关机延迟钩子兜底）进入受单调 `freeze_id` 栅栏保护的优雅冻结事务：
+
+- **优雅退出，绝不静默强杀**：对 Agent 标签发送 `SIGTERM`、对空闲 Shell 发送 `SIGHUP`；超时仅触发 `DrainTimedOut` 交由用户决策（继续等待 / 立即提交 / 取消），绝不隐式 `SIGKILL`。
+- **Agent 环境精准捕获 + 脱敏红线**：由 `retty hook` / `retty register` 在 Agent 实际子进程上下文中捕获安全环境增量（`path_prepend` + 非敏感工具链/项目 `vars`），强制过滤凭据变量（`*KEY*`/`*TOKEN*`/`*SECRET*`/`*PASS*`/`*AUTH*`/`*CREDENTIAL*`/`*PRIVATE*`/`*COOKIE*`/`DATABASE_URL`）及 `RETTY_*`/瞬态系统变量。
+- **损坏免疫与一次性消费**：`freeze.json` 由 `src/storage.rs` 单一写者以 `0600` 权限原子落盘，损坏时进入 `Blocked` 拒绝覆写原字节；解冻或忽略后归档消费，避免后续普通重启重复误拉起。
+
+<!-- BEGIN GENERATED MERMAID: freeze_core -->
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Confirming: BeginFreeze -> Confirming checklist
+  Idle --> Frozen: LoadSnapshot(Ok) / EmergencyCommitted
+  Idle --> Blocked: [fault] LoadSnapshot(Err) -> refuse overwrite
+  Confirming --> Idle: CancelFreeze -> Idle
+  Confirming --> Draining: ConfirmFreeze -> graceful SIGTERM/SIGHUP drain
+  Draining --> Idle: CancelFreeze -> abort before commit
+  Draining --> Frozen: AllDrained/CommitNow + CommitResult(Ok)
+  Draining --> Blocked: [fault] CommitResult(Err) -> Blocked
+  Frozen --> Idle: Thaw (restore env + resume) / Dismiss -> Archive
+  Blocked --> Idle: RepairCleared / LoadSnapshot(Ok(None))
+```
+<!-- END GENERATED MERMAID: freeze_core -->
+
+### 3.9 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
 
 Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon 内硬编码任何特定 Agent 名称或私有路径：
 

@@ -17,6 +17,10 @@ use super::agent_pad::{
     DeliveryTransaction, Effect, Event, LoadOutcome, PadKey, SAVE_DEBOUNCE, SUBMIT_DELAY,
     TargetGuard, TerminalAttachment, TerminalSnapshot, WarnKind,
 };
+use super::freeze::{
+    DEFAULT_DRAIN_TIMEOUT_SECS, DrainSignal, FreezeCore, FreezeEffect, FreezeEvent, FreezePhase,
+    FreezeScope, FreezeSessionItem, FreezeWarn, FrozenSummary,
+};
 use super::host_lifecycle::{HostEffect, HostEvent, HostIdentity, HostLifecycleCore};
 use super::notify::{
     AlertKind, BELL_COOLDOWN_SECS, CHIME_MIN_GAP_SECS, MAX_VISIBLE_ALERTS, NotifyCore,
@@ -2126,4 +2130,163 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
         34.0,
     );
     assert_eq!(max_notify_radius(&fx_muted), BlastRadius::L0MemoryOnly);
+}
+
+fn freeze_effect_radius(effect: &FreezeEffect) -> BlastRadius {
+    match effect {
+        FreezeEffect::WakeAfter(_) | FreezeEffect::DrainTimedOut { .. } | FreezeEffect::Warn(_) => {
+            BlastRadius::L1LocalUi
+        }
+        FreezeEffect::CommitSnapshot { .. } | FreezeEffect::ArchiveConsumedSnapshot { .. } => {
+            BlastRadius::L2LocalPersistence
+        }
+        FreezeEffect::SendGracefulStop { .. } | FreezeEffect::ExecuteThaw { .. } => {
+            BlastRadius::L3PtyOrRemote
+        }
+    }
+}
+
+fn max_freeze_radius(effects: &[FreezeEffect]) -> BlastRadius {
+    effects
+        .iter()
+        .map(freeze_effect_radius)
+        .max()
+        .unwrap_or(BlastRadius::L0MemoryOnly)
+}
+
+#[test]
+fn freeze_core_state_command_blast_radius_matrix() {
+    let sample_items = || {
+        vec![
+            FreezeSessionItem {
+                terminal_id: 1,
+                host: "local".into(),
+                is_agent: true,
+                agent_name: Some("Demo".into()),
+                agent_busy: true,
+                has_resume_cmd: true,
+                env_var_count: 2,
+                redacted_env_count: 1,
+                alive: true,
+            },
+            FreezeSessionItem {
+                terminal_id: 2,
+                host: "local".into(),
+                is_agent: false,
+                agent_name: None,
+                agent_busy: false,
+                has_resume_cmd: false,
+                env_var_count: 0,
+                redacted_env_count: 0,
+                alive: true,
+            },
+        ]
+    };
+    let sample_summary = |id: u64| FrozenSummary {
+        freeze_id: id,
+        scope: FreezeScope::Workspace,
+        created_at_secs: 1_700_000_000,
+        agent_count: 1,
+        plain_count: 1,
+    };
+
+    // Blocked state MUST NEVER emit L2 persistence or L3 PTY/remote effects.
+    let mut blocked = FreezeCore::new();
+    let fx = blocked.step(FreezeEvent::LoadSnapshot(Err("corrupt".into())), 1.0);
+    assert_eq!(blocked.phase(), FreezePhase::Blocked);
+    assert_eq!(max_freeze_radius(&fx), BlastRadius::L1LocalUi);
+    for ev in [
+        FreezeEvent::BeginFreeze {
+            scope: FreezeScope::Workspace,
+            items: sample_items(),
+        },
+        FreezeEvent::ConfirmFreeze {
+            drain_timeout_secs: DEFAULT_DRAIN_TIMEOUT_SECS,
+        },
+        FreezeEvent::CommitNow { freeze_id: 1 },
+        FreezeEvent::Thaw,
+        FreezeEvent::DismissSnapshot,
+        FreezeEvent::EmergencyCommitted(sample_summary(1)),
+    ] {
+        let out = blocked.step(ev, 2.0);
+        assert!(
+            max_freeze_radius(&out) <= BlastRadius::L1LocalUi,
+            "Blocked FreezeCore emitted >L1 effect: {out:?}"
+        );
+        assert_eq!(blocked.phase(), FreezePhase::Blocked);
+    }
+
+    // Stale freeze_id callbacks in Draining MUST stay L0.
+    let mut core = FreezeCore::new();
+    core.step(
+        FreezeEvent::BeginFreeze {
+            scope: FreezeScope::Workspace,
+            items: sample_items(),
+        },
+        10.0,
+    );
+    let drain_fx = core.step(
+        FreezeEvent::ConfirmFreeze {
+            drain_timeout_secs: 5.0,
+        },
+        11.0,
+    );
+    assert_eq!(max_freeze_radius(&drain_fx), BlastRadius::L3PtyOrRemote);
+    assert!(drain_fx.contains(&FreezeEffect::SendGracefulStop {
+        freeze_id: 1,
+        terminal_id: 1,
+        signal: DrainSignal::SigTerm,
+    }));
+    assert!(drain_fx.contains(&FreezeEffect::SendGracefulStop {
+        freeze_id: 1,
+        terminal_id: 2,
+        signal: DrainSignal::SigHup,
+    }));
+    let stale_exit = core.step(
+        FreezeEvent::SessionExited {
+            freeze_id: 99,
+            terminal_id: 1,
+        },
+        12.0,
+    );
+    assert_eq!(max_freeze_radius(&stale_exit), BlastRadius::L0MemoryOnly);
+    let stale_commit = core.step(FreezeEvent::CommitNow { freeze_id: 99 }, 12.5);
+    assert_eq!(max_freeze_radius(&stale_commit), BlastRadius::L0MemoryOnly);
+
+    // Timeout surfaces DrainTimedOut (L1), never SIGKILL (L3).
+    let timeout_fx = core.step(FreezeEvent::Tick, 16.0);
+    assert_eq!(max_freeze_radius(&timeout_fx), BlastRadius::L1LocalUi);
+    assert!(matches!(
+        timeout_fx.as_slice(),
+        [FreezeEffect::DrainTimedOut { freeze_id: 1, .. }]
+    ));
+
+    // Explicit CommitNow + Ok moves to Frozen; BeginFreeze warns L1 without clobbering; Thaw emits L3+L2.
+    let commit_fx = core.step(FreezeEvent::CommitNow { freeze_id: 1 }, 17.0);
+    assert_eq!(
+        max_freeze_radius(&commit_fx),
+        BlastRadius::L2LocalPersistence
+    );
+    core.step(
+        FreezeEvent::CommitResult {
+            freeze_id: 1,
+            result: Ok(sample_summary(1)),
+        },
+        17.5,
+    );
+    assert_eq!(core.phase(), FreezePhase::Frozen);
+    let blocked_re_freeze = core.step(
+        FreezeEvent::BeginFreeze {
+            scope: FreezeScope::Workspace,
+            items: sample_items(),
+        },
+        18.0,
+    );
+    assert_eq!(
+        blocked_re_freeze,
+        vec![FreezeEffect::Warn(FreezeWarn::UnconsumedSnapshot)]
+    );
+    let thaw_fx = core.step(FreezeEvent::Thaw, 19.0);
+    assert_eq!(max_freeze_radius(&thaw_fx), BlastRadius::L3PtyOrRemote);
+    assert_eq!(core.phase(), FreezePhase::Idle);
 }

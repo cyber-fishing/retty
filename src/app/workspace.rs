@@ -31,6 +31,17 @@ impl AppState {
         directory: StartDirectory,
         initialize: bool,
     ) -> Result<usize, String> {
+        self.spawn_terminal_with_env(page_id, size, directory, initialize, &[])
+    }
+
+    pub(crate) fn spawn_terminal_with_env(
+        &mut self,
+        page_id: &str,
+        size: (u16, u16),
+        directory: StartDirectory,
+        initialize: bool,
+        extra_env: &[(String, String)],
+    ) -> Result<usize, String> {
         let page = self
             .config
             .page(page_id)
@@ -74,11 +85,18 @@ impl AppState {
         let inherit = parent
             .filter(|s| s.hosted_remote)
             .and_then(TerminalSession::daemon_id);
-        let env: Vec<(String, String)> = page
+        let mut env: Vec<(String, String)> = page
             .env
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
+        for (key, value) in extra_env {
+            if let Some(slot) = env.iter_mut().find(|(k, _)| k == key) {
+                slot.1 = value.clone();
+            } else {
+                env.push((key.clone(), value.clone()));
+            }
+        }
         let id = self.next_id;
         self.next_id += 1;
 
@@ -88,6 +106,9 @@ impl AppState {
                 TerminalSession::pending(id, page.id, cwd, target.display_name(), None);
             session.resize(size.0, size.1);
             self.sessions.push(session);
+            if !extra_env.is_empty() {
+                self.pending_thaw_env.insert(id, extra_env.to_vec());
+            }
             self.connect_remote_from(id, inherit, initialize);
             return Ok(id);
         }
@@ -568,6 +589,9 @@ impl AppState {
         #[cfg(unix)]
         self.signals_seen.remove(&id);
         self.pending_resumes.remove(&id);
+        self.auto_thaw_resumes.remove(&id);
+        self.pending_thaw_env.remove(&id);
+        self.restored_notice.remove(&id);
         #[cfg(unix)]
         self.auto_rebuilt_remote.remove(&id);
         self.notify_session_removed(id);

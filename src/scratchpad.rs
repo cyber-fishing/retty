@@ -521,29 +521,25 @@ pub struct AgentCheck {
 
 /// Self-registered Agent profile pushed from a local or remote Retty daemon.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct RegisteredAgent {
     pub host: String,
     pub machine: String,
     pub id: String,
     pub name: String,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub version: Option<String>,
     pub session_id: Option<String>,
     pub conversation_key: Option<String>,
     pub binding_id: Option<String>,
     pub hook_mode: String,
     pub prefs_mode: String,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub skill_path: Option<String>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub hook_path: Option<String>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub capabilities: Vec<String>,
     pub resume_cmd: Option<String>,
+    pub freeze: Option<crate::config::AgentFreezeContext>,
     pub checks: Vec<AgentCheck>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub run_state: Option<AgentRunState>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub updated_at: u64,
 }
 
@@ -602,6 +598,7 @@ fn convert_agent(
         hook_path: profile.hook_path,
         capabilities: profile.capabilities,
         resume_cmd: profile.resume_cmd,
+        freeze: crate::config::AgentFreezeContext::from_daemon(profile.cwd, profile.runtime_env),
         checks: profile
             .checks
             .into_iter()

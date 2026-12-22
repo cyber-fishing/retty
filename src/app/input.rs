@@ -550,6 +550,12 @@ impl AppState {
 
     /// Application shortcuts, reached when the terminal didn't consume the key.
     pub fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.freeze_modal_open() {
+            if event.key == Key::Escape || event.is_command('w') {
+                self.cancel_freeze();
+            }
+            return true;
+        }
         if self.paste_key(event) || self.file_send_key(event) {
             return true;
         }

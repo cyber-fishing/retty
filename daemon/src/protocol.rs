@@ -12,7 +12,7 @@ const VERSION: u8 = 1;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        16
+        17
     };
 }
 
@@ -88,6 +88,11 @@ impl DaemonInfo {
         (16..=PROTOCOL_VERSION).contains(&self.protocol)
     }
 
+    /// Protocol 17 adds graceful session signals (`SIGTERM`/`SIGHUP`/`SIGINT`) and Agent runtime env capture.
+    pub fn supports_freeze(&self) -> bool {
+        (17..=PROTOCOL_VERSION).contains(&self.protocol)
+    }
+
     /// Protocol 15 binds each registration and revocation to one live PTY.
     pub fn supports_session_agents(&self) -> bool {
         (15..=PROTOCOL_VERSION).contains(&self.protocol)
@@ -128,6 +133,14 @@ impl Default for Size {
             cols: 100,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSignal {
+    SigTerm,
+    SigHup,
+    SigInt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -392,6 +405,11 @@ pub(crate) enum Request {
     Close {
         id: SessionId,
     },
+    /// Delivers a graceful POSIX signal (`SIGTERM`/`SIGHUP`/`SIGINT`) to a session without forced SIGKILL.
+    Signal {
+        id: SessionId,
+        signal: SessionSignal,
+    },
     /// Configures this daemon's built-in jump/relay server listener.
     RelayServer {
         enable: bool,
@@ -484,7 +502,7 @@ pub(crate) enum Request {
     GetPrefs,
     /// Registers or updates an Agent's self-reported profile & verification status.
     RegisterAgent {
-        profile: crate::AgentProfile,
+        profile: Box<crate::AgentProfile>,
         #[serde(default)]
         ensure: bool,
     },

@@ -15,13 +15,17 @@ use crate::agent_pad::{
     DeliveryTransaction, Effect as PadEffect, Event as PadEvent, LoadOutcome, SAVE_DEBOUNCE,
     SUBMIT_DELAY, TargetGuard, TerminalAttachment, TerminalSnapshot, WarnKind,
 };
+use crate::freeze::{
+    DEFAULT_DRAIN_TIMEOUT_SECS, DrainSignal, FreezeCore, FreezeEffect, FreezeEvent, FreezePhase,
+    FreezeScope, FreezeSessionItem, FrozenSummary,
+};
 use crate::graphs::{
-    ALL_DELIVERY_EDGES, ALL_HOST_EDGES, ALL_NETWORK_EDGES, ALL_NOTIFY_EDGES, ALL_OVERLAY_EDGES,
-    ALL_PASTE_EDGES, ALL_RECOVERY_EDGES, DeliveryEdge, DeliveryNode, HostEdge, HostNode,
-    NetworkEdge, NetworkNode, NotifyEdge, NotifyNode, OverlayEdge, OverlayNode, PasteEdge,
-    PasteNode, RecoveryEdge, RecoveryNode, agent_pad_attachment_graph, agent_pad_delivery_graph,
-    host_lifecycle_graph, network_mode_graph, notify_core_graph, overlay_core_graph,
-    paste_upload_graph, recovery_core_graph,
+    ALL_DELIVERY_EDGES, ALL_FREEZE_EDGES, ALL_HOST_EDGES, ALL_NETWORK_EDGES, ALL_NOTIFY_EDGES,
+    ALL_OVERLAY_EDGES, ALL_PASTE_EDGES, ALL_RECOVERY_EDGES, DeliveryEdge, DeliveryNode, FreezeEdge,
+    FreezeNode, HostEdge, HostNode, NetworkEdge, NetworkNode, NotifyEdge, NotifyNode, OverlayEdge,
+    OverlayNode, PasteEdge, PasteNode, RecoveryEdge, RecoveryNode, agent_pad_attachment_graph,
+    agent_pad_delivery_graph, freeze_core_graph, host_lifecycle_graph, network_mode_graph,
+    notify_core_graph, overlay_core_graph, paste_upload_graph, recovery_core_graph,
 };
 use crate::harness::{
     CoverageWalker, GraphSpec, Rng, StoreKind, WalkChoice, check_no_dead_ends, shrink_minimal,
@@ -117,6 +121,7 @@ fn all_declarative_core_graphs_satisfy_scc_eq_1_and_store_consistency() {
     check_no_dead_ends(&recovery_core_graph()).unwrap();
     check_no_dead_ends(&overlay_core_graph()).unwrap();
     check_no_dead_ends(&network_mode_graph()).unwrap();
+    check_no_dead_ends(&freeze_core_graph()).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -5270,6 +5275,242 @@ fn network_mode_randomized_combination_walk_with_ddmin() {
             let minimal = shrink_minimal(&ops, 300, |cand| replay_net_combo(cand).is_err());
             panic!(
                 "[COMBO-WALK FAIL] NetworkModeCore (RETTY_WALK_SEED={seed})\n- 原因: {err}\n- ddmin 最小复现 ({} 步): {:?}",
+                minimal.len(),
+                minimal
+            );
+        }
+    }
+}
+
+fn freeze_effect_stores(effect: &FreezeEffect) -> Vec<StoreKind> {
+    match effect {
+        FreezeEffect::WakeAfter(_) | FreezeEffect::DrainTimedOut { .. } | FreezeEffect::Warn(_) => {
+            vec![StoreKind::LocalUi]
+        }
+        FreezeEffect::CommitSnapshot { .. } | FreezeEffect::ArchiveConsumedSnapshot { .. } => {
+            vec![StoreKind::DeskConfig]
+        }
+        FreezeEffect::SendGracefulStop { .. } | FreezeEffect::ExecuteThaw { .. } => {
+            vec![StoreKind::PtyBytes, StoreKind::RemoteNetwork]
+        }
+    }
+}
+
+fn observe_freeze_node(core: &FreezeCore) -> FreezeNode {
+    match core.phase() {
+        FreezePhase::Idle => FreezeNode::Idle,
+        FreezePhase::Confirming => FreezeNode::Confirming,
+        FreezePhase::Draining => FreezeNode::Draining,
+        FreezePhase::Frozen => FreezeNode::Frozen,
+        FreezePhase::Blocked => FreezeNode::Blocked,
+    }
+}
+
+#[test]
+fn freeze_core_coverage_guided_graph_walk_with_ddmin() {
+    let graph = freeze_core_graph();
+    check_no_dead_ends(&graph).unwrap();
+
+    let replay = |steps: &[FreezeEdge]| -> Result<(), String> {
+        let mut core = FreezeCore::new();
+        let mut now = 10.0;
+        let items = vec![
+            FreezeSessionItem {
+                terminal_id: 1,
+                host: "local".into(),
+                is_agent: true,
+                agent_name: Some("Demo".into()),
+                agent_busy: false,
+                has_resume_cmd: true,
+                env_var_count: 2,
+                redacted_env_count: 1,
+                alive: true,
+            },
+            FreezeSessionItem {
+                terminal_id: 2,
+                host: "gpu".into(),
+                is_agent: false,
+                agent_name: None,
+                agent_busy: false,
+                has_resume_cmd: false,
+                env_var_count: 0,
+                redacted_env_count: 0,
+                alive: true,
+            },
+        ];
+
+        for (idx, &edge) in steps.iter().enumerate() {
+            let before = observe_freeze_node(&core);
+            let spec_from = graph.node_spec(before);
+            now += 1.0;
+
+            let effects = match edge {
+                FreezeEdge::BeginFreeze => core.step(
+                    FreezeEvent::BeginFreeze {
+                        scope: FreezeScope::Workspace,
+                        items: items.clone(),
+                    },
+                    now,
+                ),
+                FreezeEdge::CancelFreeze => core.step(FreezeEvent::CancelFreeze, now),
+                FreezeEdge::ConfirmFreeze => core.step(
+                    FreezeEvent::ConfirmFreeze {
+                        drain_timeout_secs: DEFAULT_DRAIN_TIMEOUT_SECS,
+                    },
+                    now,
+                ),
+                FreezeEdge::CommitSucceeded => {
+                    let fid = core.active_freeze_id().unwrap_or(999);
+                    let mut all = core.step(FreezeEvent::CommitNow { freeze_id: fid }, now);
+                    all.extend(core.step(
+                        FreezeEvent::CommitResult {
+                            freeze_id: fid,
+                            result: Ok(FrozenSummary {
+                                freeze_id: fid,
+                                scope: FreezeScope::Workspace,
+                                created_at_secs: 1_700_000_000,
+                                agent_count: 1,
+                                plain_count: 1,
+                            }),
+                        },
+                        now + 0.1,
+                    ));
+                    all
+                }
+                FreezeEdge::CommitFailedCorrupt => {
+                    let fid = core.active_freeze_id().unwrap_or(999);
+                    let mut all = core.step(FreezeEvent::CommitNow { freeze_id: fid }, now);
+                    all.extend(core.step(
+                        FreezeEvent::CommitResult {
+                            freeze_id: fid,
+                            result: Err("corrupt freeze.json".into()),
+                        },
+                        now + 0.1,
+                    ));
+                    all
+                }
+                FreezeEdge::ThawOrDismiss => {
+                    if idx % 2 == 0 {
+                        core.step(FreezeEvent::Thaw, now)
+                    } else {
+                        core.step(FreezeEvent::DismissSnapshot, now)
+                    }
+                }
+                FreezeEdge::LoadHealthyOrEmergency => {
+                    if idx % 2 == 0 {
+                        core.step(
+                            FreezeEvent::EmergencyCommitted(FrozenSummary {
+                                freeze_id: (idx as u64) + 1,
+                                scope: FreezeScope::Workspace,
+                                created_at_secs: 1_700_000_000,
+                                agent_count: 1,
+                                plain_count: 0,
+                            }),
+                            now,
+                        )
+                    } else {
+                        core.step(
+                            FreezeEvent::LoadSnapshot(Ok(Some(FrozenSummary {
+                                freeze_id: (idx as u64) + 1,
+                                scope: FreezeScope::Workspace,
+                                created_at_secs: 1_700_000_000,
+                                agent_count: 1,
+                                plain_count: 0,
+                            }))),
+                            now,
+                        )
+                    }
+                }
+                FreezeEdge::LoadCorruptSnapshot => {
+                    core.step(FreezeEvent::LoadSnapshot(Err("bad json".into())), now)
+                }
+                FreezeEdge::RepairCleared => core.step(FreezeEvent::RepairCleared, now),
+            };
+
+            let after = observe_freeze_node(&core);
+            let allowed_node = if before == FreezeNode::Confirming && after == FreezeNode::Draining
+            {
+                graph.node_spec(after).unwrap()
+            } else {
+                spec_from.unwrap()
+            };
+            for fx in &effects {
+                for store in freeze_effect_stores(fx) {
+                    if allowed_node.forbidden_writes.contains(&store) {
+                        return Err(format!(
+                            "step={idx} ({before:?} --{edge:?}--> {after:?}): forbidden store write {store:?} via {fx:?}"
+                        ));
+                    }
+                }
+            }
+            // Verify graceful stop signals distinguish agents (SIGTERM) vs plain shells (SIGHUP).
+            for fx in &effects {
+                if let FreezeEffect::SendGracefulStop {
+                    terminal_id,
+                    signal,
+                    ..
+                } = fx
+                {
+                    let expected = if *terminal_id == 1 {
+                        DrainSignal::SigTerm
+                    } else {
+                        DrainSignal::SigHup
+                    };
+                    if *signal != expected {
+                        return Err(format!(
+                            "step={idx}: terminal {terminal_id} got {signal:?}, expected {expected:?}"
+                        ));
+                    }
+                }
+            }
+            if let Some(expected_to) = graph.expected_target(before, edge) {
+                if after != expected_to {
+                    return Err(format!(
+                        "step={idx}: legal edge {before:?} --{edge:?}--> expected {expected_to:?}, got {after:?}"
+                    ));
+                }
+            } else if before == FreezeNode::Blocked
+                && after != FreezeNode::Blocked
+                && edge != FreezeEdge::LoadHealthyOrEmergency
+            {
+                return Err(format!(
+                    "step={idx}: illegal edge {edge:?} escaped Blocked -> {after:?}"
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    let steps_per_seed = walk_steps(1_500);
+    for seed in walk_seeds(0xF8EE_0001, 2) {
+        let mut rng = Rng::new(seed);
+        let mut walker = CoverageWalker::new(25);
+        let mut cur = FreezeNode::Idle;
+        let mut trace = Vec::with_capacity(steps_per_seed);
+        for _ in 0..steps_per_seed {
+            match walker.pick_next(&graph, &ALL_FREEZE_EDGES, cur, &mut rng) {
+                WalkChoice::Legal {
+                    edge, expected_to, ..
+                } => {
+                    trace.push(edge);
+                    cur = expected_to;
+                }
+                WalkChoice::Illegal { edge } => {
+                    // Skip LoadHealthyOrEmergency as illegal from Frozen/Blocked where LoadSnapshot(Ok) is intentionally allowed.
+                    if matches!(cur, FreezeNode::Frozen | FreezeNode::Blocked)
+                        && edge == FreezeEdge::LoadHealthyOrEmergency
+                    {
+                        continue;
+                    }
+                    trace.push(edge);
+                }
+            }
+        }
+        walker.assert_full_coverage(&graph, &ALL_FREEZE_EDGES);
+        if let Err(err) = replay(&trace) {
+            let minimal = shrink_minimal(&trace, 200, |cand| replay(cand).is_err());
+            panic!(
+                "[GRAPH-WALK FAIL] FreezeCore (RETTY_WALK_SEED={seed})\n- 原因: {err}\n- ddmin 最小复现 ({} 步): {:?}",
                 minimal.len(),
                 minimal
             );

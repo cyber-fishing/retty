@@ -11,6 +11,7 @@ mod client;
 pub use cli::{FILE_HELP, file_cli, relay_cli};
 mod events;
 mod flow_control;
+pub mod freeze;
 pub mod graphics;
 mod holder;
 pub mod hook;
@@ -31,6 +32,7 @@ mod transfer;
 pub mod verify;
 
 pub use agents::{AgentProfile, AgentRunState, CheckStatus, MAX_PREFS_BYTES, VerifyCheck};
+pub use freeze::{CapturedEnv, DaemonFreezeSnapshot, FrozenDaemonSession};
 
 pub use notes::{
     MAX_NOTE_BODY_BYTES, MAX_NOTE_IMAGE_BYTES, MAX_NOTE_IMAGES, MAX_NOTE_TOTAL_IMAGE_BYTES, Note,
@@ -45,8 +47,8 @@ pub use client::{
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{
     ActualNetDriver, DaemonInfo, Frame, PROTOCOL_VERSION, RequestedNetMode, SessionCapabilities,
-    SessionId, SessionInfo, SessionNetCapability, SessionNetHealth, SessionNetworkInfo, Size,
-    Status, TextRange, build_id, fuzz_wire_frame, short_build_id,
+    SessionId, SessionInfo, SessionNetCapability, SessionNetHealth, SessionNetworkInfo,
+    SessionSignal, Size, Status, TextRange, build_id, fuzz_wire_frame, short_build_id,
 };
 pub use relay_host::{RelayAgentStatus, RelayStatus};
 pub use server::serve;

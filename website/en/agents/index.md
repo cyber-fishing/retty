@@ -46,7 +46,7 @@ Agents with lifecycle hooks wire directly to `retty hook <start|turn|stop|end>`�
 
 Supported `--prefs-format` schemas: `auto`, `inject-steps`, `additional-context`, `plain`, and `none`. Agents without lifecycle hooks fall back cleanly to `retty register --ensure` and `retty note`.
 
-- **Optional reboot resume command**: Protocol 16 accepts a single-line `resume_cmd` / `resumeCommand` field in `retty hook` payloads (or `retty register --resume-cmd "<cmd>"`, ≤512 bytes, control chars rejected). After a host reboot recreates the terminal, Retty offers a one-click **Resume** pill and automatically reconnects the conversation's Scratchpad once the agent resumes.
+- **Reboot resume & graceful freeze (optional)**: Protocol 17 accepts `resume_cmd` / `resumeCommand` (single-line ≤512 bytes, control chars rejected) plus optional `"env": {...}` extras in `retty hook` payloads (or `retty register --resume-cmd "<cmd>"`), and automatically captures sanitized `cwd` and `PATH`/toolchain env deltas directly from the Agent process (credential keys are always redacted). Run `retty freeze` (or **Freeze workspace** in Desktop) before reboot, then one-click **Thaw workspace** afterward to restore env, relaunch the Agent, and reconnect its Scratchpad timeline.
 
 ---
 

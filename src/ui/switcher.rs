@@ -151,7 +151,25 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
             "Ctrl Shift Alt B",
             AppState::toggle_tools,
         ),
+        (
+            &RESTORE_TAB,
+            tr!(ui, "freeze.command"),
+            "Freeze",
+            "Freeze",
+            AppState::begin_workspace_freeze,
+        ),
     ];
+    if state.freeze_core.phase() == crate::core::freeze::FreezePhase::Frozen {
+        let title = tr!(ui, "freeze.thawAction");
+        if matches(title, "Thaw") {
+            list.push(Choice {
+                icon: &RESTORE_TAB,
+                title: title.into(),
+                detail: "Thaw".into(),
+                target: Target::Action(AppState::thaw_workspace),
+            });
+        }
+    }
     if state.scratchpad_available() {
         let title = if state.scratchpad_open() {
             tr!(ui, "scratchpad.terminalView")

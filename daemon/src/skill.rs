@@ -15,7 +15,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Comma-separated capability tokens advertised in `RETTY_CAPABILITIES`.
-pub const CAPABILITIES: &str = "note,note-images,capture,hook,prefs,verify,register,conversation-binding,osc-7501,osc-9-4,osc-notify,notify,math,mermaid,send,inbox,mesh";
+pub const CAPABILITIES: &str = "note,note-images,capture,hook,prefs,verify,register,conversation-binding,freeze,osc-7501,osc-9-4,osc-notify,notify,math,mermaid,send,inbox,mesh";
 
 /// Slim, low-token runtime Skill document synced to `$RETTY_SKILL` and `retty skill`.
 pub const SKILL_MD: &str = r#"---
@@ -57,6 +57,7 @@ description: >
 - Manual / mid-turn note: `"$RETTY_CLI" note [--binding-id "$BINDING"] --title "Title" [--file ./doc.md]`
 - Deliver downloadable files to desktop Inbox: `"$RETTY_CLI" send -- ./file1 ./file2` (list received: `"$RETTY_CLI" inbox --json`)
 - Cross-machine peer mesh: `"$RETTY_CLI" peers --json` · `"$RETTY_CLI" exec <node> -- <cmd>` · `"$RETTY_CLI" send --to <node> -- <file>`
+- Graceful reboot freeze / thaw: `"$RETTY_CLI" freeze [--timeout 8]` · `"$RETTY_CLI" thaw`
 - Inspect / re-verify / re-bootstrap: `"$RETTY_CLI" context --json` · `"$RETTY_CLI" verify --json` · `"$RETTY_CLI" skill --setup`
 "#;
 
@@ -147,8 +148,9 @@ sh -c '[ -n "$RETTY_SOCKET" ] && [ -x "$RETTY_CLI" ] && "$RETTY_CLI" hook stop -
 | `last_user_input` | `lastUserInput`, `prompt`, `user_prompt`, `input-messages` | Causal timeline prompt pairing |
 | `last_assistant_message` | `last-assistant-message`, `prompt_response`, `response`, `message`, `content` | Direct turn-end reply capture |
 | `transcript_path` | `transcriptPath` | Fallback JSONL transcript extractor (auto-prefers sibling `transcript_full.jsonl`) |
-| `cwd` | `workspace_paths`, `workspacePaths` | Base directory for resolving relative Markdown image paths |
-| `resume_cmd` | `resumeCommand`, `resume_command` | Optional single-line command (≤512 B, no control chars) Retty offers to re-run after a host reboot |
+| `cwd` | `workspace_paths`, `workspacePaths` | Base directory for resolving relative Markdown image paths and post-reboot restore |
+| `resume_cmd` | `resumeCommand`, `resume_command` | Optional single-line command (≤512 B, no control chars) Retty runs on post-reboot thaw |
+| `env` | — | Optional non-sensitive `{ "KEY": "VALUE" }` extras merged into the Agent's sanitized freeze snapshot (`PATH`/virtualenv deltas are captured automatically; credential keys are always redacted) |
 | `invocation_num` | `invocationNum` | Intra-turn re-invocation counter (`> 0` debounces automatically unless `state` is set) |
 
 Only if your harness uses proprietary key names or private subagent env/transcript markers not listed above, write a minimal stdin→stdout JSON translator (or pre-check) that detects your harness's private subagent signal and either skips invoking `retty hook` or sets `"is_subagent": true` before piping into `"$RETTY_CLI" hook <phase> ...`. **Never maintain client-side binding cache files**—`retty-daemon` is the sole authority for `binding_id`.

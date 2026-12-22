@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 
 pub const FILE_HELP: &str = "  retty sessions                   list hosted terminals
   retty observe SESSION_ID         follow a read-only screen, Ctrl+C to leave
+  retty freeze [--timeout SECS] [--force] [--no-stop] [--json]
+                                   snapshot live Agent cwd/env/resume_cmd and gracefully stop sessions before reboot
+  retty thaw [--no-resume] [--keep] [--json]
+                                   recreate frozen sessions with restored env/PATH and launch saved Agent resume commands
   retty note [--binding-id UUID] [--title TITLE] [--file PATH] [--cwd DIR] [--json]
                                    push Markdown (+ LaTeX math & auto-bundled images) to Scratchpad
   retty capture [--binding-id UUID] [--cwd DIR] [--title TITLE] [--dry-run] [JSON]
@@ -610,6 +614,16 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
                     session.id, session.size.cols, session.size.rows, session.status
                 );
             }
+            return Ok(true);
+        }
+        Some("freeze") => {
+            let path = resolve_socket()?;
+            crate::freeze::freeze_cli(args, &path)?;
+            return Ok(true);
+        }
+        Some("thaw") => {
+            let path = resolve_socket()?;
+            crate::freeze::thaw_cli(args, &path)?;
             return Ok(true);
         }
         Some("observe") => {

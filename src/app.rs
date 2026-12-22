@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 mod drop;
+pub(crate) mod freeze;
 mod groups;
 mod input;
 mod network;
@@ -255,6 +256,13 @@ pub struct AppState {
     /// One-shot guard preventing repeated automatic rebuilds of the same missing remote session.
     #[cfg(unix)]
     pub(crate) auto_rebuilt_remote: HashSet<usize>,
+    /// Agent-first Freeze / Thaw pure state machine and in-memory unconsumed snapshot.
+    pub(crate) freeze_core: crate::core::freeze::FreezeCore,
+    pub(crate) frozen_snapshot: Option<crate::config::FreezeSnapshot>,
+    pub(crate) auto_thaw_resumes: HashSet<usize>,
+    pub(crate) pending_thaw_env: HashMap<usize, Vec<(String, String)>>,
+    pub(crate) restored_notice: HashMap<usize, (String, u64)>,
+    pub(crate) shutdown_watcher: Option<crate::shutdown::ShutdownWatcher>,
     pub(crate) notify_core: crate::core::notify::NotifyCore,
     pub(crate) notify_center: crate::notify::center::NotificationCenter,
     pub(crate) notify_hud: crate::notify::hud::NotificationHud,
@@ -432,6 +440,7 @@ impl AppState {
             }
         });
         state.updater = crate::update::Manager::new(true);
+        state.shutdown_watcher = Some(crate::shutdown::ShutdownWatcher::start(state.wake.clone()));
         state
     }
 
@@ -510,6 +519,7 @@ impl AppState {
         #[cfg(unix)]
         state.discover_remote_daemons();
         state.notice = state.notice.or(startup_notice);
+        state.load_initial_freeze();
         state.save();
         state
     }
@@ -633,6 +643,12 @@ impl AppState {
             pending_resumes: HashMap::new(),
             #[cfg(unix)]
             auto_rebuilt_remote: HashSet::new(),
+            freeze_core: crate::core::freeze::FreezeCore::new(),
+            frozen_snapshot: None,
+            auto_thaw_resumes: HashSet::new(),
+            pending_thaw_env: HashMap::new(),
+            restored_notice: HashMap::new(),
+            shutdown_watcher: None,
             notify_core: crate::core::notify::NotifyCore::new(crate::core::notify::NotifyPolicy {
                 hud_enabled: notify_hud_enabled,
                 sound_enabled: notify_sound_enabled,
@@ -1195,6 +1211,7 @@ impl AppState {
             && self.pending_paste.is_none()
             && self.pending_file_send.is_none()
             && self.renaming.is_none()
+            && !self.freeze_modal_open()
     }
 
     fn cursor_reduce_motion(&self) -> bool {
@@ -1317,6 +1334,7 @@ impl AppState {
             self.warn(error);
             changed = true;
         }
+        changed |= self.poll_freeze(clock, tx);
         let (update_changed, effect) = self
             .updater
             .poll(self.config.auto_check_updates, Arc::clone(&self.wake));

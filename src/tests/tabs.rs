@@ -520,3 +520,170 @@ fn issue_52_reboot_restore_recovers_last_cwd_and_rebuilds_missing_remote_in_plac
     let _ = retty_daemon::Client::connect(&sock).and_then(|mut c| c.shutdown(true));
     let _ = daemon_thread.join();
 }
+
+#[test]
+fn issue_55_agent_freeze_modal_corrupt_guard_and_one_click_thaw_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent-proj");
+    let plain_dir = dir.path().join("plain-proj");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let agent_dir = std::fs::canonicalize(&agent_dir).unwrap();
+    let plain_dir = std::fs::canonicalize(&plain_dir).unwrap();
+
+    // 1. Corrupt freeze.json on disk enters Blocked and refuses overwrite.
+    let bad_dir = tempfile::tempdir().unwrap();
+    let bad_path = bad_dir.path().join("freeze.json");
+    let bad_bytes = b"{ intentionally corrupt freeze snapshot";
+    std::fs::write(&bad_path, bad_bytes).unwrap();
+    let bad_state = AppState::open(bad_dir.path().to_path_buf(), || Ok(None));
+    assert_eq!(
+        bad_state.freeze_core.phase(),
+        crate::core::freeze::FreezePhase::Blocked
+    );
+    assert_eq!(std::fs::read(&bad_path).unwrap(), bad_bytes);
+    let mut bad_rt = runtime(bad_state);
+    bad_rt.frame(0.0);
+    assert!(bad_rt.find("freeze-blocked-banner").is_some());
+
+    // 2. Healthy workspace: Freeze modal renders busy Agent + env/redacted summary + plain summary,
+    //    blocks PTY keys, and commits cleanly; post-reboot reopen shows Thaw banner and restores
+    //    Agent (cwd + env + PATH + auto-resume) and plain tab (cwd + restored notice pill).
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_config();
+    cfg.persist_sessions = false;
+    cfg.pages[0].cwd = plain_dir.clone();
+    let page_id = cfg.pages[0].id.clone();
+    cfg.save(&cfg_dir.path().join("config.json")).unwrap();
+
+    let resume_marker = agent_dir.join("desktop-thaw-ok.txt");
+    let resume_cmd = format!(
+        "printf '%s|%s\\n' \"$VIRTUAL_ENV\" \"$PATH\" > '{}'",
+        resume_marker.display()
+    );
+
+    let snapshot = config::FreezeSnapshot {
+        version: 1,
+        freeze_id: 1,
+        scope_host: None,
+        created_at: 1_797_930_000,
+        active_page_id: Some(page_id.clone()),
+        tabs: vec![
+            config::FrozenTab {
+                page_id: page_id.clone(),
+                host: "local".into(),
+                cwd: agent_dir.clone(),
+                title: Some("AI Coder".into()),
+                pinned: true,
+                restart_cmd: None,
+                is_agent: true,
+                agent_id: Some("demo".into()),
+                agent_name: Some("Demo Agent".into()),
+                resume_cmd: Some(resume_cmd),
+                runtime_env: Some(config::CapturedRuntimeEnv {
+                    path_prepend: vec!["/opt/retty-test-venv/bin".into()],
+                    vars: std::collections::BTreeMap::from([(
+                        "VIRTUAL_ENV".into(),
+                        "/opt/retty-test-venv".into(),
+                    )]),
+                    redacted_count: 2,
+                }),
+            },
+            config::FrozenTab {
+                page_id: page_id.clone(),
+                host: "local".into(),
+                cwd: plain_dir.clone(),
+                title: None,
+                pinned: false,
+                restart_cmd: None,
+                is_agent: false,
+                agent_id: None,
+                agent_name: None,
+                resume_cmd: None,
+                runtime_env: None,
+            },
+        ],
+    };
+    snapshot.save(&cfg_dir.path().join("freeze.json")).unwrap();
+
+    let state = AppState::open(cfg_dir.path().to_path_buf(), || Ok(None));
+    assert_eq!(
+        state.freeze_core.phase(),
+        crate::core::freeze::FreezePhase::Frozen
+    );
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.frame(0.2);
+    assert!(rt.find("freeze-thaw-banner").is_some());
+    assert!(rt.find("freeze-thaw-btn").is_some());
+
+    // One-click Thaw restores both tabs, archives freeze.json, auto-runs Agent resume_cmd with env/PATH,
+    // and attaches a lightweight restored notice on the plain tab.
+    press_button(&mut rt, "freeze-thaw-btn");
+    rt.frame(0.4);
+    assert_eq!(
+        rt.state.freeze_core.phase(),
+        crate::core::freeze::FreezePhase::Idle
+    );
+    assert!(!cfg_dir.path().join("freeze.json").exists());
+    assert!(cfg_dir.path().join("freeze.last.json").exists());
+
+    let tabs = rt.state.pages.get(&page_id).unwrap().tabs.clone();
+    assert!(tabs.len() >= 3);
+    let thawed_agent_id = tabs[tabs.len() - 2];
+    let thawed_plain_id = tabs[tabs.len() - 1];
+    assert_eq!(rt.state.custom_tab_title(thawed_agent_id), Some("AI Coder"));
+    assert!(rt.state.tab_pinned(thawed_agent_id));
+    assert_eq!(rt.state.session(thawed_agent_id).unwrap().cwd, agent_dir);
+    assert_eq!(rt.state.session(thawed_plain_id).unwrap().cwd, plain_dir);
+    assert!(rt.state.restored_notice.contains_key(&thawed_plain_id));
+
+    // Switch to plain tab and verify its lightweight "Restored from freeze" pill renders and dismisses cleanly.
+    rt.state.activate_terminal(thawed_plain_id);
+    rt.frame(0.6);
+    assert!(rt.find("session-restored-0").is_some());
+    press_button(&mut rt, "dismiss-restored-0");
+    rt.frame(0.8);
+    assert!(!rt.state.restored_notice.contains_key(&thawed_plain_id));
+
+    // Verify Agent resume command ran with restored VIRTUAL_ENV and prepended PATH on Unix.
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while !resume_marker.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thawed Agent resume_cmd did not execute"
+            );
+            rt.frame(0.1);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let body = std::fs::read_to_string(&resume_marker).unwrap();
+        let (venv, path_val) = body.trim().split_once('|').unwrap();
+        assert_eq!(venv, "/opt/retty-test-venv");
+        assert!(path_val.split(':').any(|p| p == "/opt/retty-test-venv/bin"));
+    }
+
+    // 3. Freeze modal opens cleanly, blocks PTY input, and Escape cancels back to Idle.
+    rt.state.begin_workspace_freeze();
+    rt.frame(1.0);
+    assert!(rt.state.freeze_modal_open());
+    assert!(!rt.state.pane_unobscured());
+    assert!(rt.find("freeze-modal").is_some());
+    assert!(rt.find("freeze-confirm").is_some());
+    rt.key(Key::Escape.into());
+    rt.frame(1.2);
+    assert!(!rt.state.freeze_modal_open());
+    assert_eq!(
+        rt.state.freeze_core.phase(),
+        crate::core::freeze::FreezePhase::Idle
+    );
+
+    // 4. Emergency shutdown fallback commits freeze.json cleanly while Idle.
+    assert!(rt.state.commit_emergency_freeze());
+    assert_eq!(
+        rt.state.freeze_core.phase(),
+        crate::core::freeze::FreezePhase::Frozen
+    );
+    assert!(cfg_dir.path().join("freeze.json").exists());
+}

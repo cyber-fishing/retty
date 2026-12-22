@@ -674,6 +674,42 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                 .size(24., 24.),
             );
         body = body.child(present(state, bar, 0., 3.));
+    } else if AppState::status_label(session).is_none()
+        && session.alive()
+        && let Some((msg, _)) = state.restored_notice.get(&id)
+    {
+        let pill = row()
+            .key(format!("session-restored-{slot}"))
+            .absolute(6., (h - 38.).max(0.))
+            .h(30.)
+            .max_w((w - 12.).max(120.))
+            .px(8.)
+            .gap(6.)
+            .center_y()
+            .radius(8.)
+            .fill(ui.raised)
+            .border(1., ui.online.alpha(0.32))
+            .child(symbol(&CHECK, 13., ui.online))
+            .child(
+                text(msg.clone())
+                    .font(label_font(11.5, 550.))
+                    .color(ui.body)
+                    .max_w(280.)
+                    .min_w(0.)
+                    .shrink()
+                    .truncate_fade(),
+            )
+            .child(
+                glyph_button(
+                    ui,
+                    format!("dismiss-restored-{slot}"),
+                    tr!(ui, "freeze.dismissAction"),
+                    &CLOSE,
+                    move |s, _| s.dismiss_restored_notice(id),
+                )
+                .size(22., 22.),
+            );
+        body = body.child(present(state, pill, 0., 3.));
     }
     body
 }

@@ -49,8 +49,25 @@ Retty 采用**主控核心进程 + `pty-holder` 进程池**双进程架构，因
   - 远端会话因服务器重启消失（`Missing`）时，点击底部「原位重建」会在**原标签顺序、原分屏槽位、保留自定义名称/固定状态与上次工作目录**下重建终端（也可在 **设置 → 行为** 开启「远程主机重启后自动原位重建终端」）。
 - **Tier 2（显式声明，安全可选）**：
   - **每标签重启恢复命令**：右键标签 → **重命名标签**，可为单个标签填写可选的「重启后恢复命令」（例如 `tmux attach || tmux`，单行且不超过 512 字节）；
-  - **Agent 自报恢复命令**：协议 16 支持 Agent 通过 `retty register --resume-cmd` 或 `retty hook` 负载中的 `resume_cmd` / `resumeCommand` 上报自身恢复命令；
+  - **Agent 自报恢复命令**：协议 16/17 支持 Agent 通过 `retty register --resume-cmd` 或 `retty hook` 负载中的 `resume_cmd` / `resumeCommand` 上报自身恢复命令；
   - **默认手动一键恢复**：终端重启重建后，底部弹出轻量的「恢复 / 忽略」提示条，点击一次即可执行；仅当你在 **设置 → 行为** 主动开启「重启重建后自动运行恢复命令」时才自动发送。
+
+### 关机前主动冻结与一键解冻（Freeze / Thaw）
+
+当你准备**关机、重启电脑或维护重启远端服务器**时，可主动发出冻结指令，让 Retty 先把 Agent 现场安全保存并优雅退出，重启后再一键还原：
+
+- **触发方式**：
+  - **桌面 UI**：按 `⌘K` / `Ctrl K` 输入「冻结」执行**关机前冻结工作区**，或在侧栏右键任意本机/远端主机选择**重启前冻结此主机**；
+  - **终端 CLI**：直接运行 `retty freeze [--timeout 8] [--force]`，重启后运行 `retty thaw`（支持 `--json` / `--no-resume`）；
+  - **系统关机兜底**：Linux 桌面端自动监听 `systemd-logind` 的 `PrepareForShutdown` 信号，忘记手动冻结时也会在关机瞬间抢存一份紧急快照。
+- **Agent 环境与安全脱敏**：
+  - `retty hook` / `retty register` 在 Agent 实际子进程内自动捕获精确 `cwd` 与安全环境增量（`PATH` 前置目录如 `.venv/bin`、`VIRTUAL_ENV`、`CONDA_PREFIX`、`KUBECONFIG` 等工具链与项目变量，也支持在 hook JSON 中附带 `"env": {...}`）；
+  - 凡变量名含 `KEY`、`TOKEN`、`SECRET`、`PASS`、`AUTH`、`CREDENTIAL`、`PRIVATE`、`COOKIE`、`JWT`、`BEARER`、`DATABASE_URL` 以及 `RETTY_*`/瞬态会话变量**一律自动脱敏剔除，绝不写入 `freeze.json`**。
+- **优雅退出，绝不静默强杀**：
+  - 冻结确认单会高亮仍在 `Working`/`Blocked` 中的 Agent（允许取消勾选跳过）；确认后对 Agent 发 `SIGTERM`、对普通 Shell 发 `SIGHUP` 等待刷盘退出，超时仅提示选择「继续等待 / 立即保存快照 / 取消」，绝不隐式 `SIGKILL`。
+- **一键解冻表现**：
+  - **Agent 标签**：原位重建目录，自动注入捕获的安全环境变量与 `PATH` 前置项并执行 `resume_cmd`，同 `conversation_id` 自动无缝接回原草稿本时间线；
+  - **普通标签**：原位恢复到上次目录，在底部展示轻量的「✓ 已从冻结状态恢复（时间）」提示条（开始输入或点击关闭即消退），不盲猜也不重跑未知程序。
 
 ---
 

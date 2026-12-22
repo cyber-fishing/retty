@@ -710,15 +710,28 @@ impl AppState {
         initialize: bool,
         custom_command: Option<(PathBuf, Vec<String>)>,
     ) {
-        let Some(session) = self.session(id) else {
+        let (page_id, size, cwd, previous) = {
+            let Some(session) = self.session(id) else {
+                return;
+            };
+            if !session.hosted_remote || matches!(session.status(), SessionStatus::Connecting(_)) {
+                return;
+            }
+            (
+                session.page_id.clone(),
+                session.size(),
+                session.cwd.clone(),
+                session.daemon_id(),
+            )
+        };
+        let Some(mut page) = self.config.page(&page_id).cloned() else {
             return;
         };
-        if !session.hosted_remote || matches!(session.status(), SessionStatus::Connecting(_)) {
-            return;
+        if let Some(extra) = self.pending_thaw_env.remove(&id) {
+            for (k, v) in extra {
+                page.env.insert(k, v);
+            }
         }
-        let Some(page) = self.config.page(&session.page_id).cloned() else {
-            return;
-        };
         let Some(machine) = self.config.machine(&page.machine_id).cloned() else {
             return;
         };
@@ -730,9 +743,9 @@ impl AppState {
             id,
             page,
             machine,
-            size: session.size(),
-            cwd: session.cwd.clone(),
-            previous: session.daemon_id(),
+            size,
+            cwd,
+            previous,
             recovering,
             initialize,
             inherit,
@@ -1801,8 +1814,10 @@ impl AppState {
                     if !created {
                         // Attached to a surviving remote PTY: never offer a stale reboot resume prompt.
                         self.pending_resumes.remove(&id);
+                        self.auto_thaw_resumes.remove(&id);
                         self.auto_rebuilt_remote.remove(&id);
-                    } else if self.config.auto_resume_sessions {
+                    } else if self.config.auto_resume_sessions || self.auto_thaw_resumes.remove(&id)
+                    {
                         self.run_pending_resume(id);
                     }
                     if rebuilt {

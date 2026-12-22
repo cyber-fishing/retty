@@ -191,6 +191,11 @@ impl Client {
         self.ack(&Request::Close { id })
     }
 
+    /// Sends a graceful POSIX signal (`SIGTERM`/`SIGHUP`/`SIGINT`) without forced SIGKILL.
+    pub fn signal(&mut self, id: SessionId, signal: crate::SessionSignal) -> io::Result<()> {
+        self.ack(&Request::Signal { id, signal })
+    }
+
     /// Version handshake. Daemons older than protocol 2 answer with an error (unknown request):
     /// treat any error as incompatible.
     pub fn hello(&mut self) -> io::Result<DaemonInfo> {
@@ -733,7 +738,10 @@ impl Client {
         profile: crate::AgentProfile,
         ensure: bool,
     ) -> io::Result<crate::AgentProfile> {
-        match self.call(&Request::RegisterAgent { profile, ensure })? {
+        match self.call(&Request::RegisterAgent {
+            profile: Box::new(profile),
+            ensure,
+        })? {
             Response::Agent(saved) => saved.sanitize_and_validate(),
             other => Err(unexpected(other)),
         }

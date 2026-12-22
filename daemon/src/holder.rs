@@ -76,6 +76,7 @@ impl Pool {
             | Request::History { id, .. }
             | Request::ClearHistory { id }
             | Request::Close { id }
+            | Request::Signal { id, .. }
             | Request::Inspect { id }
             | Request::Attach { id, .. }
             | Request::Observe { id } => id,
@@ -336,6 +337,7 @@ pub(crate) fn terminal(request: &Request) -> bool {
             | Request::History { .. }
             | Request::ClearHistory { .. }
             | Request::Close { .. }
+            | Request::Signal { .. }
             | Request::Inspect { .. }
             | Request::Attach { .. }
             | Request::Observe { .. }
