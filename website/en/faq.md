@@ -89,7 +89,7 @@ sudo dnf install -y clang kernel-headers bpftool
 sudo pacman -S clang linux-api-headers bpf
 ```
 
-If `bpftool` is installed outside `/usr/sbin` or `/usr/bin` (e.g. `/usr/local/bin`), symlink it first: `sudo ln -sf "$(command -v bpftool)" /usr/sbin/bpftool`. See [Prerequisites](/en/guide/networking#prerequisites) for all 6 checks and custom Ubuntu kernel tips.
+If `bpftool` is installed outside `/usr/{sbin,bin}` and `/usr/local/{sbin,bin}`, symlink it first: `sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`. See [Prerequisites](/en/guide/networking#prerequisites) for all 6 checks and custom Ubuntu kernel tips.
 
 ---
 

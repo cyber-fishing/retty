@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::bpf_maps::find_bpftool;
+use crate::bpf_maps::{find_bpftool, verify_bpftool};
 use crate::protocol::{
     DEFAULT_BPF_OBJ_PATH, DEFAULT_CGROUP_ROOT, DEFAULT_HELPER_SOCKET, HelperRequest,
     HelperResponse, build_id,
@@ -344,24 +344,35 @@ fn find_systemctl() -> io::Result<PathBuf> {
 /// Checks Linux prerequisites and reports actionable diagnostics without ever invoking
 /// a distribution package manager.
 fn preflight_prerequisites() -> io::Result<()> {
-    let mut missing = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
-        missing.push("cgroup v2 unified hierarchy (/sys/fs/cgroup/cgroup.controllers)");
+        missing.push("cgroup v2 unified hierarchy (/sys/fs/cgroup/cgroup.controllers)".into());
     }
     if !Path::new("/sys/fs/bpf").is_dir() {
-        missing.push("bpffs (/sys/fs/bpf)");
+        missing.push("bpffs (/sys/fs/bpf)".into());
     }
     if find_clang().is_err() {
-        missing.push("clang (/usr/bin/clang)");
+        missing.push("clang (/usr/bin/clang)".into());
     }
-    if find_bpftool().is_err() {
-        missing.push("bpftool (/usr/sbin/bpftool or /usr/bin/bpftool)");
+    match find_bpftool() {
+        Ok(bpftool) => {
+            if let Err(err) = verify_bpftool(&bpftool) {
+                missing.push(format!(
+                    "working bpftool ({err}; on Ubuntu also install linux-tools-$(uname -r))"
+                ));
+            }
+        }
+        Err(_) => {
+            missing.push(
+                "bpftool (/usr/sbin/bpftool, /usr/bin/bpftool, or /usr/local/bin/bpftool)".into(),
+            );
+        }
     }
     if !Path::new("/usr/include/linux/bpf.h").is_file() {
-        missing.push("Linux kernel UAPI headers (/usr/include/linux/bpf.h)");
+        missing.push("Linux kernel UAPI headers (/usr/include/linux/bpf.h)".into());
     }
     if find_systemctl().is_err() {
-        missing.push("systemd / systemctl");
+        missing.push("systemd / systemctl".into());
     }
     if !missing.is_empty() {
         return Err(io::Error::new(
@@ -426,7 +437,7 @@ impl ServiceControl for SystemdControl {
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
-        if text.contains("ActiveState=failed") {
+        if text.contains("ActiveState=failed") || text.contains("SubState=auto-restart") {
             return Some(text.trim().replace('\n', ", "));
         }
         None

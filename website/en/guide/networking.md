@@ -57,7 +57,7 @@ Under `Auto`, `NetworkModeCore` upgrades to session-scoped `eBPF` only when an i
 | **cgroup v2** | `/sys/fs/cgroup/cgroup.controllers` | Unified cgroup v2 hierarchy (default on modern systemd distros) |
 | **bpffs** | `/sys/fs/bpf` | Mounted BPF filesystem directory |
 | **`clang`** | `/usr/bin/clang` or `/usr/local/bin/clang` | Compiles the session cgroup eBPF object at install time |
-| **`bpftool`** | `/usr/sbin/bpftool`, `/sbin/bpftool`, or `/usr/bin/bpftool` | Loads, attaches, and detaches cgroup BPF programs |
+| **`bpftool`** | `/usr/sbin/bpftool`, `/sbin/bpftool`, `/usr/bin/bpftool`, or `/usr/local/{sbin,bin}/bpftool` | Loads, attaches, and detaches cgroup BPF programs (`bpftool v5.15+`) |
 | **Linux UAPI headers** | `/usr/include/linux/bpf.h` | Provides kernel BPF structs and constants |
 | **systemd** | `/usr/bin/systemctl` or `/bin/systemctl` | Manages the `retty-net-helper` systemd unit |
 
@@ -88,7 +88,7 @@ sudo retty-net-helper uninstall
 ```
 
 ::: tip Custom `bpftool` paths & custom Ubuntu kernels
-- `retty-net-helper` only checks `/usr/sbin/bpftool`, `/sbin/bpftool`, and `/usr/bin/bpftool` (not `PATH` or `/usr/local/bin`). If your `bpftool` lives elsewhere, symlink it first: `sudo ln -sf "$(command -v bpftool)" /usr/sbin/bpftool`.
+- `retty-net-helper` checks `/usr/sbin`, `/sbin`, `/usr/bin`, `/usr/local/sbin`, and `/usr/local/bin` for `bpftool` (not arbitrary `PATH` entries). If your `bpftool` lives elsewhere, symlink it first: `sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`.
 - On Ubuntu with custom/cloud kernels where no exact `linux-tools-$(uname -r)` package exists, install `linux-tools-generic`, symlink `/usr/lib/linux-tools/*/bpftool` to `/usr/sbin/bpftool`, and confirm `bpftool --version` succeeds.
 :::
 
