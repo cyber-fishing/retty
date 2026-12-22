@@ -180,10 +180,10 @@ fn run_daemon(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Re
 pub(crate) fn restore_console_ctrl_c() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn SetConsoleCtrlHandler(handler: *const core::ffi::c_void, add: i32) -> i32;
+        fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
     }
     unsafe {
-        let _ = SetConsoleCtrlHandler(core::ptr::null(), 0);
+        let _ = SetConsoleCtrlHandler(std::ptr::null(), 0);
     }
 }
 
