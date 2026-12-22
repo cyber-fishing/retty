@@ -8,7 +8,7 @@
 
 Retty 使用 Rust 与 [Rune](https://github.com/anomalyco/rune) 构建，兼顾原生桌面性能与持久化远程开发体验。通过 SSH 连接服务器时，Retty 会自动识别远端平台并部署或复用单文件静态 `retty-daemon`，无需预装 Rust、root 权限或 systemd 服务。
 
-Linux 原生窗口示例：[轻提示与状态图标](docs/screenshots/toast.png) · [页面总览](docs/screenshots/pages.png) · [收发箱](docs/screenshots/transfers.png) · [路线图 Roadmap (#32)](https://github.com/cyber-fishing/retty/issues/32)
+Linux 原生窗口示例：[在线文档站](https://cyber-fishing.github.io/retty/) · [轻提示与状态图标](docs/screenshots/toast.png) · [页面总览](docs/screenshots/pages.png) · [收发箱](docs/screenshots/transfers.png) · [路线图 Roadmap (#32)](https://github.com/cyber-fishing/retty/issues/32)
 
 ---
 
@@ -165,6 +165,7 @@ SSH 认证始终交给系统 OpenSSH，Retty 不保存密码；环境变量与�
 
 ## 文档索引
 
+- [在线文档站（中英双语）](https://cyber-fishing.github.io/retty/)：产品理念、安装与更新、工作区指南、远端托管、端口转发与 eBPF/Mesh、Agent 草稿本与架构总览
 - [路线图 Roadmap (#32)](https://github.com/cyber-fishing/retty/issues/32)：通知、统一 Hook 与移动端 Companion、草稿本多媒体、多节点网络、日志与自定义快捷键演进规划
 - [架构与状态约束](docs/architecture.md)：五节点边界、`src/core/` 零 I/O 状态机、唯一写者矩阵与扩展规范
 - [产品设计](docs/design.md)：对象模型、交互细则与 Agent 接入协议
