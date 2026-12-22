@@ -193,18 +193,28 @@ fn link_preview_pill_clears_remote_network_safe_area() {
             helper_generation: 0,
         },
     );
-    state.link_hover = Some(crate::interact::LinkHover {
-        id: id1,
-        row: 0,
-        cols: 0..24,
-        flash_until: None,
-        preview: Some("https://example.com/very/long/path/for/narrow/pane".into()),
-        is_file: false,
-    });
     let mut rt = runtime(state);
     rt.set_viewport((620.0, 500.0), 1.0);
     rt.frame(0.0);
-    rt.frame(0.1);
+    #[cfg(not(unix))]
+    let _ = wait(&mut rt, |s| {
+        !s.session(id1).unwrap().contents().trim().is_empty()
+    });
+    for _ in 0..30 {
+        rt.state.link_hover = Some(crate::interact::LinkHover {
+            id: id1,
+            row: 0,
+            cols: 0..24,
+            flash_until: None,
+            preview: Some("https://example.com/very/long/path/for/narrow/pane".into()),
+            is_file: false,
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.presented("link-preview-pill").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
     let (safe_rect, _) = rt
         .presented("pane-net-safe-area-0")
         .expect("safe area drawn");
