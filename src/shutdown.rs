@@ -5,7 +5,9 @@
 //! `freeze.json` snapshot of live Agent contexts. Fails open silently when `systemd` /
 //! D-Bus tools are absent.
 
-use crate::terminal::{SharedWaker, wake};
+use crate::terminal::SharedWaker;
+#[cfg(target_os = "linux")]
+use crate::terminal::wake;
 use std::sync::mpsc;
 
 pub(crate) struct ShutdownWatcher {

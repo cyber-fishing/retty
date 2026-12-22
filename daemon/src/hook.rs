@@ -1320,17 +1320,49 @@ mod tests {
             "re-binding after deletion mints a fresh daemon binding_id"
         );
 
-        // Subsequent turn with malformed control-char `resume_cmd` fails open and preserves prior valid command.
+        // Subsequent turn with malformed control-char `resume_cmd` fails open and preserves prior valid command,
+        // while capturing payload `cwd` + sanitized `env` (redacting secret keys).
+        let mut no_cwd_args = make_args(HookPhase::Turn, HookPrefsMode::None);
+        no_cwd_args.cwd_override = None;
         execute_hook(
-            &make_args(HookPhase::Turn, HookPrefsMode::None),
+            &no_cwd_args,
             Some(&sock),
             Some(pty_a),
-            Some("{\"conversation_id\":\"conv-main\",\"resume_cmd\":\"bad\\ncmd\"}"),
+            Some(
+                "{\"conversation_id\":\"conv-main\",\"cwd\":\"/srv/hook-proj\",\"env\":{\"MY_STAGE\":\"canary\",\"MY_SECRET_TOKEN\":\"nope\"},\"resume_cmd\":\"bad\\ncmd\"}",
+            ),
         );
+        let updated = &client.agents().unwrap()[0];
         assert_eq!(
-            client.agents().unwrap()[0].resume_cmd.as_deref(),
+            updated.resume_cmd.as_deref(),
             Some("demo-agent --resume conv-main")
         );
+        assert_eq!(updated.cwd.as_deref(), Some("/srv/hook-proj"));
+        let env = updated
+            .runtime_env
+            .as_ref()
+            .expect("hook payload env should be captured");
+        assert_eq!(env.vars.get("MY_STAGE").map(String::as_str), Some("canary"));
+        assert!(!env.vars.contains_key("MY_SECRET_TOKEN"));
+        assert!(env.redacted_count >= 1);
+
+        // Also cover `--resume-cmd` / `--resume-cmd=` CLI parsing paths.
+        let p1 = parse_args(
+            ["turn", "--id", "demo", "--resume-cmd", "demo --resume 1"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p1.resume_cmd.as_deref(), Some("demo --resume 1"));
+        let p2 = parse_args(
+            ["turn", "--id=demo", "--resume-cmd=demo --resume 2"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p2.resume_cmd.as_deref(), Some("demo --resume 2"));
 
         // 12. Superseded conversation `hook end` MUST NOT delete the active `conv-main` binding;
         //     matching `conv-main` `hook end` cleanly deletes it.

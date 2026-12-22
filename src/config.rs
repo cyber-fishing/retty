@@ -873,6 +873,7 @@ pub struct CapturedRuntimeEnv {
 }
 
 impl CapturedRuntimeEnv {
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         self.path_prepend.is_empty() && self.vars.is_empty() && self.redacted_count == 0
     }
