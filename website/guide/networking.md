@@ -46,10 +46,54 @@ Retty 的网络层由 `#![forbid(unsafe_code)]` 纯 Rust crate `retty-net` 与�
 
 `retty-net-helper` 是与 `retty-daemon` 完全分离的独立 Linux 静态二进制，遵循最小权限原则：
 
-- 仅在用户显式运行 `sudo retty-net-helper install` 后启用；
+- 仅在用户显式运行 `sudo retty-net-helper install` 后启用（不自动调用系统包管理器）；
 - **绝不修改全局 `iptables`、`nftables` 或 `/etc/resolv.conf`**；
 - 所有 BPF 挂载严格限定在 `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`，默认直连回环（`127.0.0.0/8`、`::1`）、RFC1918 私网、链路本地与多播地址；
 - 每次控制面 RPC 均通过内核 `SO_PEERCRED` 与 `/proc/<pid>` 校验调用方 UID，杜绝跨用户越权。
+
+#### 前置系统依赖
+
+执行 `sudo retty-net-helper install` 前，安装程序会预检以下 6 项 Linux 运行环境，缺少任一项都会直接报错退出：
+
+| 依赖项 | 检查路径 / 要求 | 说明 |
+| --- | --- | --- |
+| **cgroup v2** | `/sys/fs/cgroup/cgroup.controllers` | 统一层级 cgroup v2（现代 systemd 发行版默认开启） |
+| **bpffs** | `/sys/fs/bpf` | 已挂载的 BPF 文件系统目录 |
+| **`clang`** | `/usr/bin/clang` 或 `/usr/local/bin/clang` | 安装时编译会话级 cgroup eBPF 目标文件 |
+| **`bpftool`** | `/usr/sbin/bpftool`、`/sbin/bpftool` 或 `/usr/bin/bpftool` | 加载并挂载/卸载 cgroup BPF 程序 |
+| **Linux UAPI 头文件** | `/usr/include/linux/bpf.h` | 提供内核 BPF 结构体与常量定义 |
+| **systemd** | `/usr/bin/systemctl` 或 `/bin/systemctl` | 管理 `retty-net-helper` 系统服务 |
+
+各主流发行版一键补齐工具链命令：
+
+```bash
+# Ubuntu（注意：必须同时装 linux-tools-$(uname -r)，仅装 linux-tools-common 运行时会报找不到对应内核版本）
+sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
+
+# Debian 12+
+sudo apt-get update && sudo apt-get install -y clang linux-libc-dev bpftool
+
+# Fedora / RHEL / Rocky / Alma
+sudo dnf install -y clang kernel-headers bpftool
+
+# Arch Linux
+sudo pacman -S clang linux-api-headers bpf
+```
+
+验证工具就绪后安装（不需要时可随时卸载）：
+
+```bash
+bpftool --version
+sudo retty-net-helper install
+
+# 卸载并清理 systemd 服务与 BPF pin 目录
+sudo retty-net-helper uninstall
+```
+
+::: tip `bpftool` 路径与自定义内核说明
+- `retty-net-helper` 仅检查 `/usr/sbin/bpftool`、`/sbin/bpftool`、`/usr/bin/bpftool`（不扫 `PATH` 或 `/usr/local/bin`）。若你的 `bpftool` 安装在其他位置，可先软链：`sudo ln -sf "$(command -v bpftool)" /usr/sbin/bpftool`。
+- Ubuntu 若使用自定义/云厂商内核导致仓库里没有完全匹配的 `linux-tools-$(uname -r)`，可先装 `linux-tools-generic`，再将 `/usr/lib/linux-tools/*/bpftool` 软链到 `/usr/sbin/bpftool` 并确认 `bpftool --version` 正常输出。
+:::
 
 ---
 

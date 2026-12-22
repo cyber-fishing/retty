@@ -69,7 +69,27 @@ On Linux servers, you can opt in to session-scoped cgroup v2 eBPF transparent br
 sudo retty-net-helper install
 ```
 
-It never modifies global `iptables` or `/etc/resolv.conf`, and can be disabled anytime with `sudo systemctl disable --now retty-net-helper`.
+It never modifies global `iptables` or `/etc/resolv.conf`, and can be removed anytime with `sudo retty-net-helper uninstall` (or disabled via `sudo systemctl disable --now retty-net-helper`).
+
+### `sudo retty-net-helper install` fails with `missing prerequisites for eBPF helper: bpftool`
+
+`retty-net-helper` never invokes system package managers automatically. Install the eBPF toolchain on the target Linux host and retry:
+
+```bash
+# Ubuntu (include linux-tools-$(uname -r) alongside linux-tools-common)
+sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
+
+# Debian 12+
+sudo apt-get update && sudo apt-get install -y clang linux-libc-dev bpftool
+
+# Fedora / RHEL / Rocky / Alma
+sudo dnf install -y clang kernel-headers bpftool
+
+# Arch Linux
+sudo pacman -S clang linux-api-headers bpf
+```
+
+If `bpftool` is installed outside `/usr/sbin` or `/usr/bin` (e.g. `/usr/local/bin`), symlink it first: `sudo ln -sf "$(command -v bpftool)" /usr/sbin/bpftool`. See [Prerequisites](/en/guide/networking#prerequisites) for all 6 checks and custom Ubuntu kernel tips.
 
 ---
 

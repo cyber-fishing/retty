@@ -43,10 +43,54 @@ Under `Auto`, `NetworkModeCore` upgrades to session-scoped `eBPF` only when an i
 
 ### Isolation Guarantees (`retty-net-helper`)
 
-- Separate Linux binary, completely decoupled from `retty-daemon`; enabled only via explicit `sudo retty-net-helper install`.
+- Separate Linux binary, completely decoupled from `retty-daemon`; enabled only via explicit `sudo retty-net-helper install` (never invokes a distro package manager).
 - **Never modifies global `iptables`, `nftables`, or `/etc/resolv.conf`**.
 - Scopes all BPF hooks strictly to `/sys/fs/cgroup/retty.slice/session-<uid>-<id>`, bypassing loopback (`127.0.0.0/8`, `::1`), RFC1918 private ranges, link-local, and multicast by default.
 - Authorizes every RPC via kernel `SO_PEERCRED` and `/proc/<pid>` UID verification.
+
+#### Prerequisites
+
+`sudo retty-net-helper install` verifies these 6 Linux prerequisites before modifying anything and exits with a diagnostic if any are missing:
+
+| Prerequisite | Checked Path / Requirement | Purpose |
+| --- | --- | --- |
+| **cgroup v2** | `/sys/fs/cgroup/cgroup.controllers` | Unified cgroup v2 hierarchy (default on modern systemd distros) |
+| **bpffs** | `/sys/fs/bpf` | Mounted BPF filesystem directory |
+| **`clang`** | `/usr/bin/clang` or `/usr/local/bin/clang` | Compiles the session cgroup eBPF object at install time |
+| **`bpftool`** | `/usr/sbin/bpftool`, `/sbin/bpftool`, or `/usr/bin/bpftool` | Loads, attaches, and detaches cgroup BPF programs |
+| **Linux UAPI headers** | `/usr/include/linux/bpf.h` | Provides kernel BPF structs and constants |
+| **systemd** | `/usr/bin/systemctl` or `/bin/systemctl` | Manages the `retty-net-helper` systemd unit |
+
+Install the toolchain per distribution:
+
+```bash
+# Ubuntu (install linux-tools-$(uname -r) too; linux-tools-common alone only installs a kernel-matched wrapper)
+sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
+
+# Debian 12+
+sudo apt-get update && sudo apt-get install -y clang linux-libc-dev bpftool
+
+# Fedora / RHEL / Rocky / Alma
+sudo dnf install -y clang kernel-headers bpftool
+
+# Arch Linux
+sudo pacman -S clang linux-api-headers bpf
+```
+
+Verify `bpftool` runs and install (or uninstall anytime):
+
+```bash
+bpftool --version
+sudo retty-net-helper install
+
+# Remove the systemd service and pinned BPF maps/programs
+sudo retty-net-helper uninstall
+```
+
+::: tip Custom `bpftool` paths & custom Ubuntu kernels
+- `retty-net-helper` only checks `/usr/sbin/bpftool`, `/sbin/bpftool`, and `/usr/bin/bpftool` (not `PATH` or `/usr/local/bin`). If your `bpftool` lives elsewhere, symlink it first: `sudo ln -sf "$(command -v bpftool)" /usr/sbin/bpftool`.
+- On Ubuntu with custom/cloud kernels where no exact `linux-tools-$(uname -r)` package exists, install `linux-tools-generic`, symlink `/usr/lib/linux-tools/*/bpftool` to `/usr/sbin/bpftool`, and confirm `bpftool --version` succeeds.
+:::
 
 ---
 

@@ -69,7 +69,27 @@ Windows 版支持原生 ConPTY（PowerShell / `cmd.exe`）、系统 OpenSSH 远�
 sudo retty-net-helper install
 ```
 
-它仅挂载在 Retty 会话专属 cgroup，不改全局 `iptables` 或 `/etc/resolv.conf`；如不再需要，随时可 `sudo systemctl disable --now retty-net-helper` 停用。
+它仅挂载在 Retty 会话专属 cgroup，不改全局 `iptables` 或 `/etc/resolv.conf`；如不再需要，随时可 `sudo retty-net-helper uninstall`（或 `sudo systemctl disable --now retty-net-helper`）停用。
+
+### 运行 `sudo retty-net-helper install` 提示 `missing prerequisites for eBPF helper: bpftool` 怎么办？
+
+`retty-net-helper` 不会自动调用系统包管理器，需先在目标 Linux 机器上安装对应工具链再重试：
+
+```bash
+# Ubuntu（务必同时装 linux-tools-$(uname -r)）
+sudo apt-get update && sudo apt-get install -y clang linux-libc-dev linux-tools-common "linux-tools-$(uname -r)"
+
+# Debian 12+
+sudo apt-get update && sudo apt-get install -y clang linux-libc-dev bpftool
+
+# Fedora / RHEL / Rocky / Alma
+sudo dnf install -y clang kernel-headers bpftool
+
+# Arch Linux
+sudo pacman -S clang linux-api-headers bpf
+```
+
+如果 `bpftool` 装在 `/usr/local/bin` 等非默认目录，软链到标准路径即可：`sudo ln -sf "$(command -v bpftool)" /usr/sbin/bpftool`。完整 6 项前置依赖与 Ubuntu 自定义内核处理方式见 [端口转发与网络共享](/guide/networking#前置系统依赖)。
 
 ---
 
