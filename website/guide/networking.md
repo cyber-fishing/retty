@@ -60,7 +60,7 @@ Retty 的网络层由 `#![forbid(unsafe_code)]` 纯 Rust crate `retty-net` 与�
 | **cgroup v2** | `/sys/fs/cgroup/cgroup.controllers` | 统一层级 cgroup v2（现代 systemd 发行版默认开启） |
 | **bpffs** | `/sys/fs/bpf` | 已挂载的 BPF 文件系统目录 |
 | **`clang`** | `/usr/bin/clang` 或 `/usr/local/bin/clang` | 安装时编译会话级 cgroup eBPF 目标文件 |
-| **`bpftool`** | `/usr/sbin/bpftool`、`/sbin/bpftool` 或 `/usr/bin/bpftool` | 加载并挂载/卸载 cgroup BPF 程序 |
+| **`bpftool`** | `/usr/sbin/bpftool`、`/sbin/bpftool`、`/usr/bin/bpftool` 或 `/usr/local/{sbin,bin}/bpftool` | 加载并挂载/卸载 cgroup BPF 程序（兼容 `bpftool v5.15+`） |
 | **Linux UAPI 头文件** | `/usr/include/linux/bpf.h` | 提供内核 BPF 结构体与常量定义 |
 | **systemd** | `/usr/bin/systemctl` 或 `/bin/systemctl` | 管理 `retty-net-helper` 系统服务 |
 
@@ -91,7 +91,7 @@ sudo retty-net-helper uninstall
 ```
 
 ::: tip `bpftool` 路径与自定义内核说明
-- `retty-net-helper` 仅检查 `/usr/sbin/bpftool`、`/sbin/bpftool`、`/usr/bin/bpftool`（不扫 `PATH` 或 `/usr/local/bin`）。若你的 `bpftool` 安装在其他位置，可先软链：`sudo ln -sf "$(command -v bpftool)" /usr/sbin/bpftool`。
+- `retty-net-helper` 仅检查 `/usr/sbin`、`/sbin`、`/usr/bin`、`/usr/local/sbin`、`/usr/local/bin` 下的 `bpftool`（不扫任意 `PATH`）。若安装在其他自定义目录，可先软链：`sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`。
 - Ubuntu 若使用自定义/云厂商内核导致仓库里没有完全匹配的 `linux-tools-$(uname -r)`，可先装 `linux-tools-generic`，再将 `/usr/lib/linux-tools/*/bpftool` 软链到 `/usr/sbin/bpftool` 并确认 `bpftool --version` 正常输出。
 :::
 

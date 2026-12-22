@@ -89,7 +89,7 @@ sudo dnf install -y clang kernel-headers bpftool
 sudo pacman -S clang linux-api-headers bpf
 ```
 
-如果 `bpftool` 装在 `/usr/local/bin` 等非默认目录，软链到标准路径即可：`sudo ln -sf "$(command -v bpftool)" /usr/sbin/bpftool`。完整 6 项前置依赖与 Ubuntu 自定义内核处理方式见 [端口转发与网络共享](/guide/networking#前置系统依赖)。
+如果 `bpftool` 装在非标准目录（`/usr/{sbin,bin}` 与 `/usr/local/{sbin,bin}` 之外），软链到标准路径即可：`sudo ln -sf "$(command -v bpftool)" /usr/local/bin/bpftool`。完整 6 项前置依赖与 Ubuntu 自定义内核处理方式见 [端口转发与网络共享](/guide/networking#前置系统依赖)。
 
 ---
 

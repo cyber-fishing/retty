@@ -24,18 +24,97 @@ pub const AF_INET_VAL: u16 = 2;
 pub const AF_INET6_VAL: u16 = 10;
 pub const RETTY_CG_FLAG_BLOCK_IPV6: u32 = 1;
 
-const REQUIRED_IPV4_HOOKS: [(&str, &str); 4] = [
-    ("connect4", "retty_connect4"),
-    ("sock_ops", "retty_sock_ops"),
-    ("sendmsg4", "retty_sendmsg4"),
-    ("recvmsg4", "retty_recvmsg4"),
+/// Declarative mapping between a cgroup attach hook and the pinned program filenames
+/// produced by different `bpftool` / `libbpf` generations:
+/// - `bpftool >= 5.18` (modern libbpf): pins by C function name (`retty_connect4`, `retty_sock_ops`)
+/// - `bpftool <= 5.17` (e.g. Ubuntu 22.04 `bpftool v5.15`): pins by sanitized ELF section name
+///   (`cgroup_connect4`, `sockops`)
+/// - Hierarchical libbpf fallback: nested section path (`cgroup/connect4`)
+#[derive(Clone, Copy, Debug)]
+struct HookSpec {
+    attach_type: &'static str,
+    prog_name: &'static str,
+    section_pin_flat: &'static str,
+    section_pin_nested: Option<&'static str>,
+}
+
+const REQUIRED_IPV4_HOOKS: [HookSpec; 4] = [
+    HookSpec {
+        attach_type: "connect4",
+        prog_name: "retty_connect4",
+        section_pin_flat: "cgroup_connect4",
+        section_pin_nested: Some("cgroup/connect4"),
+    },
+    HookSpec {
+        attach_type: "sock_ops",
+        prog_name: "retty_sock_ops",
+        section_pin_flat: "sockops",
+        section_pin_nested: None,
+    },
+    HookSpec {
+        attach_type: "sendmsg4",
+        prog_name: "retty_sendmsg4",
+        section_pin_flat: "cgroup_sendmsg4",
+        section_pin_nested: Some("cgroup/sendmsg4"),
+    },
+    HookSpec {
+        attach_type: "recvmsg4",
+        prog_name: "retty_recvmsg4",
+        section_pin_flat: "cgroup_recvmsg4",
+        section_pin_nested: Some("cgroup/recvmsg4"),
+    },
 ];
 
-const IPV6_HOOKS: [(&str, &str); 3] = [
-    ("connect6", "retty_connect6"),
-    ("sendmsg6", "retty_sendmsg6"),
-    ("recvmsg6", "retty_recvmsg6"),
+const IPV6_HOOKS: [HookSpec; 3] = [
+    HookSpec {
+        attach_type: "connect6",
+        prog_name: "retty_connect6",
+        section_pin_flat: "cgroup_connect6",
+        section_pin_nested: Some("cgroup/connect6"),
+    },
+    HookSpec {
+        attach_type: "sendmsg6",
+        prog_name: "retty_sendmsg6",
+        section_pin_flat: "cgroup_sendmsg6",
+        section_pin_nested: Some("cgroup/sendmsg6"),
+    },
+    HookSpec {
+        attach_type: "recvmsg6",
+        prog_name: "retty_recvmsg6",
+        section_pin_flat: "cgroup_recvmsg6",
+        section_pin_nested: Some("cgroup/recvmsg6"),
+    },
 ];
+
+fn resolve_pinned_prog(pin_dir: &Path, spec: &HookSpec) -> Option<PathBuf> {
+    let by_name = pin_dir.join(spec.prog_name);
+    if by_name.exists() {
+        return Some(by_name);
+    }
+    let by_section_flat = pin_dir.join(spec.section_pin_flat);
+    if by_section_flat.exists() {
+        return Some(by_section_flat);
+    }
+    if let Some(nested) = spec.section_pin_nested {
+        let by_section_nested = pin_dir.join(nested);
+        if by_section_nested.exists() {
+            return Some(by_section_nested);
+        }
+    }
+    None
+}
+
+fn list_pin_dir_entries(pin_dir: &Path) -> String {
+    let Ok(entries) = std::fs::read_dir(pin_dir) else {
+        return "<unreadable>".to_owned();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names.join(", ")
+}
 
 /// Matches `struct retty_cg_cfg` in `bpf/retty_cgroup_redirect.c`.
 #[repr(C)]
@@ -212,9 +291,22 @@ impl KernelBpfBackend {
             "bpftool prog loadall",
         )?;
 
-        for (hook, prog_name) in REQUIRED_IPV4_HOOKS {
-            let pinned_prog = pin_dir.join(prog_name);
-            if let Err(err) = attach_one(&bpftool, cgroup_root, hook, &pinned_prog) {
+        for spec in REQUIRED_IPV4_HOOKS {
+            let Some(pinned_prog) = resolve_pinned_prog(pin_dir, &spec) else {
+                let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &REQUIRED_IPV4_HOOKS);
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "pinned BPF program missing for hook {} (tried {}, {}; pin dir {} contains: [{}])",
+                        spec.attach_type,
+                        spec.prog_name,
+                        spec.section_pin_flat,
+                        pin_dir.display(),
+                        list_pin_dir_entries(pin_dir)
+                    ),
+                ));
+            };
+            if let Err(err) = attach_one(&bpftool, cgroup_root, spec.attach_type, &pinned_prog) {
                 let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &REQUIRED_IPV4_HOOKS);
                 return Err(err);
             }
@@ -223,11 +315,13 @@ impl KernelBpfBackend {
         // Attach IPv6 hooks; if the host kernel disables IPv6 cgroup hooks, cleanly detach
         // any partial IPv6 hooks and report `ipv6_ready = false` rather than faking dual-stack.
         let mut ipv6_ready = true;
-        for (hook, prog_name) in IPV6_HOOKS {
-            let pinned_prog = pin_dir.join(prog_name);
-            if !pinned_prog.exists()
-                || attach_one(&bpftool, cgroup_root, hook, &pinned_prog).is_err()
-            {
+        for spec in IPV6_HOOKS {
+            let Some(pinned_prog) = resolve_pinned_prog(pin_dir, &spec) else {
+                let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &IPV6_HOOKS);
+                ipv6_ready = false;
+                break;
+            };
+            if attach_one(&bpftool, cgroup_root, spec.attach_type, &pinned_prog).is_err() {
                 let _ = detach_hooks(&bpftool, cgroup_root, pin_dir, &IPV6_HOOKS);
                 ipv6_ready = false;
                 break;
@@ -348,16 +442,15 @@ fn detach_hooks(
     bpftool: &Path,
     cgroup_root: &Path,
     pin_dir: &Path,
-    hooks: &[(&str, &str)],
+    hooks: &[HookSpec],
 ) -> io::Result<()> {
-    for (hook, prog_name) in hooks {
-        let pinned_prog = pin_dir.join(prog_name);
-        if pinned_prog.exists() {
+    for spec in hooks {
+        if let Some(pinned_prog) = resolve_pinned_prog(pin_dir, spec) {
             let _ = Command::new(bpftool)
                 .arg("cgroup")
                 .arg("detach")
                 .arg(cgroup_root)
-                .arg(hook)
+                .arg(spec.attach_type)
                 .arg("pinned")
                 .arg(&pinned_prog)
                 .status();
@@ -372,7 +465,13 @@ fn detach_all(bpftool: &Path, cgroup_root: &Path, pin_dir: &Path) -> io::Result<
 }
 
 pub fn find_bpftool() -> io::Result<PathBuf> {
-    for candidate in ["/usr/sbin/bpftool", "/sbin/bpftool", "/usr/bin/bpftool"] {
+    for candidate in [
+        "/usr/sbin/bpftool",
+        "/sbin/bpftool",
+        "/usr/bin/bpftool",
+        "/usr/local/sbin/bpftool",
+        "/usr/local/bin/bpftool",
+    ] {
         let p = Path::new(candidate);
         if p.is_file() {
             return Ok(p.to_path_buf());
@@ -382,6 +481,15 @@ pub fn find_bpftool() -> io::Result<PathBuf> {
         io::ErrorKind::NotFound,
         "bpftool not found (install bpftool / linux-tools-common)",
     ))
+}
+
+/// Runs `bpftool --version` to reject broken distro wrapper scripts (e.g. Ubuntu
+/// `linux-tools-common` without the matching `linux-tools-$(uname -r)` package).
+pub fn verify_bpftool(bpftool: &Path) -> io::Result<()> {
+    run_checked(
+        Command::new(bpftool).arg("--version"),
+        &format!("{} --version", bpftool.display()),
+    )
 }
 
 fn run_checked(cmd: &mut Command, label: &str) -> io::Result<()> {
@@ -581,5 +689,86 @@ mod tests {
             sport_map_key(AF_INET_VAL, 54321),
             sport_map_key(AF_INET6_VAL, 54321)
         );
+    }
+
+    #[test]
+    fn resolve_pinned_prog_supports_modern_and_bpftool_515_layouts() {
+        // 1. Modern bpftool (>= 5.18 / 6.x / 7.x): pins by C function name.
+        let modern_dir = tempfile::tempdir().unwrap();
+        for spec in REQUIRED_IPV4_HOOKS.iter().chain(IPV6_HOOKS.iter()) {
+            std::fs::write(modern_dir.path().join(spec.prog_name), b"").unwrap();
+        }
+        for spec in REQUIRED_IPV4_HOOKS.iter().chain(IPV6_HOOKS.iter()) {
+            assert_eq!(
+                resolve_pinned_prog(modern_dir.path(), spec),
+                Some(modern_dir.path().join(spec.prog_name))
+            );
+        }
+
+        // 2. Ubuntu 22.04 / Linux 5.15 (bpftool v5.15): pins by sanitized ELF section name.
+        let v515_dir = tempfile::tempdir().unwrap();
+        for fname in [
+            "cgroup_connect4",
+            "sockops",
+            "cgroup_sendmsg4",
+            "cgroup_recvmsg4",
+            "cgroup_connect6",
+            "cgroup_sendmsg6",
+            "cgroup_recvmsg6",
+        ] {
+            std::fs::write(v515_dir.path().join(fname), b"").unwrap();
+        }
+        for spec in REQUIRED_IPV4_HOOKS.iter().chain(IPV6_HOOKS.iter()) {
+            assert_eq!(
+                resolve_pinned_prog(v515_dir.path(), spec),
+                Some(v515_dir.path().join(spec.section_pin_flat))
+            );
+        }
+
+        // 3. Nested section path fallback (`cgroup/connect4`, etc.).
+        let nested_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(nested_dir.path().join("cgroup")).unwrap();
+        std::fs::write(nested_dir.path().join("cgroup/connect4"), b"").unwrap();
+        assert_eq!(
+            resolve_pinned_prog(nested_dir.path(), &REQUIRED_IPV4_HOOKS[0]),
+            Some(nested_dir.path().join("cgroup/connect4"))
+        );
+
+        // 4. Function name takes precedence if both exist; absent returns None.
+        let mixed_dir = tempfile::tempdir().unwrap();
+        std::fs::write(mixed_dir.path().join("cgroup_connect4"), b"").unwrap();
+        std::fs::write(mixed_dir.path().join("retty_connect4"), b"").unwrap();
+        assert_eq!(
+            resolve_pinned_prog(mixed_dir.path(), &REQUIRED_IPV4_HOOKS[0]),
+            Some(mixed_dir.path().join("retty_connect4"))
+        );
+        assert_eq!(
+            resolve_pinned_prog(mixed_dir.path(), &REQUIRED_IPV4_HOOKS[1]),
+            None
+        );
+    }
+
+    #[test]
+    fn verify_bpftool_rejects_failing_wrapper_script() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("fake-bpftool-bad");
+        std::fs::write(
+            &bad,
+            "#!/bin/sh\necho 'WARNING: bpftool not found for kernel 5.15' >&2\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = verify_bpftool(&bad).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("bpftool not found for kernel 5.15")
+        );
+
+        let good = dir.path().join("fake-bpftool-good");
+        std::fs::write(&good, "#!/bin/sh\necho 'bpftool v5.15.189'\n").unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+        verify_bpftool(&good).unwrap();
     }
 }
