@@ -1,6 +1,6 @@
 # Remote Daemon & Protocol 16
 
-Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 16**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
+Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 17**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
 
 ---
 
