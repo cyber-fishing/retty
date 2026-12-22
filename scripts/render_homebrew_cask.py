@@ -35,8 +35,7 @@ def render_cask(version: str, sha_arm64: str, sha_x86_64: str) -> str:
   sha256 arm:   "{sha_arm64}",
          intel: "{sha_x86_64}"
 
-  url "https://github.com/cyber-fishing/retty/releases/download/v#{{version}}/Retty-#{{version}}-#{{arch}}.dmg",
-      verified: "github.com/cyber-fishing/retty/"
+  url "https://github.com/cyber-fishing/retty/releases/download/v#{{version}}/Retty-#{{version}}-#{{arch}}.dmg"
   name "Retty"
   desc "Native SSH terminal workspace with zero-config static daemon, persistent sessions, and Agent Scratchpad"
   homepage "https://cyber-fishing.github.io/retty/"
@@ -46,19 +45,20 @@ def render_cask(version: str, sha_arm64: str, sha_x86_64: str) -> str:
     strategy :github_latest
   end
 
-  depends_on macos: ">= :monterey"
+  depends_on macos: :monterey
 
   app "Retty.app"
   binary "#{{appdir}}/Retty.app/Contents/MacOS/retty"
 
-  postflight do
+  postflight_steps do
     # Retty macOS builds currently use local ad-hoc signing (not Apple notarized).
     # Clear quarantine only after Homebrew verifies the pinned SHA-256 above.
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{{appdir}}/Retty.app"],
-                   sudo: false,
-                   must_succeed: false
+    run "/usr/bin/xattr",
+        args:         ["-dr", "com.apple.quarantine", "{{{{appdir}}}}/Retty.app"],
+        must_succeed: false
   end
+
+  uninstall quit: "dev.retty.desktop"
 
   zap trash: [
     "~/.config/retty",

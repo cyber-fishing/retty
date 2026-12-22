@@ -236,7 +236,7 @@ jobs:
           RELEASE_TAG: ${{ needs.release.outputs.release_tag }}
         run: |
           if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
-            echo "HOMEBREW_TAP_TOKEN not configured; skipping automated Homebrew tap sync."
+            echo "::warning::HOMEBREW_TAP_TOKEN not configured; skipped instant Homebrew tap push. cyber-fishing/homebrew-tap/.github/workflows/sync-casks.yml will auto-sync within 15 minutes."
             exit 0
           fi
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/cyber-fishing/homebrew-tap.git" tap
