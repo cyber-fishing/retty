@@ -40,6 +40,20 @@ After every upgrade or route switch, `HostLifecycleCore` advances `HostGeneratio
 
 ---
 
+## Tiered Post-Reboot Recovery (Tier 1 / Tier 2)
+
+When a local computer or remote server actually reboots, OS processes and PTYs are gone. Retty recovers workspaces safely in two tiers without blindly replaying arbitrary shell history:
+
+- **Tier 1 (safe by default)**:
+  - Persists each tab's last working directory (`session_cwds`): local tabs recreate in their exact last directory after a reboot (falling back to the page root if deleted).
+  - Remote tabs reported as `Missing` after a server reboot rebuild **in place**—preserving tab order, split group slot, custom title/pin state, and last directory—via the bottom **Rebuild** button (or automatically when you opt into **Auto-rebuild remote sessions after reboot** in **Settings → Behavior**).
+- **Tier 2 (explicit, opt-in process resume)**:
+  - **Per-tab reboot command**: right-click a tab → **Rename tab** to set an optional single-line **Reboot resume command** (e.g. `tmux attach || tmux`, ≤512 bytes, control characters rejected).
+  - **Agent self-reported `resume_cmd`**: Protocol 16 agents can report a single-line resume command via `retty register --resume-cmd` or canonical `resume_cmd` / `resumeCommand` hook payloads.
+  - **Manual one-click by default**: after reboot recreation, Retty displays a non-intrusive bottom **Resume / Dismiss** pill. Enable **Auto-run saved resume commands** in **Settings → Behavior** if you prefer automatic launch.
+
+---
+
 ## Read-Only Session Observation
 
 Inspect any running managed session from another terminal or device without injecting input or resizing the active PTY:

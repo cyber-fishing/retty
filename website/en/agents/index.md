@@ -46,6 +46,8 @@ Agents with lifecycle hooks wire directly to `retty hook <start|turn|stop|end>`â
 
 Supported `--prefs-format` schemas: `auto`, `inject-steps`, `additional-context`, `plain`, and `none`. Agents without lifecycle hooks fall back cleanly to `retty register --ensure` and `retty note`.
 
+- **Optional reboot resume command**: Protocol 16 accepts a single-line `resume_cmd` / `resumeCommand` field in `retty hook` payloads (or `retty register --resume-cmd "<cmd>"`, â‰¤512 bytes, control chars rejected). After a host reboot recreates the terminal, Retty offers a one-click **Resume** pill and automatically reconnects the conversation's Scratchpad once the agent resumes.
+
 ---
 
 ## Live Reply Preferences (`PREFS.md`)

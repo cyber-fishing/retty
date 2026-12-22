@@ -46,6 +46,8 @@ retty verify --json
 
 `--prefs-format` 原生适配多种宿主输出契约：`auto`、`inject-steps`、`additional-context`、`plain` 与 `none`。对于不支持钩子的 Agent，可直接按精简 `SKILL.md` 降级使用 `retty register --ensure` 与 `retty note`。
 
+- **重启恢复声明（可选）**：协议 16 支持在 `retty hook` JSON 负载中附带 `resume_cmd` / `resumeCommand`（或通过 `retty register --resume-cmd "<cmd>"` 注册单行恢复命令，≤512 字节且拒绝控制字符）。当主机重启导致 PTY 重建时，Retty 会在终端底部提供一键「恢复」按钮，并在恢复后重新接管原对话草稿本。
+
 ---
 
 ## 实时回复偏好（`PREFS.md`）

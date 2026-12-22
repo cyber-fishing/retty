@@ -425,6 +425,21 @@ pub(crate) fn extract_conversation_id(obj: &serde_json::Map<String, Value>) -> O
     None
 }
 
+/// Extracts an optional single-line shell command that can resume the Agent session
+/// after a reboot using Retty's canonical payload keys (`resume_cmd` / `resumeCommand`).
+/// Invalid values (e.g. containing control characters or exceeding 512 bytes) are ignored
+/// fail-open so malformed hook payloads never break session binding.
+pub(crate) fn extract_resume_cmd(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["resume_cmd", "resumeCommand", "resume_command"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str)
+            && let Ok(Some(valid)) = crate::agents::validate_resume_cmd(raw)
+        {
+            return Some(valid);
+        }
+    }
+    None
+}
+
 /// Returns `true` when the hook payload carries a non-empty user prompt.
 pub(crate) fn has_explicit_user_input(obj: &serde_json::Map<String, Value>) -> bool {
     extract_prompt_from_object(obj).is_some()

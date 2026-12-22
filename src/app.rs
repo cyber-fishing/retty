@@ -250,6 +250,11 @@ pub struct AppState {
     pub(crate) bells_seen: HashMap<usize, u64>,
     #[cfg(unix)]
     pub(crate) signals_seen: HashMap<usize, u64>,
+    /// Safe post-reboot resume commands offered (or auto-run when opted in) for recreated tabs.
+    pub(crate) pending_resumes: HashMap<usize, crate::config::SessionResume>,
+    /// One-shot guard preventing repeated automatic rebuilds of the same missing remote session.
+    #[cfg(unix)]
+    pub(crate) auto_rebuilt_remote: HashSet<usize>,
     pub(crate) notify_core: crate::core::notify::NotifyCore,
     pub(crate) notify_center: crate::notify::center::NotificationCenter,
     pub(crate) notify_hud: crate::notify::hud::NotificationHud,
@@ -364,6 +369,10 @@ pub struct TabDrag {
 pub struct TerminalRename {
     pub terminal: usize,
     pub edit: TextEdit,
+    pub restart_cmd: TextEdit,
+    pub initial_title: String,
+    pub had_custom_title: bool,
+    pub initial_restart_cmd: String,
     pub error: Option<String>,
 }
 
@@ -621,6 +630,9 @@ impl AppState {
             bells_seen: HashMap::new(),
             #[cfg(unix)]
             signals_seen: HashMap::new(),
+            pending_resumes: HashMap::new(),
+            #[cfg(unix)]
+            auto_rebuilt_remote: HashSet::new(),
             notify_core: crate::core::notify::NotifyCore::new(crate::core::notify::NotifyPolicy {
                 hud_enabled: notify_hud_enabled,
                 sound_enabled: notify_sound_enabled,

@@ -238,6 +238,111 @@ impl AppState {
             .as_deref()
     }
 
+    pub fn custom_tab_restart_cmd(&self, id: usize) -> Option<&str> {
+        let session = self.session(id)?;
+        self.pages
+            .get(&session.page_id)?
+            .tab_meta
+            .get(&id)?
+            .restart_cmd
+            .as_deref()
+    }
+
+    /// Rebuilds a missing remote session in-place (preserving tab slot, split group,
+    /// custom tab metadata, last working directory, and any pending resume command).
+    pub fn rebuild_missing_remote_terminal(&mut self, id: usize, focus: bool) -> Option<usize> {
+        #[cfg(unix)]
+        {
+            self.cancel_recovery(id);
+            self.reset_terminal_paste(id);
+            self.hosts.cancel(id);
+        }
+        let old = self.session(id)?;
+        let page_id = old.page_id.clone();
+        let cwd = old.current_cwd().unwrap_or_else(|| old.cwd.clone());
+        let size = old.size();
+        let new_id = match self.spawn_terminal(&page_id, size, StartDirectory::Path(cwd)) {
+            Ok(new_id) => new_id,
+            Err(error) => {
+                self.warn(error);
+                return None;
+            }
+        };
+        if let Some(view) = self.pages.get_mut(&page_id) {
+            for tab in &mut view.tabs {
+                if *tab == id {
+                    *tab = new_id;
+                }
+            }
+            if view.active == Some(id) {
+                view.active = Some(new_id);
+            }
+            for group in &mut view.groups {
+                if let Some(slot) = group.members.iter_mut().find(|member| **member == id) {
+                    *slot = new_id;
+                    if group.focus == id {
+                        group.focus = new_id;
+                    }
+                }
+            }
+            if let Some(meta) = view.tab_meta.remove(&id) {
+                view.tab_meta.insert(new_id, meta);
+            }
+        }
+        if let Some(resume) = self.pending_resumes.remove(&id) {
+            self.pending_resumes.insert(new_id, resume);
+        }
+        self.selections.remove(&id);
+        self.bells_seen.remove(&id);
+        #[cfg(unix)]
+        {
+            self.signals_seen.remove(&id);
+            self.auto_rebuilt_remote.remove(&id);
+        }
+        self.notify_session_removed(id);
+        if let Some(position) = self.sessions.iter().position(|session| session.id == id) {
+            let mut old = self.sessions.remove(position);
+            old.terminate();
+        }
+        if focus {
+            self.focus_requested = true;
+        }
+        self.save();
+        Some(new_id)
+    }
+
+    /// Executes a tab's pending post-reboot resume command once and clears the prompt.
+    pub fn run_pending_resume(&mut self, id: usize) -> bool {
+        let Some(resume) = self.pending_resumes.get(&id).cloned() else {
+            return false;
+        };
+        let Some(session) = self.session(id) else {
+            self.pending_resumes.remove(&id);
+            return false;
+        };
+        if !session.alive() {
+            return false;
+        }
+        let Ok(Some(cmd)) = crate::config::sanitize_resume_cmd(&resume.command) else {
+            self.pending_resumes.remove(&id);
+            return false;
+        };
+        session.send(format!("{cmd}\r"));
+        self.pending_resumes.remove(&id);
+        if self.focused_id() == Some(id) {
+            self.focus_requested = true;
+        }
+        self.save();
+        true
+    }
+
+    /// Dismisses a tab's post-reboot resume prompt without running the command.
+    pub fn dismiss_pending_resume(&mut self, id: usize) {
+        if self.pending_resumes.remove(&id).is_some() {
+            self.save();
+        }
+    }
+
     pub fn tab_pinned(&self, id: usize) -> bool {
         self.session(id).is_some_and(|session| {
             self.pages
@@ -279,6 +384,7 @@ impl AppState {
         {
             return;
         }
+        let had_custom_title = self.custom_tab_title(id).is_some();
         let initial = self
             .custom_tab_title(id)
             .map(str::to_owned)
@@ -298,14 +404,25 @@ impl AppState {
                     .remove(&id)
                     .unwrap_or_else(|| session.shell_name.clone())
             });
+        let initial_restart_cmd = self
+            .custom_tab_restart_cmd(id)
+            .unwrap_or_default()
+            .to_owned();
         let mut edit = TextEdit::new(initial.clone());
         edit.anchor = 0;
         edit.focus = initial.len();
+        let mut restart_cmd = TextEdit::new(initial_restart_cmd.clone());
+        restart_cmd.anchor = initial_restart_cmd.len();
+        restart_cmd.focus = initial_restart_cmd.len();
         self.focus_requested = false;
         self.focus_form = false;
         self.panel = Panel::RenameTerminal(Box::new(TerminalRename {
             terminal: id,
             edit,
+            restart_cmd,
+            initial_title: initial,
+            had_custom_title,
+            initial_restart_cmd,
             error: None,
         }));
         tx.focus("form-field-0", false);
@@ -317,18 +434,38 @@ impl AppState {
         };
         let id = form.terminal;
         let name = form.edit.text.trim().to_owned();
-        if name.is_empty() {
+        let validated_cmd = match crate::config::sanitize_resume_cmd(&form.restart_cmd.text) {
+            Ok(cmd) => cmd,
+            Err(_) => {
+                form.error = Some(tr!("terminal.restartCmdInvalid").into());
+                return false;
+            }
+        };
+        let restart_cmd_changed =
+            validated_cmd.as_deref().unwrap_or("") != form.initial_restart_cmd.as_str();
+        if name.is_empty() && !restart_cmd_changed && validated_cmd.is_none() {
             form.error = Some(tr!("terminal.nameRequired").into());
             return false;
         }
+        let had_custom_title = form.had_custom_title;
+        let title_unchanged = name == form.initial_title;
         let targets = self.terminal_targets(id);
         if targets.is_empty() {
             self.close_panel();
             return false;
         }
         if let Some(view) = self.pages.get_mut(&self.config.active_page_id) {
-            for id in targets {
-                view.tab_meta.entry(id).or_default().title = Some(name.clone());
+            for target_id in targets {
+                let meta = view.tab_meta.entry(target_id).or_default();
+                if name.is_empty() {
+                    meta.title = None;
+                } else if had_custom_title || !title_unchanged || !restart_cmd_changed {
+                    meta.title = Some(name.clone());
+                }
+                meta.restart_cmd = validated_cmd.clone();
+                if meta.is_default() {
+                    view.tab_meta.remove(&target_id);
+                }
             }
         }
         self.close_panel();
@@ -430,6 +567,9 @@ impl AppState {
         self.bell_flash.remove(&id);
         #[cfg(unix)]
         self.signals_seen.remove(&id);
+        self.pending_resumes.remove(&id);
+        #[cfg(unix)]
+        self.auto_rebuilt_remote.remove(&id);
         self.notify_session_removed(id);
         let mut session = self.sessions.remove(position);
         session.terminate();

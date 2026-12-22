@@ -1740,10 +1740,19 @@ impl AppState {
             };
             match event {
                 Event::Progress(message) => slot.disconnect(SessionStatus::Connecting(message)),
-                Event::Missing => slot.disconnect(SessionStatus::Missing),
+                Event::Missing => {
+                    slot.disconnect(SessionStatus::Missing);
+                    if self.config.auto_rebuild_missing_remote
+                        && !self.auto_rebuilt_remote.contains(&id)
+                        && let Some(new_id) = self.rebuild_missing_remote_terminal(id, false)
+                    {
+                        self.auto_rebuilt_remote.insert(new_id);
+                    }
+                }
                 Event::Failed(e) => slot.disconnect(SessionStatus::Lost(e)),
                 Event::Ready(mut opened) => {
                     let rebuilt = opened.created && slot.daemon_id().is_some();
+                    let created = opened.created;
                     slot.reattach(*opened.session.take().unwrap());
                     let socket = slot.daemon().map(|s| s.socket.clone());
                     let net_info = slot
@@ -1788,6 +1797,13 @@ impl AppState {
                         for command in page.init.iter().filter(|cmd| !cmd.trim().is_empty()) {
                             session.send(format!("{}\r", command.trim_end()));
                         }
+                    }
+                    if !created {
+                        // Attached to a surviving remote PTY: never offer a stale reboot resume prompt.
+                        self.pending_resumes.remove(&id);
+                        self.auto_rebuilt_remote.remove(&id);
+                    } else if self.config.auto_resume_sessions {
+                        self.run_pending_resume(id);
                     }
                     if rebuilt {
                         self.acknowledge(tr!("host.recreated"));

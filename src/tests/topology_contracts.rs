@@ -417,6 +417,7 @@ fn core_shell_deskdb_single_writer_corrupt_archive_and_config_isolation() {
                 capabilities: vec![],
                 checks: vec![],
                 run_state: None,
+                resume_cmd: None,
                 updated_at: 0,
             }
             .conversation_key()
@@ -466,6 +467,7 @@ fn core_shell_deskdb_single_writer_corrupt_archive_and_config_isolation() {
                     capabilities: vec!["conversation-binding".into()],
                     checks: vec![],
                     run_state: Some(retty_daemon::AgentRunState::Idle),
+                    resume_cmd: None,
                     updated_at: 0,
                 })
                 .unwrap();
@@ -484,6 +486,7 @@ fn core_shell_deskdb_single_writer_corrupt_archive_and_config_isolation() {
                     capabilities: vec!["conversation-binding".into()],
                     checks: vec![],
                     run_state: Some(retty_daemon::AgentRunState::Idle),
+                    resume_cmd: None,
                     updated_at: 0,
                 })
                 .unwrap();
