@@ -172,7 +172,24 @@ fn run_daemon(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Re
     retty_daemon::run_service(&path, false)
 }
 
+/// Restores default `CTRL_C_EVENT` handling on Windows when launched from a parent
+/// process (such as Git Bash/MSYS2 pipelines or `CREATE_NEW_PROCESS_GROUP` launchers)
+/// that set `SetConsoleCtrlHandler(NULL, TRUE)` and would otherwise pass that ignored
+/// state down to ConPTY child shells.
+#[cfg(windows)]
+pub(crate) fn restore_console_ctrl_c() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+    }
+    unsafe {
+        let _ = SetConsoleCtrlHandler(std::ptr::null(), 0);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    restore_console_ctrl_c();
     #[cfg(unix)]
     match retty_daemon::relay_cli(std::env::args_os().skip(1), |_| Ok(())) {
         Ok(true) => return,

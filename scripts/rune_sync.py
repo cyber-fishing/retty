@@ -154,12 +154,67 @@ def binary_search_first_bad(
     return commits[lo], steps, last_tail, lo == hi
 
 
+FAILED_TEST_RE = re.compile(r"^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+FAILED$", re.MULTILINE)
+
+
+def narrow_check_cmd(check_cmd: str, failure_log_text: str) -> str:
+    """When `cargo test` fails on one specific test, narrow bisect to that single test."""
+    stripped = check_cmd.strip()
+    if not stripped.startswith("cargo test ") or "--exact" in stripped:
+        return check_cmd
+    failed = FAILED_TEST_RE.findall(failure_log_text)
+    if len(failed) != 1:
+        return check_cmd
+    test_name = failed[0]
+    if " -- " in stripped:
+        before, after = stripped.split(" -- ", 1)
+        if test_name in before.split():
+            return f"{before} -- {after} --exact"
+        return f"{before} {test_name} -- {after} --exact"
+    return f"{stripped} {test_name} -- --exact"
+
+
 def cmd_bisect(args: argparse.Namespace) -> int:
     repo_root = pathlib.Path(args.repo).resolve()
     cargo_path = repo_root / "Cargo.toml"
     lock_path = repo_root / "Cargo.lock"
     orig_cargo = cargo_path.read_text(encoding="utf-8")
     orig_lock = lock_path.read_text(encoding="utf-8")
+
+    effective_cmd = args.check_cmd
+    if args.failure_log and pathlib.Path(args.failure_log).is_file():
+        log_text = pathlib.Path(args.failure_log).read_text(encoding="utf-8", errors="replace")
+        effective_cmd = narrow_check_cmd(args.check_cmd, log_text)
+        if effective_cmd != args.check_cmd:
+            print(f"bisect narrowed command: {effective_cmd}")
+
+    # Verify the pinned baseline first so a broken Retty main branch never wastes 45 minutes
+    # bisecting anomalyco/rune only to file a false upstream regression alert.
+    base_res = subprocess.run(
+        ["bash", "-lc", effective_cmd],
+        cwd=str(repo_root),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    if base_res.returncode != 0:
+        payload = {
+            "pinned": args.pinned,
+            "target": args.target,
+            "baseline_broken": True,
+            "range_len": 0,
+            "steps_tested": 0,
+            "exact": False,
+            "check_cmd": effective_cmd,
+            "culprit": None,
+            "failure_tail": tail_lines(base_res.stdout),
+        }
+        pathlib.Path(args.out).write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        print("bisect: pinned baseline itself fails; skipping upstream Rune bisect")
+        return 0
 
     commits, tmp_dir = fetch_commit_range(args.pinned, args.target)
     try:
@@ -172,7 +227,7 @@ def cmd_bisect(args: argparse.Namespace) -> int:
             if upd.returncode != 0:
                 return False, tail_lines(upd.stdout)
             res = subprocess.run(
-                ["bash", "-lc", args.check_cmd],
+                ["bash", "-lc", effective_cmd],
                 cwd=str(repo_root),
                 text=True,
                 stdout=subprocess.PIPE,
@@ -187,10 +242,11 @@ def cmd_bisect(args: argparse.Namespace) -> int:
         payload = {
             "pinned": args.pinned,
             "target": args.target,
+            "baseline_broken": False,
             "range_len": len(commits),
             "steps_tested": steps,
             "exact": exact,
-            "check_cmd": args.check_cmd,
+            "check_cmd": effective_cmd,
             "culprit": culprit,
             "failure_tail": failure_tail,
         }
@@ -246,7 +302,18 @@ def render_issue_markdown(
         f"| Windows x64 (Clippy + ConPTY + UI Layout Audit + Monkey + Build) | `{windows_result}` |",
     ]
 
-    if culprit:
+    if (bisect_data or {}).get("baseline_broken"):
+        lines.extend(
+            [
+                "",
+                "## 基线诊断（非上游 Rune 回归）",
+                "",
+                f"- 当前锁定的基线提交 [`{pinned[:10]}`](https://github.com/anomalyco/rune/commit/{pinned}) **自身已无法通过** `{bisect_data.get('check_cmd', '')}`，说明本次失败源自 Retty `main` 基线问题而非上游 Rune 更新，已跳过上游二分。",
+            ]
+        )
+        if bisect_data.get("failure_tail"):
+            lines.extend(["", "```text", bisect_data["failure_tail"], "```"])
+    elif culprit:
         exact_label = "精确定位" if bisect_data.get("exact") else "缩小范围"
         lines.extend(
             [
@@ -333,6 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bisect.add_argument("--pinned", required=True)
     p_bisect.add_argument("--target", required=True)
     p_bisect.add_argument("--check-cmd", required=True)
+    p_bisect.add_argument("--failure-log", default="")
     p_bisect.add_argument("--max-steps", type=int, default=8)
     p_bisect.add_argument("--out", required=True)
     p_bisect.set_defaults(func=cmd_bisect)

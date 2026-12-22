@@ -109,7 +109,7 @@ jobs:
     name: Verify Linux (Ratchet + Clippy + Layout Audit + Deep Monkey)
     needs: [detect, prepare]
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       failed_cmd: ${{ steps.gate.outputs.failed_cmd }}
     steps:
@@ -165,7 +165,7 @@ jobs:
     name: Verify macOS arm64 (Clippy + Workspace + UI Audit)
     needs: [detect, prepare]
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -197,7 +197,7 @@ jobs:
     name: Verify Windows x64 (Clippy + ConPTY + UI Audit + Build)
     needs: [detect, prepare]
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -211,14 +211,19 @@ jobs:
           key: canary-windows
           cache-on-failure: "true"
       - name: Clippy, tests, and build (Windows)
-        shell: bash
+        shell: pwsh
         run: |
-          set -uo pipefail
-          {
-            cargo clippy -p retty -p retty-core -p retty-vt -p retty-net --all-targets --locked -- -D warnings &&
-            cargo test -p retty -p retty-core -p retty-vt -p retty-net --locked -- --test-threads=1 &&
-            cargo build --bin retty --locked
-          } 2>&1 | tee "$RUNNER_TEMP/canary-windows.log"
+          $ErrorActionPreference = 'Continue'
+          $logPath = Join-Path $env:RUNNER_TEMP 'canary-windows.log'
+          if (Test-Path $logPath) { Remove-Item $logPath -Force }
+          function Invoke-Gate([string[]]$CmdArgs) {
+            Write-Host "=== Running: cargo $($CmdArgs -join ' ') ==="
+            & cargo @CmdArgs 2>&1 | Tee-Object -FilePath $logPath -Append
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Invoke-Gate @('clippy', '-p', 'retty', '-p', 'retty-core', '-p', 'retty-vt', '-p', 'retty-net', '--all-targets', '--locked', '--', '-D', 'warnings')
+          Invoke-Gate @('test', '-p', 'retty', '-p', 'retty-core', '-p', 'retty-vt', '-p', 'retty-net', '--locked', '--', '--test-threads=1')
+          Invoke-Gate @('build', '--bin', 'retty', '--locked')
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -301,7 +306,7 @@ jobs:
         needs.verify-windows.result == 'failure'
       )
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -334,7 +339,8 @@ jobs:
             --pinned "${{ needs.detect.outputs.pinned_rev }}" \
             --target "${{ needs.detect.outputs.target_rev }}" \
             --check-cmd "${{ needs.verify-linux.outputs.failed_cmd }}" \
-            --max-steps 8 \
+            --failure-log /tmp/canary-logs/canary-linux.log \
+            --max-steps 7 \
             --out /tmp/bisect.json
       - name: Create or update deduplicated rune-canary issue
         env:

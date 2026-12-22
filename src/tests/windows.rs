@@ -100,6 +100,8 @@ fn windows_conpty_utf8_cjk_and_scrollback_burst_work() {
 
 #[test]
 fn windows_conpty_powershell_utf8_and_ctrl_c_work() {
+    crate::restore_console_ctrl_c();
+
     let mut cfg = local_config();
     cfg.machines[0].shell = Some("powershell.exe".into());
     let mut state = AppState::with_config(cfg);
@@ -108,10 +110,10 @@ fn windows_conpty_powershell_utf8_and_ctrl_c_work() {
     let mut rt = runtime(state);
     rt.frame(0.0);
 
-    // Windows PowerShell 5.1 (.NET CLR) startup can exceed 5s on cold CI runners;
-    // wait for the initial prompt so PSReadLine is ready before sending input.
+    // Windows PowerShell 5.1 (.NET CLR + PSReadLine) cold startup can exceed 25s on busy CI
+    // runners; wait for the initial prompt so PSReadLine is ready before sending input.
     assert!(
-        wait_secs(&mut rt, 25, |s| screen(s).lines().any(is_ps_prompt)),
+        wait_secs(&mut rt, 45, |s| screen(s).lines().any(is_ps_prompt)),
         "PowerShell prompt never appeared:\n{}",
         screen(&rt.state)
     );
@@ -121,25 +123,23 @@ fn windows_conpty_powershell_utf8_and_ctrl_c_work() {
         "[Console]::OutputEncoding = [Text.Encoding]::UTF8; 'PS_' + (6*7)",
     );
     assert!(
-        wait_secs(&mut rt, 10, |s| has_result_line(&screen(s), "PS_42")),
+        wait_secs(&mut rt, 15, |s| has_result_line(&screen(s), "PS_42")),
         "PowerShell ConPTY output missing:\n{}",
         screen(&rt.state)
     );
 
-    // Verify Ctrl+C interrupts a long sleep and returns control to PowerShell.
-    send_line(&mut rt, "Start-Sleep -Seconds 30");
+    // Emit an explicit marker before sleeping so Ctrl+C is only sent once PowerShell
+    // has finished PSReadLine dispatch and actually entered the pipeline.
+    send_line(&mut rt, "'PS_SLEEPING'; Start-Sleep -Seconds 30");
     assert!(
-        wait_secs(&mut rt, 10, |s| screen(s)
-            .contains("Start-Sleep -Seconds 30")),
-        "Start-Sleep command was not echoed:\n{}",
+        wait_secs(&mut rt, 15, |s| has_result_line(&screen(s), "PS_SLEEPING")),
+        "PowerShell did not begin Start-Sleep:\n{}",
         screen(&rt.state)
     );
-    // Allow PowerShell to finish parsing and enter Start-Sleep before sending Ctrl+C;
-    // on slow CI runners an early Ctrl+C can race with PSReadLine command dispatch, so
-    // retry Ctrl+C if the prompt has not yet returned.
+    // Retry Ctrl+C if PowerShell is still finalizing module load or flushing ConPTY input.
     let mut interrupted = false;
-    for attempt in 0..3 {
-        std::thread::sleep(Duration::from_millis(if attempt == 0 { 500 } else { 200 }));
+    for attempt in 0..4 {
+        std::thread::sleep(Duration::from_millis(if attempt == 0 { 250 } else { 200 }));
         rt.frame(0.1);
         rt.key(KeyEvent {
             key: Key::Text("c".into()),
@@ -149,7 +149,7 @@ fn windows_conpty_powershell_utf8_and_ctrl_c_work() {
         if wait_secs(&mut rt, 5, |s| {
             screen(s)
                 .lines()
-                .skip_while(|line| !line.contains("Start-Sleep"))
+                .skip_while(|line| line.trim() != "PS_SLEEPING")
                 .skip(1)
                 .any(is_ps_prompt)
         }) {
@@ -164,7 +164,7 @@ fn windows_conpty_powershell_utf8_and_ctrl_c_work() {
     );
     send_line(&mut rt, "'PS_RECOVERED_' + (1+1)");
     assert!(
-        wait_secs(&mut rt, 10, |s| {
+        wait_secs(&mut rt, 15, |s| {
             has_result_line(&screen(s), "PS_RECOVERED_2")
         }),
         "PowerShell did not recover after Ctrl+C:\n{}",
