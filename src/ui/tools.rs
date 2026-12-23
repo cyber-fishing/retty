@@ -1372,7 +1372,7 @@ fn drawer_tabs(ui: &Ui, state: &AppState) -> El {
     )> = vec![
         (
             "drawer-tab-connections",
-            &TOOLS,
+            &LINK,
             tr!(ui, "tools.tabConnections"),
             DrawerTab::Connections,
             0usize,

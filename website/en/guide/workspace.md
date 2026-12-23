@@ -54,7 +54,7 @@ Splits in Retty are dynamic combinations of existing tabs rather than rigid cont
 
 - **Edge-triggered & deduplicated**: alerts fire only when unfocused sessions transition `Working → Blocked / Done / Error` or emit a new attention signal; accompanying `BEL` within 2 seconds of a structured status is suppressed, and chimes rate-limit to 0.8 s.
 - **Untrusted text quarantine**: raw terminal text is never rendered into desktop HUD cards—cards display only trusted machine name, tab title, registered agent name, and typed status badges (up to 3 stacked cards, prioritizing `Blocked`).
-- **Dedicated bell, attention pill & 1-key jump**: the top bar separates the **Notification Bell** from the **Tools** inbox badge and displays an **N waiting** jump pill when background sessions need attention. Press `⇧ ⌘ U` / `Ctrl Shift U` to jump by priority (`Blocked > Error > Done/Bell`) and return to your origin tab once cleared. Toggle HUD cards and chimes independently in **Settings → Behavior**.
+- **Unified Activity drawer icon, attention pill & 1-key jump**: the top-right tab bar uses a single pure-icon **Activity** button (`⇧ ⌘ B` / `Ctrl Alt B`) with a combined unread badge that smart-routes to **Alerts**, **Transfers**, or **Connections** inside the right drawer, paired with an **N waiting** jump pill whenever background sessions need attention. Press `⇧ ⌘ U` / `Ctrl Shift U` to jump by priority (`Blocked > Error > Done/Bell`) and return to your origin tab once cleared. Toggle HUD cards and chimes independently in **Settings → Behavior**.
 
 ### Page, Tab & Machine Status Badges
 

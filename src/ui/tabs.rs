@@ -732,7 +732,6 @@ pub(super) fn tab_bar(
     }
     let avail_w = width - chrome.leading - chrome.trailing;
     let attention = state.attention_candidates();
-    let notify_unread = state.notify_center.unread_count();
     if let Some(&(priority, _, _)) = attention.first()
         && avail_w > 600.
     {
@@ -770,9 +769,6 @@ pub(super) fn tab_bar(
     }
     if state.scratchpad_available() {
         bar = bar.child(tab_view_switch(ui, state, avail_w > 640., avail_w >= 680.));
-    }
-    if avail_w > 560. || notify_unread > 0 || !attention.is_empty() {
-        bar = bar.child(notifications_toggle_button(ui, state, notify_unread));
     }
     bar.child(tools_toggle_button(ui, state))
 }
@@ -910,63 +906,8 @@ fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool, show_dock: bool
         .child(sp_btn)
 }
 
-fn notifications_toggle_button(ui: &Ui, state: &AppState, unread: usize) -> El {
-    let active = state.notifications_open();
-    let ink = if active || unread > 0 {
-        ui.accent
-    } else {
-        ui.body
-    };
-    let label = if unread > 0 {
-        format!("{} · {unread}", tr!(ui, "notify.openDrawer"))
-    } else {
-        tr!(ui, "notify.openDrawer").to_owned()
-    };
-    let badge = (unread > 0).then(|| {
-        row()
-            .key("notifications-badge")
-            .inert()
-            .min_w(16.)
-            .px(4.)
-            .h(16.)
-            .center()
-            .radius(5.5)
-            .fill(ui.accent.alpha(0.18))
-            .child(
-                text(unread.to_string())
-                    .font(label_font(10., 700.))
-                    .color(ui.accent),
-            )
-    });
-    button(ui, row())
-        .key("toggle-notifications")
-        .role("button")
-        .label(label)
-        .help(tr!(ui, "notify.openDrawer"))
-        .h(28.)
-        .min_w(28.)
-        .px(if unread > 0 { 6. } else { 5. })
-        .gap(4.)
-        .center()
-        .radius(7.)
-        .fill(if active {
-            ui.selected_bg
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .on_press(|s: &mut AppState| {
-            if s.notifications_open() {
-                s.close_drawer();
-            } else {
-                s.open_notifications();
-            }
-        })
-        .child(symbol(&BELL, 15., ink))
-        .children(badge)
-}
-
 fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
-    let toggle_label = if cfg!(unix) {
+    let toggle_desc = if cfg!(unix) {
         tr!(ui, "tools.toggleDrawer")
     } else {
         tr!(ui, "tools.toggle")
@@ -975,38 +916,47 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
     let inbox_count = state.inbox.unread() + state.inbox.pending();
     #[cfg(not(unix))]
     let inbox_count = 0usize;
-    let badge = (inbox_count > 0).then(|| {
+    let total_unread = inbox_count + state.notify_center.unread_count();
+    let badge = (total_unread > 0).then(|| {
         row()
             .key("unread-count")
             .inert()
-            .min_w(17.)
-            .px(4.5)
-            .h(17.)
+            .min_w(16.)
+            .px(4.)
+            .h(16.)
             .center()
             .radius(5.5)
             .fill(ui.accent.alpha(0.18))
             .child(
-                text(inbox_count.to_string())
-                    .font(label_font(10.5, 700.))
+                text(total_unread.to_string())
+                    .font(label_font(10., 700.))
                     .color(ui.accent),
             )
     });
-    let label = if inbox_count > 0 {
-        format!("{toggle_label} · {inbox_count}")
+    let name = tr!(ui, "tools.button");
+    let label = if total_unread > 0 {
+        format!("{name} · {total_unread}")
     } else {
-        toggle_label.to_owned()
+        name.to_owned()
     };
-    let active = state.tools_open && !state.notifications_open();
-    let ink = if active { ui.accent } else { ui.body };
+    let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::ToggleTools);
+    let help = format!("{toggle_desc} ({shortcut})");
+    let active = state.tools_open;
+    let ink = if active || total_unread > 0 {
+        ui.accent
+    } else {
+        ui.body
+    };
     button(ui, row())
         .key("toggle-tools")
         .role("button")
         .label(label)
-        .help(toggle_label)
+        .help(help)
         .h(28.)
-        .px(8.)
-        .gap(6.)
-        .center_y()
+        .min_w(28.)
+        .px(if total_unread > 0 { 6. } else { 5. })
+        .gap(4.)
+        .center()
         .radius(7.)
         .fill(if active {
             ui.selected_bg
@@ -1014,12 +964,7 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
             rune::Color::TRANSPARENT
         })
         .on_press(|s: &mut AppState| s.toggle_tools())
-        .child(symbol(&TOOLS, 15., ink))
-        .child(
-            text(tr!(ui, "tools.button"))
-                .font(label_font(12., 550.))
-                .color(ink),
-        )
+        .child(symbol(&SQUARE_ACTIVITY, 15.5, ink))
         .children(badge)
 }
 

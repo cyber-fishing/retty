@@ -136,7 +136,7 @@ All shortcuts can be searched, rebound, and conflict-checked in **Settings → S
 | Direct split right / split down | `⌘ \` / `⇧ ⌘ \` | `Ctrl Shift \` / `Ctrl Alt \` |
 | Combine or adjust split panes | `⌘ D` | `Ctrl Shift D` |
 | Move pane focus / resize divider | `⌘ Shift Arrows` / `⌘ Shift ⌥ Arrows` | `Ctrl Shift Arrows` / `Ctrl Shift Alt Arrows` |
-| Toggle sidebar / tools drawer | `⌘ B` / `⇧ ⌘ B` | `Ctrl Shift B` / `Ctrl Alt B` |
+| Toggle sidebar / activity drawer | `⌘ B` / `⇧ ⌘ B` | `Ctrl Shift B` / `Ctrl Alt B` |
 | Notifications / jump to next attention | `⇧ ⌘ M` / `⇧ ⌘ U` | `Ctrl Shift M` / `Ctrl Shift U` |
 | Paste text, screenshot, or file | `⌘ V` | `Ctrl Shift V` |
 | Find / next & previous match | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |

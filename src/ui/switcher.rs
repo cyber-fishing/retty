@@ -264,7 +264,9 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
         }),
         #[cfg(unix)]
         (&INBOX, ShortcutAction::OpenInbox, |s, _| s.open_inbox()),
-        (&TOOLS, ShortcutAction::ToggleTools, |s, _| s.toggle_tools()),
+        (&SQUARE_ACTIVITY, ShortcutAction::ToggleTools, |s, _| {
+            s.toggle_tools()
+        }),
         (&SIDE, ShortcutAction::ToggleSidebar, |s, _| {
             s.sidebar_open = !s.sidebar_open;
             s.save();
