@@ -85,7 +85,7 @@ retty cancel <TRANSFER_ID>
 retty inbox --json
 ```
 
-- **Desktop to remote & GUI path fetch**: choose a machine and files under **Tools → Transfers** (`rsync` preferred, falling back to `scp` and direct SSH stream; `4 GiB` per-file cap; received files are never auto-opened or executed). Click **Fetch path** at the top of Transfers to pull any remote or local file path directly into Inbox without typing `retty send`.
+- **Desktop to remote & GUI path fetch**: choose a machine and files under **Activity → Transfers** (`rsync` preferred, falling back to `scp` and direct SSH stream; `4 GiB` per-file cap; received files are never auto-opened or executed). Click **Fetch path** at the top of Transfers to pull any remote or local file path directly into Inbox without typing `retty send`.
 - **Flow control**: file downloads run on a paced data channel separate from interactive terminal I/O.
 
 ---

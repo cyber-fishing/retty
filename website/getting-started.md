@@ -151,7 +151,7 @@ cd retty
 | 向右 / 向下直接分屏 | `⌘ \` / `⇧ ⌘ \` | `Ctrl Shift \` / `Ctrl Alt \` |
 | 组合或调整分屏 | `⌘ D` | `Ctrl Shift D` |
 | 切换窗格 / 调整分隔线 | `⌘ Shift 方向键` / `⌘ Shift ⌥ 方向键` | `Ctrl Shift 方向键` / `Ctrl Shift Alt 方向键` |
-| 切换侧栏 / 工具抽屉 | `⌘ B` / `⇧ ⌘ B` | `Ctrl Shift B` / `Ctrl Alt B` |
+| 切换侧栏 / 动态面板 | `⌘ B` / `⇧ ⌘ B` | `Ctrl Shift B` / `Ctrl Alt B` |
 | 打开通知中心 / 跳往下一个待处理会话 | `⇧ ⌘ M` / `⇧ ⌘ U` | `Ctrl Shift M` / `Ctrl Shift U` |
 | 粘贴文本、截图或文件 | `⌘ V` | `Ctrl Shift V` |
 | 查找历史 / 上下匹配项 | `⌘ F` · `⌘ G` / `⇧ ⌘ G` | `Ctrl Shift F` · `Ctrl Shift G` / `Ctrl Alt G` |

@@ -593,7 +593,22 @@ impl AppState {
             self.begin_panel();
             self.focus_form = false;
             self.panel = Panel::None;
-            self.drawer_tab = DrawerTab::Connections;
+            if self.notify_center.unread_count() > 0 {
+                self.drawer_tab = DrawerTab::Notifications;
+            } else {
+                #[cfg(unix)]
+                {
+                    self.drawer_tab = if self.inbox.unread() + self.inbox.pending() > 0 {
+                        DrawerTab::Inbox
+                    } else {
+                        DrawerTab::Connections
+                    };
+                }
+                #[cfg(not(unix))]
+                {
+                    self.drawer_tab = DrawerTab::Connections;
+                }
+            }
             self.tools_open = true;
             self.save();
         }

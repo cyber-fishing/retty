@@ -1302,10 +1302,15 @@ fn unified_right_drawer_switches_between_connections_and_inbox_without_left_entr
     rt.state.sidebar_open = true;
     rt.frame(0.0);
 
-    // No left-sidebar inbox button or collapsed quick-inbox button: one right-side entry point.
+    // No left-sidebar inbox button or duplicate top-bar bell: one compact pure-icon Activity entry.
     assert!(rt.find("inbox").is_none());
     assert!(rt.find("quick-inbox").is_none());
-    assert!(rt.find("toggle-tools").is_some());
+    assert!(rt.find("toggle-notifications").is_none());
+    let (toggle_rect, _) = rt.presented("toggle-tools").expect("toggle-tools visible");
+    assert!(
+        toggle_rect[2] <= 32.0,
+        "pure-icon Activity button without unread badge should stay compact: {toggle_rect:?}"
+    );
 
     // Clicking the top-right toggle opens the unified right drawer on Connections.
     press_button(&mut rt, "toggle-tools");
@@ -1422,14 +1427,15 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
     );
 
     rt.frame(10.0);
-    // Dedicated top-bar Notification bell reflects unread notifications without inflating Tools badge.
-    assert!(rt.find("toggle-notifications").is_some());
-    assert!(rt.find("notifications-badge").is_some());
-    assert!(rt.find("unread-count").is_none());
+    // Unified pure-icon Activity button replaces the duplicate top-bar Bell and shows combined unread count.
+    assert!(rt.find("toggle-notifications").is_none());
+    assert!(rt.find("toggle-tools").is_some());
+    assert!(rt.find("unread-count").is_some());
 
-    // Open the right drawer directly to Notifications via the bell button.
-    press_button(&mut rt, "toggle-notifications");
+    // Clicking the unified Activity button smart-routes directly to Notifications when alerts are unread.
+    press_button(&mut rt, "toggle-tools");
     rt.frame(10.2);
+    assert!(rt.find("drawer-tab-connections").is_some());
     assert!(rt.find("drawer-tab-notifications").is_some());
     assert!(rt.find("drawer-notifications-count").is_some());
     assert!(rt.state.notifications_open());
