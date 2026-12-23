@@ -597,14 +597,17 @@ impl AppState {
                 self.drawer_tab = DrawerTab::Notifications;
             } else {
                 #[cfg(unix)]
-                let has_inbox = self.inbox.unread() + self.inbox.pending() > 0;
+                {
+                    self.drawer_tab = if self.inbox.unread() + self.inbox.pending() > 0 {
+                        DrawerTab::Inbox
+                    } else {
+                        DrawerTab::Connections
+                    };
+                }
                 #[cfg(not(unix))]
-                let has_inbox = false;
-                self.drawer_tab = if has_inbox {
-                    DrawerTab::Inbox
-                } else {
-                    DrawerTab::Connections
-                };
+                {
+                    self.drawer_tab = DrawerTab::Connections;
+                }
             }
             self.tools_open = true;
             self.save();
