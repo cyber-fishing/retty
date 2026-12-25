@@ -9,7 +9,7 @@
 //! 4. Overlapping siblings (both interactive controls and non-interactive labels);
 //! 5. Cross-tree rendered text collisions within the same stacking plane.
 
-use rune::{ElementInfo, Env, Runtime};
+use rune::{ElementInfo, Env, FlexDirection, FlexInfo, FlexJustify, Runtime};
 
 use super::*;
 
@@ -115,6 +115,84 @@ pub(super) fn layout_violations(elements: &[ElementInfo], viewport: (f32, f32)) 
             }
         }
         let _ = idx;
+    }
+
+    // 0. Universal scroll-viewport invariants (S1, S2a, S2b — adapted from Pica's UI audit).
+    for (scroll_idx, sv) in elements.iter().enumerate() {
+        if sv.exiting
+            || sv.inert
+            || sv.virtual_extent
+            || sv.opacity <= 0.01
+            || sv.visible[2] <= 0.0
+            || sv.visible[3] <= 0.0
+            || !(sv.scroll_axes[0] || sv.scroll_axes[1])
+        {
+            continue;
+        }
+        // S1a: Scroll viewports must clip descendants.
+        if !sv.clips {
+            issues.push(format!(
+                "scroll_viewport_unclipped: {} ({:?}) has scroll_axes={:?} without clipping",
+                sv.path, sv.key, sv.scroll_axes
+            ));
+        }
+        // S2a: Vertical scrolling columns must never center along main axis (cuts top on overflow).
+        if sv.scroll_axes[1]
+            && let Some(layout) = sv.layout
+            && layout.direction == FlexDirection::Column
+            && matches!(
+                layout.justify,
+                FlexJustify::Center | FlexJustify::SpaceAround | FlexJustify::SpaceEvenly
+            )
+        {
+            issues.push(format!(
+                "scroll_vertical_center_unsafe: {} ({:?}) uses {:?}",
+                sv.path, sv.key, layout.justify
+            ));
+        }
+        // S1b: Non-raised descendants of a scroll viewport must not bleed outside it.
+        for (desc_idx, desc) in elements.iter().enumerate() {
+            if desc_idx == scroll_idx
+                || desc.exiting
+                || desc.inert
+                || desc.moving
+                || desc.flying
+                || desc.virtual_extent
+                || desc.raised
+                || desc.opacity <= 0.01
+                || desc.visible[2] <= 0.0
+                || desc.visible[3] <= 0.0
+                || is_floating_layer_root(desc)
+                || !is_ancestor_of(elements, scroll_idx, desc_idx)
+            {
+                continue;
+            }
+            if !rect_inside(
+                desc.visible,
+                [
+                    sv.rect[0] - 1.0,
+                    sv.rect[1] - 1.0,
+                    sv.rect[2] + 2.0,
+                    sv.rect[3] + 2.0,
+                ],
+            ) {
+                issues.push(format!(
+                    "scroll_viewport_bleed: {} visible={:?} escapes scroll viewport {} rect={:?}",
+                    desc.path, desc.visible, sv.path, sv.rect
+                ));
+            }
+            // S2b: At top scroll origin, direct visual children must not start above the viewport.
+            if sv.scroll_axes[1]
+                && desc.parent == Some(scroll_idx)
+                && (desc.scrolled[1] - sv.scrolled[1]).abs() < 0.5
+                && desc.rect[1] < sv.rect[1] - 2.0
+            {
+                issues.push(format!(
+                    "scroll_top_cut_at_origin: {} rect={:?} starts above scroll viewport {} rect={:?}",
+                    desc.path, desc.rect, sv.path, sv.rect
+                ));
+            }
+        }
     }
 
     // 1. Direct sibling overlap (interactive controls AND text/labels/icons inside the same container).
@@ -399,6 +477,38 @@ fn audit_detects_text_overflow_parent_escape_and_cross_tree_overlap() {
 }
 
 #[test]
+fn planted_bug_scroll_viewport_unclipped_bleed_and_vertical_center_detected() {
+    let mut sv = ElementInfo::stub("scroll-bad");
+    sv.rect = [0.0, 20.0, 200.0, 100.0];
+    sv.visible = sv.rect;
+    sv.scroll_axes = [false, true];
+    sv.clips = false;
+    sv.layout = Some(FlexInfo {
+        direction: FlexDirection::Column,
+        justify: FlexJustify::Center,
+        ..FlexInfo::default()
+    });
+
+    let mut child = ElementInfo::stub("child-top-cut-and-bleed");
+    child.parent = Some(0);
+    child.rect = [0.0, 5.0, 180.0, 140.0];
+    child.visible = [0.0, 5.0, 180.0, 140.0];
+
+    let issues = layout_violations(&[sv, child], (300.0, 200.0));
+    for expected in [
+        "scroll_viewport_unclipped",
+        "scroll_vertical_center_unsafe",
+        "scroll_viewport_bleed",
+        "scroll_top_cut_at_origin",
+    ] {
+        assert!(
+            issues.iter().any(|i| i.contains(expected)),
+            "expected {expected} in {issues:?}"
+        );
+    }
+}
+
+#[test]
 fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
     let viewports = [
         (520.0_f32, 360.0_f32, 1.0_f32),
@@ -474,19 +584,38 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             assert_clean_frame(&mut rt, &format!("tools-connections(dark={dark})"), (w, h));
             rt.state.tools_open = false;
 
-            // 4. Settings dialog (all 4 tabs).
+            // 4. Settings dialog (all tabs, including Agent, Shortcuts, and Help).
             rt.state.open_settings();
             for tab in [
                 manage::SettingsTab::Appearance,
                 manage::SettingsTab::General,
+                manage::SettingsTab::Agent,
                 manage::SettingsTab::Shortcuts,
                 manage::SettingsTab::Servers,
+                manage::SettingsTab::Help,
             ] {
                 if let app::Panel::Settings(form) = &mut rt.state.panel {
                     form.tab = tab;
                 }
                 assert_clean_frame(&mut rt, &format!("settings-{tab:?}(dark={dark})"), (w, h));
             }
+            // Audit English labels on newly added/modified tabs as well.
+            rt.state.config.appearance.language = crate::i18n::Language::English;
+            for tab in [
+                manage::SettingsTab::General,
+                manage::SettingsTab::Agent,
+                manage::SettingsTab::Help,
+            ] {
+                if let app::Panel::Settings(form) = &mut rt.state.panel {
+                    form.tab = tab;
+                }
+                assert_clean_frame(
+                    &mut rt,
+                    &format!("settings-{tab:?}-en(dark={dark})"),
+                    (w, h),
+                );
+            }
+            rt.state.config.appearance.language = crate::i18n::Language::Chinese;
             rt.state.close_panel();
 
             // 5. Machine form & Import form & Switcher & Command Palette.
@@ -532,6 +661,7 @@ fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
         for (w, h) in [(820.0_f32, 560.0_f32), (1280.0_f32, 800.0_f32)] {
             let mut cfg = local_config();
             cfg.reduce_motion = true;
+            cfg.agent_integration = true;
             let mut state = AppState::with_config(cfg);
             state.add_terminal();
             let tab_id = state.focused_id().unwrap();

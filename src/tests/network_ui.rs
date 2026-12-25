@@ -139,18 +139,14 @@ fn issue_40_pane_safe_area_reserves_30px_and_releases_cleanly_on_hide() {
         form.tab = manage::SettingsTab::General;
     }
     rt.frame(1.0 / 60.0);
-    if let Some((sx, sy)) = rt.find("settings-scroll-General") {
-        rt.wheel(sx, sy, -500.0);
-        rt.frame(1.0 / 60.0);
-    }
+    rt.update(|_, tx| tx.scroll_into_view("setting-show-network-badge"));
+    rt.frame(1.0 / 60.0);
     press_button(&mut rt, "setting-show-network-badge");
     rt.frame(1.0 / 60.0);
 
     // Static 8-env-var reference card lives at the bottom of Settings -> General.
-    if let Some((sx, sy)) = rt.find("settings-scroll-General") {
-        rt.wheel(sx, sy, -700.0);
-        rt.frame(1.0 / 60.0);
-    }
+    rt.update(|_, tx| tx.scroll_into_view("settings-net-env-vars-toggle"));
+    rt.frame(1.0 / 60.0);
     assert!(rt.find("settings-net-env-vars-toggle").is_some());
     press_button(&mut rt, "settings-net-env-vars-toggle");
     rt.frame(1.0 / 60.0);

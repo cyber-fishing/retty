@@ -1,3 +1,4 @@
+mod help;
 mod settings;
 
 use super::*;

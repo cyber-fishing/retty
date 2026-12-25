@@ -34,7 +34,7 @@ impl retty_vt::Callbacks for Events {
         let Some(bytes) = base64_decode(data) else {
             return;
         };
-        if bytes.len() > CLIPBOARD_LIMIT {
+        if bytes.is_empty() || bytes.len() > CLIPBOARD_LIMIT {
             return;
         }
         let seq = self.clipboard.as_ref().map_or(0, |(seq, _)| *seq) + 1;
@@ -173,6 +173,9 @@ pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0);
     for &c in data {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
         acc = acc << 6 | value(c)?;
         bits += 6;
         if bits >= 8 {
@@ -195,6 +198,7 @@ mod tests {
         assert_eq!(base64_decode(b"aGk=").unwrap(), b"hi");
         assert_eq!(base64_decode(b"aGk").unwrap(), b"hi");
         assert_eq!(base64_decode(b"").unwrap(), b"");
+        assert_eq!(base64_decode(b"aGVs\r\n bG8=").unwrap(), b"hello");
         assert_eq!(
             base64_decode("5L2g5aW9".as_bytes()).unwrap(),
             "你好".as_bytes()
@@ -228,10 +232,14 @@ mod tests {
         );
         parser.process(b"\x1b]7;file://h/tmp/a%20b;c\x07x\x07\x07");
         parser.process(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;c;d29ybGQ=\x1b\\");
+        parser.process(b"\x1b]52;c;\x07");
         parser.process(b"\x1b]2;T\x07");
         let events = parser.callbacks();
         assert_eq!(events.cwd.as_deref(), Some("/tmp/a b;c".as_ref()));
         assert_eq!(events.clipboard, Some((2, "world".into())));
+        parser.process(b"\x1b]52;c;aGVs\n bG8=\x07");
+        assert_eq!(parser.callbacks().clipboard, Some((3, "hello".into())));
+        let events = parser.callbacks();
         assert_eq!(events.bell, 2, "BEL that ends an OSC is not a bell");
         assert_eq!(events.title, "T");
 

@@ -393,6 +393,7 @@ fn core_shell_deskdb_single_writer_corrupt_archive_and_config_isolation() {
         });
         let mut cfg = local_config();
         cfg.persist_sessions = true;
+        cfg.agent_integration = true;
         let local_host = cfg
             .machines
             .iter()
@@ -662,6 +663,8 @@ fn ui_core_shell_notify_settings_focus_jump_and_sibling_alert_isolation() {
         0,
         3.0,
     );
+    let fx_tick = rt.state.notify_core.step(NotifyEvent::Tick, 4.5);
+    rt.state.apply_notify_effects_for_test(fx_tick);
 
     let alerts = rt.state.notify_core.active_alerts().to_vec();
     assert_eq!(alerts.len(), 2, "expected alerts for both T1 and T3");
@@ -713,6 +716,8 @@ fn ui_core_shell_notify_settings_focus_jump_and_sibling_alert_isolation() {
         1,
         10.0,
     );
+    let fx_bell = rt.state.notify_core.step(NotifyEvent::Tick, 15.5);
+    rt.state.apply_notify_effects_for_test(fx_bell);
     assert_eq!(rt.state.notify_core.active_alerts().len(), 1);
     assert_eq!(
         rt.state.notify_core.active_alerts()[0].kind,
@@ -776,6 +781,8 @@ fn ui_core_shell_notify_settings_focus_jump_and_sibling_alert_isolation() {
         1,
         21.0,
     );
+    let fx_done = rt.state.notify_core.step(NotifyEvent::Tick, 26.5);
+    rt.state.apply_notify_effects_for_test(fx_done);
     assert_eq!(rt.state.notify_core.active_alerts().len(), 1);
     let done_id = rt.state.notify_core.active_alerts()[0].id;
     rt.state.dismiss_notification(done_id);
@@ -1005,6 +1012,7 @@ fn five_node_closed_loop_agent_hook_daemon_shell_core_ui_and_sibling_isolation()
 
     let mut cfg = local_config();
     cfg.persist_sessions = true;
+    cfg.agent_integration = true;
     let local_host = cfg
         .machines
         .iter()

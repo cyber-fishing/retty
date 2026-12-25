@@ -683,19 +683,37 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             return Ok(true);
         }
         Some("skill") => {
-            let setup = match args.next() {
-                None => false,
-                Some(flag) if flag == "--setup" && args.next().is_none() => true,
-                Some(flag) if flag == "--help" || flag == "-h" => {
-                    println!("usage: retty skill [--setup]");
+            let mut setup = false;
+            let mut json = false;
+            for arg in args {
+                if arg == "--setup" {
+                    setup = true;
+                } else if arg == "--json" {
+                    json = true;
+                } else if arg == "--help" || arg == "-h" {
+                    println!("usage: retty skill [--setup] [--json]");
                     return Ok(true);
+                } else {
+                    return Err(invalid("usage: retty skill [--setup] [--json]"));
                 }
-                _ => return Err(invalid("usage: retty skill [--setup]")),
-            };
-            if setup {
-                print!("{}", crate::skill::SETUP_MD);
+            }
+            let markdown = if setup {
+                crate::skill::SETUP_MD
             } else {
-                print!("{}", crate::skill::SKILL_MD);
+                crate::skill::SKILL_MD
+            };
+            if json {
+                let payload = serde_json::json!({
+                    "version": crate::skill::VERSION,
+                    "retty_version": format!("={}", crate::skill::VERSION),
+                    "protocol": crate::PROTOCOL_VERSION,
+                    "repository": crate::skill::REPOSITORY,
+                    "sha256": crate::skill::skill_sha256(),
+                    "markdown": markdown,
+                });
+                println!("{payload}");
+            } else {
+                print!("{markdown}");
             }
             return Ok(true);
         }
@@ -1162,8 +1180,11 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             "binding_id": current.and_then(|a| a.binding_id),
             "run_state": current.and_then(|a| a.run_state),
             "in_retty": in_retty,
+            "agent_integration": crate::skill::agent_integration_enabled(),
             "term_program": term_program,
             "version": env!("CARGO_PKG_VERSION"),
+            "skill_version": crate::skill::VERSION,
+            "skill_sha256": crate::skill::skill_sha256(),
             "session_id": session_id,
             "socket": retty_socket.or_else(|| socket.map(|p| p.display().to_string())),
             "cli": retty_cli,

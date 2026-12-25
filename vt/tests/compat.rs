@@ -256,3 +256,30 @@ fn cuu_cud_cnl_cpl_cha_and_il_dl_respect_decstbm_and_origin_mode() {
     p.process(b"\x1b[3;6H\x1b[1M");
     assert_eq!(p.screen().cursor_position(), (2, 0));
 }
+
+#[test]
+fn osc52_ignores_empty_payload_and_allows_ascii_whitespace() {
+    #[derive(Default)]
+    struct ClipLog(Vec<Vec<u8>>);
+
+    impl retty_vt::Callbacks for ClipLog {
+        fn copy_to_clipboard(&mut self, _: &mut retty_vt::Screen, _ty: &[u8], data: &[u8]) {
+            self.0.push(data.to_vec());
+        }
+    }
+
+    let mut p = Parser::new_with_callbacks(
+        NonZeroU16::new(4).unwrap(),
+        NonZeroU16::new(20).unwrap(),
+        0,
+        ClipLog::default(),
+    );
+    p.process(b"\x1b]52;c;\x07");
+    assert!(
+        p.callbacks().0.is_empty(),
+        "empty OSC 52 payload must never invoke copy_to_clipboard"
+    );
+    // VTE executes C0 CR/LF inside OSC strings while forwarding ASCII space as Base64 whitespace.
+    p.process(b"\x1b]52;c;aGVs\r\n bG8=\x07");
+    assert_eq!(p.callbacks().0, vec![b"aGVs bG8=".to_vec()]);
+}

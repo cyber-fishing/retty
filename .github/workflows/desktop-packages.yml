@@ -12,7 +12,6 @@ on:
         type: string
         default: ''
   push:
-    branches: [main]
     tags: ['v*']
   pull_request:
     paths:
@@ -85,9 +84,15 @@ jobs:
         if: runner.os == 'macOS'
         run: ./scripts/build-macos.sh --dmg
 
-      - name: Verify archives, installer and embedded daemons
+      - name: Verify archives, installer, skill parity and embedded daemons
         if: runner.os != 'Windows'
-        run: ./scripts/verify-unix-package.sh target/installers
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            python3 -I scripts/check_skill_version.py --tag "${{ github.ref_name }}" --retty-daemon-bin target/release/retty-daemon
+          else
+            python3 -I scripts/check_skill_version.py --retty-daemon-bin target/release/retty-daemon
+          fi
+          ./scripts/verify-unix-package.sh target/installers
 
       - name: Test Debian installation and removal
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'

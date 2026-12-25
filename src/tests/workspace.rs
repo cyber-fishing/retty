@@ -896,6 +896,8 @@ fn update_badge_opens_behavior_settings_and_persists_auto_check_toggle() {
     assert!(rt.find("update-release-page").is_some());
     assert!(rt.state.config.auto_check_updates);
 
+    rt.update(|_, tx| tx.scroll_into_view("setting-updates"));
+    rt.frame(1.2);
     press_button(&mut rt, "setting-updates");
     rt.frame(1.4);
     assert!(rt.state.save_settings());
@@ -1413,6 +1415,9 @@ fn notification_center_archives_bursts_jumps_to_session_and_clears() {
         );
         rt.state.apply_notify_effects_for_test(fx1);
     }
+    // Advance virtual clock past Herdr settle delay (1s urgent / 5s Done).
+    let fx_tick = rt.state.notify_core.step(NotifyEvent::Tick, 12.0);
+    rt.state.apply_notify_effects_for_test(fx_tick);
 
     // Active HUD caps at 3 cards, but NotificationCenter retains all 5 alerts cleanly.
     assert_eq!(rt.state.notify_core.active_alerts().len(), 3);
@@ -1629,7 +1634,9 @@ fn terminal_context_menu_hides_unused_osc133_items_and_runs_core_actions() {
     assert!(rt.find("ctx-paste").is_some());
     assert!(rt.find("ctx-split-right").is_some());
     assert!(rt.find("ctx-split-down").is_some());
-    assert!(rt.find("ctx-scratchpad").is_some());
+    // Pure-terminal default hides Scratchpad entry and exposes Copy Screen.
+    assert!(rt.find("ctx-copy-screen").is_some());
+    assert!(rt.find("ctx-scratchpad").is_none());
     assert!(rt.find("ctx-find").is_some());
     assert!(rt.find("ctx-clear").is_some());
     assert!(
@@ -1757,6 +1764,9 @@ fn next_attention_prioritizes_blocked_over_error_and_returns_to_origin() {
     observe(&mut rt, err_tab, &p1_id, SessionActivity::Error, 2.0);
     observe(&mut rt, blocked_tab, &p2_id, SessionActivity::Working, 1.0);
     observe(&mut rt, blocked_tab, &p2_id, SessionActivity::Blocked, 3.0);
+    // Advance past 1.0s urgent anti-jitter delay so both alerts fire.
+    let fx_tick = rt.state.notify_core.step(NotifyEvent::Tick, 4.5);
+    rt.state.apply_notify_effects_for_test(fx_tick);
 
     // First jump goes to Blocked (priority 0) even though Error was earlier.
     assert!(rt.state.jump_next_attention());
@@ -1896,22 +1906,28 @@ fn add_server_save_and_connect_offline_sidebar_and_settings_agent_tab() {
         .clone();
     assert_eq!(rt.state.config.active_page().machine_id, gpu_b);
 
-    // 3. Dedicated Settings -> Agent tab and dirty unsaved-changes pill.
+    // 3. Dedicated Settings -> Agent tab defaults to pure terminal mode; enabling shows options.
+    assert!(!rt.state.config.agent_integration);
+    assert!(!rt.state.config.auto_open_scratchpad);
     rt.state.open_agent_settings();
     rt.frame(0.2);
     assert!(rt.find("agent-tab").is_some());
-    assert!(rt.find("setting-auto-open-scratchpad").is_some());
-    assert!(rt.find("settings-agent-skill-card").is_some());
+    assert!(rt.find("setting-agent-integration").is_some());
+    assert!(rt.find("settings-pure-terminal-card").is_some());
+    assert!(rt.find("setting-auto-open-scratchpad").is_none());
     assert!(rt.find("settings-dirty-pill").is_none());
 
-    press_button(&mut rt, "setting-auto-open-scratchpad");
+    press_button(&mut rt, "setting-agent-integration");
     rt.frame(0.2);
+    assert!(rt.find("setting-auto-open-scratchpad").is_some());
+    assert!(rt.find("settings-agent-skill-card").is_some());
     assert!(rt.find("settings-dirty-pill").is_some());
 
     // Escape discards uncommitted changes without persisting.
     rt.state.dismiss_panel();
     rt.frame(0.2);
-    assert!(rt.state.config.auto_open_scratchpad);
+    assert!(!rt.state.config.agent_integration);
+    assert!(!rt.state.config.auto_open_scratchpad);
 }
 
 #[test]
@@ -1951,4 +1967,176 @@ fn horizontal_tab_drag_reorders_units_and_respects_pin_boundary() {
     rt.frame(0.1);
     assert_eq!(rt.state.active_view().units(), vec![t4, t3, t1]);
     assert_eq!(rt.state.active_view().groups.len(), 1);
+}
+
+#[test]
+fn pure_terminal_default_hides_agent_chrome_and_toggle_off_preserves_reply_prefs() {
+    use crate::core::notify::{NotifyEvent, NotifyScope, SessionActivity, SessionSignalSnapshot};
+
+    let defaults = AppConfig::default();
+    assert!(!defaults.agent_integration);
+    assert!(!defaults.auto_open_scratchpad);
+    assert!(!defaults.copy_on_select);
+    assert_eq!(defaults.notify_delay_secs, 5);
+    assert_eq!(defaults.notify_scope, NotifyScope::All);
+
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let t1 = rt.state.focused_id().unwrap();
+    let page_id = rt.state.active_page_id();
+    assert!(!rt.state.scratchpad_available());
+    assert!(!rt.state.scratchpad_dock_enabled());
+    assert!(rt.find("tab-view-scratchpad").is_none());
+
+    let (x, y) = rt.find(app::PRIMARY_PANE).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.2);
+    assert!(rt.find("ctx-copy-screen").is_some());
+    assert!(rt.find("ctx-scratchpad").is_none());
+    rt.state.close_panel();
+    rt.frame(0.2);
+
+    // Background Blocked/Done notifications must never open or jump to Scratchpad in pure-terminal mode.
+    rt.state.add_terminal();
+    let t2 = rt.state.focused_id().unwrap();
+    rt.state.activate_terminal(t1);
+    rt.frame(0.2);
+    let fx0 = rt.state.notify_core.step(
+        NotifyEvent::SessionObserved(SessionSignalSnapshot {
+            session_id: t2,
+            page_id: page_id.clone(),
+            machine_name: "Local".into(),
+            tab_title: "worker".into(),
+            agent_name: None,
+            activity: SessionActivity::Working,
+            bell_count: 0,
+        }),
+        1.0,
+    );
+    rt.state.apply_notify_effects_for_test(fx0);
+    let fx1 = rt.state.notify_core.step(
+        NotifyEvent::SessionObserved(SessionSignalSnapshot {
+            session_id: t2,
+            page_id,
+            machine_name: "Local".into(),
+            tab_title: "worker".into(),
+            agent_name: None,
+            activity: SessionActivity::Blocked,
+            bell_count: 0,
+        }),
+        2.0,
+    );
+    rt.state.apply_notify_effects_for_test(fx1);
+    let fx2 = rt.state.notify_core.step(NotifyEvent::Tick, 3.5);
+    rt.state.apply_notify_effects_for_test(fx2);
+    let alert_id = rt.state.notify_core.active_alerts()[0].id;
+    rt.state.activate_notification(alert_id);
+    rt.frame(0.2);
+    assert_eq!(rt.state.focused_id(), Some(t2));
+    assert!(!rt.state.scratchpad_open());
+    assert!(!rt.state.scratchpad_dock_enabled());
+
+    // Opt in, open Scratchpad, set custom reply_prefs, then toggle off.
+    rt.state.config.agent_integration = true;
+    rt.state.config.reply_prefs = Some("custom style".into());
+    rt.state.apply_agent_integration_setting();
+    rt.state.open_scratchpad();
+    assert!(rt.state.scratchpad_open());
+
+    rt.state.config.agent_integration = false;
+    rt.state.apply_agent_integration_setting();
+    assert!(!rt.state.scratchpad_open());
+    assert!(!rt.state.scratchpad_dock_enabled());
+    assert_eq!(rt.state.config.reply_prefs.as_deref(), Some("custom style"));
+}
+
+#[test]
+fn herdr_settle_delay_quiet_cancels_mid_task_turns_and_respects_scope() {
+    use crate::core::notify::{
+        AlertKind, NotifyEvent, NotifyScope, SessionActivity, SessionSignalSnapshot,
+    };
+
+    let mut state = state_with_terminal();
+    let t1 = state.focused_id().unwrap();
+    state.add_terminal();
+    let t2 = state.focused_id().unwrap();
+    state.add_terminal();
+    let t3 = state.focused_id().unwrap();
+    state.activate_terminal(t1);
+    let page_id = state.active_page_id();
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let observe = |rt: &mut Runtime<AppState>,
+                   sid: usize,
+                   activity: SessionActivity,
+                   bell_count: u64,
+                   clock: f64| {
+        let fx = rt.state.notify_core.step(
+            NotifyEvent::SessionObserved(SessionSignalSnapshot {
+                session_id: sid,
+                page_id: page_id.clone(),
+                machine_name: "Local".into(),
+                tab_title: format!("tab-{sid}"),
+                agent_name: None,
+                activity,
+                bell_count,
+            }),
+            clock,
+        );
+        rt.state.apply_notify_effects_for_test(fx);
+    };
+    let tick = |rt: &mut Runtime<AppState>, clock: f64| {
+        let fx = rt.state.notify_core.step(NotifyEvent::Tick, clock);
+        rt.state.apply_notify_effects_for_test(fx);
+    };
+
+    // Mid-task Working -> Done -> Working inside 5s quiet delay cancels silently.
+    observe(&mut rt, t2, SessionActivity::Working, 0, 1.0);
+    observe(&mut rt, t2, SessionActivity::Done, 0, 2.0);
+    tick(&mut rt, 4.0);
+    observe(&mut rt, t2, SessionActivity::Working, 0, 4.5);
+    tick(&mut rt, 10.0);
+    assert!(rt.state.notify_core.active_alerts().is_empty());
+    assert!(rt.state.notify_center.records().is_empty());
+
+    // Staying Done past 5s fires exactly 1 alert, and a Bell in the same idle cycle is deduplicated.
+    observe(&mut rt, t2, SessionActivity::Done, 0, 11.0);
+    tick(&mut rt, 15.9);
+    assert!(rt.state.notify_core.active_alerts().is_empty());
+    tick(&mut rt, 16.0);
+    assert_eq!(rt.state.notify_core.active_alerts().len(), 1);
+    assert_eq!(
+        rt.state.notify_core.active_alerts()[0].kind,
+        AlertKind::Done
+    );
+    assert_eq!(rt.state.notify_center.records().len(), 1);
+
+    observe(&mut rt, t2, SessionActivity::Done, 1, 17.0);
+    tick(&mut rt, 23.0);
+    assert_eq!(rt.state.notify_center.records().len(), 1);
+
+    // ImportantOnly suppresses Done/Bell while still firing Blocked after 1s anti-jitter.
+    rt.state.config.notify_scope = NotifyScope::ImportantOnly;
+    rt.state.sync_notify_policy();
+    observe(&mut rt, t3, SessionActivity::Working, 0, 24.0);
+    observe(&mut rt, t3, SessionActivity::Done, 0, 25.0);
+    tick(&mut rt, 31.0);
+    assert_eq!(rt.state.notify_center.records().len(), 1);
+
+    observe(&mut rt, t3, SessionActivity::Working, 0, 32.0);
+    observe(&mut rt, t3, SessionActivity::Blocked, 0, 33.0);
+    tick(&mut rt, 33.9);
+    assert_eq!(rt.state.notify_center.records().len(), 1);
+    tick(&mut rt, 34.1);
+    assert_eq!(rt.state.notify_center.records().len(), 2);
+    assert!(
+        rt.state
+            .notify_core
+            .active_alerts()
+            .iter()
+            .any(|a| a.session_id == t3 && a.kind == AlertKind::Blocked)
+    );
 }

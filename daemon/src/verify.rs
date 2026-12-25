@@ -83,6 +83,7 @@ pub struct VerifyOptions {
     pub hook_argv_cmd: Option<String>,
     pub prefs_hook_cmd: Option<String>,
     pub transcript: Option<PathBuf>,
+    pub skill_path: Option<PathBuf>,
     pub keep_note: bool,
     pub socket: Option<PathBuf>,
 }
@@ -92,12 +93,13 @@ pub fn run(
     mut args: impl Iterator<Item = OsString>,
     explicit_socket: Option<&Path>,
 ) -> io::Result<()> {
-    let usage = "usage: retty verify [--json] [--hook-cmd CMD | --hook-argv-cmd CMD] [--prefs-hook-cmd CMD] [--transcript PATH] [--keep-note]";
+    let usage = "usage: retty verify [--json] [--skill-path PATH] [--hook-cmd CMD | --hook-argv-cmd CMD] [--prefs-hook-cmd CMD] [--transcript PATH] [--keep-note]";
     let mut json = false;
     let mut hook_cmd: Option<String> = None;
     let mut hook_argv_cmd: Option<String> = None;
     let mut prefs_hook_cmd: Option<String> = None;
     let mut transcript: Option<PathBuf> = None;
+    let mut skill_path: Option<PathBuf> = None;
     let mut keep_note = false;
 
     while let Some(arg) = args.next() {
@@ -127,6 +129,10 @@ pub fn run(
             transcript = Some(PathBuf::from(next_utf8(&mut args, "--transcript")?));
         } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--transcript=")) {
             transcript = Some(PathBuf::from(v));
+        } else if arg == "--skill-path" {
+            skill_path = Some(PathBuf::from(next_utf8(&mut args, "--skill-path")?));
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--skill-path=")) {
+            skill_path = Some(PathBuf::from(v));
         } else if arg == "-h" || arg == "--help" {
             println!("{usage}");
             return Ok(());
@@ -144,6 +150,7 @@ pub fn run(
         hook_argv_cmd,
         prefs_hook_cmd,
         transcript,
+        skill_path,
         keep_note,
         socket: resolve_optional_socket(explicit_socket),
     });
@@ -215,6 +222,13 @@ pub fn execute(opts: VerifyOptions) -> VerifyReport {
         hook_spec,
     ));
 
+    checks.push(check_skill_version(
+        opts.skill_path.as_deref(),
+        opts.socket.as_deref(),
+        session_id,
+        daemon_ok,
+    ));
+
     checks.push(check_transcript(opts.transcript.as_deref()));
     checks.push(check_file_transfer(opts.socket.as_deref(), daemon_ok));
     checks.push(check_mesh_peers(opts.socket.as_deref(), daemon_ok));
@@ -226,6 +240,19 @@ pub fn execute(opts: VerifyOptions) -> VerifyReport {
 }
 
 fn check_env_contract(socket: Option<&Path>, session_id: Option<SessionId>) -> VerifyCheck {
+    if !crate::skill::agent_integration_enabled() {
+        return VerifyCheck {
+            name: "env_contract".into(),
+            status: CheckStatus::Warn,
+            detail:
+                "Pure terminal mode active (RETTY_AGENT_INTEGRATION=0); Agent/Scratchpad env vars omitted"
+                    .into(),
+            fix_hint: Some(
+                "Enable Settings -> Agent in Retty and open a fresh tab to verify Agent/Scratchpad integration."
+                    .into(),
+            ),
+        };
+    }
     let term_ok = std::env::var("TERM_PROGRAM").ok().as_deref() == Some("Retty");
     let cli_ok = std::env::var_os("RETTY_CLI")
         .filter(|v| !v.is_empty())
@@ -875,6 +902,115 @@ fn check_hook_noop_outside_retty(
     }
 }
 
+fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
+
+fn frontmatter_version(markdown: &str) -> Option<String> {
+    let mut lines = markdown.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some(val) = trimmed.strip_prefix("version:") {
+            let clean = val.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                return Some(clean.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn check_skill_version(
+    explicit_path: Option<&Path>,
+    socket: Option<&Path>,
+    session_id: Option<SessionId>,
+    daemon_ok: bool,
+) -> VerifyCheck {
+    let resolved = explicit_path.map(expand_tilde).or_else(|| {
+        let (Some(sock), true, Some(sid)) = (socket, daemon_ok, session_id) else {
+            return None;
+        };
+        let mut client = Client::connect(sock).ok()?;
+        let agents = client.agents().ok()?;
+        agents
+            .into_iter()
+            .find(|a| a.session_id == Some(sid))
+            .and_then(|a| a.skill_path)
+            .map(|p| expand_tilde(Path::new(&p)))
+    });
+    let Some(path) = resolved else {
+        return VerifyCheck {
+            name: "skill_version".into(),
+            status: CheckStatus::Skip,
+            detail: "Skipped (pass --skill-path PATH or register skill_path to check parity)"
+                .into(),
+            fix_hint: None,
+        };
+    };
+    let display = path.display().to_string();
+    let expected = crate::skill::VERSION;
+    let refresh_hint = format!(
+        "Sync the current Retty v{expected} skill: cp \"$RETTY_SKILL\" \"{display}\" || \"$RETTY_CLI\" skill > \"{display}\""
+    );
+    let Ok(bytes) = fs::read(&path) else {
+        return VerifyCheck {
+            name: "skill_version".into(),
+            status: CheckStatus::Warn,
+            detail: format!("Installed SKILL.md not readable at {display}"),
+            fix_hint: Some(refresh_hint),
+        };
+    };
+    let actual_hash = sha256_hex(&bytes);
+    let expected_hash = crate::skill::skill_sha256();
+    if actual_hash == expected_hash {
+        return VerifyCheck {
+            name: "skill_version".into(),
+            status: CheckStatus::Pass,
+            detail: format!("Installed SKILL.md matches Retty v{expected} ({display})"),
+            fix_hint: None,
+        };
+    }
+    let found_ver = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(frontmatter_version)
+        .unwrap_or_else(|| "unversioned".into());
+    VerifyCheck {
+        name: "skill_version".into(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "Installed SKILL.md drift at {display}: found {found_ver} ({}), expected v{expected} ({})",
+            &actual_hash[..8],
+            &expected_hash[..8]
+        ),
+        fix_hint: Some(refresh_hint),
+    }
+}
+
 fn check_transcript(path: Option<&Path>) -> VerifyCheck {
     let Some(path) = path else {
         return VerifyCheck {
@@ -1137,5 +1273,28 @@ mod tests {
         }]);
         assert!(!bad_report.ok);
         assert_eq!(bad_report.failed, 1);
+    }
+
+    #[test]
+    fn check_skill_version_detects_matching_drifted_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+
+        let missing = check_skill_version(Some(&path), None, None, false);
+        assert_eq!(missing.status, CheckStatus::Warn);
+        let hint = missing.fix_hint.unwrap();
+        assert!(hint.contains("Retty") && hint.contains("RETTY_SKILL"));
+
+        fs::write(&path, crate::skill::SKILL_MD).unwrap();
+        let ok = check_skill_version(Some(&path), None, None, false);
+        assert_eq!(ok.status, CheckStatus::Pass);
+        assert!(ok.detail.contains(crate::skill::VERSION));
+
+        fs::write(&path, "---\nname: retty\nversion: \"1.6.1\"\n---\nold\n").unwrap();
+        let drifted = check_skill_version(Some(&path), None, None, false);
+        assert_eq!(drifted.status, CheckStatus::Warn);
+        assert!(drifted.detail.contains("1.6.1"));
+        assert!(drifted.detail.contains(crate::skill::VERSION));
+        assert!(drifted.fix_hint.unwrap().contains("SKILL.md"));
     }
 }

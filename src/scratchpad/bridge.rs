@@ -6,10 +6,49 @@ use crate::core::agent_pad::TargetGuard;
 impl AppState {
     pub const DOCK_MIN_WORKSPACE_WIDTH: f32 = 680.0;
 
+    pub fn session_scope(&self, id: usize) -> Option<crate::scratchpad::SessionScope> {
+        let session = self.session(id)?;
+        let host = self
+            .config
+            .page(&session.page_id)
+            .map(|p| p.machine_id.clone())
+            .unwrap_or_else(|| "local".into());
+        let daemon_id = session.daemon_id().map(|d| d.to_string());
+        let mut scope = crate::scratchpad::SessionScope {
+            session_id: id,
+            host,
+            daemon_id,
+            conversation_key: None,
+        };
+        scope.conversation_key = self
+            .scratchpad
+            .agent_for_scope(&scope)
+            .and_then(|a| a.conversation_key.clone());
+        Some(scope)
+    }
+
+    pub fn focused_scratchpad_scope(&self) -> Option<crate::scratchpad::SessionScope> {
+        self.focused_id().and_then(|id| self.session_scope(id))
+    }
+
+    pub fn registered_scope(&self, id: usize) -> Option<crate::scratchpad::SessionScope> {
+        if !self.session(id)?.alive() {
+            return None;
+        }
+        let scope = self.session_scope(id)?;
+        self.scratchpad.agent_for_scope(&scope)?;
+        Some(scope)
+    }
+
+    pub fn live_scratchpad_scope(&self, id: usize) -> Option<crate::scratchpad::SessionScope> {
+        self.session(id)?.alive().then(|| self.session_scope(id))?
+    }
+
     pub fn scratchpad_dock_enabled(&self) -> bool {
-        self.focused_id().is_some_and(|id| {
-            self.scratchpad.dock.is_open(id) && self.session(id).is_some_and(|s| s.alive())
-        })
+        self.config.agent_integration
+            && self.focused_id().is_some_and(|id| {
+                self.scratchpad.dock.is_open(id) && self.session(id).is_some_and(|s| s.alive())
+            })
     }
 
     pub fn scratchpad_dock_visible(&self) -> bool {
@@ -30,6 +69,9 @@ impl AppState {
     }
 
     pub fn open_scratchpad_dock(&mut self) {
+        if !self.config.agent_integration {
+            return;
+        }
         self.sync_agent_pad_core(None);
         let Some(scope) = self
             .focused_id()
@@ -106,9 +148,38 @@ impl AppState {
             .collect()
     }
 
+    pub(crate) fn apply_agent_integration_setting(&mut self) {
+        let enabled = self.config.agent_integration;
+        self.scratchpad
+            .core
+            .set_auto_open_on_bind(enabled && self.config.auto_open_scratchpad);
+        let prefs = if enabled {
+            self.config
+                .effective_reply_prefs(self.config.appearance.language.messages())
+        } else {
+            String::new()
+        };
+        self.scratchpad.set_reply_prefs(prefs);
+        if !enabled {
+            let ids: Vec<usize> = self.sessions.iter().map(|s| s.id).collect();
+            for id in ids {
+                self.scratchpad.close_for(id);
+                self.scratchpad.dock.set_open(id, false);
+            }
+            self.scratchpad.dock.editor_focused = false;
+            self.scratchpad.close_zoom();
+            self.focus_requested = true;
+        }
+        self.sync_agent_pad_core(None);
+    }
+
     pub(crate) fn sync_agent_pad_core(&mut self, tx: Option<&mut rune::Tx>) -> bool {
         let terminals = self.terminal_snapshots();
-        let agents = self.scratchpad.agent_lease_sources();
+        let agents = if self.config.agent_integration {
+            self.scratchpad.agent_lease_sources()
+        } else {
+            Vec::new()
+        };
         let focused = self.focused_id();
         let ui_obscured =
             !self.window_focused || !self.pane_unobscured() || self.terminal_composing();

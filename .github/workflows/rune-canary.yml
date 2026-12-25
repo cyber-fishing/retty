@@ -2,8 +2,8 @@ name: Upstream Rune canary & auto-sync
 
 on:
   schedule:
-    # Check anomalyco/rune every 6 hours; exits in ~3s when HEAD matches our pin.
-    - cron: "0 */6 * * *"
+    # Check anomalyco/rune once daily at 22:00 UTC (06:00 CST), staggered after Nightly.
+    - cron: "0 22 * * *"
   workflow_dispatch:
     inputs:
       target_rev:

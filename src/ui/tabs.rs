@@ -1146,6 +1146,7 @@ mod tests {
             }),
             2.0,
         );
+        state.notify_core.step(NotifyEvent::Tick, 3.5);
         assert_eq!(
             signal_badge_for(&state, [2].into_iter()),
             Some(SignalBadge::Error)

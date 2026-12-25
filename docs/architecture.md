@@ -1,6 +1,6 @@
 # Retty 架构与状态约束
 
-本文定义 Retty（当前版本 `1.6.1`，Daemon 协议 `17`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
+本文定义 Retty（当前版本 `1.7.0`，Daemon 协议 `17`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
@@ -190,7 +190,7 @@ stateDiagram-v2
 汇流多源状态信号（Daemon Hook `AgentRunState` + 终端标准 `OSC 7501` / `OSC 9;4` 状态序列 + 终端标准 `OSC 9` / `OSC 777` / `OSC 99` / `BEL` 关注信号），以纯零 I/O 状态机执行边沿去噪通知：
 
 - **不信任终端任意文本**：终端序列仅产出类型化状态或计数，绝不将不可信终端文本直接渲染进桌面悬浮窗（HUD 仅展示受信任的机器名、标签名、已注册 Agent 名与状态徽章）。
-- **边沿触发与多源去重**：仅在非聚焦/后台会话发生 `Working → Blocked/Done/Error` 或新增关注信号时触发；同会话 `2 s` 内若已触发结构化 `Blocked`/`Done`/`Error`，自动吞掉伴随 `BEL` 防双响；全局提示音 `0.8 s` 限频；最多叠放 3 张悬浮卡（优先保留 `Blocked` 卡）；点击悬浮卡唤醒主窗口并直达目标 `(page_id, session_id)`，聚焦或恢复 `Working` 时自动消卡。
+- **边沿触发、Herdr 静止延迟与多源去重**：非聚焦/后台会话发生 `Working → Blocked/Done/Error` 或新增关注信号时先进入待定态（`Pending`）：`Done`/`Bell` 默认等待 **5 秒**（可调为 `0 / 3 / 5 / 10s`），`Blocked`/`Error` 使用 **1 秒**防抖；期间若会话恢复 `Working` 或用户切回该标签，则静默取消不弹窗不响铃。同一次空闲周期内最多提醒一次（`notified_idle_cycle`）；可选仅保留阻塞与报错（`NotifyScope::ImportantOnly`）；同会话 `2 s` 内已有结构化状态时吞掉伴随 `BEL`；全局提示音 `0.8 s` 限频；最多叠放 3 张悬浮卡（优先保留 `Blocked` 卡）；点击悬浮卡唤醒主窗口并直达目标 `(page_id, session_id)`，聚焦或恢复 `Working` 时自动消卡。
 - **影响半径硬上限 `L1`**：只返回 `SyncHud`、`PlayChime`、`FocusSession`、`WakeAfter`，永不触及磁盘或 PTY/网络，由 [`src/notify/`](../src/notify/mod.rs) 薄适配器驱动 Rune 原生悬浮 Overlay（`OverlayInput::Regions` + `KeyPolicy::None`）与纯 Rust 合成轻柔提示音（`rune::AudioOutput`）。
 
 ### 3.5 `RecoveryCore`（[`core/src/recovery.rs`](../core/src/recovery.rs)）

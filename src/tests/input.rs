@@ -2165,3 +2165,111 @@ fn highlighted_and_osc8_file_links_require_confirmation_and_queue_via_retty() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn alt_drag_bypass_drag_dedup_copy_on_select_and_copy_shortcuts() {
+    use rune::{Mods, PhysicalInput};
+
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    let token = "ANTIGRAVITY_COPY_OK";
+    type_text(
+        &mut rt,
+        &format!("printf '\\033[?1002h\\033[?1006h%s\\n' '{token}'"),
+    );
+    rt.key(KeyEvent::from(Key::Enter));
+    assert!(wait(&mut rt, |s| {
+        row_of(s, token).is_some()
+            && s.focused_session().is_some_and(|session| {
+                session.screen().mouse_protocol_mode() == retty_vt::MouseProtocolMode::ButtonMotion
+            })
+    }));
+    let row = row_of(&rt.state, token).unwrap();
+    let (x0, y0) = cell_point(&rt, row, 0);
+    let (x_end, _) = cell_point(&rt, row, token.len() as u16 - 1);
+
+    // 1. Same-cell drag motion deduplicates forwarded SGR drag bytes.
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+    let before = rt.state.focused_session().unwrap().input_version();
+    rt.pointer_down(x0, y0);
+    rt.frame(1.0);
+    let pressed = rt.state.focused_session().unwrap().input_version();
+    assert_ne!(pressed, before);
+    rt.pointer_move(
+        x0 + rt.state.cell_width * 0.1,
+        y0 + rt.state.line_height() * 0.1,
+    );
+    rt.frame(1.05);
+    assert_eq!(
+        rt.state.focused_session().unwrap().input_version(),
+        pressed,
+        "same-cell pixel drag must not flood TUI with duplicate SGR drag reports"
+    );
+    let (x_drag, _) = cell_point(&rt, row, 3);
+    rt.pointer_move(x_drag, y0);
+    rt.frame(1.1);
+    let dragged = rt.state.focused_session().unwrap().input_version();
+    assert_ne!(dragged, pressed);
+    rt.pointer_up(x_drag, y0);
+    rt.frame(1.15);
+    let released = rt.state.focused_session().unwrap().input_version();
+    assert_ne!(released, dragged);
+
+    // 2. Plain Option/Alt + drag bypasses DECSET 1002 mouse reporting and selects natively.
+    rt.physical_input(PhysicalInput::Modifiers(Mods::ALT));
+    rt.pointer_down(x0, y0);
+    rt.pointer_move(x_end, y0);
+    rt.pointer_up(x_end, y0);
+    rt.frame(1.3);
+    assert_eq!(
+        rt.state.focused_session().unwrap().input_version(),
+        released,
+        "Alt/Option+drag must bypass mouse reporting"
+    );
+    assert_eq!(rt.state.selected_text().as_deref(), Some(token));
+
+    // 3. copy_on_select copies immediately on pointer release and emits terminal.copied toast.
+    let lang = rt.state.config.appearance.language.messages();
+    let copied_msg = tr!(@get lang, "terminal.copied");
+    let hint_msg = tr!(@get lang, "terminal.mouseCopyHint");
+
+    rt.state.config.copy_on_select = true;
+    rt.state.selections.clear();
+    rt.state.notice = None;
+    rt.pointer_down(x0, y0);
+    rt.pointer_move(x_end, y0);
+    rt.pointer_up(x_end, y0);
+    rt.frame(1.5);
+    assert_eq!(rt.state.selected_text().as_deref(), Some(token));
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(copied_msg),
+        "copy_on_select must copy and acknowledge on pointer release"
+    );
+
+    // 4. ⇧⌘C prefers active selection, and falls back to full screen when empty.
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+    rt.state.notice = None;
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods::SHIFT,
+    });
+    rt.frame(1.7);
+    assert_eq!(rt.state.notice.as_deref(), Some(copied_msg));
+
+    rt.state.selections.clear();
+    rt.state.notice = None;
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods::SHIFT,
+    });
+    rt.frame(1.9);
+    assert_eq!(rt.state.notice.as_deref(), Some(copied_msg));
+
+    // 5. Empty ⌘C while mouse tracking is active displays terminal.mouseCopyHint.
+    rt.state.notice = None;
+    rt.key(KeyEvent::from(Key::Command('c')));
+    rt.frame(2.1);
+    assert_eq!(rt.state.notice.as_deref(), Some(hint_msg));
+}

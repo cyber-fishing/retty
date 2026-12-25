@@ -18,6 +18,7 @@ pub enum SettingsTab {
     Agent,
     Servers,
     Shortcuts,
+    Help,
 }
 
 pub struct SettingsForm {
@@ -31,10 +32,14 @@ pub struct SettingsForm {
     pub show_tray: bool,
     pub notify_hud: bool,
     pub notify_sound: bool,
+    pub notify_delay_secs: u64,
+    pub notify_scope: crate::core::notify::NotifyScope,
     pub allow_clipboard: bool,
+    pub copy_on_select: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
+    pub agent_integration: bool,
     pub auto_open_scratchpad: bool,
     pub show_network_badge: bool,
     pub auto_rebuild_missing_remote: bool,
@@ -53,10 +58,14 @@ impl SettingsForm {
             || self.show_tray != config.show_tray
             || self.notify_hud != config.notify_hud
             || self.notify_sound != config.notify_sound
+            || self.notify_delay_secs != config.notify_delay_secs
+            || self.notify_scope != config.notify_scope
             || self.allow_clipboard != config.allow_clipboard
+            || self.copy_on_select != config.copy_on_select
             || self.confirm_paste != config.confirm_paste
             || self.auto_receive != config.auto_receive
             || self.auto_check_updates != config.auto_check_updates
+            || self.agent_integration != config.agent_integration
             || self.auto_open_scratchpad != config.auto_open_scratchpad
             || self.show_network_badge != config.show_network_badge
             || self.auto_rebuild_missing_remote != config.auto_rebuild_missing_remote
@@ -308,57 +317,25 @@ impl AppState {
         self.tools_open && matches!(self.drawer_tab, DrawerTab::Connections)
     }
 
-    pub fn session_scope(&self, id: usize) -> Option<crate::scratchpad::SessionScope> {
-        let session = self.session(id)?;
-        let host = self
-            .config
-            .page(&session.page_id)
-            .map(|p| p.machine_id.clone())
-            .unwrap_or_else(|| "local".into());
-        let daemon_id = session.daemon_id().map(|d| d.to_string());
-        let mut scope = crate::scratchpad::SessionScope {
-            session_id: id,
-            host,
-            daemon_id,
-            conversation_key: None,
-        };
-        scope.conversation_key = self
-            .scratchpad
-            .agent_for_scope(&scope)
-            .and_then(|a| a.conversation_key.clone());
-        Some(scope)
-    }
-
-    pub fn focused_scratchpad_scope(&self) -> Option<crate::scratchpad::SessionScope> {
-        self.focused_id().and_then(|id| self.session_scope(id))
-    }
-
-    pub fn registered_scope(&self, id: usize) -> Option<crate::scratchpad::SessionScope> {
-        if !self.session(id)?.alive() {
-            return None;
-        }
-        let scope = self.session_scope(id)?;
-        self.scratchpad.agent_for_scope(&scope)?;
-        Some(scope)
-    }
-
-    pub fn live_scratchpad_scope(&self, id: usize) -> Option<crate::scratchpad::SessionScope> {
-        self.session(id)?.alive().then(|| self.session_scope(id))?
-    }
-
     pub fn scratchpad_available(&self) -> bool {
-        self.focused_id()
-            .and_then(|id| self.session(id))
-            .is_some_and(|s| s.alive())
+        self.config.agent_integration
+            && self
+                .focused_id()
+                .and_then(|id| self.session(id))
+                .is_some_and(|s| s.alive())
     }
 
     pub fn scratchpad_open(&self) -> bool {
-        self.focused_id().is_some_and(|id| {
-            self.scratchpad.is_open(id) && self.session(id).is_some_and(|s| s.alive())
-        })
+        self.config.agent_integration
+            && self.focused_id().is_some_and(|id| {
+                self.scratchpad.is_open(id) && self.session(id).is_some_and(|s| s.alive())
+            })
     }
 
     pub fn scratchpad_unread_for_tab(&self, tab_id: usize) -> usize {
+        if !self.config.agent_integration {
+            return 0;
+        }
         let unread = |id| {
             self.registered_scope(id)
                 .map_or(0, |scope| self.scratchpad.unread_for(&scope))
@@ -697,6 +674,9 @@ impl AppState {
     }
 
     pub fn open_scratchpad(&mut self) {
+        if !self.config.agent_integration {
+            return;
+        }
         self.sync_agent_pad_core(None);
         let Some(scope) = self
             .focused_id()
@@ -917,10 +897,14 @@ impl AppState {
             show_tray: self.config.show_tray,
             notify_hud: self.config.notify_hud,
             notify_sound: self.config.notify_sound,
+            notify_delay_secs: self.config.notify_delay_secs,
+            notify_scope: self.config.notify_scope,
             allow_clipboard: self.config.allow_clipboard,
+            copy_on_select: self.config.copy_on_select,
             confirm_paste: self.config.confirm_paste,
             auto_receive: self.config.auto_receive,
             auto_check_updates: self.config.auto_check_updates,
+            agent_integration: self.config.agent_integration,
             auto_open_scratchpad: self.config.auto_open_scratchpad,
             show_network_badge: self.config.show_network_badge,
             auto_rebuild_missing_remote: self.config.auto_rebuild_missing_remote,
@@ -1101,31 +1085,26 @@ impl AppState {
         self.config.show_tray = form.show_tray;
         self.config.notify_hud = form.notify_hud;
         self.config.notify_sound = form.notify_sound;
+        self.config.notify_delay_secs = form.notify_delay_secs;
+        self.config.notify_scope = form.notify_scope;
         self.config.allow_clipboard = form.allow_clipboard;
+        self.config.copy_on_select = form.copy_on_select;
         self.config.confirm_paste = form.confirm_paste;
         self.config.auto_receive = form.auto_receive;
         self.config.auto_check_updates = form.auto_check_updates;
+        self.config.agent_integration = form.agent_integration;
         self.config.auto_open_scratchpad = form.auto_open_scratchpad;
         let badge_changed = self.config.show_network_badge != form.show_network_badge;
         self.config.show_network_badge = form.show_network_badge;
         self.config.auto_rebuild_missing_remote = form.auto_rebuild_missing_remote;
         self.config.auto_resume_sessions = form.auto_resume_sessions;
         self.config.shortcuts = form.shortcuts.clone();
-        self.scratchpad
-            .core
-            .set_auto_open_on_bind(form.auto_open_scratchpad);
         let default_prefs = crate::config::default_reply_prefs(form.appearance.language.messages());
-        let normalized_prefs = form.reply_prefs.text.replace("\r\n", "\n");
-        let trimmed_prefs = normalized_prefs.trim();
-        self.config.reply_prefs = if trimmed_prefs == default_prefs.trim() {
-            None
-        } else {
-            Some(trimmed_prefs.to_owned())
-        };
-        let effective_prefs = self
-            .config
-            .effective_reply_prefs(self.config.appearance.language.messages());
-        self.scratchpad.set_reply_prefs(effective_prefs);
+        let trimmed_prefs = form.reply_prefs.text.replace("\r\n", "\n");
+        let trimmed_prefs = trimmed_prefs.trim();
+        self.config.reply_prefs =
+            (trimmed_prefs != default_prefs.trim()).then(|| trimmed_prefs.to_owned());
+        self.apply_agent_integration_setting();
         self.forwards
             .set_idle_lease(std::time::Duration::from_secs(lease * 60));
         self.sync_notify_policy();

@@ -72,6 +72,8 @@ fn managed_state() -> (PadDaemon, AppState) {
     });
     let mut cfg = local_config();
     cfg.persist_sessions = true;
+    cfg.agent_integration = true;
+    cfg.auto_open_scratchpad = true;
     cfg.save(&dir.path().join("config.json")).unwrap();
     let connect_sock = sock.clone();
     let connect = || {
@@ -784,6 +786,7 @@ fn reply_prefs_sync_live_to_daemon_and_registered_agent_shows_in_settings_and_ta
 #[test]
 fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
     let mut state = state_with_terminal();
+    state.config.agent_integration = true;
     state
         .scratchpad
         .push_test_agent(crate::scratchpad::RegisteredAgent {
@@ -854,7 +857,9 @@ fn reply_prefs_default_reset_and_registered_agent_warning_render_cleanly() {
 
 #[test]
 fn unregistered_terminal_opens_local_scratchpad_without_agent_unread_badge() {
-    let mut rt = runtime(state_with_terminal());
+    let mut state = state_with_terminal();
+    state.config.agent_integration = true;
+    let mut rt = runtime(state);
     rt.frame(0.);
     let id = rt.state.focused_id().unwrap();
     rt.update(|s, _| {
@@ -1488,6 +1493,8 @@ fn resume_fetches_offline_conversation_beyond_the_live_daemon_window() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = local_config();
     config.persist_sessions = true;
+    config.agent_integration = true;
+    config.auto_open_scratchpad = true;
     config.save(&dir.path().join("config.json")).unwrap();
     let state = AppState::open(dir.path().to_path_buf(), || {
         remote::DaemonLink::connect(daemon.sock.clone())

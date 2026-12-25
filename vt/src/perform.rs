@@ -16,7 +16,7 @@ use crate::capture::RowContents;
 use crate::cell::CONTENT_BYTES;
 use crate::screen::{CursorStyle, Screen, sanitize_grid_wide_chars, sanitize_row_wide_chars};
 
-const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/= \t\r\n";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
 
 pub(crate) struct WrappedScreen<CB: Callbacks> {
@@ -1328,7 +1328,7 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
             }
             [b"52", ty, data] => match (ty.iter().all(|c| CLIPBOARD_SELECTOR.contains(c)), *data) {
                 (true, b"?") => self.callbacks.paste_from_clipboard(&mut self.screen, ty),
-                (true, data) if data.iter().all(|c| BASE64.contains(c)) => {
+                (true, data) if !data.is_empty() && data.iter().all(|c| BASE64.contains(c)) => {
                     self.callbacks.copy_to_clipboard(&mut self.screen, ty, data);
                 }
                 _ => self.callbacks.unhandled_osc(&mut self.screen, params),

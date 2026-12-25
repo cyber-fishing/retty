@@ -569,6 +569,7 @@ struct Request {
     initialize: bool,
     inherit: Option<SessionId>,
     custom_command: Option<(PathBuf, Vec<String>)>,
+    agent_integration: bool,
     pending: Weak<()>,
     waker: SharedWaker,
 }
@@ -628,6 +629,10 @@ impl Request {
                     Vec::new()
                 };
                 env.push(("TERM_PROGRAM".into(), "Retty".into()));
+                env.push((
+                    "RETTY_AGENT_INTEGRATION".into(),
+                    if self.agent_integration { "1" } else { "0" }.into(),
+                ));
                 env.extend(self.page.env.iter().map(|(k, v)| (k.clone(), v.clone())));
                 (None, Vec::new(), env)
             };
@@ -750,6 +755,7 @@ impl AppState {
             initialize,
             inherit,
             custom_command,
+            agent_integration: self.config.agent_integration,
             waker: self.wake.clone(),
         };
         self.session_mut(id)

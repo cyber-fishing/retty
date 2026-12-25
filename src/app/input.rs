@@ -160,6 +160,17 @@ impl AppState {
             && !text.is_empty()
         {
             tx.copy(text);
+            self.acknowledge(tr!("terminal.copied"));
+        }
+    }
+
+    pub fn copy_screen_of(&mut self, id: usize, tx: &mut Tx) {
+        self.activate_terminal(id);
+        if let Some(text) = self.session(id).map(TerminalSession::contents)
+            && !text.is_empty()
+        {
+            tx.copy(text);
+            self.acknowledge(tr!("terminal.copied"));
         }
     }
 
@@ -981,10 +992,7 @@ impl AppState {
                 if alt && !shift && self.request_text(id, Action::Recent(200)) {
                     return true;
                 }
-                if !shift
-                    && !alt
-                    && let Some(sel) = self.selections.get(&id).filter(|sel| !sel.is_empty())
-                {
+                if !alt && let Some(sel) = self.selections.get(&id).filter(|sel| !sel.is_empty()) {
                     let range = sel.range();
                     if let Some(session) = self.session(id)
                         && (range.0.0 < session.top_line()
@@ -995,18 +1003,28 @@ impl AppState {
                     }
                 }
             }
-            let text = if linux_shortcut && !alt {
-                self.selected_text()
-                    .or_else(|| self.focused_session().map(TerminalSession::contents))
-            } else if shift {
-                self.focused_session().map(TerminalSession::contents)
-            } else if alt {
-                self.recent_output(200)
+            let text = if !alt {
+                self.selected_text().or_else(|| {
+                    (linux_shortcut || shift)
+                        .then(|| self.focused_session().map(TerminalSession::contents))
+                        .flatten()
+                })
             } else {
-                self.selected_text()
+                self.recent_output(200)
             };
             match text {
-                Some(text) if !text.is_empty() => tx.copy(text),
+                Some(text) if !text.is_empty() => {
+                    tx.copy(text);
+                    self.acknowledge(tr!("terminal.copied"));
+                }
+                _ if !shift
+                    && !alt
+                    && self.focused_session().is_some_and(|s| {
+                        s.screen().mouse_protocol_mode() != retty_vt::MouseProtocolMode::None
+                    }) =>
+                {
+                    self.acknowledge(tr!("terminal.mouseCopyHint"));
+                }
                 _ => return false,
             }
         } else if event.is_command('a') {

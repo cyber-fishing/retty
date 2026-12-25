@@ -723,17 +723,20 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         } => {
             // The agent in this PTY can always use "$RETTY_CLI" send …,
             // including with a custom socket path or a nonstandard shell.
+            let agent_enabled = crate::skill::env_enables_agent_integration(&env);
             env.push((
                 "RETTY_SOCKET".into(),
                 state.socket.to_string_lossy().into_owned(),
             ));
-            if let Some(skill) = state.skill_path.as_ref() {
-                env.push(("RETTY_SKILL".into(), skill.to_string_lossy().into_owned()));
+            if agent_enabled {
+                if let Some(skill) = state.skill_path.as_ref() {
+                    env.push(("RETTY_SKILL".into(), skill.to_string_lossy().into_owned()));
+                }
+                env.push((
+                    "RETTY_PREFS".into(),
+                    state.prefs.path().to_string_lossy().into_owned(),
+                ));
             }
-            env.push((
-                "RETTY_PREFS".into(),
-                state.prefs.path().to_string_lossy().into_owned(),
-            ));
             if let Some(exe) = state.exe.as_ref() {
                 env.push(("RETTY_CLI".into(), exe.to_string_lossy().into_owned()));
                 if exe.file_name().is_some_and(|name| name == "daemon")
