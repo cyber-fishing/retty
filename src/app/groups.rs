@@ -43,7 +43,7 @@ impl PageView {
         }
     }
 
-    pub(super) fn remove_terminal(&mut self, id: usize) {
+    pub(crate) fn remove_terminal(&mut self, id: usize) {
         let Some(index) = self.tabs.iter().position(|&tab| tab == id) else {
             return;
         };

@@ -1053,7 +1053,7 @@ impl AppState {
                 return false;
             };
             let socket = identity.socket.clone();
-            self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Connected {
+            self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
                 host: machine.id.clone(),
                 machine_name: machine_name.clone(),
                 identity,
@@ -1141,7 +1141,7 @@ impl AppState {
                     return;
                 };
                 let socket = identity.socket.clone();
-                self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Connected {
+                self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
                     host: machine.id.clone(),
                     machine_name: machine_name.clone(),
                     identity,

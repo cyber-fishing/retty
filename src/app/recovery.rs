@@ -190,7 +190,7 @@ impl AppState {
                                     let host = local.id.clone();
                                     let machine_name = local.name.clone();
                                     self.apply_host_lifecycle(
-                                        crate::core::host_lifecycle::HostEvent::Connected {
+                                        crate::core::host_lifecycle::HostEvent::Attach {
                                             host,
                                             machine_name,
                                             identity,

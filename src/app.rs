@@ -178,7 +178,7 @@ pub struct AppState {
     pub(crate) preedit_cursor: Option<usize>,
     /// Terminal that opened the current OS composition. Rune keeps routing that
     /// composition here after focus moves, so a commit must not follow the new pane.
-    ime_owner: Option<usize>,
+    pub(crate) ime_owner: Option<usize>,
     /// The terminal and Rune frame in which the host cleared its marked text.
     ime_finished: Option<(usize, f64)>,
     ime_cancelled: bool,
@@ -203,6 +203,8 @@ pub struct AppState {
     window_height: Option<f32>,
     pub resize_hint: Option<(usize, Option<f64>)>,
     pub confirm_delete: Option<crate::manage::DeleteTarget>,
+    /// Reattaching remote sessions awaiting their first snapshot so offline state seeds silently.
+    pub(crate) reattaching_notify_seed: HashSet<usize>,
     pub main_width: f32,
     pub main_height: f32,
     divider_start: Option<crate::split::DragStart>,
@@ -389,9 +391,7 @@ pub struct TerminalRename {
 }
 
 pub enum SwitchMode {
-    // Sample once when opening the overview. No PTY reads, resizes or repeated
-    // serialization of every background terminal while the user is browsing.
-    Pages(HashMap<String, Vec<String>>),
+    Pages,
     Connect,
 }
 
@@ -512,7 +512,7 @@ impl AppState {
                 daemon_protocol: link.info.as_ref().map(|i| i.protocol),
                 daemon_build: link.info.as_ref().map(|i| i.build.clone()),
             };
-            state.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Connected {
+            state.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
                 host,
                 machine_name,
                 identity,
@@ -621,6 +621,7 @@ impl AppState {
             window_height: None,
             resize_hint: None,
             confirm_delete: None,
+            reattaching_notify_seed: HashSet::new(),
             main_width: 1000.0,
             main_height: 716.0,
             divider_start: None,
@@ -918,6 +919,29 @@ impl AppState {
         })
     }
 
+    pub(crate) fn host_phase(&self, host: &str) -> crate::core::host_lifecycle::HostPhase {
+        use crate::core::host_lifecycle::HostPhase;
+        if self.machine_active(host) {
+            return HostPhase::Attached;
+        }
+        #[cfg(unix)]
+        if self.host_lifecycle.phase(host) == HostPhase::Detached {
+            return HostPhase::Detached;
+        }
+        let has_dormant = self.sessions.iter().any(|s| {
+            matches!(s.status(), crate::terminal::SessionStatus::Dormant)
+                && self
+                    .config
+                    .page(&s.page_id)
+                    .is_some_and(|p| p.machine_id == host)
+        });
+        if has_dormant {
+            HostPhase::Detached
+        } else {
+            HostPhase::Idle
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn apply_host_lifecycle(&mut self, event: crate::core::host_lifecycle::HostEvent) {
         for effect in self.host_lifecycle.step(event) {
@@ -925,7 +949,21 @@ impl AppState {
                 crate::core::host_lifecycle::HostEffect::Watch {
                     generation,
                     force_restart,
+                    reseed_notify,
                 } => {
+                    if reseed_notify {
+                        let host_session_ids: Vec<usize> = self
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                self.config
+                                    .page(&s.page_id)
+                                    .is_some_and(|p| p.machine_id == generation.host)
+                            })
+                            .map(|s| s.id)
+                            .collect();
+                        self.reattaching_notify_seed.extend(host_session_ids);
+                    }
                     self.inbox.watch(
                         &generation.host,
                         &generation.machine_name,
@@ -939,7 +977,8 @@ impl AppState {
                         force_restart,
                     );
                 }
-                crate::core::host_lifecycle::HostEffect::Disconnect { host } => {
+                crate::core::host_lifecycle::HostEffect::Detach { host }
+                | crate::core::host_lifecycle::HostEffect::Kill { host, .. } => {
                     self.inbox.disconnect(&host);
                     self.scratchpad.disconnect(&host);
                 }
@@ -1456,6 +1495,9 @@ impl AppState {
             let title_rev_before = (session.page_id == self.config.active_page_id)
                 .then(|| session.tab_title_revision());
             let (session_changed, session_more) = session.drain_output_within(&mut drain_budget);
+            if session_changed {
+                self.reattaching_notify_seed.remove(&session.id);
+            }
             if let Some(before) = title_rev_before
                 && session.tab_title_revision() != before
             {

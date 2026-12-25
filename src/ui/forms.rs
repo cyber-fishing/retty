@@ -1,4 +1,5 @@
 mod help;
+mod servers;
 mod settings;
 
 use super::*;
@@ -1270,7 +1271,7 @@ pub(super) fn panel(ui: &Ui, state: &AppState, overlays: &mut Vec<El>) -> Option
         ));
     }
     let (icon, width, height) = match &state.panel {
-        Panel::Settings(_) => (&SETTINGS, 622., 630.),
+        Panel::Settings(_) => (&SETTINGS, 700., 650.),
         Panel::Import(_) => (&SERVER, 530., 552.),
         Panel::Machine(f) if f.id.is_none() && !f.advanced => {
             (&SERVER, 530., if f.error.is_some() { 466. } else { 406. })

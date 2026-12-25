@@ -1236,19 +1236,25 @@ fn agent_pad_coverage_guided_explorer_enforces_invariants_and_radius_over_12k_st
 
 fn host_effect_radius(effect: &HostEffect) -> BlastRadius {
     match effect {
-        HostEffect::Watch { .. } | HostEffect::Disconnect { .. } => BlastRadius::L3PtyOrRemote,
+        HostEffect::Watch { .. } | HostEffect::Detach { .. } | HostEffect::Kill { .. } => {
+            BlastRadius::L3PtyOrRemote
+        }
     }
 }
 
 fn host_effect_target(effect: &HostEffect) -> EffectTarget {
     match effect {
         HostEffect::Watch { generation, .. } => EffectTarget::Host(generation.host.clone()),
-        HostEffect::Disconnect { host } => EffectTarget::Host(host.clone()),
+        HostEffect::Detach { host } | HostEffect::Kill { host, .. } => {
+            EffectTarget::Host(host.clone())
+        }
     }
 }
 
 #[test]
 fn host_lifecycle_state_command_blast_radius_matrix() {
+    use super::host_lifecycle::HostPhase;
+
     fn ident(sock: &str, pid: u32, proto: u32, build: &str) -> HostIdentity {
         HostIdentity {
             socket: sock.into(),
@@ -1260,8 +1266,9 @@ fn host_lifecycle_state_command_blast_radius_matrix() {
 
     #[derive(Clone, Copy, Debug)]
     enum HostStateFixture {
-        Disconnected,
-        ConnectedV1,
+        Idle,
+        AttachedV1,
+        Detached,
     }
 
     let h1_id_v1 = ident("/tmp/h1.sock", 100, 15, "1.0.1+p15");
@@ -1272,17 +1279,28 @@ fn host_lifecycle_state_command_blast_radius_matrix() {
     let setup = |fixture: HostStateFixture| {
         let mut core = HostLifecycleCore::new();
         // Sibling host "h2" is always active and must NEVER be touched by "h1" commands.
-        let _ = core.step(HostEvent::Connected {
+        let _ = core.step(HostEvent::Attach {
             host: "h2".into(),
             machine_name: "Sibling".into(),
             identity: h2_id.clone(),
         });
-        if matches!(fixture, HostStateFixture::ConnectedV1) {
-            let _ = core.step(HostEvent::Connected {
-                host: "h1".into(),
-                machine_name: "Target".into(),
-                identity: h1_id_v1.clone(),
-            });
+        match fixture {
+            HostStateFixture::Idle => {}
+            HostStateFixture::AttachedV1 => {
+                let _ = core.step(HostEvent::Attach {
+                    host: "h1".into(),
+                    machine_name: "Target".into(),
+                    identity: h1_id_v1.clone(),
+                });
+            }
+            HostStateFixture::Detached => {
+                let _ = core.step(HostEvent::Attach {
+                    host: "h1".into(),
+                    machine_name: "Target".into(),
+                    identity: h1_id_v1.clone(),
+                });
+                let _ = core.step(HostEvent::Detach { host: "h1".into() });
+            }
         }
         core
     };
@@ -1292,7 +1310,8 @@ fn host_lifecycle_state_command_blast_radius_matrix() {
                ev: HostEvent,
                max_r: BlastRadius|
      -> Vec<HostEffect> {
-        let h2_before = core.generation("h2").cloned();
+        let h2_gen_before = core.generation("h2").cloned();
+        let h2_phase_before = core.phase("h2");
         let fx = core.step(ev);
         let observed = fx
             .iter()
@@ -1312,28 +1331,34 @@ fn host_lifecycle_state_command_blast_radius_matrix() {
         }
         assert_eq!(
             core.generation("h2").cloned(),
-            h2_before,
-            "[{label}] sibling host h2 mutated!"
+            h2_gen_before,
+            "[{label}] sibling host h2 generation mutated!"
+        );
+        assert_eq!(
+            core.phase("h2"),
+            h2_phase_before,
+            "[{label}] sibling host h2 phase mutated!"
         );
         fx
     };
 
     for fixture in [
-        HostStateFixture::Disconnected,
-        HostStateFixture::ConnectedV1,
+        HostStateFixture::Idle,
+        HostStateFixture::AttachedV1,
+        HostStateFixture::Detached,
     ] {
-        // 1. Connected(same identity & name)
+        // 1. Attach(same identity & name)
         {
             let mut core = setup(fixture);
             let prev_gen = core.generation("h1").map(|g| g.generation);
             let expected_r = match fixture {
-                HostStateFixture::Disconnected => BlastRadius::L3PtyOrRemote,
-                HostStateFixture::ConnectedV1 => BlastRadius::L0MemoryOnly,
+                HostStateFixture::AttachedV1 => BlastRadius::L0MemoryOnly,
+                HostStateFixture::Idle | HostStateFixture::Detached => BlastRadius::L3PtyOrRemote,
             };
             let fx = run(
                 &mut core,
-                &format!("{fixture:?}::Connected(same)"),
-                HostEvent::Connected {
+                &format!("{fixture:?}::Attach(same)"),
+                HostEvent::Attach {
                     host: "h1".into(),
                     machine_name: "Target".into(),
                     identity: h1_id_v1.clone(),
@@ -1341,43 +1366,61 @@ fn host_lifecycle_state_command_blast_radius_matrix() {
                 expected_r,
             );
             match fixture {
-                HostStateFixture::Disconnected => {
+                HostStateFixture::Idle => {
                     assert!(matches!(
                         fx.as_slice(),
                         [HostEffect::Watch {
                             force_restart: false,
+                            reseed_notify: false,
                             ..
                         }]
                     ));
-                    assert!(core.generation("h1").is_some());
+                    assert_eq!(core.phase("h1"), HostPhase::Attached);
                 }
-                HostStateFixture::ConnectedV1 => {
+                HostStateFixture::Detached => {
+                    assert!(matches!(
+                        fx.as_slice(),
+                        [HostEffect::Watch {
+                            force_restart: false,
+                            reseed_notify: true,
+                            ..
+                        }]
+                    ));
+                    assert_eq!(core.phase("h1"), HostPhase::Attached);
+                }
+                HostStateFixture::AttachedV1 => {
                     assert!(fx.is_empty());
                     assert_eq!(core.generation("h1").map(|g| g.generation), prev_gen);
                 }
             }
         }
 
-        // 2. Connected(new identity) -> starts/restarts watcher
+        // 2. Attach(new identity) -> starts/restarts watcher
         {
             let mut core = setup(fixture);
             let prev_gen = core.generation("h1").map(|g| g.generation).unwrap_or(0);
             let fx = run(
                 &mut core,
-                &format!("{fixture:?}::Connected(new_identity)"),
-                HostEvent::Connected {
+                &format!("{fixture:?}::Attach(new_identity)"),
+                HostEvent::Attach {
                     host: "h1".into(),
                     machine_name: "Target".into(),
                     identity: h1_id_v2.clone(),
                 },
                 BlastRadius::L3PtyOrRemote,
             );
-            let expect_force = matches!(fixture, HostStateFixture::ConnectedV1);
+            let expect_force = matches!(fixture, HostStateFixture::AttachedV1);
+            let expect_reseed = matches!(fixture, HostStateFixture::Detached);
             assert!(matches!(
                 fx.as_slice(),
-                [HostEffect::Watch { force_restart, .. }] if *force_restart == expect_force
+                [HostEffect::Watch {
+                    force_restart,
+                    reseed_notify,
+                    ..
+                }] if *force_restart == expect_force && *reseed_notify == expect_reseed
             ));
             assert!(core.generation("h1").unwrap().generation > prev_gen);
+            assert_eq!(core.phase("h1"), HostPhase::Attached);
         }
 
         // 3. DaemonUpgraded(same socket path!) -> ALWAYS forces watcher restart & advances generation
@@ -1398,10 +1441,12 @@ fn host_lifecycle_state_command_blast_radius_matrix() {
                 fx.as_slice(),
                 [HostEffect::Watch {
                     force_restart: true,
+                    reseed_notify: false,
                     ..
                 }]
             ));
             assert!(core.generation("h1").unwrap().generation > prev_gen);
+            assert_eq!(core.phase("h1"), HostPhase::Attached);
         }
 
         // 4. RouteSwitched -> ALWAYS forces watcher restart & advances generation
@@ -1422,31 +1467,81 @@ fn host_lifecycle_state_command_blast_radius_matrix() {
                 fx.as_slice(),
                 [HostEffect::Watch {
                     force_restart: true,
+                    reseed_notify: false,
                     ..
                 }]
             ));
             assert!(core.generation("h1").unwrap().generation > prev_gen);
+            assert_eq!(core.phase("h1"), HostPhase::Attached);
         }
 
-        // 5. Disconnected -> L0 when already disconnected, L3 Disconnect when connected
+        // 5. Detach -> L0 when Idle/Detached, L3 Detach when Attached
         {
             let mut core = setup(fixture);
             let expected_r = match fixture {
-                HostStateFixture::Disconnected => BlastRadius::L0MemoryOnly,
-                HostStateFixture::ConnectedV1 => BlastRadius::L3PtyOrRemote,
+                HostStateFixture::AttachedV1 => BlastRadius::L3PtyOrRemote,
+                HostStateFixture::Idle | HostStateFixture::Detached => BlastRadius::L0MemoryOnly,
             };
             let fx = run(
                 &mut core,
-                &format!("{fixture:?}::Disconnected"),
-                HostEvent::Disconnected { host: "h1".into() },
+                &format!("{fixture:?}::Detach"),
+                HostEvent::Detach { host: "h1".into() },
                 expected_r,
             );
             match fixture {
-                HostStateFixture::Disconnected => assert!(fx.is_empty()),
-                HostStateFixture::ConnectedV1 => {
-                    assert_eq!(fx, vec![HostEffect::Disconnect { host: "h1".into() }]);
+                HostStateFixture::AttachedV1 => {
+                    assert_eq!(fx, vec![HostEffect::Detach { host: "h1".into() }]);
+                    assert_eq!(core.phase("h1"), HostPhase::Detached);
+                }
+                HostStateFixture::Idle => {
+                    assert!(fx.is_empty());
+                    assert_eq!(core.phase("h1"), HostPhase::Idle);
+                }
+                HostStateFixture::Detached => {
+                    assert!(fx.is_empty());
+                    assert_eq!(core.phase("h1"), HostPhase::Detached);
                 }
             }
+            assert!(core.generation("h1").is_none());
+        }
+
+        // 6. Kill -> L0 when Idle, L3 Kill(was_attached) when Attached/Detached -> always Idle
+        {
+            let mut core = setup(fixture);
+            let expected_r = match fixture {
+                HostStateFixture::Idle => BlastRadius::L0MemoryOnly,
+                HostStateFixture::AttachedV1 | HostStateFixture::Detached => {
+                    BlastRadius::L3PtyOrRemote
+                }
+            };
+            let fx = run(
+                &mut core,
+                &format!("{fixture:?}::Kill"),
+                HostEvent::Kill { host: "h1".into() },
+                expected_r,
+            );
+            match fixture {
+                HostStateFixture::Idle => assert!(fx.is_empty()),
+                HostStateFixture::AttachedV1 => {
+                    assert_eq!(
+                        fx,
+                        vec![HostEffect::Kill {
+                            host: "h1".into(),
+                            was_attached: true,
+                        }]
+                    );
+                }
+                HostStateFixture::Detached => {
+                    assert_eq!(
+                        fx,
+                        vec![HostEffect::Kill {
+                            host: "h1".into(),
+                            was_attached: false,
+                        }]
+                    );
+                }
+            }
+            assert_eq!(core.phase("h1"), HostPhase::Idle);
             assert!(core.generation("h1").is_none());
         }
     }

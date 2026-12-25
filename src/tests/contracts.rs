@@ -234,14 +234,14 @@ fn shell_host_lifecycle_and_paste_guard_effect_wiring_contracts() {
         daemon_protocol: Some(16),
         daemon_build: Some("1.0.2+p16".into()),
     };
-    rt.state.apply_host_lifecycle(HostEvent::Connected {
+    rt.state.apply_host_lifecycle(HostEvent::Attach {
         host: "h2".into(),
         machine_name: "Sibling".into(),
         identity: h2_id,
     });
     let h2_gen_before = rt.state.host_lifecycle.generation("h2").cloned();
 
-    rt.state.apply_host_lifecycle(HostEvent::Connected {
+    rt.state.apply_host_lifecycle(HostEvent::Attach {
         host: "h1".into(),
         machine_name: "Primary".into(),
         identity: h1_v1,
@@ -261,10 +261,14 @@ fn shell_host_lifecycle_and_paste_guard_effect_wiring_contracts() {
         h2_gen_before
     );
 
-    // Cleanly disconnect h1 without disturbing h2.
+    // Cleanly detach h1 without disturbing h2.
     rt.state
-        .apply_host_lifecycle(HostEvent::Disconnected { host: "h1".into() });
+        .apply_host_lifecycle(HostEvent::Detach { host: "h1".into() });
     assert!(rt.state.host_lifecycle.generation("h1").is_none());
+    assert_eq!(
+        rt.state.host_lifecycle.phase("h1"),
+        crate::core::host_lifecycle::HostPhase::Detached
+    );
     assert_eq!(
         rt.state.host_lifecycle.generation("h2").cloned(),
         h2_gen_before

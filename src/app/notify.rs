@@ -61,6 +61,17 @@ impl AppState {
         self.apply_notify_effects(effects, None);
     }
 
+    /// Silences and purges all active, pending, and archived notifications for one session.
+    pub(crate) fn clear_session_notifications(&mut self, id: usize) {
+        self.reattaching_notify_seed.remove(&id);
+        self.bells_seen.remove(&id);
+        #[cfg(unix)]
+        self.signals_seen.remove(&id);
+        self.notify_center.remove_session(id);
+        self.notify_session_removed(id);
+        self.refresh_notify_hud();
+    }
+
     pub fn dismiss_notification(&mut self, alert_id: u64) {
         self.notify_center.mark_read(alert_id);
         let effects = self
@@ -269,7 +280,7 @@ impl AppState {
         self.refresh_notify_hud();
     }
 
-    fn refresh_notify_hud(&mut self) {
+    pub(crate) fn refresh_notify_hud(&mut self) {
         let dark =
             crate::render::Palette::from_appearance(self.appearance(), self.system_dark.get()).0;
         let lang = self.config.appearance.language.messages();
@@ -302,7 +313,7 @@ impl AppState {
             .unwrap_or_else(|| session.shell_name.clone())
     }
 
-    pub(super) fn poll_notifications(&mut self, clock: f64, tx: &mut Tx) {
+    pub(crate) fn poll_notifications(&mut self, clock: f64, tx: &mut Tx) {
         if self.window_focused
             && let Some(sid) = self.focused_id()
         {
@@ -319,6 +330,7 @@ impl AppState {
         let ids_and_bells: Vec<(usize, u64)> = self
             .sessions
             .iter()
+            .filter(|s| s.alive() && !self.reattaching_notify_seed.contains(&s.id))
             .map(|s| (s.id, s.bell_count()))
             .collect();
         let lang = self.config.appearance.language.messages();

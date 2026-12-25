@@ -1,6 +1,7 @@
 //! Non-blocking machine connections. A shared lock serializes bootstrap and SSH
 //! changes per machine, never on the Rune thread. No input is queued during login.
 mod direct;
+mod disconnect;
 mod net_helper;
 #[cfg(test)]
 mod tests;
@@ -1208,40 +1209,6 @@ impl AppState {
         }
     }
 
-    pub fn disconnect_host(&mut self, host: &str) {
-        self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Disconnected {
-            host: host.to_owned(),
-        });
-        self.cancel_host_recovery(host);
-        self.hosts.discovery.remove(host);
-        self.hosts.route_switches.remove(host);
-        self.hosts.upgrading.remove(host);
-        self.hosts.startup_reconcile.remove(host);
-        self.hosts.entries.remove(host);
-        self.net_ui.invalidate_host(host);
-        self.forwards.close_machine(host);
-        let ids: Vec<usize> = self
-            .sessions
-            .iter()
-            .filter(|session| {
-                session.hosted_remote
-                    && self
-                        .config
-                        .page(&session.page_id)
-                        .is_some_and(|p| p.machine_id == host)
-            })
-            .map(|session| session.id)
-            .collect();
-        for id in ids {
-            self.hosts.cancel(id);
-            self.cancel_recovery(id);
-            if let Some(session) = self.session_mut(id) {
-                session.disconnect(SessionStatus::Dormant);
-            }
-        }
-        self.save();
-    }
-
     pub fn resume_page(&mut self) {
         for id in self.active_view().tabs {
             if self
@@ -1435,7 +1402,7 @@ impl AppState {
             return;
         };
         let identity = self.remote_host_identity(host, discovered.socket);
-        self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Connected {
+        self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
             host: host.to_owned(),
             machine_name: machine.name.clone(),
             identity,
@@ -1475,6 +1442,8 @@ impl AppState {
                 fresh.id = slot.id;
                 fresh.page_id = slot.page_id.clone();
                 slot.reattach(*fresh);
+                self.notify_session_removed(existing_id);
+                self.reattaching_notify_seed.insert(existing_id);
                 if self.focused_id() == Some(existing_id) {
                     self.focus_requested = true;
                 }
@@ -1560,7 +1529,7 @@ impl AppState {
                         Ok(socket) => {
                             let identity = self.remote_host_identity(&host, socket);
                             self.apply_host_lifecycle(
-                                crate::core::host_lifecycle::HostEvent::Connected {
+                                crate::core::host_lifecycle::HostEvent::Attach {
                                     host: host.clone(),
                                     machine_name,
                                     identity,
@@ -1645,6 +1614,8 @@ impl AppState {
                                 self.focus_requested = true;
                             }
                         }
+                        self.notify_session_removed(local_id);
+                        self.reattaching_notify_seed.insert(local_id);
                     }
                     // Also resume any dormant/lost tabs on this host over the newly established tunnel.
                     let pending_tabs: Vec<usize> = self
@@ -1801,13 +1772,11 @@ impl AppState {
                     {
                         let machine_name = machine.name.clone();
                         let identity = self.remote_host_identity(&host, socket);
-                        self.apply_host_lifecycle(
-                            crate::core::host_lifecycle::HostEvent::Connected {
-                                host: host.clone(),
-                                machine_name,
-                                identity,
-                            },
-                        );
+                        self.apply_host_lifecycle(crate::core::host_lifecycle::HostEvent::Attach {
+                            host: host.clone(),
+                            machine_name,
+                            identity,
+                        });
                     }
                     if opened.run_init
                         && let Some(session) = self.session(id)
@@ -1818,10 +1787,13 @@ impl AppState {
                         }
                     }
                     if !created {
-                        // Attached to a surviving remote PTY: never offer a stale reboot resume prompt.
+                        // Attached to a surviving remote PTY: never offer a stale reboot resume prompt
+                        // or replay offline status transitions as fresh alerts.
                         self.pending_resumes.remove(&id);
                         self.auto_thaw_resumes.remove(&id);
                         self.auto_rebuilt_remote.remove(&id);
+                        self.notify_session_removed(id);
+                        self.reattaching_notify_seed.insert(id);
                     } else if self.config.auto_resume_sessions || self.auto_thaw_resumes.remove(&id)
                     {
                         self.run_pending_resume(id);

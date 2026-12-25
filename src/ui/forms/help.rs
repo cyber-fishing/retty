@@ -61,7 +61,7 @@ fn legend_row(ui: &Ui, glyph: El, title: &'static str, desc: &'static str) -> El
 }
 
 fn glyph_dot(color: rune::Color) -> El {
-    el().size(9., 9.).radius(4.5).fill(color)
+    el().size(6., 6.).radius(3.).fill(color)
 }
 
 fn status_glyph(glyph: &'static str, color: rune::Color) -> El {
@@ -180,12 +180,17 @@ pub(super) fn view(ui: &Ui, _state: &AppState) -> El {
         ))
         .child(legend_row(
             ui,
-            row()
+            col()
                 .gap(2.)
-                .center_y()
-                .child(symbol(&PROMPT, 10., ui.body))
-                .child(symbol(&SPLIT, 10., ui.muted))
-                .child(symbol(&DOCUMENT, 10., ui.muted)),
+                .center()
+                .child(
+                    row()
+                        .gap(2.)
+                        .center_y()
+                        .child(symbol(&PROMPT, 9., ui.body))
+                        .child(symbol(&SPLIT, 9., ui.muted)),
+                )
+                .child(symbol(&DOCUMENT, 9., ui.muted)),
             tr!(ui, "help.iconViewsTitle"),
             tr!(ui, "help.iconViewsDesc"),
         ));
@@ -223,13 +228,23 @@ pub(super) fn view(ui: &Ui, _state: &AppState) -> El {
         ))
         .child(legend_row(
             ui,
-            row()
+            col()
                 .gap(3.)
-                .center_y()
-                .child(glyph_dot(ui.online))
-                .child(glyph_dot(ui.warning))
-                .child(glyph_dot(ui.danger))
-                .child(glyph_dot(ui.faint)),
+                .center()
+                .child(
+                    row()
+                        .gap(3.)
+                        .center_y()
+                        .child(glyph_dot(ui.online))
+                        .child(glyph_dot(ui.warning)),
+                )
+                .child(
+                    row()
+                        .gap(3.)
+                        .center_y()
+                        .child(glyph_dot(ui.danger))
+                        .child(glyph_dot(ui.faint)),
+                ),
             tr!(ui, "help.badgeMachineTitle"),
             tr!(ui, "help.badgeMachineDesc"),
         ));
@@ -294,12 +309,33 @@ pub(super) fn view(ui: &Ui, _state: &AppState) -> El {
             tr!(ui, "help.gestureLinkDesc"),
         ));
 
+    let lifecycle_card = section_card(ui, "help-host-lifecycle", tr!(ui, "help.lifecycleTitle"))
+        .child(legend_row(
+            ui,
+            symbol(&LINK, 15., ui.online),
+            tr!(ui, "help.lifecycleAttachTitle"),
+            tr!(ui, "help.lifecycleAttachDesc"),
+        ))
+        .child(legend_row(
+            ui,
+            symbol(&UNPLUG, 15., ui.accent),
+            tr!(ui, "help.lifecycleDetachTitle"),
+            tr!(ui, "help.lifecycleDetachDesc"),
+        ))
+        .child(legend_row(
+            ui,
+            symbol(&TRASH, 15., ui.danger),
+            tr!(ui, "help.lifecycleKillTitle"),
+            tr!(ui, "help.lifecycleKillDesc"),
+        ));
+
     col()
         .key("settings-help-view")
         .w_full()
         .pb(12.)
         .gap(10.)
         .child(docs_card)
+        .child(lifecycle_card)
         .child(workspace_card)
         .child(badges_card)
         .child(network_card)

@@ -596,35 +596,37 @@ fn overview_moves_across_cards_and_returns_to_ungrouped_tabs() {
     let pages = rt.state.config.pages.clone();
     rt.state.collapsed.insert("local".into());
     rt.state.sidebar_open = false;
-    let original = rt.state.focused_id();
+    let original = rt.state.focused_id().unwrap();
     rt.frame(0.);
     rt.frame(0.5);
     let grid = rt.state.grid[0];
     rt.key(Key::Command('k').into());
     rt.frame(1.);
     rt.frame(1.4);
-    assert!(rt.find("page-overview-row-1").is_some());
+    assert!(rt.find("overview-machine-local").is_some());
+    assert!(rt.find(&format!("overview-page-{}", pages[5].id)).is_some());
+    assert!(rt.find(&format!("overview-terminal-{original}")).is_some());
     assert_eq!(rt.state.grid[0], grid);
+    rt.key(Key::Left.into());
+    rt.frame(1.5);
     rt.key(Key::Up.into());
     rt.frame(1.6);
     rt.key(Key::Escape.into());
     rt.frame(1.9);
-    assert_eq!(rt.state.focused_id(), original);
+    assert_eq!(rt.state.focused_id(), Some(original));
     assert!(!rt.state.sidebar_open);
     assert!(rt.state.collapsed.contains("local"));
+
     rt.key(Key::Command('k').into());
     rt.frame(2.);
     rt.frame(2.4);
-    assert!(matches!(
-        &rt.state.panel,
-        app::Panel::Switcher { selected: 5, .. }
-    ));
-    rt.key(Key::Up.into());
-    rt.frame(2.6);
-    assert!(matches!(
-        &rt.state.panel,
-        app::Panel::Switcher { selected: 1, .. }
-    ));
+    // Focused terminal on pages[5] -> Left selects config pages[5], Up x4 selects pages[1].
+    rt.key(Key::Left.into());
+    rt.frame(2.45);
+    for _ in 0..4 {
+        rt.key(Key::Up.into());
+        rt.frame(2.5);
+    }
     rt.key(Key::Enter.into());
     rt.frame(3.);
     rt.frame(3.4);
@@ -637,6 +639,177 @@ fn overview_moves_across_cards_and_returns_to_ungrouped_tabs() {
     assert_eq!(rt.state.focused_id(), root);
     assert_eq!(rt.state.sessions.len(), 6);
     assert_eq!(rt.state.config.pages.len(), 6);
+}
+
+#[test]
+fn overview_horizontal_tree_organizes_machines_configs_and_terminal_titles() {
+    let mut cfg = local_config();
+    let local_machine = cfg.machines[0].clone();
+    let local_root_id = cfg.pages[0].id.clone();
+    let work = config::WorkPage::new("Backend", &local_machine);
+    let work_id = work.id.clone();
+    let remote = config::Machine::ssh("GPU", "gpu.example.invalid");
+    let remote_id = remote.id.clone();
+    let remote_page = config::WorkPage::new("Training", &remote);
+    let remote_page_id = remote_page.id.clone();
+    cfg.pages.push(work);
+    cfg.upsert_machine(remote);
+    cfg.pages.push(remote_page);
+
+    let mut state = AppState::with_config(cfg);
+    state.select_page(&local_root_id);
+    state.add_terminal();
+    state.select_page(&work_id);
+    state.add_terminal();
+    let t1 = state.focused_id().unwrap();
+    state.add_terminal();
+    let t2 = state.focused_id().unwrap();
+    let view = state.pages.get_mut(&work_id).unwrap();
+    view.tab_meta.entry(t1).or_default().title = Some("api-server".into());
+    view.tab_meta.entry(t2).or_default().title = Some("log-tail".into());
+    state.select_page(&local_root_id);
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.state.open_switcher();
+    rt.frame(0.2);
+
+    let m_local = rt.presented("overview-machine-local").unwrap().0;
+    let p_work = rt.presented(&format!("overview-page-{work_id}")).unwrap().0;
+    let t1_rect = rt.presented(&format!("overview-terminal-{t1}")).unwrap().0;
+    assert!(rt.find(&format!("overview-terminal-{t2}")).is_some());
+    assert!(rt.find(&format!("overview-machine-{remote_id}")).is_some());
+    assert!(
+        rt.find(&format!("overview-page-{remote_page_id}"))
+            .is_some()
+    );
+    assert!(
+        m_local[0] < p_work[0] && p_work[0] < t1_rect[0],
+        "expected left-to-right tree order: machine={m_local:?} page={p_work:?} terminal={t1_rect:?}"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some("api-server"))
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some("log-tail"))
+    );
+
+    // Clicking the terminal leaf jumps directly to that (page_id, session_id).
+    let term_wrapper = rt
+        .elements()
+        .iter()
+        .position(|e| e.key.as_deref() == Some(&format!("overview-terminal-{t1}")))
+        .unwrap();
+    let btn_key = rt
+        .elements()
+        .iter()
+        .find(|e| {
+            e.parent == Some(term_wrapper)
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("switch-item-"))
+        })
+        .and_then(|e| e.key.clone())
+        .unwrap();
+    press_button(&mut rt, &btn_key);
+    rt.frame(0.4);
+    assert_eq!(rt.state.active_page_id(), work_id);
+    assert_eq!(rt.state.focused_id(), Some(t1));
+}
+
+#[test]
+fn settings_servers_topology_shows_configured_servers_route_counts_and_relay_structure() {
+    use crate::config::{Machine, RelayRoute, Route, RoutePolicy};
+
+    let mut cfg = local_config();
+    let mut multi = Machine::ssh("Cluster", "10.0.0.10");
+    multi.route_policy = RoutePolicy::Priority;
+    let mut jump_route = Route::new("公网跳板", "203.0.113.9");
+    jump_route.proxy_jump = Some("bastion.example.invalid".into());
+    multi.routes.push(jump_route);
+    let multi_id = multi.id.clone();
+    let multi_routes = multi.all_routes();
+
+    let jump_host = Machine::ssh("Bastion", "bastion.example.invalid");
+    let jump_id = jump_host.id.clone();
+
+    let mut relay_target = Machine::ssh("Intranet", "192.168.10.20");
+    relay_target.unified_routes = true;
+    relay_target.routes.push(Route {
+        id: "r-relay".into(),
+        label: "中继通道".into(),
+        host: "192.168.10.20".into(),
+        user: None,
+        port: None,
+        identity_file: None,
+        proxy_jump: None,
+        relay: Some(RelayRoute {
+            jump_machine_id: Some(jump_id.clone()),
+            server: "bastion.example.invalid:7443".into(),
+            node: "node-a".into(),
+            token: "tok-123".into(),
+        }),
+    });
+    let relay_id = relay_target.id.clone();
+
+    cfg.upsert_machine(multi);
+    cfg.upsert_machine(jump_host);
+    cfg.upsert_machine(relay_target);
+
+    let mut state = AppState::with_config(cfg);
+    state.add_terminal();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.state.open_servers_settings();
+    rt.frame(0.2);
+
+    assert!(rt.find("servers-topology-metrics").is_some());
+    assert!(rt.find("servers-metric-configured").is_some());
+    assert!(rt.find("servers-metric-online").is_some());
+    assert!(rt.find("servers-metric-routes").is_some());
+    assert!(rt.find("servers-metric-indirect").is_some());
+
+    let local_rect = rt.presented("topo-node-local").unwrap().0;
+    let jump_rect = rt.presented(&format!("topo-node-{jump_id}")).unwrap().0;
+    let relay_rect = rt.presented(&format!("topo-node-{relay_id}")).unwrap().0;
+    assert!(rt.find(&format!("topo-node-{multi_id}")).is_some());
+    assert!(
+        local_rect[0] < jump_rect[0] && jump_rect[0] < relay_rect[0],
+        "expected relay hop ordering: local={local_rect:?} jump={jump_rect:?} relay={relay_rect:?}"
+    );
+
+    // Scroll to server directory cards and verify route counts, rows, and policy toggle.
+    rt.update(|_, tx| tx.scroll_into_view(format!("server-routes-count-{multi_id}")));
+    rt.frame(0.3);
+    assert!(
+        rt.find(&format!("server-routes-count-{multi_id}"))
+            .is_some()
+    );
+    for route in &multi_routes {
+        assert!(
+            rt.find(&format!("server-route-{multi_id}-{}", route.id))
+                .is_some()
+        );
+    }
+    rt.update(|_, tx| tx.scroll_into_view(format!("server-route-{relay_id}-r-relay")));
+    rt.frame(0.35);
+    assert!(
+        rt.find(&format!("server-route-{relay_id}-r-relay"))
+            .is_some()
+    );
+
+    rt.update(|_, tx| tx.scroll_into_view(format!("server-route-policy-{multi_id}")));
+    rt.frame(0.4);
+    press_button(&mut rt, &format!("server-route-policy-{multi_id}"));
+    rt.frame(0.45);
+    assert_eq!(
+        rt.state.config.machine(&multi_id).unwrap().route_policy,
+        RoutePolicy::Fastest
+    );
 }
 
 #[cfg(unix)]
@@ -2139,4 +2312,210 @@ fn herdr_settle_delay_quiet_cancels_mid_task_turns_and_respects_scope() {
             .iter()
             .any(|a| a.session_id == t3 && a.kind == AlertKind::Blocked)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
+    use crate::config::{Machine, WorkPage};
+    use crate::core::host_lifecycle::{HostEvent, HostIdentity, HostPhase};
+    use crate::core::notify::{NotifyEvent, SessionActivity, SessionSignalSnapshot};
+
+    let mut cfg = local_config();
+    let local_page_id = cfg.pages[0].id.clone();
+    let machine = Machine::ssh("gpu-box", "ops@gpu-box.invalid");
+    let host_id = machine.id.clone();
+    let page = WorkPage::default_for(&machine);
+    let page_id = page.id.clone();
+    cfg.upsert_machine(machine);
+    cfg.pages.push(page);
+
+    let mut state = AppState::with_config(cfg);
+    // Create the local fallback shell before switching active_page_id to the mock remote host,
+    // so add_terminal() never launches a real SSH task to ops@gpu-box.invalid.
+    state.add_terminal();
+    state.config.active_page_id = page_id.clone();
+    let remote_id = state.next_id;
+    state.next_id += 1;
+    let mut remote_tab = terminal::TerminalSession::pending(
+        remote_id,
+        page_id.clone(),
+        std::path::PathBuf::from("~"),
+        "ssh gpu-box".into(),
+        None,
+    );
+    remote_tab.hosted_remote = true;
+    remote_tab.disconnect(terminal::SessionStatus::Running);
+    state.sessions.push(remote_tab);
+    let view = state.pages.entry(page_id.clone()).or_default();
+    view.tabs = vec![remote_id];
+    view.active = Some(remote_id);
+    state.apply_host_lifecycle(HostEvent::Attach {
+        host: host_id.clone(),
+        machine_name: "gpu-box".into(),
+        identity: HostIdentity {
+            socket: "/tmp/retty-test-gpu.sock".into(),
+            daemon_pid: Some(42),
+            daemon_protocol: Some(retty_daemon::PROTOCOL_VERSION),
+            daemon_build: Some("test".into()),
+        },
+    });
+    assert_eq!(state.host_phase(&host_id), HostPhase::Attached);
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    // 1. Settings -> General no longer hides disconnect semantics behind a global mode toggle;
+    //    Settings -> Servers shows explicit phase badge and distinct Detach / Kill controls.
+    rt.state.open_settings();
+    if let app::Panel::Settings(form) = &mut rt.state.panel {
+        form.tab = crate::manage::SettingsTab::General;
+    }
+    rt.frame(0.1);
+    assert!(rt.find("settings-disconnect-mode").is_none());
+    if let app::Panel::Settings(form) = &mut rt.state.panel {
+        form.tab = crate::manage::SettingsTab::Servers;
+    }
+    rt.frame(0.15);
+    rt.update(|_, tx| tx.scroll_into_view(format!("server-phase-{host_id}")));
+    rt.frame(0.2);
+    assert!(rt.find(&format!("server-phase-{host_id}")).is_some());
+    assert!(rt.find(&format!("detach-server-{host_id}")).is_some());
+    assert!(rt.find(&format!("kill-server-{host_id}")).is_some());
+    rt.state.close_panel();
+
+    // 2. Detach transitions Attached -> Detached, keeps remote tab Dormant, purges & silences
+    //    notifications, and HostLifecycleCore emits reseed_notify=true on reattach.
+    let observe = |rt: &mut Runtime<AppState>, activity: SessionActivity, bell: u64, t: f64| {
+        let fx = rt.state.notify_core.step(
+            NotifyEvent::SessionObserved(SessionSignalSnapshot {
+                session_id: remote_id,
+                page_id: page_id.clone(),
+                machine_name: "gpu-box".into(),
+                tab_title: "train".into(),
+                agent_name: None,
+                activity,
+                bell_count: bell,
+            }),
+            t,
+        );
+        rt.state.apply_notify_effects_for_test(fx);
+    };
+    rt.state.notify_core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: false,
+            focused_session: None,
+        },
+        0.5,
+    );
+    observe(&mut rt, SessionActivity::Working, 0, 1.0);
+    observe(&mut rt, SessionActivity::Blocked, 0, 2.0);
+    let fx_tick = rt.state.notify_core.step(NotifyEvent::Tick, 3.5);
+    rt.state.apply_notify_effects_for_test(fx_tick);
+    assert_eq!(rt.state.notify_core.active_alerts().len(), 1);
+    assert_eq!(rt.state.notify_center.records().len(), 1);
+
+    rt.state.detach_host(&host_id);
+    rt.frame(0.2);
+    assert_eq!(rt.state.host_phase(&host_id), HostPhase::Detached);
+    assert!(matches!(
+        rt.state.session(remote_id).unwrap().status(),
+        terminal::SessionStatus::Dormant
+    ));
+    assert!(rt.state.notify_core.active_alerts().is_empty());
+    assert!(!rt.state.notify_core.has_pending());
+    assert!(rt.state.notify_center.records().is_empty());
+    rt.frame(6.0);
+    assert!(rt.state.notify_core.active_alerts().is_empty());
+    assert!(rt.state.notify_center.records().is_empty());
+
+    // Kill is also valid directly from Detached (and Escape cancels safely).
+    rt.state.open_servers_settings();
+    rt.frame(0.15);
+    rt.update(|_, tx| tx.scroll_into_view(format!("kill-server-{host_id}")));
+    rt.frame(0.2);
+    assert!(rt.find(&format!("connect-server-{host_id}")).is_some());
+    assert!(rt.find(&format!("kill-server-{host_id}")).is_some());
+    press_button(&mut rt, &format!("kill-server-{host_id}"));
+    rt.frame(0.2);
+    assert!(rt.find("remove-prompt").is_some());
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert_eq!(rt.state.host_phase(&host_id), HostPhase::Detached);
+    rt.state.close_panel();
+
+    // Reattach from Detached via HostLifecycleCore automatically populates reattaching_notify_seed.
+    if let Some(slot) = rt.state.session_mut(remote_id) {
+        slot.disconnect(terminal::SessionStatus::Running);
+    }
+    rt.state.apply_host_lifecycle(HostEvent::Attach {
+        host: host_id.clone(),
+        machine_name: "gpu-box".into(),
+        identity: HostIdentity {
+            socket: "/tmp/retty-test-gpu.sock".into(),
+            daemon_pid: Some(42),
+            daemon_protocol: Some(retty_daemon::PROTOCOL_VERSION),
+            daemon_build: Some("test".into()),
+        },
+    });
+    assert!(rt.state.reattaching_notify_seed.contains(&remote_id));
+    rt.update(|s, tx| s.poll_notifications(10.0, tx));
+    assert!(rt.state.notify_core.active_alerts().is_empty());
+    assert!(rt.state.notify_center.records().is_empty());
+
+    // Once first snapshot clears the seed gate, baseline is seeded silently with zero alerts.
+    rt.state.reattaching_notify_seed.remove(&remote_id);
+    observe(&mut rt, SessionActivity::Done, 3, 10.5);
+    let fx_seed = rt.state.notify_core.step(NotifyEvent::Tick, 16.5);
+    rt.state.apply_notify_effects_for_test(fx_seed);
+    assert!(rt.state.notify_core.active_alerts().is_empty());
+    assert!(rt.state.notify_center.records().is_empty());
+
+    // 3. Kill from Attached via sidebar menu opens confirmation modal and clears back to Idle.
+    rt.state.notify_core.step(
+        NotifyEvent::FocusChanged {
+            window_focused: false,
+            focused_session: None,
+        },
+        16.8,
+    );
+    observe(&mut rt, SessionActivity::Working, 3, 17.0);
+    observe(&mut rt, SessionActivity::Blocked, 3, 18.0);
+    let fx_new = rt.state.notify_core.step(NotifyEvent::Tick, 19.5);
+    rt.state.apply_notify_effects_for_test(fx_new);
+    assert_eq!(rt.state.notify_core.active_alerts().len(), 1);
+
+    rt.frame(0.2);
+    press_button(&mut rt, &format!("menu-machine-{host_id}"));
+    rt.frame(0.2);
+    assert!(rt.find(&format!("machine-disconnect-{host_id}")).is_some());
+    assert!(rt.find(&format!("machine-kill-{host_id}")).is_some());
+    press_button(&mut rt, &format!("machine-kill-{host_id}"));
+    rt.frame(0.2);
+    assert!(rt.find("remove-prompt").is_some());
+    assert!(rt.find("confirm-remove").is_some());
+
+    // Escape cancels without removing the session.
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.2);
+    assert!(rt.state.session(remote_id).is_some());
+    assert!(rt.state.confirm_delete.is_none());
+
+    // Confirm removes local tabs/sessions, purges notifications, returns to Idle, falls back to local.
+    rt.state.request_kill_host(&host_id);
+    rt.frame(0.2);
+    press_button(&mut rt, "confirm-remove");
+    rt.frame(0.2);
+    assert_eq!(rt.state.host_phase(&host_id), HostPhase::Idle);
+    assert!(rt.state.session(remote_id).is_none());
+    assert!(
+        rt.state
+            .pages
+            .get(&page_id)
+            .is_none_or(|v| v.tabs.is_empty())
+    );
+    assert!(rt.state.notify_core.active_alerts().is_empty());
+    assert!(rt.state.notify_center.records().is_empty());
+    assert_eq!(rt.state.active_page_id(), local_page_id);
+    assert!(rt.state.focused_id().is_some());
 }
