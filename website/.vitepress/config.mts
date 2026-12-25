@@ -41,11 +41,11 @@ export default defineConfig({
     },
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/cyber-fishing/retty' },
+      { icon: 'github', link: 'https://github.com/isitlive/retty' },
     ],
 
     editLink: {
-      pattern: 'https://github.com/cyber-fishing/retty/edit/main/website/:path',
+      pattern: 'https://github.com/isitlive/retty/edit/main/website/:path',
       text: '在 GitHub 上编辑此页',
     },
   },
@@ -62,7 +62,7 @@ export default defineConfig({
           { text: '使用指南', link: '/guide/workspace' },
           { text: 'Agent 协作', link: '/agents/' },
           { text: '架构与隐私', link: '/architecture' },
-          { text: '下载', link: 'https://github.com/cyber-fishing/retty/releases/latest' },
+          { text: '下载', link: 'https://github.com/isitlive/retty/releases/latest' },
         ],
         sidebar: [
           {
@@ -99,7 +99,7 @@ export default defineConfig({
         langMenuLabel: '切换语言',
         footer: {
           message: 'Rust + Rune 原生 GPU 桌面端 · 协议 16 单文件静态 musl daemon · 零 Electron、零 WebView',
-          copyright: 'Copyright © cyber-fishing/retty',
+          copyright: 'Copyright © isitlive/retty',
         },
       },
     },
@@ -117,7 +117,7 @@ export default defineConfig({
           { text: 'User Guide', link: '/en/guide/workspace' },
           { text: 'AI Agents', link: '/en/agents/' },
           { text: 'Architecture', link: '/en/architecture' },
-          { text: 'Releases', link: 'https://github.com/cyber-fishing/retty/releases/latest' },
+          { text: 'Releases', link: 'https://github.com/isitlive/retty/releases/latest' },
         ],
         sidebar: [
           {
@@ -146,7 +146,7 @@ export default defineConfig({
           },
         ],
         editLink: {
-          pattern: 'https://github.com/cyber-fishing/retty/edit/main/website/:path',
+          pattern: 'https://github.com/isitlive/retty/edit/main/website/:path',
           text: 'Edit this page on GitHub',
         },
         outline: { label: 'On this page', level: [2, 3] },
@@ -154,7 +154,7 @@ export default defineConfig({
         lastUpdated: { text: 'Last updated' },
         footer: {
           message: 'Native Rust + Rune GPU workspace · Protocol 16 static musl daemon · Zero Electron or WebView',
-          copyright: 'Copyright © cyber-fishing/retty',
+          copyright: 'Copyright © isitlive/retty',
         },
       },
     },

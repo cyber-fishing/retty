@@ -42,7 +42,7 @@ class RenderHomebrewCaskTests(unittest.TestCase):
             self.assertIn("must_succeed: false", rb)
             self.assertIn('uninstall quit: "dev.retty.desktop"', rb)
             self.assertIn("Retty.app/Contents/MacOS/retty", rb)
-            self.assertIn("https://cyber-fishing.github.io/retty/", rb)
+            self.assertIn("https://isitlive.github.io/retty/", rb)
             # Ensure none of the deprecated Homebrew 7.x stanzas creep back in.
             self.assertNotIn("verified:", rb)
             self.assertNotIn('">= :monterey"', rb)

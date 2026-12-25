@@ -54,4 +54,4 @@ scripts/test-ssh.sh
 
 验收时在直连和托管窗口各发 17 项通用查询，另以 OSC 7501 作对照。用实际按键核对终端写入 PTY 的字节，用截图像素检查三种图片的 1×/2× 显示、窗口调整、部分滚动、删除与清屏；托管图片测试还重启前端核对重挂。SSH 测试使用隔离的 OpenSSH 服务，逐字节核对键盘标志、浅色背景、换行、回车和括号粘贴；图片快照往返需在同一隔离环境另行验证。
 
-跟踪 [键盘 #4](https://github.com/cyber-fishing/retty/issues/4)、[重排与复制 #5](https://github.com/cyber-fishing/retty/issues/5)、[查询与显示 #6](https://github.com/cyber-fishing/retty/issues/6) 和 [CLI 验收 #7](https://github.com/cyber-fishing/retty/issues/7)。登录后的实际编辑操作仍需在相应 CLI 中验证。
+跟踪 [键盘 #4](https://github.com/isitlive/retty/issues/4)、[重排与复制 #5](https://github.com/isitlive/retty/issues/5)、[查询与显示 #6](https://github.com/isitlive/retty/issues/6) 和 [CLI 验收 #7](https://github.com/isitlive/retty/issues/7)。登录后的实际编辑操作仍需在相应 CLI 中验证。

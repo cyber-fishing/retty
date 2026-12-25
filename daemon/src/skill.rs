@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Canonical repository URL advertised in [`SKILL_MD`] frontmatter.
-pub const REPOSITORY: &str = "https://github.com/cyber-fishing/retty";
+pub const REPOSITORY: &str = "https://github.com/isitlive/retty";
 
 /// Minimal capability tokens advertised when Retty runs in pure terminal mode (`RETTY_AGENT_INTEGRATION=0`).
 pub const BASE_CAPABILITIES: &str = "osc-7501,osc-9-4,osc-notify,notify,send,inbox,mesh,freeze";
@@ -78,7 +78,7 @@ retty_version: "="#,
 protocol: ""#,
     protocol_version!(),
     r#""
-repository: https://github.com/cyber-fishing/retty
+repository: https://github.com/isitlive/retty
 description: >
   Retty terminal workspace protocol (`TERM_PROGRAM=Retty` or `RETTY_SOCKET` set).
   Base file delivery (`retty send`/`inbox`) and cross-machine mesh (`retty peers`/`exec`)

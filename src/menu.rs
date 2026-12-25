@@ -9,7 +9,7 @@ use crate::app::{AppState, Panel};
 use crate::i18n::Language;
 use crate::manage::SettingsTab;
 
-pub const DOCS_URL: &str = "https://cyber-fishing.github.io/retty/";
+pub const DOCS_URL: &str = "https://isitlive.github.io/retty/";
 
 impl AppState {
     pub fn open_help_settings(&mut self) {

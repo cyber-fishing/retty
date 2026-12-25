@@ -69,7 +69,7 @@ class RuneSyncTests(unittest.TestCase):
         title, body = rune_sync.render_issue_markdown(
             pinned=OLD_SHA,
             target=NEW_SHA,
-            run_url="https://github.com/cyber-fishing/retty/actions/runs/1",
+            run_url="https://github.com/isitlive/retty/actions/runs/1",
             prepare_result="success",
             linux_result="failure",
             macos_result="success",
@@ -117,7 +117,7 @@ class RuneSyncTests(unittest.TestCase):
         _, body = rune_sync.render_issue_markdown(
             pinned=OLD_SHA,
             target=NEW_SHA,
-            run_url="https://github.com/cyber-fishing/retty/actions/runs/2",
+            run_url="https://github.com/isitlive/retty/actions/runs/2",
             prepare_result="success",
             linux_result="failure",
             macos_result="success",

@@ -9,9 +9,9 @@
 最省心的方式是通过 Homebrew Cask 或终端一键脚本安装与更新（均在严格校验 SHA-256 后自动处理 quarantine 标记）：
 
 ```bash
-brew install --cask cyber-fishing/tap/retty
+brew install --cask isitlive/tap/retty
 # 或无需 Homebrew：
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
 如果已手动下载并拖入 `/Applications/Retty.app`，核对 `.sha256` 一致后执行：
@@ -113,4 +113,4 @@ retty verify --json
 
 - **远端/本机剪贴板粘贴缓存**：位于 `~/.retty/cache/`（上限 `8 GiB`，超过 24 小时自动清理），可安全手动清空。
 - **桌面端配置目录**：位于 `~/.config/retty`（macOS / Linux）或 `%LOCALAPPDATA%\Retty`（Windows），可通过 `RETTY_CONFIG_DIR` 指定独立隔离目录用于测试或复现问题。
-- 遇到异常请附带 `retty --version`、系统版本与复现步骤前往 [GitHub Issues](https://github.com/cyber-fishing/retty/issues) 反馈。
+- 遇到异常请附带 `retty --version`、系统版本与复现步骤前往 [GitHub Issues](https://github.com/isitlive/retty/issues) 反馈。

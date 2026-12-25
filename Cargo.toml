@@ -5,7 +5,7 @@ version.workspace = true
 edition = "2024"
 rust-version = "1.99"
 description = "Native SSH terminal workspace with automatic daemon deployment, persistent sessions, split panes, and agent file delivery"
-repository = "https://github.com/cyber-fishing/retty"
+repository = "https://github.com/isitlive/retty"
 
 [workspace]
 members = [".", "core", "daemon", "net", "net-helper", "vt"]

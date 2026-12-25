@@ -16,10 +16,10 @@ macOS 发布包当前采用本机临时签名（未经过 Apple Developer 公证
 
 ### 方式一：Homebrew Cask（推荐）
 
-通过官方 Tap [cyber-fishing/homebrew-tap](https://github.com/cyber-fishing/homebrew-tap) 安装，自动校验双架构 SHA-256、安装 `/Applications/Retty.app`、将 `retty` CLI 链接到 `PATH` 并清除校验后的 quarantine 标记：
+通过官方 Tap [isitlive/homebrew-tap](https://github.com/isitlive/homebrew-tap) 安装，自动校验双架构 SHA-256、安装 `/Applications/Retty.app`、将 `retty` CLI 链接到 `PATH` 并清除校验后的 quarantine 标记：
 
 ```bash
-brew install --cask cyber-fishing/tap/retty
+brew install --cask isitlive/tap/retty
 
 # 后续升级
 brew upgrade --cask retty
@@ -33,12 +33,12 @@ brew uninstall --cask retty
 如果没有安装 Homebrew，可直接运行官方公开脚本（安装与后续升级共用同一条命令）：
 
 ```bash
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
-脚本源码公开于 [scripts/install-macos.sh](https://github.com/cyber-fishing/retty/blob/main/scripts/install-macos.sh)，执行过程严格校验：
+脚本源码公开于 [scripts/install-macos.sh](https://github.com/isitlive/retty/blob/main/scripts/install-macos.sh)，执行过程严格校验：
 
-1. 自动识别 `arm64` / `x86_64`，仅通过 HTTPS 请求官方 `cyber-fishing/retty` 最新稳定版（跳过 draft / prerelease）；
+1. 自动识别 `arm64` / `x86_64`，仅通过 HTTPS 请求官方 `isitlive/retty` 最新稳定版（跳过 draft / prerelease）；
 2. 比对已安装的 `Retty.app` 版本，已是最新时直接退出；
 3. 下载 `.dmg` 与 `.sha256`，同时核验本地 SHA-256 摘要与 GitHub API digest；
 4. 检查桌面窗口是否仍在运行（**后台 `retty --daemon` 及其托管的持久 Shell 无需关闭**），校验 `codesign --verify --deep --strict` 后原子替换 `Retty.app`（失败自动回滚）；
@@ -48,18 +48,18 @@ curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
 
 ```bash
 # 预演：只输出将要下载的版本、URL 和目标路径，不写磁盘
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash -s -- --dry-run
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # 安装指定版本
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash -s -- --version v1.7.0
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v1.7.0
 
 # 卸载 Retty.app 与 CLI 软链（不删除配置、草稿本、收发箱或后台 daemon）
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash -s -- --uninstall
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
 ```
 
 ### 手动下载 DMG
 
-前往 [GitHub Releases](https://github.com/cyber-fishing/retty/releases/latest) 下载对应架构的 `.dmg` 与 `.sha256`，校验通过并拖入「应用程序」后，若首次打开提示无法验证开发者，执行：
+前往 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载对应架构的 `.dmg` 与 `.sha256`，校验通过并拖入「应用程序」后，若首次打开提示无法验证开发者，执行：
 
 ```bash
 shasum -a 256 -c Retty-*-arm64.dmg.sha256
@@ -70,7 +70,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ## Linux（DEB 与便携包）
 
-前往 [GitHub Releases](https://github.com/cyber-fishing/retty/releases/latest) 下载对应架构包（`.deb` 同时包含 `/usr/bin/retty`、`/usr/bin/retty-daemon`、`/usr/bin/retty-net-helper` 与桌面入口）：
+前往 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载对应架构包（`.deb` 同时包含 `/usr/bin/retty`、`/usr/bin/retty-daemon`、`/usr/bin/retty-net-helper` 与桌面入口）：
 
 - **Debian / Ubuntu（`.deb`）**：
   ```bash
@@ -87,7 +87,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ## Windows（MSI 与便携 ZIP）
 
-前往 [GitHub Releases](https://github.com/cyber-fishing/retty/releases/latest) 下载：
+前往 [GitHub Releases](https://github.com/isitlive/retty/releases/latest) 下载：
 
 - **当前用户 MSI 安装包（推荐）**：`Retty-<version>-windows-x86_64.msi`，支持覆盖升级与系统「已安装的应用」干净卸载。
 - **便携 ZIP 包**：`Retty-<version>-windows-x86_64.zip`，解压后直接运行 `retty.exe`。
@@ -113,7 +113,7 @@ retty --update
 前置依赖：较新的稳定版 Rust（全工作区锁定 `Cargo.lock`，统一使用 `--locked`）；macOS 需 Xcode Command Line Tools；Linux 打 DEB 包需 `dpkg-dev` 与 `desktop-file-utils`；Windows 打 MSI 包需 Rust MSVC、Windows SDK 与 WiX 3。
 
 ```bash
-git clone https://github.com/cyber-fishing/retty.git
+git clone https://github.com/isitlive/retty.git
 cd retty
 
 # 构建发布包并立即启动（macOS / Linux）

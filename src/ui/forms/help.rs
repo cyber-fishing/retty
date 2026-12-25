@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub const DOCS_URL: &str = "https://cyber-fishing.github.io/retty/";
+pub const DOCS_URL: &str = "https://isitlive.github.io/retty/";
 
 fn section_card(ui: &Ui, key: &'static str, title: &'static str) -> El {
     col()

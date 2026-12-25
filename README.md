@@ -8,7 +8,7 @@
 
 Retty 使用 Rust 与 [Rune](https://github.com/anomalyco/rune) 构建，兼顾原生桌面性能与持久化远程开发体验。通过 SSH 连接服务器时，Retty 会自动识别远端平台并部署或复用单文件静态 `retty-daemon`，无需预装 Rust、root 权限或 systemd 服务。
 
-Linux 原生窗口示例：[在线文档站](https://cyber-fishing.github.io/retty/) · [轻提示与状态图标](docs/screenshots/toast.png) · [页面总览](docs/screenshots/pages.png) · [收发箱](docs/screenshots/transfers.png) · [路线图 Roadmap (#32)](https://github.com/cyber-fishing/retty/issues/32)
+Linux 原生窗口示例：[在线文档站](https://isitlive.github.io/retty/) · [轻提示与状态图标](docs/screenshots/toast.png) · [页面总览](docs/screenshots/pages.png) · [收发箱](docs/screenshots/transfers.png) · [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)
 
 ---
 
@@ -30,14 +30,14 @@ Linux 原生窗口示例：[在线文档站](https://cyber-fishing.github.io/ret
 
 ```sh
 # 方式一：Homebrew Cask（推荐，安装与升级一步到位，自动装好 Retty.app 与 retty CLI）
-brew install --cask cyber-fishing/tap/retty
+brew install --cask isitlive/tap/retty
 # 后续升级：brew upgrade --cask retty
 
 # 方式二：零成本终端一键脚本（HTTPS + SHA-256 校验，免 Gatekeeper 弹窗）
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
-正式版可在 [GitHub Releases](https://github.com/cyber-fishing/retty/releases) 下载，开发期产物可在 [Desktop installers](https://github.com/cyber-fishing/retty/actions/workflows/desktop-packages.yml) Artifacts 获取。每个平台均附带安装包、便携包与 SHA-256 校验文件。
+正式版可在 [GitHub Releases](https://github.com/isitlive/retty/releases) 下载，开发期产物可在 [Desktop installers](https://github.com/isitlive/retty/actions/workflows/desktop-packages.yml) Artifacts 获取。每个平台均附带安装包、便携包与 SHA-256 校验文件。
 
 | 平台 | 架构 | 安装包 | 便携包 | 支持范围 |
 | --- | --- | --- | --- | --- |
@@ -176,8 +176,8 @@ SSH 认证始终交给系统 OpenSSH，Retty 不保存密码；环境变量与�
 
 ## 文档索引
 
-- [在线文档站（中英双语）](https://cyber-fishing.github.io/retty/)：产品理念、安装与更新、工作区指南、远端托管、端口转发与 eBPF/Mesh、Agent 草稿本与架构总览
-- [路线图 Roadmap (#32)](https://github.com/cyber-fishing/retty/issues/32)：通知、统一 Hook 与移动端 Companion、草稿本多媒体、多节点网络、日志与自定义快捷键演进规划
+- [在线文档站（中英双语）](https://isitlive.github.io/retty/)：产品理念、安装与更新、工作区指南、远端托管、端口转发与 eBPF/Mesh、Agent 草稿本与架构总览
+- [路线图 Roadmap (#32)](https://github.com/isitlive/retty/issues/32)：通知、统一 Hook 与移动端 Companion、草稿本多媒体、多节点网络、日志与自定义快捷键演进规划
 - [架构与状态约束](docs/architecture.md)：五节点边界、`src/core/` 零 I/O 状态机、唯一写者矩阵与扩展规范
 - [产品设计](docs/design.md)：对象模型、交互细则与 Agent 接入协议
 - [终端兼容性](docs/terminal-compatibility.md) · [内联图片兼容性](docs/graphics-compatibility.md) · [终端性能复测](docs/terminal-performance.md)

@@ -36,7 +36,7 @@ def write_fixture_repo(root: Path, version: str = "1.7.0") -> None:
     skill_rs.parent.mkdir(parents=True, exist_ok=True)
     skill_rs.write_text(
         'pub const SKILL_MD: &str = concat!(env!("CARGO_PKG_VERSION"), '
-        '"retty_version: protocol: repository: https://github.com/cyber-fishing/retty RETTY_AGENT_INTEGRATION=0");\n',
+        '"retty_version: protocol: repository: https://github.com/isitlive/retty RETTY_AGENT_INTEGRATION=0");\n',
         encoding="utf-8",
     )
     docs = root / "docs"
@@ -63,13 +63,13 @@ def write_mock_cli(path: Path, version: str, *, protocol: int = 17, fm_version: 
     fm_ver = fm_version or version
     md = (
         f'---\nname: retty\nversion: "{fm_ver}"\nretty_version: "={fm_ver}"\n'
-        f'protocol: "{protocol}"\nrepository: https://github.com/cyber-fishing/retty\n---\n# Retty\n'
+        f'protocol: "{protocol}"\nrepository: https://github.com/isitlive/retty\n---\n# Retty\n'
     )
     payload = {
         "version": version,
         "retty_version": f"={version}",
         "protocol": protocol,
-        "repository": "https://github.com/cyber-fishing/retty",
+        "repository": "https://github.com/isitlive/retty",
         "sha256": hashlib.sha256(md.encode("utf-8")).hexdigest(),
         "markdown": md,
     }

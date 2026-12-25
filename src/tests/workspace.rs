@@ -1039,15 +1039,15 @@ fn update_badge_opens_behavior_settings_and_persists_auto_check_toggle() {
     rt.state.updater.status = crate::update::Status::Available(crate::update::AvailableUpdate {
         version: crate::update::Version::parse("0.2.0").unwrap(),
         tag: "v0.2.0".into(),
-        html_url: "https://github.com/cyber-fishing/retty/releases/tag/v0.2.0".into(),
+        html_url: "https://github.com/isitlive/retty/releases/tag/v0.2.0".into(),
         notes: "Auto-update support".into(),
         asset: Some(crate::update::ReleaseAsset {
             name: "retty-linux-x86_64.tar.gz".into(),
             download_url:
-                "https://github.com/cyber-fishing/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz"
+                "https://github.com/isitlive/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz"
                     .into(),
             checksum_url:
-                "https://github.com/cyber-fishing/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz.sha256"
+                "https://github.com/isitlive/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz.sha256"
                     .into(),
             size: 1024,
         }),

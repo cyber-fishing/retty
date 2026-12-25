@@ -22,8 +22,8 @@ use sha2::{Digest, Sha256};
 
 use crate::terminal::{SharedWaker, wake};
 
-pub const RELEASES_PAGE: &str = "https://github.com/cyber-fishing/retty/releases";
-const DEFAULT_LATEST_API: &str = "https://api.github.com/repos/cyber-fishing/retty/releases/latest";
+pub const RELEASES_PAGE: &str = "https://github.com/isitlive/retty/releases";
+const DEFAULT_LATEST_API: &str = "https://api.github.com/repos/isitlive/retty/releases/latest";
 const UPDATE_API_ENV: &str = "RETTY_UPDATE_API_URL";
 
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(5);
@@ -1731,29 +1731,29 @@ mod tests {
     fn parses_release_selects_assets_and_enforces_url_allowlist() {
         let json = br#"{
           "tag_name": "v0.2.0",
-          "html_url": "https://github.com/cyber-fishing/retty/releases/tag/v0.2.0",
+          "html_url": "https://github.com/isitlive/retty/releases/tag/v0.2.0",
           "body": "Fixes and auto-update",
           "draft": false,
           "prerelease": false,
           "assets": [
             {
               "name": "retty-linux-x86_64.tar.gz",
-              "browser_download_url": "https://github.com/cyber-fishing/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz",
+              "browser_download_url": "https://github.com/isitlive/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz",
               "size": 1024
             },
             {
               "name": "retty-linux-x86_64.tar.gz.sha256",
-              "browser_download_url": "https://github.com/cyber-fishing/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz.sha256",
+              "browser_download_url": "https://github.com/isitlive/retty/releases/download/v0.2.0/retty-linux-x86_64.tar.gz.sha256",
               "size": 90
             },
             {
               "name": "retty_0.2.0_amd64.deb",
-              "browser_download_url": "https://github.com/cyber-fishing/retty/releases/download/v0.2.0/retty_0.2.0_amd64.deb",
+              "browser_download_url": "https://github.com/isitlive/retty/releases/download/v0.2.0/retty_0.2.0_amd64.deb",
               "size": 2048
             },
             {
               "name": "SHA256SUMS.txt",
-              "browser_download_url": "https://github.com/cyber-fishing/retty/releases/download/v0.2.0/SHA256SUMS.txt",
+              "browser_download_url": "https://github.com/isitlive/retty/releases/download/v0.2.0/SHA256SUMS.txt",
               "size": 300
             }
           ]
@@ -1817,7 +1817,7 @@ mod tests {
         );
 
         // Rejects non-HTTPS and untrusted hosts.
-        assert!(validate_url("http://github.com/cyber-fishing/retty", None).is_err());
+        assert!(validate_url("http://github.com/isitlive/retty", None).is_err());
         assert!(validate_url("https://evil.example/retty.tar.gz", None).is_err());
         assert!(
             validate_url(

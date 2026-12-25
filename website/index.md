@@ -17,7 +17,7 @@ hero:
       link: /philosophy
     - theme: alt
       text: GitHub Releases
-      link: https://github.com/cyber-fishing/retty/releases/latest
+      link: https://github.com/isitlive/retty/releases/latest
 
 features:
   - title: 零配置远端托管，关窗不掉线
@@ -32,9 +32,9 @@ features:
 
 <div class="retty-install-strip">
   <div class="retty-install-label">macOS 安装与升级（Homebrew Cask 推荐，或零依赖一键脚本 · SHA-256 校验，免 Gatekeeper 弹窗）</div>
-  <pre><code>brew install --cask cyber-fishing/tap/retty
+  <pre><code>brew install --cask isitlive/tap/retty
 # 或不依赖 Homebrew 直接安装 / 原地更新：
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash</code></pre>
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash</code></pre>
 </div>
 
 <div class="vp-doc" style="max-width: 1152px; margin: 0 auto; padding: 0 24px 64px;">

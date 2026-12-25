@@ -9,9 +9,9 @@ macOS releases currently use ad-hoc local signing (unnotarized). Downloading a `
 Install or update via Homebrew Cask or the one-line terminal script (both verify SHA-256 strictly before clearing quarantine):
 
 ```bash
-brew install --cask cyber-fishing/tap/retty
+brew install --cask isitlive/tap/retty
 # Or without Homebrew:
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
 If you already downloaded and dragged `/Applications/Retty.app` manually, verify its `.sha256` file and clear quarantine:
@@ -113,4 +113,4 @@ Verify that:
 
 - **Paste/file cache**: `~/.retty/cache/` (`8 GiB` cap, 24-hour auto-expiry), safe to clear manually.
 - **Desktop config**: `~/.config/retty` (macOS/Linux) or `%LOCALAPPDATA%\Retty` (Windows); set `RETTY_CONFIG_DIR` for an isolated test profile.
-- File bugs with `retty --version`, OS version, and reproduction steps at [GitHub Issues](https://github.com/cyber-fishing/retty/issues).
+- File bugs with `retty --version`, OS version, and reproduction steps at [GitHub Issues](https://github.com/isitlive/retty/issues).

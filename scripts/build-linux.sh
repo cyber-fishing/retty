@@ -61,7 +61,7 @@ Section: utils
 Priority: optional
 Architecture: $arch
 Maintainer: Retty contributors <noreply@github.com>
-Homepage: https://github.com/cyber-fishing/retty
+Homepage: https://github.com/isitlive/retty
 Installed-Size: $(du -sk "$root/usr" | awk '{print $1}')
 Depends: $deps, openssh-client, libxkbcommon0, libfontconfig1, libx11-6, libwayland-client0, libvulkan1
 Recommends: xdg-utils, mesa-vulkan-drivers, rsync

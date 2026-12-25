@@ -17,7 +17,7 @@ hero:
       link: /en/philosophy
     - theme: alt
       text: GitHub Releases
-      link: https://github.com/cyber-fishing/retty/releases/latest
+      link: https://github.com/isitlive/retty/releases/latest
 
 features:
   - title: Zero-config remote daemon, persistent sessions
@@ -32,9 +32,9 @@ features:
 
 <div class="retty-install-strip">
   <div class="retty-install-label">macOS install & upgrade (Homebrew Cask recommended, or zero-dep installer script · SHA-256 verified, no Gatekeeper prompt)</div>
-  <pre><code>brew install --cask cyber-fishing/tap/retty
+  <pre><code>brew install --cask isitlive/tap/retty
 # Or without Homebrew (install or update in place):
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash</code></pre>
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash</code></pre>
 </div>
 
 <div class="vp-doc" style="max-width: 1152px; margin: 0 auto; padding: 0 24px 64px;">

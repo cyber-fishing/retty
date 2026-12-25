@@ -243,16 +243,16 @@ jobs:
             --pattern 'Retty-*-*.dmg.sha256' \
             --dir release-assets
 
-      - name: Render and push Casks/retty.rb to cyber-fishing/homebrew-tap
+      - name: Render and push Casks/retty.rb to isitlive/homebrew-tap
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           RELEASE_TAG: ${{ needs.release.outputs.release_tag }}
         run: |
           if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
-            echo "::warning::HOMEBREW_TAP_TOKEN not configured; skipped instant Homebrew tap push. cyber-fishing/homebrew-tap/.github/workflows/sync-casks.yml will auto-sync within 15 minutes."
+            echo "::warning::HOMEBREW_TAP_TOKEN not configured; skipped instant Homebrew tap push. isitlive/homebrew-tap/.github/workflows/sync-casks.yml will auto-sync within 15 minutes."
             exit 0
           fi
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/cyber-fishing/homebrew-tap.git" tap
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/isitlive/homebrew-tap.git" tap
           mkdir -p tap/Casks
           python3 -I scripts/render_homebrew_cask.py "$RELEASE_TAG" release-assets > tap/Casks/retty.rb
           cd tap

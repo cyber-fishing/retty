@@ -16,10 +16,10 @@ macOS releases currently use ad-hoc local signing (unnotarized). Downloading a `
 
 ### Option 1: Homebrew Cask (Recommended)
 
-Install from the official tap [cyber-fishing/homebrew-tap](https://github.com/cyber-fishing/homebrew-tap). Homebrew verifies the pinned dual-arch SHA-256, installs `/Applications/Retty.app`, links the `retty` CLI onto your `PATH`, and clears quarantine after verification:
+Install from the official tap [isitlive/homebrew-tap](https://github.com/isitlive/homebrew-tap). Homebrew verifies the pinned dual-arch SHA-256, installs `/Applications/Retty.app`, links the `retty` CLI onto your `PATH`, and clears quarantine after verification:
 
 ```bash
-brew install --cask cyber-fishing/tap/retty
+brew install --cask isitlive/tap/retty
 
 # Upgrade later
 brew upgrade --cask retty
@@ -33,12 +33,12 @@ brew uninstall --cask retty
 If you do not use Homebrew, install or update in place with the public script:
 
 ```bash
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 ```
 
-Source: [scripts/install-macos.sh](https://github.com/cyber-fishing/retty/blob/main/scripts/install-macos.sh). The script:
+Source: [scripts/install-macos.sh](https://github.com/isitlive/retty/blob/main/scripts/install-macos.sh). The script:
 
-1. Detects `arm64` vs `x86_64` and queries the official `cyber-fishing/retty` latest stable release over HTTPS (rejecting drafts and prereleases).
+1. Detects `arm64` vs `x86_64` and queries the official `isitlive/retty` latest stable release over HTTPS (rejecting drafts and prereleases).
 2. Skips work if `/Applications/Retty.app` already matches the latest version.
 3. Downloads `.dmg` and `.sha256`, verifying both the SHA-256 sidecar and the GitHub API digest.
 4. Verifies the desktop GUI window is closed (**background `retty --daemon` processes and persistent shells remain untouched**), runs `codesign --verify --deep --strict`, and atomically swaps `Retty.app` with rollback on failure.
@@ -48,18 +48,18 @@ Source: [scripts/install-macos.sh](https://github.com/cyber-fishing/retty/blob/m
 
 ```bash
 # Preview version, URLs, and target paths without writing anything
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash -s -- --dry-run
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # Pin a specific stable tag
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash -s -- --version v1.7.0
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v1.7.0
 
 # Remove Retty.app and CLI symlink (never touches settings, scratchpads, or running daemons)
-curl -fsSL https://cyber-fishing.github.io/retty/install-macos.sh | bash -s -- --uninstall
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
 ```
 
 ### Manual DMG install
 
-Download the matching `.dmg` and `.sha256` from [GitHub Releases](https://github.com/cyber-fishing/retty/releases/latest), verify the checksum, copy `Retty.app` to `/Applications`, and clear quarantine if prompted:
+Download the matching `.dmg` and `.sha256` from [GitHub Releases](https://github.com/isitlive/retty/releases/latest), verify the checksum, copy `Retty.app` to `/Applications`, and clear quarantine if prompted:
 
 ```bash
 shasum -a 256 -c Retty-*-arm64.dmg.sha256
@@ -70,7 +70,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 ## Linux (DEB & Portable Archive)
 
-Download from [GitHub Releases](https://github.com/cyber-fishing/retty/releases/latest) (the `.deb` includes `/usr/bin/retty`, `/usr/bin/retty-daemon`, `/usr/bin/retty-net-helper`, and desktop integration):
+Download from [GitHub Releases](https://github.com/isitlive/retty/releases/latest) (the `.deb` includes `/usr/bin/retty`, `/usr/bin/retty-daemon`, `/usr/bin/retty-net-helper`, and desktop integration):
 
 ```bash
 # Debian / Ubuntu
@@ -86,7 +86,7 @@ tar -xzf retty-linux-x86_64.tar.gz
 
 ## Windows (MSI & Portable ZIP)
 
-Download `Retty-<version>-windows-x86_64.msi` (per-user installer with clean upgrade/uninstall) or `Retty-<version>-windows-x86_64.zip` from [GitHub Releases](https://github.com/cyber-fishing/retty/releases/latest):
+Download `Retty-<version>-windows-x86_64.msi` (per-user installer with clean upgrade/uninstall) or `Retty-<version>-windows-x86_64.zip` from [GitHub Releases](https://github.com/isitlive/retty/releases/latest):
 
 ```powershell
 Get-FileHash .\Retty-1.7.0-windows-x86_64.msi -Algorithm SHA256
@@ -107,7 +107,7 @@ retty --update
 Requires a recent stable Rust toolchain (`--locked` against `Cargo.lock`). macOS needs Xcode Command Line Tools; Linux DEB packaging needs `dpkg-dev` and `desktop-file-utils`; Windows MSI packaging needs Rust MSVC, Windows SDK, and WiX 3.
 
 ```bash
-git clone https://github.com/cyber-fishing/retty.git
+git clone https://github.com/isitlive/retty.git
 cd retty
 
 # Build and launch immediately (macOS / Linux)

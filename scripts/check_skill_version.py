@@ -24,7 +24,7 @@ import subprocess
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
-EXPECTED_REPOSITORY = "https://github.com/cyber-fishing/retty"
+EXPECTED_REPOSITORY = "https://github.com/isitlive/retty"
 MEMBER_CARGO_TOMLS = (
     "Cargo.toml",
     "core/Cargo.toml",

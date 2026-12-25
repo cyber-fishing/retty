@@ -2,7 +2,7 @@
 """Render a Homebrew Cask definition (`Casks/retty.rb`) from release SHA-256 sidecars.
 
 Stdlib-only helper used both locally and by `.github/workflows/desktop-packages.yml`
-to keep `cyber-fishing/homebrew-tap` in sync with GitHub Releases at zero cost.
+to keep `isitlive/homebrew-tap` in sync with GitHub Releases at zero cost.
 
 Usage:
     python3 -I scripts/render_homebrew_cask.py v1.4.0 release-assets/
@@ -35,10 +35,10 @@ def render_cask(version: str, sha_arm64: str, sha_x86_64: str) -> str:
   sha256 arm:   "{sha_arm64}",
          intel: "{sha_x86_64}"
 
-  url "https://github.com/cyber-fishing/retty/releases/download/v#{{version}}/Retty-#{{version}}-#{{arch}}.dmg"
+  url "https://github.com/isitlive/retty/releases/download/v#{{version}}/Retty-#{{version}}-#{{arch}}.dmg"
   name "Retty"
   desc "Native SSH terminal workspace with zero-config static daemon, persistent sessions, and Agent Scratchpad"
-  homepage "https://cyber-fishing.github.io/retty/"
+  homepage "https://isitlive.github.io/retty/"
 
   livecheck do
     url :url
