@@ -53,6 +53,7 @@ impl Daemon {
         cmd.env("RETTY_SOCKET", &self.socket)
             .env("RETTY_CLI", env!("CARGO_BIN_EXE_retty-daemon"))
             .env("TERM_PROGRAM", "Retty")
+            .env_remove("RETTY_AGENT_INTEGRATION")
             .env_remove("RETTY_SESSION_ID");
         if let Some(sid) = session_id {
             cmd.env("RETTY_SESSION_ID", sid.to_string());
@@ -413,6 +414,7 @@ fn daemon_verify_probe_never_mutates_live_bindings_or_named_notes() {
         .env_remove("RETTY_SOCKET")
         .env_remove("RETTY_SESSION_ID")
         .env_remove("TERM_PROGRAM")
+        .env_remove("RETTY_AGENT_INTEGRATION")
         .args(["hook", "turn", "--id", "alpha", "--name", "Alpha"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());

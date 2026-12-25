@@ -307,7 +307,7 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
     #[cfg(not(unix))]
     let route_label: Option<String> = None;
 
-    let (status_color, health_detail) = machine_health_summary(
+    let (mut status_color, mut health_detail) = machine_health_summary(
         ui,
         state,
         machine,
@@ -316,6 +316,16 @@ fn machine_group(ui: &Ui, state: &AppState, machine: &Machine) -> El {
         alive,
         pending,
     );
+    let detached = !machine.is_local()
+        && state.host_phase(&machine.id) == crate::core::host_lifecycle::HostPhase::Detached;
+    if detached {
+        status_color = ui.accent;
+        let phase_label = tr!(ui, "host.phaseDetached");
+        health_detail = Some(match health_detail {
+            Some(detail) => format!("{phase_label} · {detail}"),
+            None => phase_label.to_owned(),
+        });
+    }
 
     let menu_id = id.clone();
     let mut header = button(ui, row())
@@ -510,8 +520,11 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
     list = list.child(heading);
     let mut offline = Vec::new();
     for m in &state.config.machines {
+        let detached = !m.is_local()
+            && state.host_phase(&m.id) == crate::core::host_lifecycle::HostPhase::Detached;
         if m.is_local()
             || state.machine_active(&m.id)
+            || detached
             || state.shared_port(&m.id).is_some()
             || ui.mappings.iter().any(|row| row.machine_id == m.id)
         {
@@ -554,6 +567,7 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
             for m in offline {
                 let id = m.id.clone();
                 let menu_id = id.clone();
+                let more_id = id.clone();
                 let name = m.display_name(ui.messages).to_owned();
                 let help = m.destination().unwrap_or_else(|| name.clone());
                 section = section.child(
@@ -565,10 +579,11 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
                         .w_full()
                         .h(30.)
                         .pl(24.)
-                        .pr(8.)
+                        .pr(6.)
                         .gap(7.)
                         .center_y()
                         .radius(7.)
+                        .hover_group()
                         .on_press(move |s: &mut AppState| s.connect_machine(&id))
                         .on_secondary_press(move |s: &mut AppState, _, _| {
                             s.begin_panel();
@@ -583,7 +598,8 @@ fn machine_list(ui: &Ui, state: &AppState) -> El {
                                 .min_w(0.)
                                 .grow(1.)
                                 .truncate_fade(),
-                        ),
+                        )
+                        .child(more(ui, more_id, true)),
                 );
             }
         }

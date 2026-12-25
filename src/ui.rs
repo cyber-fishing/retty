@@ -5,6 +5,7 @@ mod commands;
 mod confirm;
 mod forms;
 mod freeze;
+mod graph_canvas;
 mod icons;
 #[cfg(unix)]
 mod inbox;

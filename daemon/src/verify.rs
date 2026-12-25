@@ -1181,6 +1181,7 @@ fn run_shell_hook(
             "RETTY_SKILL",
             "RETTY_PREFS",
             "RETTY_CAPABILITIES",
+            "RETTY_AGENT_INTEGRATION",
             "TERM_PROGRAM",
         ] {
             proc.env_remove(key);

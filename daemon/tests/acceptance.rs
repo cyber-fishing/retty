@@ -33,6 +33,7 @@ fn daemon_command() -> Command {
         "RETTY_SKILL",
         "RETTY_CLI",
         "RETTY_CAPABILITIES",
+        "RETTY_AGENT_INTEGRATION",
         "TERM_PROGRAM",
         "TERM_PROGRAM_VERSION",
     ] {
