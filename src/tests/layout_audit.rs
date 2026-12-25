@@ -525,8 +525,93 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                 "gpu-cluster-01.internal.example.invalid",
             );
             gpu.share_network = true;
+            let mut jump_route = config::Route {
+                id: "r-jump".into(),
+                label: "公网跳板线路".into(),
+                host: "gpu-pub.example.invalid".into(),
+                user: Some("ops".into()),
+                port: Some(2222),
+                identity_file: None,
+                proxy_jump: Some("bastion.example.invalid".into()),
+                relay: None,
+            };
+            gpu.routes.push(std::mem::replace(
+                &mut jump_route,
+                config::Route {
+                    id: String::new(),
+                    label: String::new(),
+                    host: String::new(),
+                    user: None,
+                    port: None,
+                    identity_file: None,
+                    proxy_jump: None,
+                    relay: None,
+                },
+            ));
+            let jump_host =
+                config::Machine::ssh("中继跳板机-bastion-01", "bastion.example.invalid");
+            let jump_id = jump_host.id.clone();
+            let mut relay_node = config::Machine::ssh("内网节点-lab-02", "192.168.50.12");
+            relay_node.unified_routes = true;
+            relay_node.routes.push(config::Route {
+                id: "r-relay-audit".into(),
+                label: "安全中继通道".into(),
+                host: "192.168.50.12".into(),
+                user: None,
+                port: None,
+                identity_file: None,
+                proxy_jump: None,
+                relay: Some(config::RelayRoute {
+                    jump_machine_id: Some(jump_id),
+                    server: "bastion.example.invalid:7443".into(),
+                    node: "lab-02".into(),
+                    token: "audit-token".into(),
+                }),
+            });
+            let gpu_page = config::WorkPage::default_for(&gpu);
+            let gpu_page_id = gpu_page.id.clone();
+            let relay_page = config::WorkPage::default_for(&relay_node);
+            let relay_page_id = relay_page.id.clone();
+            let local_machine = cfg.machines[0].clone();
+            let extra_page = config::WorkPage::new("超长配置名称-训练任务监控", &local_machine);
+            let extra_page_id = extra_page.id.clone();
+            cfg.pages.push(extra_page);
+            cfg.pages.push(gpu_page);
+            cfg.pages.push(relay_page);
             cfg.upsert_machine(gpu);
+            cfg.upsert_machine(jump_host);
+            cfg.upsert_machine(relay_node);
             let mut state = AppState::with_config(cfg);
+            let active_gpu_id = state.next_id;
+            state.next_id += 1;
+            let mut active_gpu = terminal::TerminalSession::pending(
+                active_gpu_id,
+                gpu_page_id.clone(),
+                std::path::PathBuf::from("~"),
+                "ssh gpu".into(),
+                None,
+            );
+            active_gpu.hosted_remote = true;
+            active_gpu.disconnect(terminal::SessionStatus::Running);
+            state.sessions.push(active_gpu);
+            let gview = state.pages.entry(gpu_page_id).or_default();
+            gview.tabs.push(active_gpu_id);
+            gview.active = Some(active_gpu_id);
+            let dormant_id = state.next_id;
+            state.next_id += 1;
+            let mut dormant = terminal::TerminalSession::pending(
+                dormant_id,
+                relay_page_id.clone(),
+                std::path::PathBuf::from("~"),
+                "ssh lab-02".into(),
+                None,
+            );
+            dormant.hosted_remote = true;
+            dormant.disconnect(terminal::SessionStatus::Dormant);
+            state.sessions.push(dormant);
+            let rview = state.pages.entry(relay_page_id).or_default();
+            rview.tabs.push(dormant_id);
+            rview.active = Some(dormant_id);
             state.add_terminal();
             let first = state.focused_id().unwrap();
             let page = state.config.active_page_id.clone();
@@ -539,6 +624,17 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                 .or_default()
                 .title = Some("超长中文标签页标题 · https://example.invalid/very/long/path".into());
             state.add_terminal();
+            state.select_page(&extra_page_id);
+            state.add_terminal();
+            let ep_t1 = state.focused_id().unwrap();
+            state.add_terminal();
+            let ep_t2 = state.focused_id().unwrap();
+            let ep_view = state.pages.get_mut(&extra_page_id).unwrap();
+            ep_view.tab_meta.entry(ep_t1).or_default().title =
+                Some("超长终端标题-模型评估服务-01".into());
+            ep_view.tab_meta.entry(ep_t2).or_default().title =
+                Some("超长终端标题-日志采集进程-02".into());
+            state.select_page(&page);
 
             let mut rt = app(AppSpec {
                 setup: Some(setup),
@@ -584,7 +680,15 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             assert_clean_frame(&mut rt, &format!("tools-connections(dark={dark})"), (w, h));
             rt.state.tools_open = false;
 
-            // 4. Settings dialog (all tabs, including Agent, Shortcuts, and Help).
+            // 4. Settings dialog (all tabs, including scrolled cards in Help & General).
+            let help_cards = [
+                "help-docs-card",
+                "help-host-lifecycle",
+                "help-workspace-icons",
+                "help-status-icons",
+                "help-network-icons",
+                "help-gestures-card",
+            ];
             rt.state.open_settings();
             for tab in [
                 manage::SettingsTab::Appearance,
@@ -598,12 +702,43 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                     form.tab = tab;
                 }
                 assert_clean_frame(&mut rt, &format!("settings-{tab:?}(dark={dark})"), (w, h));
+                if tab == manage::SettingsTab::General {
+                    rt.update(|_, tx| tx.scroll_into_view("settings-net-env-vars"));
+                    assert_clean_frame(
+                        &mut rt,
+                        &format!("settings-General-bottom(dark={dark})"),
+                        (w, h),
+                    );
+                } else if tab == manage::SettingsTab::Servers {
+                    for target in [
+                        "servers-topology-diagram",
+                        "servers-connected",
+                        "servers-saved",
+                    ] {
+                        rt.update(|_, tx| tx.scroll_into_view(target));
+                        assert_clean_frame(
+                            &mut rt,
+                            &format!("settings-Servers-{target}(dark={dark})"),
+                            (w, h),
+                        );
+                    }
+                } else if tab == manage::SettingsTab::Help {
+                    for card in help_cards {
+                        rt.update(|_, tx| tx.scroll_into_view(card));
+                        assert_clean_frame(
+                            &mut rt,
+                            &format!("settings-Help-{card}(dark={dark})"),
+                            (w, h),
+                        );
+                    }
+                }
             }
             // Audit English labels on newly added/modified tabs as well.
             rt.state.config.appearance.language = crate::i18n::Language::English;
             for tab in [
                 manage::SettingsTab::General,
                 manage::SettingsTab::Agent,
+                manage::SettingsTab::Servers,
                 manage::SettingsTab::Help,
             ] {
                 if let app::Panel::Settings(form) = &mut rt.state.panel {
@@ -614,6 +749,36 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
                     &format!("settings-{tab:?}-en(dark={dark})"),
                     (w, h),
                 );
+                if tab == manage::SettingsTab::General {
+                    rt.update(|_, tx| tx.scroll_into_view("settings-net-env-vars"));
+                    assert_clean_frame(
+                        &mut rt,
+                        &format!("settings-General-en-bottom(dark={dark})"),
+                        (w, h),
+                    );
+                } else if tab == manage::SettingsTab::Servers {
+                    for target in [
+                        "servers-topology-diagram",
+                        "servers-connected",
+                        "servers-saved",
+                    ] {
+                        rt.update(|_, tx| tx.scroll_into_view(target));
+                        assert_clean_frame(
+                            &mut rt,
+                            &format!("settings-Servers-en-{target}(dark={dark})"),
+                            (w, h),
+                        );
+                    }
+                } else if tab == manage::SettingsTab::Help {
+                    for card in help_cards {
+                        rt.update(|_, tx| tx.scroll_into_view(card));
+                        assert_clean_frame(
+                            &mut rt,
+                            &format!("settings-Help-en-{card}(dark={dark})"),
+                            (w, h),
+                        );
+                    }
+                }
             }
             rt.state.config.appearance.language = crate::i18n::Language::Chinese;
             rt.state.close_panel();

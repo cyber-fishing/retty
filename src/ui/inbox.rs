@@ -319,11 +319,11 @@ fn servers(ui: &Ui, state: &AppState) -> El {
                 entry = entry.child(glyph_button(
                     ui,
                     format!("stop-inbox-{id}"),
-                    tr!(ui, "inbox.disconnect"),
+                    tr!(ui, "inbox.detach"),
                     &CLOSE,
                     move |s, _| {
                         if s.inbox_only(&host) {
-                            s.disconnect_host(&host);
+                            s.detach_host(&host);
                         }
                     },
                 ));

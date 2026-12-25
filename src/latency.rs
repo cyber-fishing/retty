@@ -789,6 +789,28 @@ impl AppState {
         }
         match &self.panel {
             Panel::Machine(form) => targets.extend(Endpoint::draft(form)),
+            Panel::Settings(form) if form.tab == crate::manage::SettingsTab::Servers => {
+                let mut added = 0usize;
+                for machine in &self.config.machines {
+                    if machine.is_local() {
+                        continue;
+                    }
+                    for route in machine.all_routes() {
+                        if added >= 24 {
+                            break;
+                        }
+                        if let Some(endpoint) = Endpoint::route(&route)
+                            && !targets.contains(&endpoint)
+                        {
+                            targets.push(endpoint);
+                            added += 1;
+                        }
+                    }
+                    if added >= 24 {
+                        break;
+                    }
+                }
+            }
             Panel::Switcher {
                 mode: SwitchMode::Connect,
                 query,

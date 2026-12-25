@@ -735,7 +735,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
     };
     let mut menu = col()
         .key("context-menu")
-        .w(207.)
+        .w(232.)
         .px(5.)
         .py(5.)
         .gap(2.)
@@ -773,19 +773,51 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 |s, id, _| s.begin_host_freeze(id),
             ));
         #[cfg(unix)]
-        #[cfg(unix)]
-        if !m.is_local() && m.remote_daemon && state.machine_active(id) {
-            menu = menu
-                .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
-                .child(
-                    item(
-                        format!("machine-disconnect-{id}"),
-                        tr!(ui, "tools.disconnect"),
-                        &UNPLUG,
-                        |s, id, _| s.disconnect_host(id),
+        if !m.is_local() && m.remote_daemon {
+            use crate::core::host_lifecycle::HostPhase;
+            let phase = state.host_phase(id);
+            if phase == HostPhase::Attached {
+                let kill_id = id.clone();
+                let kill_title = tr!(ui, "host.kill");
+                menu = menu
+                    .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                    .child(
+                        item(
+                            format!("machine-disconnect-{id}"),
+                            tr!(ui, "host.detach"),
+                            &UNPLUG,
+                            |s, id, _| s.detach_host(id),
+                        )
+                        .help(tr!(ui, "host.detachHelp")),
                     )
-                    .help(tr!(ui, "tools.disconnectHelp")),
-                );
+                    .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                    .child(
+                        menu_row(format!("machine-kill-{id}"), kill_title)
+                            .help(tr!(ui, "host.killHelp"))
+                            .on_press(move |s: &mut AppState| s.request_kill_host(&kill_id))
+                            .child(symbol(&TRASH, 16., ui.danger))
+                            .child(text(kill_title).font(field_font()).color(ui.danger)),
+                    );
+            } else if phase == HostPhase::Detached {
+                let kill_id = id.clone();
+                let kill_title = tr!(ui, "host.kill");
+                menu = menu
+                    .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                    .child(item(
+                        format!("machine-attach-{id}"),
+                        tr!(ui, "host.reattach"),
+                        &LINK,
+                        |s, id, _| s.connect_machine(id),
+                    ))
+                    .child(el().w_full().h(1.).my(2.).fill(ui.hairline))
+                    .child(
+                        menu_row(format!("machine-kill-{id}"), kill_title)
+                            .help(tr!(ui, "host.killHelp"))
+                            .on_press(move |s: &mut AppState| s.request_kill_host(&kill_id))
+                            .child(symbol(&TRASH, 16., ui.danger))
+                            .child(text(kill_title).font(field_font()).color(ui.danger)),
+                    );
+            }
         }
     } else {
         let page = state.config.page(id)?;

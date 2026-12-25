@@ -10,7 +10,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mu
         SettingsTab::Appearance => appearance(ui, state, form, overlays),
         SettingsTab::General => general(ui, state, form),
         SettingsTab::Agent => agent(ui, state, form),
-        SettingsTab::Servers => servers(ui, state),
+        SettingsTab::Servers => super::servers::view(ui, state),
         SettingsTab::Shortcuts => shortcuts(ui, form),
         SettingsTab::Help => super::help::view(ui, state),
     }
@@ -959,122 +959,7 @@ pub(super) fn open_config(ui: &Ui) -> El {
         .child(text(label).font(label_font(12., 600.)).color(ui.muted))
 }
 
-fn servers(ui: &Ui, state: &AppState) -> El {
-    let mut content = col().w_full().gap(13.).child(
-        row()
-            .gap(9.)
-            .center_y()
-            .w_full()
-            .child(text_button(
-                ui,
-                "add-machine",
-                tr!(ui, "machine.add"),
-                true,
-                |s, _| s.open_machine_form(None),
-            ))
-            .child(text_button(
-                ui,
-                "import-machines",
-                tr!(ui, "import.title"),
-                false,
-                |s, _| s.open_import(),
-            )),
-    );
-    let mut active = col().key("servers-connected").w_full().gap(3.);
-    let mut saved = col().key("servers-saved").w_full().gap(3.);
-    let mut has_active = false;
-    let mut has_saved = false;
-    for machine in &state.config.machines {
-        let id = machine.id.clone();
-        let name = machine.display_name(ui.messages).to_owned();
-        let connected = machine.is_local() || state.machine_active(&machine.id);
-        let main = button(
-            ui,
-            row()
-                .key(format!("server-settings-{id}"))
-                .role("button")
-                .label(name.clone())
-                .w_full()
-                .h(54.)
-                .px(10.)
-                .center_y()
-                .radius(8.)
-                .gap(11.),
-        )
-        .grow(1.)
-        .min_w(0.)
-        .on_press(move |s: &mut AppState| s.open_machine_form(Some(&id)));
-        let mut detail = col().grow(1.).min_w(0.).gap(2.).child(
-            text(name)
-                .font(label_font(13., 650.))
-                .color(ui.foreground)
-                .truncate_fade(),
-        );
-        if let Some(mut dest) = machine.destination()
-            && (dest != machine.name || machine.port.is_some())
-        {
-            if let Some(port) = machine.port {
-                dest.push_str(&format!(":{port}"));
-            }
-            detail = detail.child(
-                text(dest)
-                    .font(label_font(11.5, 500.))
-                    .color(ui.muted)
-                    .truncate_fade(),
-            );
-        }
-        let mut main = main.child(detail);
-        if !machine.is_local() && connected {
-            main = main.child(dot(ui.online).key(format!("machine-online-{}", machine.id)));
-        }
-        main = main
-            .child(symbol(&RIGHT, 15., ui.muted).key(format!("machine-open-icon-{}", machine.id)));
-        let mut row = row().w_full().h(54.).center_y().gap(6.).child(main);
-        if !connected {
-            let connect_id = machine.id.clone();
-            row = row.child(
-                text_button(
-                    ui,
-                    format!("connect-server-{connect_id}"),
-                    tr!(ui, "machine.connect"),
-                    false,
-                    move |s, _| s.connect_from_settings(&connect_id),
-                )
-                .h(28.)
-                .px(10.),
-            );
-        }
-        if connected {
-            active = active.child(row);
-            has_active = true;
-        } else {
-            saved = saved.child(row);
-            has_saved = true;
-        }
-    }
-    content = content.child(divider(ui));
-    if has_active {
-        content = content
-            .child(section_heading(
-                ui,
-                "settings-connected-heading",
-                tr!(ui, "settings.connected"),
-            ))
-            .child(active);
-    }
-    if has_saved {
-        content = content
-            .child(section_heading(
-                ui,
-                "settings-saved-heading",
-                tr!(ui, "settings.savedServers"),
-            ))
-            .child(saved);
-    }
-    content
-}
-
-fn section_heading(ui: &Ui, key: &'static str, label: &'static str) -> El {
+pub(super) fn section_heading(ui: &Ui, key: &'static str, label: &'static str) -> El {
     row()
         .key(key)
         .w_full()

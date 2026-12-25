@@ -920,7 +920,7 @@ fn shell_daemon_edge_osc_confluence_hostile_text_quarantine_and_upgrade_generati
         daemon_protocol: Some(retty_daemon::PROTOCOL_VERSION),
         daemon_build: Some("sibling".into()),
     };
-    rt.state.apply_host_lifecycle(HostEvent::Connected {
+    rt.state.apply_host_lifecycle(HostEvent::Attach {
         host: "h_sib".into(),
         machine_name: "Sibling".into(),
         identity: sib_id,

@@ -8,8 +8,20 @@
 //! subscriptions from an immutable `HostGeneration` makes upgrades, route switches,
 //! and reconnects emit explicit restart effects deterministically.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+/// Explicit three-state lifecycle of a managed host connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HostPhase {
+    /// No active tunnel and no detached background sessions tracked for this host.
+    #[default]
+    Idle,
+    /// Active tunnel and live watchers attached to this host.
+    Attached,
+    /// Detached locally while remote daemon tasks keep running silently in the background.
+    Detached,
+}
 
 /// Immutable daemon endpoint fingerprint for one host connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,8 +43,8 @@ pub struct HostGeneration {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
-    /// A local or remote daemon tunnel is ready (terminal attach, inbox sync, startup).
-    Connected {
+    /// Attach (or reattach from `Detached`) to a local or remote daemon tunnel.
+    Attach {
         host: String,
         machine_name: String,
         identity: HostIdentity,
@@ -49,31 +61,48 @@ pub enum HostEvent {
         machine_name: String,
         identity: HostIdentity,
     },
-    /// The host was disconnected; all watchers for it must stop.
-    Disconnected { host: String },
+    /// Detach locally while keeping remote tasks running silently in the background.
+    Detach { host: String },
+    /// End all remote/dormant tasks, clear tabs and alerts, and return the host to `Idle`.
+    Kill { host: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEffect {
     /// Start or restart `Inbox` and `Scratchpad` watchers for `generation`.
+    /// `reseed_notify` is `true` when reattaching from `Detached` so offline alerts stay silent.
     Watch {
         generation: HostGeneration,
         force_restart: bool,
+        reseed_notify: bool,
     },
-    /// Stop all watchers for `host`.
-    Disconnect { host: String },
+    /// Stop all watchers for `host` while preserving remote daemon tasks.
+    Detach { host: String },
+    /// Stop all watchers for `host` and clear all tasks/tabs/alerts.
+    Kill { host: String, was_attached: bool },
 }
 
 /// Pure, zero-I/O coordinator deriving host watcher subscriptions from `HostGeneration`.
 #[derive(Debug, Default)]
 pub struct HostLifecycleCore {
     active: HashMap<String, HostGeneration>,
+    detached: HashSet<String>,
     next_generation: u64,
 }
 
 impl HostLifecycleCore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn phase(&self, host: &str) -> HostPhase {
+        if self.active.contains_key(host) {
+            HostPhase::Attached
+        } else if self.detached.contains(host) {
+            HostPhase::Detached
+        } else {
+            HostPhase::Idle
+        }
     }
 
     pub fn generation(&self, host: &str) -> Option<&HostGeneration> {
@@ -87,7 +116,7 @@ impl HostLifecycleCore {
 
     pub fn step(&mut self, event: HostEvent) -> Vec<HostEffect> {
         match event {
-            HostEvent::Connected {
+            HostEvent::Attach {
                 host,
                 machine_name,
                 identity,
@@ -98,6 +127,7 @@ impl HostLifecycleCore {
                 {
                     return Vec::new();
                 }
+                let reseed_notify = self.detached.remove(&host);
                 let force_restart = self.active.contains_key(&host);
                 let generation = HostGeneration {
                     host: host.clone(),
@@ -109,6 +139,7 @@ impl HostLifecycleCore {
                 vec![HostEffect::Watch {
                     generation,
                     force_restart,
+                    reseed_notify,
                 }]
             }
             HostEvent::RouteSwitched {
@@ -121,6 +152,7 @@ impl HostLifecycleCore {
                 machine_name,
                 identity,
             } => {
+                self.detached.remove(&host);
                 let generation = HostGeneration {
                     host: host.clone(),
                     machine_name,
@@ -131,11 +163,29 @@ impl HostLifecycleCore {
                 vec![HostEffect::Watch {
                     generation,
                     force_restart: true,
+                    reseed_notify: false,
                 }]
             }
-            HostEvent::Disconnected { host } => {
+            HostEvent::Detach { host } => {
                 if self.active.remove(&host).is_some() {
-                    vec![HostEffect::Disconnect { host }]
+                    self.detached.insert(host.clone());
+                    vec![HostEffect::Detach { host }]
+                } else {
+                    Vec::new()
+                }
+            }
+            HostEvent::Kill { host } => {
+                if self.active.remove(&host).is_some() {
+                    self.detached.remove(&host);
+                    vec![HostEffect::Kill {
+                        host,
+                        was_attached: true,
+                    }]
+                } else if self.detached.remove(&host) {
+                    vec![HostEffect::Kill {
+                        host,
+                        was_attached: false,
+                    }]
                 } else {
                     Vec::new()
                 }
@@ -158,26 +208,28 @@ mod tests {
     }
 
     #[test]
-    fn repeated_connect_with_same_identity_is_idempotent() {
+    fn repeated_attach_with_same_identity_is_idempotent() {
         let mut core = HostLifecycleCore::new();
         let ident = id("/tmp/d.sock", 100, 16, "build-a");
 
-        let fx = core.step(HostEvent::Connected {
+        let fx = core.step(HostEvent::Attach {
             host: "gpu".into(),
             machine_name: "GPU".into(),
             identity: ident.clone(),
         });
+        assert_eq!(core.phase("gpu"), HostPhase::Attached);
         assert_eq!(fx.len(), 1);
         assert!(matches!(
             &fx[0],
             HostEffect::Watch {
                 generation,
                 force_restart: false,
+                reseed_notify: false,
             } if generation.generation == 1
         ));
 
         // Second tab on same host with identical daemon identity emits no redundant Watch.
-        let fx2 = core.step(HostEvent::Connected {
+        let fx2 = core.step(HostEvent::Attach {
             host: "gpu".into(),
             machine_name: "GPU".into(),
             identity: ident,
@@ -188,7 +240,7 @@ mod tests {
     #[test]
     fn daemon_upgrade_on_same_socket_forces_watcher_restart() {
         let mut core = HostLifecycleCore::new();
-        core.step(HostEvent::Connected {
+        core.step(HostEvent::Attach {
             host: "gpu".into(),
             machine_name: "GPU".into(),
             identity: id("/tmp/forwarded.sock", 100, 14, "old-build"),
@@ -206,6 +258,7 @@ mod tests {
             HostEffect::Watch {
                 generation,
                 force_restart: true,
+                reseed_notify: false,
             } if generation.generation == 2
                 && generation.identity.daemon_protocol == Some(16)
                 && generation.identity.socket == std::path::Path::new("/tmp/forwarded.sock")
@@ -213,9 +266,11 @@ mod tests {
     }
 
     #[test]
-    fn route_switch_and_disconnect_advance_and_clear_generations() {
+    fn attach_detach_reattach_and_kill_transitions_match_three_state_model() {
         let mut core = HostLifecycleCore::new();
-        core.step(HostEvent::Connected {
+        assert_eq!(core.phase("gpu"), HostPhase::Idle);
+
+        core.step(HostEvent::Attach {
             host: "gpu".into(),
             machine_name: "GPU".into(),
             identity: id("/tmp/route-a.sock", 100, 16, "build-1"),
@@ -230,12 +285,59 @@ mod tests {
             [HostEffect::Watch {
                 generation,
                 force_restart: true,
+                reseed_notify: false,
             }] if generation.generation == 2
                 && generation.identity.socket == std::path::Path::new("/tmp/route-b.sock")
         ));
 
-        let fx = core.step(HostEvent::Disconnected { host: "gpu".into() });
-        assert_eq!(fx, vec![HostEffect::Disconnect { host: "gpu".into() }]);
+        // Detach transitions Attached -> Detached and keeps remote tasks alive.
+        let fx = core.step(HostEvent::Detach { host: "gpu".into() });
+        assert_eq!(fx, vec![HostEffect::Detach { host: "gpu".into() }]);
+        assert_eq!(core.phase("gpu"), HostPhase::Detached);
         assert!(core.generation("gpu").is_none());
+
+        // Reattaching from Detached emits reseed_notify=true so stale offline alerts stay silent.
+        let fx = core.step(HostEvent::Attach {
+            host: "gpu".into(),
+            machine_name: "GPU".into(),
+            identity: id("/tmp/route-b.sock", 100, 16, "build-1"),
+        });
+        assert!(matches!(
+            fx.as_slice(),
+            [HostEffect::Watch {
+                generation,
+                force_restart: false,
+                reseed_notify: true,
+            }] if generation.generation == 3
+        ));
+        assert_eq!(core.phase("gpu"), HostPhase::Attached);
+
+        // Kill from Attached clears tasks and returns to Idle.
+        let fx = core.step(HostEvent::Kill { host: "gpu".into() });
+        assert_eq!(
+            fx,
+            vec![HostEffect::Kill {
+                host: "gpu".into(),
+                was_attached: true,
+            }]
+        );
+        assert_eq!(core.phase("gpu"), HostPhase::Idle);
+
+        // Kill from Detached also clears dormant tasks and returns to Idle.
+        core.step(HostEvent::Attach {
+            host: "gpu".into(),
+            machine_name: "GPU".into(),
+            identity: id("/tmp/route-b.sock", 100, 16, "build-1"),
+        });
+        core.step(HostEvent::Detach { host: "gpu".into() });
+        let fx = core.step(HostEvent::Kill { host: "gpu".into() });
+        assert_eq!(
+            fx,
+            vec![HostEffect::Kill {
+                host: "gpu".into(),
+                was_attached: false,
+            }]
+        );
+        assert_eq!(core.phase("gpu"), HostPhase::Idle);
     }
 }

@@ -797,7 +797,7 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         connection = connection.child(details);
     }
 
-    let mut actions = row().w_full().center_y().gap(6.);
+    let mut actions = row().w_full().center_y().gap(6.).flex_wrap();
     let mut has_actions = false;
     #[cfg(unix)]
     if let Some(machine) = machine
@@ -806,8 +806,11 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             || state.focused_session().is_none_or(|s| s.hosted_remote))
     {
         let host = machine.id.clone();
+        let alt_host = host.clone();
+        use crate::core::host_lifecycle::HostPhase;
         let id = state.focused_id();
-        let connected = state.hosts.connected(machine_id)
+        let phase = state.host_phase(machine_id);
+        let connected = phase == HostPhase::Attached
             || current
                 && state.focused_session().is_some_and(|s| {
                     s.alive() || matches!(s.status(), crate::terminal::SessionStatus::Connecting(_))
@@ -817,14 +820,16 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
             ui,
             "host-connect",
             if connected {
-                tr!(ui, "tools.disconnect")
+                tr!(ui, "host.detachShort")
+            } else if phase == HostPhase::Detached {
+                tr!(ui, "host.reattach")
             } else {
                 tr!(ui, "terminal.reconnect")
             },
             false,
             move |s, _| {
                 if connected {
-                    s.disconnect_host(&host);
+                    s.detach_host(&host);
                 } else if !current {
                     s.toggle_tools();
                     s.connect_machine(&host);
@@ -839,9 +844,32 @@ fn connections_body(ui: &Ui, state: &AppState) -> El {
         .h(28.)
         .px(10.);
         if connected {
-            btn = btn.help(tr!(ui, "tools.disconnectHelp"));
+            btn = btn.help(tr!(ui, "host.detachHelp"));
         }
         actions = actions.child(btn);
+        if connected || phase == HostPhase::Detached {
+            let kill_btn = button(ui, row())
+                .key("host-kill")
+                .role("button")
+                .label(tr!(ui, "host.kill"))
+                .help(tr!(ui, "host.killHelp"))
+                .h(28.)
+                .px(10.)
+                .gap(5.)
+                .center_y()
+                .radius(7.)
+                .fill(ui.danger.alpha(0.10))
+                .border(1., ui.danger.alpha(0.32))
+                .on_press(move |s: &mut AppState| s.request_kill_host(&alt_host))
+                .child(symbol(&TRASH, 13., ui.danger))
+                .child(
+                    text(tr!(ui, "host.killShort"))
+                        .font(label_font(12., 600.))
+                        .color(ui.danger)
+                        .nowrap(),
+                );
+            actions = actions.child(kill_btn);
+        }
     }
     if endpoint.is_some() {
         has_actions = true;

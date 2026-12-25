@@ -901,10 +901,18 @@ fn ddmin_sentinel_concurrent_remote_staging_never_blocks_sibling_tab() {
 
 #[test]
 fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
+    use crate::host_lifecycle::HostPhase;
+
     let graph = host_lifecycle_graph();
     check_no_dead_ends(&graph).unwrap();
     let hosts = ["h1", "h2", "h3"];
     let steps = walk_steps(1_500);
+
+    let phase_node = |p: HostPhase| match p {
+        HostPhase::Idle => HostNode::Idle,
+        HostPhase::Attached => HostNode::Attached,
+        HostPhase::Detached => HostNode::Detached,
+    };
 
     for seed in walk_seeds(0x4057_0001, 2) {
         let mut rng = Rng::new(seed);
@@ -923,14 +931,10 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
         for step in 0..steps {
             let idx = rng.gen_range(3);
             let host = hosts[idx];
-            let before = if core.generation(host).is_some() {
-                HostNode::Connected
-            } else {
-                HostNode::Disconnected
-            };
+            let before = phase_node(core.phase(host));
             let siblings_before: Vec<_> = (0..3)
                 .filter(|&i| i != idx)
-                .map(|i| (i, core.generation(hosts[i]).cloned()))
+                .map(|i| (i, core.phase(hosts[i]), core.generation(hosts[i]).cloned()))
                 .collect();
             let prev_gen = core.generation(host).map(|g| g.generation);
 
@@ -940,25 +944,14 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
             };
 
             let fx = match edge {
-                HostEdge::Connect => {
-                    if before == HostNode::Disconnected {
-                        core.step(HostEvent::Connected {
-                            host: host.into(),
-                            machine_name: format!("M-{host}"),
-                            identity: ident(idx, ver[idx], route[idx]),
-                        })
-                    } else {
-                        // Illegal edge probe in Connected: same identity must be L0 no-op!
-                        core.step(HostEvent::Connected {
-                            host: host.into(),
-                            machine_name: format!("M-{host}"),
-                            identity: ident(idx, ver[idx], route[idx]),
-                        })
-                    }
-                }
-                HostEdge::ConnectSameIdempotent => {
-                    if before == HostNode::Connected {
-                        core.step(HostEvent::Connected {
+                HostEdge::Attach => core.step(HostEvent::Attach {
+                    host: host.into(),
+                    machine_name: format!("M-{host}"),
+                    identity: ident(idx, ver[idx], route[idx]),
+                }),
+                HostEdge::AttachSameIdempotent => {
+                    if before == HostNode::Attached {
+                        core.step(HostEvent::Attach {
                             host: host.into(),
                             machine_name: format!("M-{host}"),
                             identity: ident(idx, ver[idx], route[idx]),
@@ -967,10 +960,10 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
                         Vec::new()
                     }
                 }
-                HostEdge::ConnectNewIdentity => {
-                    if before == HostNode::Connected {
+                HostEdge::AttachNewIdentity => {
+                    if before == HostNode::Attached {
                         ver[idx] += 1;
-                        core.step(HostEvent::Connected {
+                        core.step(HostEvent::Attach {
                             host: host.into(),
                             machine_name: format!("M-{host}"),
                             identity: ident(idx, ver[idx], route[idx]),
@@ -980,7 +973,7 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
                     }
                 }
                 HostEdge::DaemonUpgradedSameSocket => {
-                    if before == HostNode::Connected {
+                    if before == HostNode::Attached {
                         ver[idx] += 1;
                         core.step(HostEvent::DaemonUpgraded {
                             host: host.into(),
@@ -992,7 +985,7 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
                     }
                 }
                 HostEdge::RouteSwitched => {
-                    if before == HostNode::Connected {
+                    if before == HostNode::Attached {
                         route[idx] += 1;
                         core.step(HostEvent::RouteSwitched {
                             host: host.into(),
@@ -1003,14 +996,11 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
                         Vec::new()
                     }
                 }
-                HostEdge::Disconnect => core.step(HostEvent::Disconnected { host: host.into() }),
+                HostEdge::Detach => core.step(HostEvent::Detach { host: host.into() }),
+                HostEdge::Kill => core.step(HostEvent::Kill { host: host.into() }),
             };
 
-            let after = if core.generation(host).is_some() {
-                HostNode::Connected
-            } else {
-                HostNode::Disconnected
-            };
+            let after = phase_node(core.phase(host));
 
             match choice {
                 WalkChoice::Legal { expected_to, .. } => {
@@ -1018,6 +1008,26 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
                         after, expected_to,
                         "seed={seed} step={step}: {before:?} --{edge:?}--> expected {expected_to:?}, got {after:?}"
                     );
+                    if before == HostNode::Detached && edge == HostEdge::Attach {
+                        assert!(matches!(
+                            fx.as_slice(),
+                            [HostEffect::Watch {
+                                force_restart: false,
+                                reseed_notify: true,
+                                ..
+                            }]
+                        ));
+                    }
+                    if before == HostNode::Idle && edge == HostEdge::Attach {
+                        assert!(matches!(
+                            fx.as_slice(),
+                            [HostEffect::Watch {
+                                force_restart: false,
+                                reseed_notify: false,
+                                ..
+                            }]
+                        ));
+                    }
                     if matches!(
                         edge,
                         HostEdge::DaemonUpgradedSameSocket | HostEdge::RouteSwitched
@@ -1026,13 +1036,26 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
                             fx.as_slice(),
                             [HostEffect::Watch {
                                 force_restart: true,
+                                reseed_notify: false,
                                 ..
                             }]
                         ));
                         assert!(core.generation(host).unwrap().generation > prev_gen.unwrap_or(0));
                     }
-                    if edge == HostEdge::ConnectSameIdempotent {
+                    if edge == HostEdge::AttachSameIdempotent {
                         assert!(fx.is_empty());
+                    }
+                    if edge == HostEdge::Detach {
+                        assert_eq!(fx, vec![HostEffect::Detach { host: host.into() }]);
+                    }
+                    if edge == HostEdge::Kill {
+                        assert_eq!(
+                            fx,
+                            vec![HostEffect::Kill {
+                                host: host.into(),
+                                was_attached: before == HostNode::Attached,
+                            }]
+                        );
                     }
                 }
                 WalkChoice::Illegal { .. } => {
@@ -1044,7 +1067,13 @@ fn host_lifecycle_coverage_guided_graph_walk_3_hosts() {
                 }
             }
 
-            for (sib_i, sib_before) in siblings_before {
+            for (sib_i, sib_phase, sib_before) in siblings_before {
+                assert_eq!(
+                    core.phase(hosts[sib_i]),
+                    sib_phase,
+                    "seed={seed} step={step}: host {host} mutated sibling {} phase",
+                    hosts[sib_i]
+                );
                 assert_eq!(
                     core.generation(hosts[sib_i]).cloned(),
                     sib_before,

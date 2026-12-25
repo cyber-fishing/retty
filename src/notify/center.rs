@@ -132,6 +132,12 @@ impl NotificationCenter {
         changed
     }
 
+    pub fn remove_session(&mut self, session_id: usize) -> bool {
+        let before = self.records.len();
+        self.records.retain(|r| r.session_id != session_id);
+        self.records.len() != before
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.records.len();
         self.records.retain(|r| r.id != id);
@@ -195,6 +201,9 @@ mod tests {
 
         assert!(center.remove(3));
         assert_eq!(center.records().len(), 4);
+        assert!(center.remove_session(2));
+        assert_eq!(center.records().len(), 3);
+        assert!(!center.remove_session(2));
         assert!(center.clear());
         assert!(center.records().is_empty());
     }

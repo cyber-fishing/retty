@@ -379,27 +379,30 @@ pub fn agent_pad_delivery_graph() -> GraphSpec<DeliveryNode, DeliveryEdge> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HostNode {
-    Disconnected,
-    Connected,
+    Idle,
+    Attached,
+    Detached,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HostEdge {
-    Connect,
-    ConnectSameIdempotent,
-    ConnectNewIdentity,
+    Attach,
+    AttachSameIdempotent,
+    AttachNewIdentity,
     DaemonUpgradedSameSocket,
     RouteSwitched,
-    Disconnect,
+    Detach,
+    Kill,
 }
 
-pub const ALL_HOST_EDGES: [HostEdge; 6] = [
-    HostEdge::Connect,
-    HostEdge::ConnectSameIdempotent,
-    HostEdge::ConnectNewIdentity,
+pub const ALL_HOST_EDGES: [HostEdge; 7] = [
+    HostEdge::Attach,
+    HostEdge::AttachSameIdempotent,
+    HostEdge::AttachNewIdentity,
     HostEdge::DaemonUpgradedSameSocket,
     HostEdge::RouteSwitched,
-    HostEdge::Disconnect,
+    HostEdge::Detach,
+    HostEdge::Kill,
 ];
 
 pub fn host_lifecycle_graph() -> GraphSpec<HostNode, HostEdge> {
@@ -407,8 +410,8 @@ pub fn host_lifecycle_graph() -> GraphSpec<HostNode, HostEdge> {
         name: "HostLifecycle",
         nodes: vec![
             NodeSpec {
-                node: HostNode::Disconnected,
-                label: "Disconnected",
+                node: HostNode::Idle,
+                label: "Idle",
                 allowed_writes: &[StoreKind::RemoteNetwork],
                 forbidden_writes: &[
                     StoreKind::DeskConfig,
@@ -417,8 +420,18 @@ pub fn host_lifecycle_graph() -> GraphSpec<HostNode, HostEdge> {
                 ],
             },
             NodeSpec {
-                node: HostNode::Connected,
-                label: "Connected",
+                node: HostNode::Attached,
+                label: "Attached",
+                allowed_writes: &[StoreKind::RemoteNetwork],
+                forbidden_writes: &[
+                    StoreKind::DeskConfig,
+                    StoreKind::DeskScratchpadArchive,
+                    StoreKind::PtyBytes,
+                ],
+            },
+            NodeSpec {
+                node: HostNode::Detached,
+                label: "Detached",
                 allowed_writes: &[StoreKind::RemoteNetwork],
                 forbidden_writes: &[
                     StoreKind::DeskConfig,
@@ -429,45 +442,66 @@ pub fn host_lifecycle_graph() -> GraphSpec<HostNode, HostEdge> {
         ],
         edges: vec![
             EdgeSpec {
-                from: HostNode::Disconnected,
-                edge: HostEdge::Connect,
-                label: "Connected -> Watch(gen+1, force=false)",
-                to: HostNode::Connected,
+                from: HostNode::Idle,
+                edge: HostEdge::Attach,
+                label: "Attach -> Watch(gen+1, force=false, reseed=false)",
+                to: HostNode::Attached,
                 is_fault: false,
             },
             EdgeSpec {
-                from: HostNode::Connected,
-                edge: HostEdge::ConnectSameIdempotent,
-                label: "Connected(same identity) -> L0 no-op",
-                to: HostNode::Connected,
+                from: HostNode::Attached,
+                edge: HostEdge::AttachSameIdempotent,
+                label: "Attach(same identity) -> L0 no-op",
+                to: HostNode::Attached,
                 is_fault: false,
             },
             EdgeSpec {
-                from: HostNode::Connected,
-                edge: HostEdge::ConnectNewIdentity,
-                label: "Connected(new identity) -> Watch(gen+1, force=true)",
-                to: HostNode::Connected,
+                from: HostNode::Attached,
+                edge: HostEdge::AttachNewIdentity,
+                label: "Attach(new identity) -> Watch(gen+1, force=true)",
+                to: HostNode::Attached,
                 is_fault: false,
             },
             EdgeSpec {
-                from: HostNode::Connected,
+                from: HostNode::Attached,
                 edge: HostEdge::DaemonUpgradedSameSocket,
                 label: "DaemonUpgraded(same socket) -> Watch(gen+1, force=true)",
-                to: HostNode::Connected,
+                to: HostNode::Attached,
                 is_fault: true,
             },
             EdgeSpec {
-                from: HostNode::Connected,
+                from: HostNode::Attached,
                 edge: HostEdge::RouteSwitched,
                 label: "RouteSwitched -> Watch(gen+1, force=true)",
-                to: HostNode::Connected,
+                to: HostNode::Attached,
                 is_fault: true,
             },
             EdgeSpec {
-                from: HostNode::Connected,
-                edge: HostEdge::Disconnect,
-                label: "Disconnected -> stop watchers",
-                to: HostNode::Disconnected,
+                from: HostNode::Attached,
+                edge: HostEdge::Detach,
+                label: "Detach -> stop watchers + silence alerts (remote tasks keep running)",
+                to: HostNode::Detached,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: HostNode::Detached,
+                edge: HostEdge::Attach,
+                label: "Attach -> Watch(gen+1, force=false, reseed=true)",
+                to: HostNode::Attached,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: HostNode::Attached,
+                edge: HostEdge::Kill,
+                label: "Kill -> close remote tasks + remove tabs + purge alerts",
+                to: HostNode::Idle,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: HostNode::Detached,
+                edge: HostEdge::Kill,
+                label: "Kill -> clear dormant tasks/tabs + purge alerts",
+                to: HostNode::Idle,
                 is_fault: true,
             },
         ],
@@ -1309,6 +1343,7 @@ pub fn architecture_mermaid_blocks() -> Vec<(&'static str, String)> {
             "agent_pad_delivery",
             agent_pad_delivery_graph().to_mermaid(),
         ),
+        ("host_lifecycle", host_lifecycle_graph().to_mermaid()),
         ("recovery_core", recovery_core_graph().to_mermaid()),
         ("overlay_core", overlay_core_graph().to_mermaid()),
         ("network_mode", network_mode_graph().to_mermaid()),

@@ -33,10 +33,17 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
         .sessions
         .iter()
         .filter(|s| {
-            s.alive()
+            let match_status = match target {
+                crate::manage::DeleteTarget::KillHost(_) => {
+                    s.alive() || matches!(s.status(), crate::terminal::SessionStatus::Dormant)
+                }
+                _ => s.alive(),
+            };
+            match_status
                 && match target {
                     crate::manage::DeleteTarget::Page(page_id) => s.page_id == *page_id,
-                    crate::manage::DeleteTarget::Machine(machine_id) => state
+                    crate::manage::DeleteTarget::Machine(machine_id)
+                    | crate::manage::DeleteTarget::KillHost(machine_id) => state
                         .config
                         .page(&s.page_id)
                         .is_some_and(|p| p.machine_id == *machine_id),
@@ -62,6 +69,14 @@ fn removal(ui: &Ui, state: &AppState) -> Option<Prompt> {
                 ),
                 message: plural!(ui, "form.endMachine", count),
                 action: delete,
+            })
+        }
+        crate::manage::DeleteTarget::KillHost(id) => {
+            let host = state.config.machine(id)?;
+            Some(Prompt {
+                title: tr!(ui, "host.killTitle", name = host.display_name(ui.messages)),
+                message: tr!(ui, "host.killPrompt", count = count),
+                action: tr!(ui, "host.killConfirm"),
             })
         }
     }

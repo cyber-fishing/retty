@@ -83,11 +83,12 @@ use crate::terminal::is_env_name;
 
 pub const RENAME_FIELD: &str = "rename-field";
 
-/// The object captured when deletion is requested from a form or a menu.
+/// The object captured when deletion or destructive disconnect is requested.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteTarget {
     Machine(String),
     Page(String),
+    KillHost(String),
 }
 
 impl DeleteTarget {
@@ -105,6 +106,21 @@ impl DeleteTarget {
                         .config
                         .machine(id)
                         .is_some_and(|machine| !machine.is_local())
+            }
+            Self::KillHost(id) => {
+                #[cfg(unix)]
+                {
+                    state
+                        .config
+                        .machine(id)
+                        .is_some_and(|m| !m.is_local() && m.remote_daemon)
+                        && state.host_phase(id) != crate::core::host_lifecycle::HostPhase::Idle
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = id;
+                    false
+                }
             }
         }
     }
@@ -395,6 +411,12 @@ impl AppState {
                 self.remove_page(&id);
             }
             DeleteTarget::Machine(id) => self.delete_machine(&id),
+            DeleteTarget::KillHost(id) => {
+                #[cfg(unix)]
+                self.kill_host_tasks(&id);
+                #[cfg(not(unix))]
+                let _ = id;
+            }
         }
     }
 
@@ -479,36 +501,12 @@ impl AppState {
     }
 
     pub fn open_switcher(&mut self) {
-        let snapshots = self
-            .pages
-            .iter()
-            .filter_map(|(page, view)| {
-                let screen = self.session(view.active?)?.contents();
-                let mut lines: Vec<_> = screen
-                    .lines()
-                    .rev()
-                    .filter(|line| !line.trim().is_empty())
-                    .take(5)
-                    .map(|line| line.chars().take(72).collect::<String>())
-                    .collect();
-                lines.reverse();
-                Some((page.clone(), lines))
-            })
-            .collect();
-        let selected = self
-            .config
-            .machines
-            .iter()
-            .flat_map(|machine| self.config.pages_of(&machine.id))
-            .filter(|page| !page.is_root() || self.terminal_count(&page.id) > 0)
-            .position(|p| p.id == self.config.active_page_id)
-            .unwrap_or(0);
         self.begin_panel();
         self.panel = Panel::Switcher {
-            mode: SwitchMode::Pages(snapshots),
+            mode: SwitchMode::Pages,
             query: Box::new(edit("")),
-            selected_for: String::new(),
-            selected,
+            selected_for: "__overview_init__".into(),
+            selected: 0,
         };
     }
 

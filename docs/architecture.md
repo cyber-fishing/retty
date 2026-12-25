@@ -173,11 +173,28 @@ stateDiagram-v2
 
 ### 3.2 `HostLifecycleCore`（[`core/src/host_lifecycle.rs`](../core/src/host_lifecycle.rs)）
 
-为每台主机维护单调递增的不可变代际快照 `HostGeneration { host, machine_name, generation, identity: HostIdentity { socket, daemon_pid, daemon_protocol, daemon_build } }`：
+以显式三态（`Idle` / `Attached` / `Detached`）区分 **接入（`Attach`）**、**后台分离（`Detach`）** 与 **终止任务并断开（`Kill`）**，并为每台主机维护单调递增的不可变代际快照 `HostGeneration { host, machine_name, generation, identity: HostIdentity { socket, daemon_pid, daemon_protocol, daemon_build } }`：
 
-- `HostEvent::Connected` 在 `identity` 与 `machine_name` 不变时幂等无副作用；首次连接或身份变化时分配新代际并发出 `HostEffect::Watch`。
-- `HostEvent::DaemonUpgraded` 与 `HostEvent::RouteSwitched` **强制推进代际**并发出 `HostEffect::Watch { force_restart: true }`，彻底消除原地升级 daemon（复用同一 Unix socket 路径）后 `Inbox` / `Scratchpad` 订阅静默失联的隐患。
-- `HostEvent::Disconnected` 发出 `HostEffect::Disconnect`，释放所有关联订阅。
+- **`Attach`**：从 `Idle` 或 `Detached` 接入主机并启动订阅；当从 `Detached → Attached` 恢复时确定性发出 `reseed_notify: true`，由 Shell 静默重建通知基线而不补发离线旧通知。`Attached` 下同 `identity` 与 `machine_name` 保持幂等 L0 空转。
+- **`DaemonUpgraded` / `RouteSwitched`**：**强制推进代际**并发出 `HostEffect::Watch { force_restart: true, reseed_notify: false }`，彻底消除原地升级 daemon（复用同一 Unix socket 路径）后 `Inbox` / `Scratchpad` 订阅静默失联的隐患。
+- **`Detach`**：仅在 `Attached` 下转移至 `Detached`，停止本地订阅并静默通知，远端 daemon 任务继续在后台运行。
+- **`Kill`**：可从 `Attached` 或 `Detached` 转移至 `Idle`，关闭远端/挂起任务、移除本地标签并清空通知（保留服务器配置本身）。
+
+<!-- BEGIN GENERATED MERMAID: host_lifecycle -->
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Attached: Attach -> Watch(gen+1, force=false, reseed=false)
+  Attached --> Attached: Attach(same identity) -> L0 no-op
+  Attached --> Attached: Attach(new identity) -> Watch(gen+1, force=true)
+  Attached --> Attached: [fault] DaemonUpgraded(same socket) -> Watch(gen+1, force=true)
+  Attached --> Attached: [fault] RouteSwitched -> Watch(gen+1, force=true)
+  Attached --> Detached: Detach -> stop watchers + silence alerts (remote tasks keep running)
+  Detached --> Attached: Attach -> Watch(gen+1, force=false, reseed=true)
+  Attached --> Idle: [fault] Kill -> close remote tasks + remove tabs + purge alerts
+  Detached --> Idle: [fault] Kill -> clear dormant tasks/tabs + purge alerts
+```
+<!-- END GENERATED MERMAID: host_lifecycle -->
 
 ### 3.3 `PasteUploadCore`（[`core/src/paste_guard.rs`](../core/src/paste_guard.rs)）
 
