@@ -2,6 +2,7 @@
 //! Displays configured servers, route counts, Direct/ProxyJump/Relay relationships,
 //! live route latency probes, capabilities, and connect/detach/clear actions.
 
+use super::graph_canvas::{self, CurveEdge, LayoutParams, TreeSpec};
 use super::*;
 use crate::config::{Machine, ResolvedRoute, RoutePolicy};
 use crate::core::network_mode::NetworkShareMode;
@@ -9,10 +10,11 @@ use crate::latency::{Endpoint, Reading};
 use crate::terminal::SessionStatus;
 use std::collections::{HashMap, HashSet};
 
-const LOCAL_NODE_W: f32 = 128.;
-const SERVER_NODE_W: f32 = 168.;
-const STEM_W: f32 = 12.;
-const GUTTER_W: f32 = 18.;
+const TOPO_LOCAL_W: f32 = 128.;
+const TOPO_SERVER_W: f32 = 224.;
+const TOPO_NODE_H: f32 = 38.;
+const TOPO_COL_GAP: f32 = 54.;
+const TOPO_ROW_GAP: f32 = 10.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteKind {
@@ -136,46 +138,14 @@ fn metric_tile(
         )
 }
 
-fn branch_gutter(idx: usize, total: usize, line_color: rune::Color) -> El {
-    if total <= 1 {
-        return col()
-            .w(GUTTER_W)
-            .shrink_by(0.)
-            .h_full()
-            .center_y()
-            .child(el().w_full().h(1.).fill(line_color));
+fn primary_route_kind(routes: &[ResolvedRoute]) -> RouteKind {
+    if routes.iter().any(|r| route_kind(r) == RouteKind::Relay) {
+        RouteKind::Relay
+    } else if routes.iter().any(|r| route_kind(r) == RouteKind::Jump) {
+        RouteKind::Jump
+    } else {
+        RouteKind::Direct
     }
-    let top_color = if idx == 0 {
-        rune::Color::TRANSPARENT
-    } else {
-        line_color
-    };
-    let bottom_color = if idx + 1 == total {
-        rune::Color::TRANSPARENT
-    } else {
-        line_color
-    };
-    row()
-        .w(GUTTER_W)
-        .shrink_by(0.)
-        .h_full()
-        .child(
-            col()
-                .w(1.)
-                .shrink_by(0.)
-                .h_full()
-                .child(el().w(1.).grow(1.).fill(top_color))
-                .child(el().w(1.).h(1.).shrink_by(0.).fill(line_color))
-                .child(el().w(1.).grow(1.).fill(bottom_color)),
-        )
-        .child(
-            col()
-                .w(GUTTER_W - 1.)
-                .shrink_by(0.)
-                .h_full()
-                .center_y()
-                .child(el().w_full().h(1.).fill(line_color)),
-        )
 }
 
 fn route_edge_summary(ui: &Ui, routes: &[ResolvedRoute]) -> String {
@@ -258,203 +228,165 @@ fn topology_children_map(
     (children_map, roots, relay_hosts)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_topology_branch(
+struct TopologyBuilder<'a> {
+    by_id: HashMap<&'a str, &'a Machine>,
+    children_map: &'a HashMap<String, Vec<String>>,
+    visited: HashSet<String>,
+    specs: Vec<TreeSpec>,
+    node_machines: Vec<Option<&'a Machine>>,
+    edge_pairs: Vec<(usize, usize)>,
+}
+
+impl<'a> TopologyBuilder<'a> {
+    fn append(&mut self, machine_id: &str, parent_idx: usize) {
+        if !self.visited.insert(machine_id.to_owned()) {
+            return;
+        }
+        let Some(&machine) = self.by_id.get(machine_id) else {
+            return;
+        };
+        let idx = self.specs.len();
+        self.specs.push(TreeSpec {
+            width: TOPO_SERVER_W,
+            height: TOPO_NODE_H,
+            children: Vec::new(),
+        });
+        self.node_machines.push(Some(machine));
+        self.specs[parent_idx].children.push(idx);
+        self.edge_pairs.push((parent_idx, idx));
+
+        if let Some(child_ids) = self.children_map.get(machine_id) {
+            for cid in child_ids {
+                self.append(cid, idx);
+            }
+        }
+    }
+}
+
+fn local_topology_pill(ui: &Ui, local_name: String) -> El {
+    row()
+        .key("topo-node-local")
+        .w(TOPO_LOCAL_W)
+        .h(TOPO_NODE_H)
+        .shrink_by(0.)
+        .px(10.)
+        .center_y()
+        .gap(6.)
+        .radius(9.)
+        .fill(ui.raised)
+        .border(1., ui.accent.alpha(0.42))
+        .help(tr!(ui, "servers.topologyLocalRole"))
+        .child(symbol(&PROMPT, 13., ui.accent).shrink_by(0.))
+        .child(
+            text(local_name)
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade()
+                .font(label_font(12., 650.))
+                .color(ui.foreground),
+        )
+}
+
+fn server_topology_pill(
     ui: &Ui,
     state: &AppState,
-    machine_id: &str,
-    by_id: &HashMap<&str, &Machine>,
-    children_map: &HashMap<String, Vec<String>>,
+    machine: &Machine,
     relay_hosts: &HashSet<String>,
-    visited: &mut HashSet<String>,
-    line_color: rune::Color,
-) -> Option<El> {
-    if !visited.insert(machine_id.to_owned()) {
-        return None;
-    }
-    let machine = *by_id.get(machine_id)?;
+) -> El {
+    use crate::core::host_lifecycle::HostPhase;
+
     let routes = machine.all_routes();
-    let online = state.machine_active(&machine.id);
+    let kind = primary_route_kind(&routes);
+    let phase = state.host_phase(&machine.id);
+    let online = phase == HostPhase::Attached;
+    let detached = phase == HostPhase::Detached;
     let connecting = machine_connecting(state, &machine.id);
-    let edge_color = if online {
-        ui.online
-    } else if connecting {
-        ui.warning
-    } else {
-        ui.foreground.alpha(0.28)
-    };
     let dot_color = if online {
         ui.online
     } else if connecting {
         ui.warning
+    } else if detached {
+        ui.accent
     } else {
         ui.faint
     };
-    let name = machine.display_name(ui.messages).to_owned();
-    let is_relay_host = relay_hosts.contains(&machine.id);
+    let border_color = if online {
+        ui.online.alpha(0.48)
+    } else if connecting {
+        ui.warning.alpha(0.52)
+    } else if detached {
+        ui.accent.alpha(0.48)
+    } else {
+        ui.border
+    };
+    let phase_label = match phase {
+        HostPhase::Attached => tr!(ui, "host.phaseAttached"),
+        HostPhase::Detached => tr!(ui, "host.phaseDetached"),
+        HostPhase::Idle => tr!(ui, "host.phaseIdle"),
+    };
     #[cfg(unix)]
     let active_route_id = state.hosts.route_id(&machine.id);
     #[cfg(not(unix))]
     let active_route_id: Option<String> = None;
 
-    let sub_line = active_route_id
+    let destination = active_route_id
         .as_deref()
         .and_then(|rid| routes.iter().find(|r| r.id == rid))
         .map(|r| r.display_label(ui.messages))
-        .or_else(|| machine.destination())
-        .unwrap_or_default();
+        .or_else(|| machine.destination());
 
-    let edit_id = machine.id.clone();
-    let phase = state.host_phase(&machine.id);
-    let (phase_label, phase_color) = match phase {
-        crate::core::host_lifecycle::HostPhase::Attached => {
-            (tr!(ui, "host.phaseAttached"), ui.online)
-        }
-        crate::core::host_lifecycle::HostPhase::Detached => {
-            (tr!(ui, "host.phaseDetached"), ui.accent)
-        }
-        crate::core::host_lifecycle::HostPhase::Idle => (tr!(ui, "host.phaseIdle"), ui.muted),
-    };
-    let mut node_badges =
-        row()
-            .w_full()
-            .gap(4.)
-            .flex_wrap()
-            .child(kind_badge(ui, phase_label, phase_color, 0.12));
-    if is_relay_host {
-        node_badges = node_badges.child(kind_badge(
-            ui,
-            tr!(ui, "servers.relayHostBadge"),
-            ui.accent,
-            0.12,
-        ));
+    let name = machine.display_name(ui.messages).to_owned();
+    let mut tooltip_lines = vec![format!("{name} · {phase_label}")];
+    if let Some(dest) = destination {
+        tooltip_lines.push(dest);
+    }
+    tooltip_lines.push(route_edge_summary(ui, &routes));
+    if relay_hosts.contains(&machine.id) {
+        tooltip_lines.push(tr!(ui, "servers.relayHostBadge").to_owned());
     }
     if machine.share_network {
-        node_badges = node_badges.child(kind_badge(
+        tooltip_lines.push(tr!(
             ui,
-            share_mode_label(machine.network_share_mode),
-            ui.online,
-            0.10,
+            "servers.networkShareOn",
+            mode = share_mode_label(machine.network_share_mode)
         ));
     }
-    let has_badges = true;
 
-    let mut card = button(ui, col())
+    let edit_id = machine.id.clone();
+    button(ui, row())
         .key(format!("topo-node-{}", machine.id))
         .role("button")
         .label(name.clone())
-        .w(SERVER_NODE_W)
-        .shrink_by(0.)
-        .px(9.)
-        .py(7.)
-        .gap(3.)
-        .radius(8.)
-        .fill(ui.raised)
-        .border(
-            1.,
-            if online {
-                ui.online.alpha(0.42)
-            } else {
-                ui.border
-            },
-        )
-        .hover_border(ui.accent.alpha(0.65))
-        .on_press(move |s: &mut AppState| s.open_machine_form(Some(&edit_id)))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(5.)
-                .child(dot(dot_color).shrink_by(0.))
-                .child(
-                    text(name)
-                        .min_w(0.)
-                        .grow(1.)
-                        .truncate_fade()
-                        .font(label_font(12., 650.))
-                        .color(ui.foreground),
-                ),
-        )
-        .child(
-            text(sub_line.clone())
-                .w_full()
-                .min_w(0.)
-                .truncate_fade()
-                .font(label_font(10., 450.).mono())
-                .color(ui.muted)
-                .help(sub_line),
-        );
-    if has_badges {
-        card = card.child(node_badges);
-    }
-
-    let edge_text = route_edge_summary(ui, &routes);
-    let edge = row()
+        .help(tooltip_lines.join("\n"))
+        .w_full()
+        .h_full()
+        .px(10.)
         .center_y()
-        .shrink_by(0.)
-        .child(el().w(8.).h(1.).shrink_by(0.).fill(edge_color))
+        .gap(6.)
+        .radius(9.)
+        .fill(ui.raised)
+        .border(1., border_color)
+        .hover_border(ui.accent.alpha(0.70))
+        .on_press(move |s: &mut AppState| s.open_machine_form(Some(&edit_id)))
+        .child(dot(dot_color).shrink_by(0.))
         .child(
-            row()
-                .key(format!("topo-edge-{}", machine.id))
-                .shrink_by(0.)
-                .h(18.)
-                .px(6.)
-                .center_y()
-                .radius(9.)
-                .fill(edge_color.alpha(0.12))
-                .border(1., edge_color.alpha(0.32))
-                .child(
-                    text(edge_text)
-                        .font(label_font(9.5, 600.))
-                        .color(if online {
-                            ui.online
-                        } else if connecting {
-                            ui.warning
-                        } else {
-                            ui.muted
-                        })
-                        .nowrap(),
-                ),
+            text(name)
+                .min_w(0.)
+                .grow(1.)
+                .truncate_fade()
+                .font(label_font(12., 650.))
+                .color(ui.foreground),
         )
-        .child(el().w(8.).h(1.).shrink_by(0.).fill(edge_color));
-
-    let mut branch = row().center_y().child(edge).child(card);
-
-    if let Some(child_ids) = children_map.get(machine_id)
-        && !child_ids.is_empty()
-    {
-        let mut child_rows = Vec::new();
-        for cid in child_ids {
-            if let Some(el) = render_topology_branch(
-                ui,
-                state,
-                cid,
-                by_id,
-                children_map,
-                relay_hosts,
-                visited,
-                line_color,
-            ) {
-                child_rows.push(el);
-            }
-        }
-        if !child_rows.is_empty() {
-            let total = child_rows.len();
-            let mut sub_col = col().gap(0.);
-            for (idx, child_el) in child_rows.into_iter().enumerate() {
-                sub_col = sub_col.child(
-                    row()
-                        .child(branch_gutter(idx, total, line_color))
-                        .child(col().py(4.).child(child_el)),
-                );
-            }
-            branch = branch
-                .child(el().w(STEM_W).h(1.).shrink_by(0.).fill(line_color))
-                .child(sub_col);
-        }
-    }
-
-    Some(branch)
+        .child(kind_badge(
+            ui,
+            tr!(ui, "servers.routeCount", count = routes.len()),
+            route_kind_color(ui, kind),
+            if kind == RouteKind::Direct {
+                0.10
+            } else {
+                0.14
+            },
+        ))
 }
 
 fn topology_card(
@@ -517,45 +449,14 @@ fn topology_card(
                 )),
         );
 
-    let local_node = col()
-        .key("topo-node-local")
-        .w(LOCAL_NODE_W)
-        .shrink_by(0.)
-        .px(10.)
-        .py(8.)
-        .gap(2.)
-        .radius(8.)
-        .fill(ui.raised)
-        .border(1., ui.accent.alpha(0.42))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(5.)
-                .child(symbol(&PROMPT, 12.5, ui.accent).shrink_by(0.))
-                .child(
-                    text(local_name)
-                        .min_w(0.)
-                        .grow(1.)
-                        .truncate_fade()
-                        .font(label_font(12., 650.))
-                        .color(ui.foreground),
-                ),
-        )
-        .child(
-            text(tr!(ui, "servers.topologyLocalRole"))
-                .w_full()
-                .min_w(0.)
-                .truncate_fade()
-                .font(label_font(10., 500.))
-                .color(ui.muted),
-        );
-
     let diagram_body = if remotes.is_empty() {
         row()
+            .key("servers-topology-canvas")
             .center_y()
-            .gap(10.)
-            .child(local_node)
+            .gap(12.)
+            .px(2.)
+            .py(2.)
+            .child(local_topology_pill(ui, local_name))
             .child(el().w(24.).h(1.).shrink_by(0.).fill(line_color))
             .child(
                 text(tr!(ui, "servers.topologyEmpty"))
@@ -563,54 +464,108 @@ fn topology_card(
                     .color(ui.faint),
             )
     } else {
-        let by_id: HashMap<&str, &Machine> = remotes.iter().map(|m| (m.id.as_str(), *m)).collect();
-        let mut visited = HashSet::new();
-        let mut root_branches = Vec::new();
+        let mut builder = TopologyBuilder {
+            by_id: remotes.iter().map(|m| (m.id.as_str(), *m)).collect(),
+            children_map,
+            visited: HashSet::new(),
+            specs: vec![TreeSpec {
+                width: TOPO_LOCAL_W,
+                height: TOPO_NODE_H,
+                children: Vec::new(),
+            }],
+            node_machines: vec![None],
+            edge_pairs: Vec::new(),
+        };
         for rid in roots {
-            if let Some(el) = render_topology_branch(
-                ui,
-                state,
-                rid,
-                &by_id,
-                children_map,
-                relay_hosts,
-                &mut visited,
-                line_color,
-            ) {
-                root_branches.push(el);
-            }
+            builder.append(rid, 0);
         }
-        // Render any remaining detached nodes so nothing is ever hidden.
+        // Include any remaining nodes so nothing is ever hidden.
         for m in remotes {
-            if !visited.contains(&m.id)
-                && let Some(el) = render_topology_branch(
-                    ui,
-                    state,
-                    &m.id,
-                    &by_id,
-                    children_map,
-                    relay_hosts,
-                    &mut visited,
-                    line_color,
-                )
-            {
-                root_branches.push(el);
+            if !builder.visited.contains(&m.id) {
+                builder.append(&m.id, 0);
             }
         }
-        let total = root_branches.len();
-        let mut col_children = col().gap(0.);
-        for (idx, child_el) in root_branches.into_iter().enumerate() {
-            col_children = col_children.child(
-                row()
-                    .child(branch_gutter(idx, total, line_color))
-                    .child(col().py(4.).child(child_el)),
-            );
+        let TopologyBuilder {
+            specs,
+            node_machines,
+            edge_pairs,
+            ..
+        } = builder;
+
+        let layout = graph_canvas::layout_forest(
+            &specs,
+            &[0],
+            LayoutParams {
+                col_gap: TOPO_COL_GAP,
+                row_gap: TOPO_ROW_GAP,
+                tree_gap: 12.,
+                pad_x: 10.,
+                pad_y: 8.,
+            },
+        );
+        let edges: Vec<CurveEdge> = edge_pairs
+            .iter()
+            .filter_map(|&(parent_idx, child_idx)| {
+                let machine = node_machines[child_idx]?;
+                let routes = machine.all_routes();
+                let kind = primary_route_kind(&routes);
+                let phase = state.host_phase(&machine.id);
+                let connecting = machine_connecting(state, &machine.id);
+                let (color, width) = match phase {
+                    crate::core::host_lifecycle::HostPhase::Attached => {
+                        (ui.online.alpha(0.78), 1.8)
+                    }
+                    crate::core::host_lifecycle::HostPhase::Detached => {
+                        (ui.accent.alpha(0.62), 1.6)
+                    }
+                    crate::core::host_lifecycle::HostPhase::Idle if connecting => {
+                        (ui.warning.alpha(0.82), 1.8)
+                    }
+                    crate::core::host_lifecycle::HostPhase::Idle => match kind {
+                        RouteKind::Relay => (ui.accent.alpha(0.55), 1.5),
+                        RouteKind::Jump => (ui.warning.alpha(0.55), 1.5),
+                        RouteKind::Direct => (ui.foreground.alpha(0.24), 1.5),
+                    },
+                };
+                Some(CurveEdge {
+                    from: layout.boxes[parent_idx].right_port(),
+                    to: layout.boxes[child_idx].left_port(),
+                    color,
+                    width,
+                    draw_ports: true,
+                })
+            })
+            .collect();
+        let scene = graph_canvas::build_edge_scene(layout.width, layout.height, &edges);
+
+        let mut canvas = el()
+            .key("servers-topology-canvas")
+            .size(layout.width, layout.height)
+            .shrink_by(0.)
+            .child(graph_canvas::edge_layer(
+                &scene,
+                layout.width,
+                layout.height,
+            ));
+
+        let local_box = layout.boxes[0];
+        canvas = canvas.child(
+            local_topology_pill(ui, local_name)
+                .absolute(local_box.x, local_box.y)
+                .size(local_box.w, local_box.h),
+        );
+
+        for (idx, machine_opt) in node_machines.into_iter().enumerate().skip(1) {
+            if let Some(machine) = machine_opt {
+                let b = layout.boxes[idx];
+                canvas = canvas.child(
+                    server_topology_pill(ui, state, machine, relay_hosts)
+                        .absolute(b.x, b.y)
+                        .size(b.w, b.h),
+                );
+            }
         }
-        row()
-            .center_y()
-            .child(local_node)
-            .child(el().w(STEM_W).h(1.).shrink_by(0.).fill(line_color))
-            .child(col_children)
+        row().child(canvas)
     };
 
     col()
@@ -623,15 +578,7 @@ fn topology_card(
         .fill(ui.field_bg)
         .border(1., ui.border)
         .child(header)
-        .child(
-            row().w_full().scroll_x().child(
-                col()
-                    .key("servers-topology-canvas")
-                    .px(2.)
-                    .py(2.)
-                    .child(diagram_body),
-            ),
-        )
+        .child(row().w_full().scroll_x().child(diagram_body))
 }
 
 fn local_server_card(ui: &Ui, state: &AppState, machine: &Machine) -> El {

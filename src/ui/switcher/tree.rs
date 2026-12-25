@@ -4,15 +4,23 @@
 use super::Target;
 use super::*;
 use crate::terminal::SessionStatus;
+use crate::ui::graph_canvas::{self, CurveEdge, LayoutParams, TreeSpec};
 use std::path::Path;
 
 pub(super) const OVERVIEW_INIT_MARKER: &str = "__overview_init__";
 
-const MACHINE_W: f32 = 168.;
+const MACHINE_W: f32 = 172.;
+const MACHINE_H: f32 = 52.;
 const PAGE_W: f32 = 176.;
+const PAGE_H: f32 = 52.;
 const TERMINAL_W: f32 = 244.;
-const STEM_W: f32 = 14.;
-const GUTTER_W: f32 = 22.;
+const TERMINAL_TWO_LINE_H: f32 = 48.;
+const TERMINAL_ONE_LINE_H: f32 = 34.;
+const COL_GAP: f32 = 42.;
+const ROW_GAP: f32 = 8.;
+const TREE_GAP: f32 = 16.;
+const PAD_X: f32 = 16.;
+const PAD_Y: f32 = 8.;
 
 #[derive(Clone, Copy)]
 pub(super) struct NavMoves {
@@ -343,52 +351,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
     }
 }
 
-fn branch_gutter(idx: usize, total: usize, line_color: rune::Color) -> El {
-    if total <= 1 {
-        return col()
-            .w(GUTTER_W)
-            .shrink_by(0.)
-            .h_full()
-            .center_y()
-            .child(el().w_full().h(1.).fill(line_color));
-    }
-    let top_color = if idx == 0 {
-        rune::Color::TRANSPARENT
-    } else {
-        line_color
-    };
-    let bottom_color = if idx + 1 == total {
-        rune::Color::TRANSPARENT
-    } else {
-        line_color
-    };
-    row()
-        .w(GUTTER_W)
-        .shrink_by(0.)
-        .h_full()
-        .child(
-            col()
-                .w(1.)
-                .shrink_by(0.)
-                .h_full()
-                .child(el().w(1.).grow(1.).fill(top_color))
-                .child(el().w(1.).h(1.).shrink_by(0.).fill(line_color))
-                .child(el().w(1.).grow(1.).fill(bottom_color)),
-        )
-        .child(
-            col()
-                .w(GUTTER_W - 1.)
-                .shrink_by(0.)
-                .h_full()
-                .center_y()
-                .child(el().w_full().h(1.).fill(line_color)),
-        )
-}
-
-fn outgoing_stem(line_color: rune::Color) -> El {
-    el().w(STEM_W).h(1.).shrink_by(0.).fill(line_color)
-}
-
 fn machine_card(ui: &Ui, branch: &MachineBranch, selected: bool, target: Target) -> El {
     let status_dot_color = if branch.connecting {
         ui.warning
@@ -426,11 +388,12 @@ fn machine_card(ui: &Ui, branch: &MachineBranch, selected: bool, target: Target)
         .key(format!("switch-item-{}", branch.nav_idx))
         .role("button")
         .label(format!("{} {}", branch.name, summary))
-        .w(MACHINE_W)
-        .shrink_by(0.)
+        .w_full()
+        .h_full()
+        .center_y()
         .px(10.)
-        .py(8.)
-        .gap(3.)
+        .py(5.)
+        .gap(2.)
         .radius(10.)
         .fill(if selected {
             ui.accent.alpha(0.14)
@@ -498,10 +461,11 @@ fn page_card(ui: &Ui, state: &AppState, page: &PageBranch, selected: bool, targe
         .role("button")
         .checked(page.is_current)
         .label(format!("{} {}", page.title, meta))
-        .w(PAGE_W)
-        .shrink_by(0.)
+        .w_full()
+        .h_full()
+        .center_y()
         .px(10.)
-        .py(7.)
+        .py(5.)
         .gap(2.)
         .radius(9.)
         .fill(if selected {
@@ -581,11 +545,12 @@ fn terminal_card(
             Some(sub) => format!("{} {sub}", leaf.title),
             None => leaf.title.clone(),
         })
-        .w(TERMINAL_W)
-        .shrink_by(0.)
+        .w_full()
+        .h_full()
+        .center_y()
         .px(10.)
-        .py(6.)
-        .gap(1.5)
+        .py(5.)
+        .gap(2.)
         .radius(8.)
         .fill(if selected {
             ui.accent.alpha(0.14)
@@ -638,9 +603,8 @@ fn empty_terminal_card(
         .key(format!("switch-item-{nav_idx}"))
         .role("button")
         .label(label)
-        .w(TERMINAL_W)
-        .shrink_by(0.)
-        .h(32.)
+        .w_full()
+        .h_full()
         .px(10.)
         .center_y()
         .gap(6.)
@@ -671,16 +635,191 @@ fn empty_terminal_card(
         )
 }
 
+enum PlacedNode<'a> {
+    Machine(&'a MachineBranch),
+    Page(&'a PageBranch),
+    Terminal(&'a TerminalLeaf),
+    Empty {
+        page_id: &'a str,
+        online: bool,
+        nav_idx: usize,
+    },
+}
+
 pub(super) fn view(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) -> El {
-    let line_color = ui.foreground.alpha(0.16);
-    let mut canvas = col()
+    let mut specs = Vec::new();
+    let mut placed = Vec::new();
+    let mut roots = Vec::new();
+    let mut edges_meta: Vec<(usize, usize, bool, bool)> = Vec::new();
+
+    for branch in &model.branches {
+        let m_idx = specs.len();
+        roots.push(m_idx);
+        specs.push(TreeSpec {
+            width: MACHINE_W,
+            height: MACHINE_H,
+            children: Vec::new(),
+        });
+        placed.push(PlacedNode::Machine(branch));
+
+        for page in &branch.pages {
+            let p_idx = specs.len();
+            specs.push(TreeSpec {
+                width: PAGE_W,
+                height: PAGE_H,
+                children: Vec::new(),
+            });
+            placed.push(PlacedNode::Page(page));
+            specs[m_idx].children.push(p_idx);
+
+            let mut page_has_active = active == page.nav_idx || active == branch.nav_idx;
+            if page.terminals.is_empty() {
+                if let Some(empty_idx) = page.empty_nav_idx {
+                    let t_idx = specs.len();
+                    specs.push(TreeSpec {
+                        width: TERMINAL_W,
+                        height: TERMINAL_ONE_LINE_H,
+                        children: Vec::new(),
+                    });
+                    placed.push(PlacedNode::Empty {
+                        page_id: &page.id,
+                        online: branch.online,
+                        nav_idx: empty_idx,
+                    });
+                    specs[p_idx].children.push(t_idx);
+                    let edge_active = active == empty_idx || active == page.nav_idx;
+                    page_has_active |= active == empty_idx;
+                    edges_meta.push((p_idx, t_idx, branch.online, edge_active));
+                }
+            } else {
+                for leaf in &page.terminals {
+                    let t_idx = specs.len();
+                    let h = if leaf.subtitle.is_some() {
+                        TERMINAL_TWO_LINE_H
+                    } else {
+                        TERMINAL_ONE_LINE_H
+                    };
+                    specs.push(TreeSpec {
+                        width: TERMINAL_W,
+                        height: h,
+                        children: Vec::new(),
+                    });
+                    placed.push(PlacedNode::Terminal(leaf));
+                    specs[p_idx].children.push(t_idx);
+                    let edge_active =
+                        active == leaf.nav_idx || leaf.focused || active == page.nav_idx;
+                    page_has_active |= active == leaf.nav_idx;
+                    edges_meta.push((p_idx, t_idx, branch.online, edge_active));
+                }
+            }
+
+            let mp_active = page_has_active || (branch.online && page.is_current);
+            edges_meta.push((m_idx, p_idx, branch.online, mp_active));
+        }
+    }
+
+    let layout = graph_canvas::layout_forest(
+        &specs,
+        &roots,
+        LayoutParams {
+            col_gap: COL_GAP,
+            row_gap: ROW_GAP,
+            tree_gap: TREE_GAP,
+            pad_x: PAD_X,
+            pad_y: PAD_Y,
+        },
+    );
+    let edges: Vec<CurveEdge> = edges_meta
+        .into_iter()
+        .map(|(p_idx, c_idx, online, highlighted)| {
+            let (color, width) = if highlighted {
+                (ui.accent.alpha(0.72), 1.8)
+            } else if online {
+                (ui.foreground.alpha(0.24), 1.5)
+            } else {
+                (ui.foreground.alpha(0.14), 1.5)
+            };
+            CurveEdge {
+                from: layout.boxes[p_idx].right_port(),
+                to: layout.boxes[c_idx].left_port(),
+                color,
+                width,
+                draw_ports: true,
+            }
+        })
+        .collect();
+    let scene = graph_canvas::build_edge_scene(layout.width, layout.height, &edges);
+
+    let header_w =
+        (PAD_X * 2. + MACHINE_W + COL_GAP + PAGE_W + COL_GAP + TERMINAL_W).max(layout.width);
+    let mut graph =
+        el().size(layout.width, layout.height)
+            .shrink_by(0.)
+            .child(graph_canvas::edge_layer(
+                &scene,
+                layout.width,
+                layout.height,
+            ));
+
+    for (idx, node) in placed.into_iter().enumerate() {
+        let b = layout.boxes[idx];
+        let node_el = match node {
+            PlacedNode::Machine(branch) => {
+                let target = model.nav[branch.nav_idx].target.clone();
+                row()
+                    .key(format!("overview-machine-{}", branch.id))
+                    .absolute(b.x, b.y)
+                    .size(b.w, b.h)
+                    .child(machine_card(ui, branch, active == branch.nav_idx, target))
+            }
+            PlacedNode::Page(page) => {
+                let target = model.nav[page.nav_idx].target.clone();
+                row()
+                    .key(format!("overview-page-{}", page.id))
+                    .absolute(b.x, b.y)
+                    .size(b.w, b.h)
+                    .child(page_card(ui, state, page, active == page.nav_idx, target))
+            }
+            PlacedNode::Terminal(leaf) => {
+                let target = model.nav[leaf.nav_idx].target.clone();
+                row()
+                    .key(format!("overview-terminal-{}", leaf.session_id))
+                    .absolute(b.x, b.y)
+                    .size(b.w, b.h)
+                    .child(terminal_card(
+                        ui,
+                        state,
+                        leaf,
+                        active == leaf.nav_idx,
+                        target,
+                    ))
+            }
+            PlacedNode::Empty {
+                page_id,
+                online,
+                nav_idx,
+            } => {
+                let target = model.nav[nav_idx].target.clone();
+                empty_terminal_card(ui, page_id, online, nav_idx, active == nav_idx, target)
+                    .absolute(b.x, b.y)
+                    .size(b.w, b.h)
+            }
+        };
+        graph = graph.child(node_el);
+    }
+
+    col()
         .key("overview-tree-canvas")
-        .gap(14.)
-        .px(16.)
-        .py(12.)
+        .w(header_w)
+        .shrink_by(0.)
+        .gap(6.)
+        .pb(8.)
         .child(
             row()
                 .key("overview-tree-headers")
+                .w(header_w)
+                .px(PAD_X)
+                .pt(10.)
                 .center_y()
                 .child(
                     text(tr!(ui, "switch.treeMachine"))
@@ -691,7 +830,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) 
                         .font(label_font(10.5, 650.))
                         .color(ui.faint),
                 )
-                .child(el().w(STEM_W + GUTTER_W).shrink_by(0.))
+                .child(el().w(COL_GAP).shrink_by(0.))
                 .child(
                     text(tr!(ui, "switch.treeConfig"))
                         .w(PAGE_W)
@@ -701,7 +840,7 @@ pub(super) fn view(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) 
                         .font(label_font(10.5, 650.))
                         .color(ui.faint),
                 )
-                .child(el().w(STEM_W + GUTTER_W).shrink_by(0.))
+                .child(el().w(COL_GAP).shrink_by(0.))
                 .child(
                     text(tr!(ui, "switch.treeTerminal"))
                         .w(TERMINAL_W)
@@ -711,82 +850,6 @@ pub(super) fn view(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) 
                         .font(label_font(10.5, 650.))
                         .color(ui.faint),
                 ),
-        );
-
-    for branch in &model.branches {
-        let mut pages_col = col().gap(0.);
-        let page_total = branch.pages.len();
-        for (p_pos, page) in branch.pages.iter().enumerate() {
-            let mut terms_col = col().gap(0.);
-            if page.terminals.is_empty() {
-                if let Some(empty_idx) = page.empty_nav_idx {
-                    let target = model.nav[empty_idx].target.clone();
-                    terms_col =
-                        terms_col.child(row().child(branch_gutter(0, 1, line_color)).child(
-                            col().py(4.).child(empty_terminal_card(
-                                ui,
-                                &page.id,
-                                branch.online,
-                                empty_idx,
-                                active == empty_idx,
-                                target,
-                            )),
-                        ));
-                }
-            } else {
-                let t_total = page.terminals.len();
-                for (t_pos, leaf) in page.terminals.iter().enumerate() {
-                    let target = model.nav[leaf.nav_idx].target.clone();
-                    terms_col = terms_col.child(
-                        row()
-                            .child(branch_gutter(t_pos, t_total, line_color))
-                            .child(
-                                col().py(4.).child(
-                                    row()
-                                        .key(format!("overview-terminal-{}", leaf.session_id))
-                                        .child(terminal_card(
-                                            ui,
-                                            state,
-                                            leaf,
-                                            active == leaf.nav_idx,
-                                            target,
-                                        )),
-                                ),
-                            ),
-                    );
-                }
-            }
-
-            let p_target = model.nav[page.nav_idx].target.clone();
-            let p_node = row()
-                .center_y()
-                .child(
-                    row()
-                        .key(format!("overview-page-{}", page.id))
-                        .child(page_card(ui, state, page, active == page.nav_idx, p_target)),
-                )
-                .child(outgoing_stem(line_color))
-                .child(terms_col);
-
-            pages_col = pages_col.child(
-                row()
-                    .child(branch_gutter(p_pos, page_total, line_color))
-                    .child(col().py(4.).child(p_node)),
-            );
-        }
-
-        let m_target = model.nav[branch.nav_idx].target.clone();
-        let m_row = row()
-            .center_y()
-            .child(
-                row()
-                    .key(format!("overview-machine-{}", branch.id))
-                    .child(machine_card(ui, branch, active == branch.nav_idx, m_target)),
-            )
-            .child(outgoing_stem(line_color))
-            .child(pages_col);
-        canvas = canvas.child(m_row);
-    }
-
-    canvas
+        )
+        .child(graph)
 }

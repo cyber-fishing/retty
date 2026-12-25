@@ -674,6 +674,7 @@ fn overview_horizontal_tree_organizes_machines_configs_and_terminal_titles() {
     rt.state.open_switcher();
     rt.frame(0.2);
 
+    assert!(rt.find("overview-tree-canvas").is_some());
     let m_local = rt.presented("overview-machine-local").unwrap().0;
     let p_work = rt.presented(&format!("overview-page-{work_id}")).unwrap().0;
     let t1_rect = rt.presented(&format!("overview-terminal-{t1}")).unwrap().0;
@@ -684,8 +685,23 @@ fn overview_horizontal_tree_organizes_machines_configs_and_terminal_titles() {
             .is_some()
     );
     assert!(
-        m_local[0] < p_work[0] && p_work[0] < t1_rect[0],
-        "expected left-to-right tree order: machine={m_local:?} page={p_work:?} terminal={t1_rect:?}"
+        m_local[0] + m_local[2] < p_work[0] && p_work[0] + p_work[2] < t1_rect[0],
+        "expected left-to-right non-overlapping tree order: machine={m_local:?} page={p_work:?} terminal={t1_rect:?}"
+    );
+    let page_cy = p_work[1] + p_work[3] * 0.5;
+    let work_tabs = rt.state.pages[&work_id].tabs.clone();
+    assert_eq!(work_tabs.len(), 3);
+    let mut terms_top = f32::MAX;
+    let mut terms_bot = f32::MIN;
+    for sid in work_tabs {
+        let r = rt.presented(&format!("overview-terminal-{sid}")).unwrap().0;
+        terms_top = terms_top.min(r[1]);
+        terms_bot = terms_bot.max(r[1] + r[3]);
+    }
+    let terms_mid = (terms_top + terms_bot) * 0.5;
+    assert!(
+        (page_cy - terms_mid).abs() < 1.0,
+        "expected page node vertically centered against all terminals: page_cy={page_cy} terms_mid={terms_mid}"
     );
     assert!(
         rt.elements()
@@ -773,13 +789,22 @@ fn settings_servers_topology_shows_configured_servers_route_counts_and_relay_str
     assert!(rt.find("servers-metric-routes").is_some());
     assert!(rt.find("servers-metric-indirect").is_some());
 
+    assert!(rt.find("servers-topology-canvas").is_some());
     let local_rect = rt.presented("topo-node-local").unwrap().0;
     let jump_rect = rt.presented(&format!("topo-node-{jump_id}")).unwrap().0;
     let relay_rect = rt.presented(&format!("topo-node-{relay_id}")).unwrap().0;
-    assert!(rt.find(&format!("topo-node-{multi_id}")).is_some());
+    let multi_rect = rt.presented(&format!("topo-node-{multi_id}")).unwrap().0;
     assert!(
-        local_rect[0] < jump_rect[0] && jump_rect[0] < relay_rect[0],
-        "expected relay hop ordering: local={local_rect:?} jump={jump_rect:?} relay={relay_rect:?}"
+        local_rect[0] + local_rect[2] < jump_rect[0] && jump_rect[0] + jump_rect[2] < relay_rect[0],
+        "expected non-overlapping relay hop ordering: local={local_rect:?} jump={jump_rect:?} relay={relay_rect:?}"
+    );
+    let local_cy = local_rect[1] + local_rect[3] * 0.5;
+    let children_mid = (multi_rect[1].min(jump_rect[1])
+        + (multi_rect[1] + multi_rect[3]).max(jump_rect[1] + jump_rect[3]))
+        * 0.5;
+    assert!(
+        (local_cy - children_mid).abs() < 1.0,
+        "expected local node vertically centered against roots: local_cy={local_cy} children_mid={children_mid}"
     );
 
     // Scroll to server directory cards and verify route counts, rows, and policy toggle.
@@ -2365,7 +2390,20 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     let mut rt = runtime(state);
     rt.frame(0.0);
 
-    // 1. Settings -> General no longer hides disconnect semantics behind a global mode toggle;
+    // 1. Connections drawer no longer duplicates Detach / Kill buttons (#77).
+    rt.update(|s, _| {
+        s.tools_open = true;
+        s.drawer_tab = app::DrawerTab::Connections;
+    });
+    rt.frame(0.2);
+    assert!(rt.find("tools-machine").is_some());
+    assert!(rt.find("host-connect").is_none());
+    assert!(rt.find("host-kill").is_none());
+    rt.update(|s, _| s.tools_open = false);
+    rt.frame(0.5);
+    rt.frame(0.5);
+
+    //    Settings -> General no longer hides disconnect semantics behind a global mode toggle;
     //    Settings -> Servers shows explicit phase badge and distinct Detach / Kill controls.
     rt.state.open_settings();
     if let app::Panel::Settings(form) = &mut rt.state.panel {
@@ -2428,6 +2466,28 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     rt.frame(6.0);
     assert!(rt.state.notify_core.active_alerts().is_empty());
     assert!(rt.state.notify_center.records().is_empty());
+
+    // Detached host stays visible in the left sidebar with direct Reattach / Kill menu actions,
+    // and the right-hand Connections drawer stays free of duplicate host lifecycle buttons.
+    rt.update(|s, _| {
+        s.tools_open = true;
+        s.drawer_tab = app::DrawerTab::Connections;
+    });
+    rt.frame(0.2);
+    assert!(rt.find("tools-machine").is_some());
+    assert!(rt.find("host-connect").is_none());
+    assert!(rt.find("host-kill").is_none());
+    rt.update(|s, _| s.tools_open = false);
+    rt.frame(0.5);
+    rt.frame(0.5);
+    assert!(rt.find("tools-machine").is_none());
+    assert!(rt.find(&format!("machine-{host_id}")).is_some());
+    press_button(&mut rt, &format!("menu-machine-{host_id}"));
+    rt.frame(0.2);
+    assert!(rt.find(&format!("machine-attach-{host_id}")).is_some());
+    assert!(rt.find(&format!("machine-kill-{host_id}")).is_some());
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.15);
 
     // Kill is also valid directly from Detached (and Escape cancels safely).
     rt.state.open_servers_settings();
@@ -2518,4 +2578,37 @@ fn host_lifecycle_attach_detach_kill_silence_and_confirmation() {
     assert!(rt.state.notify_center.records().is_empty());
     assert_eq!(rt.state.active_page_id(), local_page_id);
     assert!(rt.state.focused_id().is_some());
+}
+
+#[test]
+fn zh_cn_lifecycle_strings_have_no_english_parentheticals_and_working_label_matches_dots() {
+    let zh_raw = include_str!("../../i18n/app/zh-CN.json");
+    let en_raw = include_str!("../../i18n/app/en.json");
+    for forbidden in [
+        "(Attach)",
+        "(Detach)",
+        "(Kill)",
+        "(Attached)",
+        "(Detached)",
+        "(Idle)",
+        "（Attach",
+        "（Detach",
+        "（Kill",
+        "旋转加载圈",
+    ] {
+        assert!(
+            !zh_raw.contains(forbidden),
+            "zh-CN.json must not contain mixed/inaccurate phrase {forbidden:?}"
+        );
+    }
+    let zh: serde_json::Value = serde_json::from_str(zh_raw).unwrap();
+    let en: serde_json::Value = serde_json::from_str(en_raw).unwrap();
+    assert_eq!(
+        zh["help.badgeWorkingTitle"].as_str(),
+        Some("运行中（跳动三点）")
+    );
+    assert_eq!(
+        en["help.badgeWorkingTitle"].as_str(),
+        Some("Working (pulsing dots)")
+    );
 }

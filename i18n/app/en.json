@@ -279,7 +279,7 @@
   "help.badgeNetworkDesc": "This terminal’s remote proxy or network channel is degraded or stale; reconnect or open a new terminal to clear.",
   "help.badgeNetworkTitle": "Network issue (amber plug)",
   "help.badgeWorkingDesc": "A background session is actively working; clears when viewed or finished.",
-  "help.badgeWorkingTitle": "Working (spinner)",
+  "help.badgeWorkingTitle": "Working (pulsing dots)",
   "help.docsBody": "Retty v{{version}}. Use this guide to identify icons and gestures, or open the full bilingual docs site.",
   "help.docsTitle": "Documentation & version",
   "help.gestureCopyDesc": "⌘C / ⇧⌘C (Ctrl Shift C on Linux/Win) always prefer an active selection; ⇧⌘C copies the visible screen if nothing is selected.",
