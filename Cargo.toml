@@ -13,7 +13,7 @@ default-members = [".", "daemon"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "1.7.0"
+version = "1.7.1"
 
 [workspace.dependencies]
 rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false }
