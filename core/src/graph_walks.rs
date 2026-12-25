@@ -37,9 +37,9 @@ use crate::network_mode::{
     NetworkModeCore, NetworkShareMode,
 };
 use crate::notify::{
-    AlertKind, BELL_COOLDOWN_SECS, CHIME_MIN_GAP_SECS, MAX_VISIBLE_ALERTS, NotifyCore,
-    NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
-    merge_activity,
+    AlertKind, BELL_COOLDOWN_SECS, CHIME_MIN_GAP_SECS, DEFAULT_SETTLE_DELAY_SECS,
+    MAX_VISIBLE_ALERTS, NotifyCore, NotifyEffect, NotifyEvent, NotifyPolicy, NotifyScope,
+    SessionActivity, SessionSignalSnapshot, URGENT_SETTLE_DELAY_SECS, merge_activity,
 };
 use crate::overlay::{OverlayCore, OverlayEffect, OverlayEvent, OverlayLayer, PanelLayer};
 use crate::paste_guard::{
@@ -1304,6 +1304,7 @@ fn notify_core_coverage_guided_graph_walk_with_early_tick_and_l1_ceiling() {
         let mut clock = 10.0f64;
         let mut bell_count = 0u64;
         let mut alert_created_at = 0.0f64;
+        let mut pending_fire_at = 0.0f64;
 
         let mk_snap = |sid: usize, act: SessionActivity, bell: u64| SessionSignalSnapshot {
             session_id: sid,
@@ -1338,6 +1339,8 @@ fn notify_core_coverage_guided_graph_walk_with_early_tick_and_l1_ceiling() {
                 NotifyNode::Muted
             } else if core.active_alerts().iter().any(|a| a.session_id == 1) {
                 NotifyNode::AlertVisible
+            } else if core.pending_alert(1).is_some() {
+                NotifyNode::Pending
             } else if core.tracked_session(1).map(|(a, _)| a) == Some(SessionActivity::Working) {
                 NotifyNode::Working
             } else {
@@ -1369,9 +1372,11 @@ fn notify_core_coverage_guided_graph_walk_with_early_tick_and_l1_ceiling() {
                     }
                 }
                 NotifyEdge::ObserveBlocked => {
-                    if before == NotifyNode::Working {
+                    if matches!(before, NotifyNode::Working | NotifyNode::Muted) {
                         clock += 0.1;
-                        alert_created_at = clock;
+                        if before == NotifyNode::Working {
+                            pending_fire_at = clock + URGENT_SETTLE_DELAY_SECS;
+                        }
                         core.step(
                             NotifyEvent::SessionObserved(mk_snap(
                                 1,
@@ -1380,12 +1385,20 @@ fn notify_core_coverage_guided_graph_walk_with_early_tick_and_l1_ceiling() {
                             )),
                             clock,
                         )
-                    } else if before == NotifyNode::Muted {
+                    } else {
+                        Vec::new()
+                    }
+                }
+                NotifyEdge::ObserveDone => {
+                    if matches!(before, NotifyNode::Working | NotifyNode::Muted) {
                         clock += 0.1;
+                        if before == NotifyNode::Working {
+                            pending_fire_at = clock + DEFAULT_SETTLE_DELAY_SECS as f64;
+                        }
                         core.step(
                             NotifyEvent::SessionObserved(mk_snap(
                                 1,
-                                SessionActivity::Blocked,
+                                SessionActivity::Done,
                                 bell_count,
                             )),
                             clock,
@@ -1409,12 +1422,36 @@ fn notify_core_coverage_guided_graph_walk_with_early_tick_and_l1_ceiling() {
                         Vec::new()
                     }
                 }
+                NotifyEdge::TickBeforeDelay => {
+                    if before == NotifyNode::Pending {
+                        let early = (pending_fire_at - 0.25).max(clock + 0.01);
+                        if early < pending_fire_at {
+                            clock = early;
+                        }
+                        core.step(NotifyEvent::Tick, clock)
+                    } else {
+                        core.step(NotifyEvent::Tick, clock + 0.1)
+                    }
+                }
+                NotifyEdge::TickAtDelay => {
+                    if before == NotifyNode::Pending {
+                        clock = pending_fire_at + 0.05;
+                        alert_created_at = clock;
+                        core.step(NotifyEvent::Tick, clock)
+                    } else {
+                        core.step(NotifyEvent::Tick, clock + 0.1)
+                    }
+                }
                 NotifyEdge::TickBeforeTtl => {
                     if before == NotifyNode::AlertVisible {
-                        // Advance strictly before Blocked TTL (15s) -> card MUST survive!
-                        let early = (alert_created_at + AlertKind::Blocked.ttl_secs() - 0.5)
-                            .max(clock + 0.01);
-                        if early < alert_created_at + AlertKind::Blocked.ttl_secs() {
+                        // Advance strictly before minimum TTL (Done = 6s) -> card MUST survive!
+                        let ttl = core
+                            .active_alerts()
+                            .iter()
+                            .find(|a| a.session_id == 1)
+                            .map_or(AlertKind::Done.ttl_secs(), |a| a.kind.ttl_secs());
+                        let early = (alert_created_at + ttl - 0.5).max(clock + 0.01);
+                        if early < alert_created_at + ttl {
                             clock = early;
                         }
                         core.step(NotifyEvent::Tick, clock)
@@ -1424,7 +1461,12 @@ fn notify_core_coverage_guided_graph_walk_with_early_tick_and_l1_ceiling() {
                 }
                 NotifyEdge::TickAtTtl => {
                     if before == NotifyNode::AlertVisible {
-                        clock = alert_created_at + AlertKind::Blocked.ttl_secs() + 0.1;
+                        let ttl = core
+                            .active_alerts()
+                            .iter()
+                            .find(|a| a.session_id == 1)
+                            .map_or(AlertKind::Blocked.ttl_secs(), |a| a.kind.ttl_secs());
+                        clock = alert_created_at + ttl + 0.1;
                         core.step(NotifyEvent::Tick, clock)
                     } else {
                         core.step(NotifyEvent::Tick, clock + 0.1)
@@ -1432,22 +1474,20 @@ fn notify_core_coverage_guided_graph_walk_with_early_tick_and_l1_ceiling() {
                 }
                 NotifyEdge::TrailingBellWithinCooldown => {
                     if before == NotifyNode::AlertVisible {
-                        // Only valid inside BELL_COOLDOWN_SECS from alert_created_at.
+                        // Inside BELL_COOLDOWN_SECS / same idle cycle -> dedup stays L0.
                         let within = alert_created_at + BELL_COOLDOWN_SECS * 0.5;
                         let test_clock = if clock < within {
                             clock = within;
                             clock
                         } else {
-                            // Re-verify dedup stays L0 at current clock <= cooldown if still inside.
                             alert_created_at + BELL_COOLDOWN_SECS * 0.75
                         };
                         bell_count += 1;
+                        let kind_act = core
+                            .tracked_session(1)
+                            .map_or(SessionActivity::Blocked, |(a, _)| a);
                         core.step(
-                            NotifyEvent::SessionObserved(mk_snap(
-                                1,
-                                SessionActivity::Blocked,
-                                bell_count,
-                            )),
+                            NotifyEvent::SessionObserved(mk_snap(1, kind_act, bell_count)),
                             test_clock,
                         )
                     } else {
@@ -1477,6 +1517,8 @@ fn notify_core_coverage_guided_graph_walk_with_early_tick_and_l1_ceiling() {
                                 hud_enabled: false,
                                 sound_enabled: false,
                                 only_when_unfocused: true,
+                                settle_delay_secs: DEFAULT_SETTLE_DELAY_SECS,
+                                scope: NotifyScope::All,
                             }),
                             clock,
                         )
@@ -2622,6 +2664,7 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
         activity: SessionActivity,
         bell: u64,
         last_typed_at: Option<f64>,
+        notified_idle_cycle: bool,
     }
     #[derive(Clone)]
     struct Card {
@@ -2631,7 +2674,10 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
         expires_at: f64,
     }
 
-    let mut policy = NotifyPolicy::default();
+    let mut policy = NotifyPolicy {
+        settle_delay_secs: 0,
+        ..NotifyPolicy::default()
+    };
     let mut core = NotifyCore::new(policy);
     let mut window_focused = true;
     let mut focused_session: Option<usize> = None;
@@ -2686,6 +2732,8 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
                     hud_enabled: hud,
                     sound_enabled: sound,
                     only_when_unfocused: only_unfocused,
+                    settle_delay_secs: 0,
+                    scope: NotifyScope::All,
                 };
                 let fx = core.step(NotifyEvent::PolicyUpdated(policy), clock);
                 let cleared = !hud && !cards.is_empty();
@@ -2694,8 +2742,8 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
                     if fx != vec![NotifyEffect::SyncHud(Vec::new())] {
                         return Err(format!("step={idx}: PolicyUpdated clear got {fx:?}"));
                     }
-                } else if !fx.is_empty() {
-                    return Err(format!("step={idx}: PolicyUpdated no-clear emitted {fx:?}"));
+                } else {
+                    check_wake(&fx, &cards, clock, true)?;
                 }
             }
             NotifyComboOp::FocusChanged {
@@ -2713,6 +2761,9 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
                 );
                 let mut changed = false;
                 if wf && let Some(sid) = fs {
+                    if let Some(track) = tracks.get_mut(&sid) {
+                        track.notified_idle_cycle = false;
+                    }
                     let before = cards.len();
                     cards.retain(|c| c.sid != sid);
                     changed = cards.len() != before;
@@ -2763,6 +2814,9 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
                 let target_id = target.map(|(id, _)| id).unwrap_or(999_999);
                 let fx = core.step(NotifyEvent::Activate(target_id), clock);
                 if let Some((_, sid)) = target {
+                    if let Some(track) = tracks.get_mut(&sid) {
+                        track.notified_idle_cycle = false;
+                    }
                     cards.retain(|c| c.sid != sid);
                     let has_focus = fx.iter().any(|e| {
                         matches!(e, NotifyEffect::FocusSession { session_id, .. } if *session_id == sid)
@@ -2867,8 +2921,13 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
                     if typed.is_some() {
                         track.last_typed_at = Some(clock);
                     }
+                    let has_higher_active = cards
+                        .iter()
+                        .any(|c| c.sid == sid && c.kind > AlertKind::Bell);
                     let bell_alert = if typed.is_none()
                         && next_bell > prev_b
+                        && !track.notified_idle_cycle
+                        && !has_higher_active
                         && track
                             .last_typed_at
                             .is_none_or(|t| clock - t >= BELL_COOLDOWN_SECS)
@@ -2879,6 +2938,9 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
                     };
                     track.activity = activity;
                     track.bell = next_bell;
+                    if activity == SessionActivity::Working {
+                        track.notified_idle_cycle = false;
+                    }
 
                     let mut hud_changed = false;
                     if matches!(activity, SessionActivity::Working | SessionActivity::Idle)
@@ -2895,7 +2957,15 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
                     let mut expect_chime = None;
                     if let Some(kind) = alert
                         && !suppressed
+                        && policy.scope.allows(kind)
+                        && (policy.hud_enabled || policy.sound_enabled)
                     {
+                        if kind != AlertKind::Bell {
+                            track.last_typed_at = Some(clock);
+                        }
+                        if matches!(kind, AlertKind::Done | AlertKind::Bell) {
+                            track.notified_idle_cycle = true;
+                        }
                         if policy.hud_enabled {
                             let id = next_id;
                             next_id += 1;
@@ -2948,6 +3018,7 @@ fn replay_notify_combo(ops: &[NotifyComboOp]) -> Result<(), String> {
                             activity,
                             bell: next_bell,
                             last_typed_at: None,
+                            notified_idle_cycle: false,
                         },
                     );
                     if !fx.is_empty() {

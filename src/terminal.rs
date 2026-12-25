@@ -435,7 +435,7 @@ fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
         let bytes = [(acc >> 16) as u8, (acc >> 8) as u8, acc as u8];
         out.extend_from_slice(&bytes[..chunk.len().saturating_sub(1)]);
     }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 fn parser(rows: u16, cols: u16, scrollback: usize) -> retty_vt::Parser<Tracker> {

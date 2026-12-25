@@ -29,6 +29,7 @@ mod inbox;
 mod interact;
 mod latency;
 mod manage;
+mod menu;
 mod network_state;
 mod notify;
 mod paste;
@@ -293,6 +294,9 @@ fn main() {
     if rune::tooling::headless_run().is_none()
         && !std::env::args_os().any(|a| a == "--scene" || a == "--snap")
     {
+        for item in menu::build_items(crate::i18n::Language::System) {
+            application = application.menu_item(item);
+        }
         let handle = application.handle();
         let hud_handle = application.overlay(
             notify::hud::overlay_spec(),

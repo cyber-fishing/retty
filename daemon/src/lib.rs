@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[macro_use]
+mod protocol;
 pub mod agents;
 pub mod cache;
 pub mod capture;
@@ -21,7 +23,6 @@ mod mesh;
 pub mod net_driver;
 pub mod notes;
 pub mod program;
-mod protocol;
 pub mod queries;
 mod relay_host;
 mod server;

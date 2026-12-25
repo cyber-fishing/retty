@@ -1,6 +1,6 @@
 [package]
 name = "retty-core"
-version = "1.6.1"
+version.workspace = true
 edition = "2024"
 publish = false
 description = "Pure, zero-I/O, zero-wall-clock control-plane state machines for Retty"

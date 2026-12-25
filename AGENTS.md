@@ -40,6 +40,9 @@
 ## 四、验证命令
 
 ```sh
+# 0. 本地与日常 CI 统一入口（格式化 / 脚本单测 / 行数棘轮 / Skill 版本一致 / Clippy / musl / 全工作区测试）
+./scripts/check.sh
+
 # 1. 格式与 Lint
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -50,14 +53,15 @@ cargo test --locked -p retty-core
 # 3. 全工作区单测、五节点拓扑与 Mermaid 零漂移门禁
 cargo test --workspace --locked -- --test-threads=1
 
-# 4. 静态 musl daemon 交叉检查
-cargo check -p retty-daemon --locked --target x86_64-unknown-linux-musl
+# 4. 静态 musl daemon 与 net-helper 交叉检查
+cargo check -p retty-daemon -p retty-net-helper --locked --target x86_64-unknown-linux-musl
 
-# 5. 棘轮脚本自测与大文件行数棘轮
-python3 -m unittest discover -s scripts -p 'test_*ratchet*.py' -v
-python3 scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .
+# 5. 棘轮脚本自测、大文件行数棘轮与 Skill/版本一致性门禁
+python3 -I -m unittest discover -s scripts -p 'test_*.py' -v
+python3 -I scripts/file-lines-ratchet.py --baseline .ci/file-lines-baseline.json --root .
+python3 -I scripts/check_skill_version.py --cargo-check-cli
 
-# 6. 核心目录覆盖率单调棘轮（需 cargo-llvm-cov）
+# 6. 核心目录覆盖率单调棘轮（由 nightly.yml 执行，需 cargo-llvm-cov）
 # cargo llvm-cov --workspace --locked --json --output-path target/coverage.json -- --test-threads=1
 # python3 scripts/coverage-ratchet.py --baseline .ci/coverage-baseline.json --report target/coverage.json --root .
 ```

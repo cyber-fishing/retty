@@ -12,14 +12,47 @@ pub(super) fn view(ui: &Ui, state: &AppState, form: &SettingsForm, overlays: &mu
         SettingsTab::Agent => agent(ui, state, form),
         SettingsTab::Servers => servers(ui, state),
         SettingsTab::Shortcuts => shortcuts(ui, form),
+        SettingsTab::Help => super::help::view(ui, state),
     }
 }
 
 fn agent(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
-    col()
-        .w_full()
-        .pb(12.)
-        .gap(10.)
+    let mut body = col().w_full().pb(12.).gap(10.).child(switch(
+        ui,
+        "setting-agent-integration",
+        tr!(ui, "settings.agentIntegration"),
+        tr!(ui, "settings.agentIntegrationHelp"),
+        form.agent_integration,
+        |s, _| {
+            if let Panel::Settings(f) = &mut s.panel {
+                f.agent_integration = !f.agent_integration;
+            }
+        },
+    ));
+    if !form.agent_integration {
+        return body.child(
+            row()
+                .key("settings-pure-terminal-card")
+                .w_full()
+                .px(12.)
+                .py(11.)
+                .gap(9.)
+                .center_y()
+                .radius(10.)
+                .fill(ui.field_bg)
+                .border(1., ui.border)
+                .child(symbol(&PROMPT, 15., ui.muted).shrink_by(0.))
+                .child(
+                    text(tr!(ui, "settings.pureTerminalNote"))
+                        .font(label_font(11.5, 450.))
+                        .color(ui.muted)
+                        .min_w(0.)
+                        .grow(1.)
+                        .wrap_anywhere(),
+                ),
+        );
+    }
+    body = body
         .child(switch(
             ui,
             "setting-auto-open-scratchpad",
@@ -34,7 +67,8 @@ fn agent(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         ))
         .child(agent_skill_card(ui))
         .child(reply_prefs_card(ui, form))
-        .child(registered_agents_card(ui, state))
+        .child(registered_agents_card(ui, state));
+    body
 }
 
 fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
@@ -71,6 +105,18 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             |s, _| {
                 if let Panel::Settings(f) = &mut s.panel {
                     f.allow_clipboard = !f.allow_clipboard
+                }
+            },
+        ))
+        .child(switch(
+            ui,
+            "setting-copy-on-select",
+            tr!(ui, "settings.copyOnSelect"),
+            tr!(ui, "settings.copyOnSelectHelp"),
+            form.copy_on_select,
+            |s, _| {
+                if let Panel::Settings(f) = &mut s.panel {
+                    f.copy_on_select = !f.copy_on_select;
                 }
             },
         ))
@@ -148,6 +194,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
                 }
             },
         ))
+        .child(notify_options_card(ui, form))
         .child(switch(
             ui,
             "setting-show-network-badge",
@@ -185,6 +232,117 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             },
         ))
         .child(proxy_env_vars_card(ui, state))
+}
+
+fn notify_options_card(ui: &Ui, form: &SettingsForm) -> El {
+    use crate::core::notify::NotifyScope;
+    let pill =
+        |key: String, label: String, active: bool, action: Box<dyn Fn(&mut SettingsForm)>| {
+            button(ui, row())
+                .key(key)
+                .role("radio")
+                .checked(active)
+                .label(label.clone())
+                .h(26.)
+                .px(9.)
+                .center_y()
+                .radius(6.)
+                .fill(if active {
+                    ui.accent.alpha(0.16)
+                } else {
+                    ui.raised
+                })
+                .border(1., if active { ui.accent } else { ui.border })
+                .on_press(move |s: &mut AppState| {
+                    if let Panel::Settings(f) = &mut s.panel {
+                        action(f);
+                    }
+                })
+                .child(
+                    text(label)
+                        .font(label_font(11.5, if active { 600. } else { 500. }))
+                        .color(if active { ui.accent } else { ui.body })
+                        .nowrap(),
+                )
+        };
+    let mut delays = row().gap(5.).center_y().flex_wrap();
+    for secs in [0u64, 3, 5, 10] {
+        let label = if secs == 0 {
+            tr!(ui, "settings.notifyDelayOff").to_owned()
+        } else {
+            tr!(ui, "settings.notifyDelaySecs", secs = secs)
+        };
+        delays = delays.child(pill(
+            format!("setting-notify-delay-{secs}"),
+            label,
+            form.notify_delay_secs == secs,
+            Box::new(move |f| f.notify_delay_secs = secs),
+        ));
+    }
+    col()
+        .key("settings-notify-options")
+        .w_full()
+        .px(12.)
+        .py(10.)
+        .gap(9.)
+        .radius(10.)
+        .fill(ui.field_bg)
+        .border(1., ui.border)
+        .child(
+            col()
+                .w_full()
+                .gap(5.)
+                .child(
+                    text(tr!(ui, "settings.notifyScope"))
+                        .font(label_font(12., 600.))
+                        .color(ui.foreground),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .center_y()
+                        .flex_wrap()
+                        .child(pill(
+                            "setting-notify-scope-all".into(),
+                            tr!(ui, "settings.notifyScopeAll").into(),
+                            form.notify_scope == NotifyScope::All,
+                            Box::new(|f| f.notify_scope = NotifyScope::All),
+                        ))
+                        .child(pill(
+                            "setting-notify-scope-important".into(),
+                            tr!(ui, "settings.notifyScopeImportant").into(),
+                            form.notify_scope == NotifyScope::ImportantOnly,
+                            Box::new(|f| f.notify_scope = NotifyScope::ImportantOnly),
+                        )),
+                )
+                .child(
+                    text(tr!(ui, "settings.notifyScopeHelp"))
+                        .font(label_font(11.2, 450.))
+                        .color(ui.muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
+        )
+        .child(divider(ui))
+        .child(
+            col()
+                .w_full()
+                .gap(5.)
+                .child(
+                    text(tr!(ui, "settings.notifyDelay"))
+                        .font(label_font(12., 600.))
+                        .color(ui.foreground),
+                )
+                .child(delays)
+                .child(
+                    text(tr!(ui, "settings.notifyDelayHelp"))
+                        .font(label_font(11.2, 450.))
+                        .color(ui.muted)
+                        .w_full()
+                        .wrap_anywhere(),
+                ),
+        )
 }
 
 fn proxy_env_vars_card(ui: &Ui, state: &AppState) -> El {
@@ -983,6 +1141,12 @@ pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
             SettingsTab::Shortcuts,
             &KEYBOARD,
         ),
+        (
+            "help-tab",
+            tr!(ui, "settings.help"),
+            SettingsTab::Help,
+            &CIRCLE_HELP,
+        ),
     ] {
         let selected = tab == form.tab;
         let color = if selected { ui.foreground } else { ui.muted };
@@ -1026,7 +1190,7 @@ pub(super) fn tabs(ui: &Ui, form: &SettingsForm) -> El {
                     .matched_motion(Spring::snappy(0.22, 0.04)),
             );
         }
-        if ui.panel.width > 600. {
+        if ui.panel.width > 900. {
             item = item.child(symbol(icon, 14.5, color).key(format!("{key}-icon")));
         }
         bar = bar.child(

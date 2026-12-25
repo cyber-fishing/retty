@@ -654,6 +654,7 @@ pub fn paste_upload_graph() -> GraphSpec<PasteNode, PasteEdge> {
 pub enum NotifyNode {
     Quiet,
     Working,
+    Pending,
     AlertVisible,
     Muted,
 }
@@ -662,7 +663,10 @@ pub enum NotifyNode {
 pub enum NotifyEdge {
     ObserveWorking,
     ObserveBlocked,
+    ObserveDone,
     ObserveIdle,
+    TickBeforeDelay,
+    TickAtDelay,
     TickBeforeTtl,
     TickAtTtl,
     TrailingBellWithinCooldown,
@@ -672,10 +676,13 @@ pub enum NotifyEdge {
     EnableHud,
 }
 
-pub const ALL_NOTIFY_EDGES: [NotifyEdge; 10] = [
+pub const ALL_NOTIFY_EDGES: [NotifyEdge; 13] = [
     NotifyEdge::ObserveWorking,
     NotifyEdge::ObserveBlocked,
+    NotifyEdge::ObserveDone,
     NotifyEdge::ObserveIdle,
+    NotifyEdge::TickBeforeDelay,
+    NotifyEdge::TickAtDelay,
     NotifyEdge::TickBeforeTtl,
     NotifyEdge::TickAtTtl,
     NotifyEdge::TrailingBellWithinCooldown,
@@ -705,6 +712,12 @@ pub fn notify_core_graph() -> GraphSpec<NotifyNode, NotifyEdge> {
             NodeSpec {
                 node: NotifyNode::Working,
                 label: "Working",
+                allowed_writes: &[StoreKind::LocalUi],
+                forbidden_writes: forbidden,
+            },
+            NodeSpec {
+                node: NotifyNode::Pending,
+                label: "Pending",
                 allowed_writes: &[StoreKind::LocalUi],
                 forbidden_writes: forbidden,
             },
@@ -739,8 +752,15 @@ pub fn notify_core_graph() -> GraphSpec<NotifyNode, NotifyEdge> {
             EdgeSpec {
                 from: NotifyNode::Working,
                 edge: NotifyEdge::ObserveBlocked,
-                label: "SessionObserved(Blocked, unfocused) -> SyncHud + Chime",
-                to: NotifyNode::AlertVisible,
+                label: "SessionObserved(Blocked, unfocused) -> Pending(settle)",
+                to: NotifyNode::Pending,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NotifyNode::Working,
+                edge: NotifyEdge::ObserveDone,
+                label: "SessionObserved(Done, unfocused) -> Pending(settle)",
+                to: NotifyNode::Pending,
                 is_fault: false,
             },
             EdgeSpec {
@@ -758,6 +778,34 @@ pub fn notify_core_graph() -> GraphSpec<NotifyNode, NotifyEdge> {
                 is_fault: false,
             },
             EdgeSpec {
+                from: NotifyNode::Pending,
+                edge: NotifyEdge::TickBeforeDelay,
+                label: "Tick(now < fire_at) -> keep waiting",
+                to: NotifyNode::Pending,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NotifyNode::Pending,
+                edge: NotifyEdge::ObserveWorking,
+                label: "SessionObserved(Working) -> quiet cancel",
+                to: NotifyNode::Working,
+                is_fault: true,
+            },
+            EdgeSpec {
+                from: NotifyNode::Pending,
+                edge: NotifyEdge::TickAtDelay,
+                label: "Tick(now >= fire_at) -> SyncHud + Chime",
+                to: NotifyNode::AlertVisible,
+                is_fault: false,
+            },
+            EdgeSpec {
+                from: NotifyNode::Pending,
+                edge: NotifyEdge::DisableHud,
+                label: "PolicyUpdated(hud=false) -> cancel pending",
+                to: NotifyNode::Muted,
+                is_fault: true,
+            },
+            EdgeSpec {
                 from: NotifyNode::AlertVisible,
                 edge: NotifyEdge::TickBeforeTtl,
                 label: "Tick(now < expires_at) -> keep card",
@@ -767,7 +815,7 @@ pub fn notify_core_graph() -> GraphSpec<NotifyNode, NotifyEdge> {
             EdgeSpec {
                 from: NotifyNode::AlertVisible,
                 edge: NotifyEdge::TrailingBellWithinCooldown,
-                label: "BEL within 2s cooldown -> deduplicated L0",
+                label: "BEL within cooldown / same idle cycle -> L0",
                 to: NotifyNode::AlertVisible,
                 is_fault: true,
             },

@@ -535,9 +535,18 @@ impl AppState {
         let forward_idle = config.forward_idle_minutes;
         let notify_hud_enabled = config.notify_hud;
         let notify_sound_enabled = config.notify_sound;
-        let reply_prefs = config.effective_reply_prefs(config.appearance.language.messages());
+        let notify_delay_secs = config.notify_delay_secs;
+        let notify_scope = config.notify_scope;
+        let reply_prefs = if config.agent_integration {
+            config.effective_reply_prefs(config.appearance.language.messages())
+        } else {
+            String::new()
+        };
         let mut scratchpad = crate::scratchpad::Scratchpad::new(Default::default());
-        scratchpad.configure(reply_prefs, config.auto_open_scratchpad);
+        scratchpad.configure(
+            reply_prefs,
+            config.agent_integration && config.auto_open_scratchpad,
+        );
         #[cfg(unix)]
         let (file_send_tx, file_send_rx) = std::sync::mpsc::channel();
         #[cfg(unix)]
@@ -658,6 +667,8 @@ impl AppState {
                 hud_enabled: notify_hud_enabled,
                 sound_enabled: notify_sound_enabled,
                 only_when_unfocused: true,
+                settle_delay_secs: notify_delay_secs,
+                scope: notify_scope,
             }),
             notify_center: crate::notify::center::NotificationCenter::default(),
             notify_hud: crate::notify::hud::NotificationHud::default(),
@@ -1471,8 +1482,10 @@ impl AppState {
             // Programs may set the clipboard (OSC 52), as in other terminals.
             if let Some(text) = session.take_clipboard()
                 && self.config.allow_clipboard
+                && !text.is_empty()
             {
                 tx.copy(text);
+                self.acknowledge(tr!("terminal.copied"));
             }
         }
         if session_count != 0 {

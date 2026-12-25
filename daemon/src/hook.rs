@@ -237,27 +237,30 @@ pub fn run(args: impl Iterator<Item = OsString>, explicit_socket: Option<&Path>)
         println!("{USAGE}");
         return Ok(());
     };
-
     let socket = resolve_optional_socket(explicit_socket);
     let session_id = std::env::var("RETTY_SESSION_ID")
         .ok()
         .and_then(|raw| raw.parse::<SessionId>().ok());
-
-    // Strict `<1 ms` fail-open outside Retty without reading stdin.
-    if socket.is_none() || session_id.is_none() {
-        let out = parsed.empty_output();
-        if !out.is_empty() {
-            println!("{out}");
-        }
-        return Ok(());
-    }
-
-    let raw_input = read_hook_input(parsed.positional.as_deref());
-    let out = execute_hook(&parsed, socket.as_deref(), session_id, raw_input.as_deref());
+    let agent_enabled = crate::skill::agent_integration_enabled();
+    let out = run_with_gate(&parsed, socket.as_deref(), session_id, agent_enabled);
     if !out.is_empty() {
         println!("{out}");
     }
     Ok(())
+}
+
+fn run_with_gate(
+    parsed: &HookArgs,
+    socket: Option<&Path>,
+    session_id: Option<SessionId>,
+    agent_enabled: bool,
+) -> String {
+    // Strict `<1 ms` fail-open outside Retty or in pure terminal mode without reading stdin.
+    if socket.is_none() || session_id.is_none() || !agent_enabled {
+        return parsed.empty_output();
+    }
+    let raw_input = read_hook_input(parsed.positional.as_deref());
+    execute_hook(parsed, socket, session_id, raw_input.as_deref())
 }
 
 pub(crate) fn parse_args(mut args: impl Iterator<Item = OsString>) -> io::Result<Option<HookArgs>> {
@@ -1047,6 +1050,71 @@ mod tests {
         );
         assert_eq!(outside, "{}");
         assert!(client.agents().unwrap().is_empty());
+
+        // Pure terminal mode (`RETTY_AGENT_INTEGRATION=0`) short-circuits hook before reading stdin or RPC.
+        let pure_gate = run_with_gate(
+            &make_args(
+                HookPhase::Turn,
+                HookPrefsMode::Format(PrefsHookFormat::Auto),
+            ),
+            Some(&sock),
+            Some(pty_a),
+            false,
+        );
+        assert_eq!(pure_gate, "{}");
+        assert!(client.agents().unwrap().is_empty());
+
+        // Daemon PTY env isolation: `RETTY_AGENT_INTEGRATION=0` omits SKILL/PREFS and exports BASE_CAPABILITIES.
+        let pty_pure = client
+            .create(CreateSpec {
+                cwd: Some(dir.path().to_path_buf()),
+                size: Size { rows: 24, cols: 80 },
+                shell: Some(PathBuf::from("/bin/sh")),
+                env: vec![("RETTY_AGENT_INTEGRATION".into(), "0".into())],
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        client
+            .input(
+                pty_pure,
+                b"printf 'SK=[%s] PR=[%s] SOCK=[%s] CAPS=[%s]\\n' \"$RETTY_SKILL\" \"$RETTY_PREFS\" \"$RETTY_SOCKET\" \"$RETTY_CAPABILITIES\"\r",
+            )
+            .unwrap();
+        let pty_agent = client
+            .create(CreateSpec {
+                cwd: Some(dir.path().to_path_buf()),
+                size: Size { rows: 24, cols: 80 },
+                shell: Some(PathBuf::from("/bin/sh")),
+                env: vec![("RETTY_AGENT_INTEGRATION".into(), "1".into())],
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        client
+            .input(
+                pty_agent,
+                b"printf 'SK=[%s] PR=[%s] SOCK=[%s] CAPS=[%s]\\n' \"$RETTY_SKILL\" \"$RETTY_PREFS\" \"$RETTY_SOCKET\" \"$RETTY_CAPABILITIES\"\r",
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let pure_vt = client.snapshot(pty_pure, 0).unwrap().vt;
+            let agent_vt = client.snapshot(pty_agent, 0).unwrap().vt;
+            if pure_vt.contains("SK=[]") && agent_vt.contains("SKILL.md]") {
+                assert!(pure_vt.contains("PR=[]"));
+                assert!(!pure_vt.contains("SOCK=[]"));
+                assert!(pure_vt.contains(&format!("CAPS=[{}]", crate::skill::BASE_CAPABILITIES)));
+                assert!(agent_vt.contains("PREFS.md]"));
+                assert!(agent_vt.contains(&format!("CAPS=[{}]", crate::skill::CAPABILITIES)));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "env isolation mismatch:\npure={pure_vt}\nagent={agent_vt}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
 
         // Seed verified checks on PTY A (simulating setup `retty register --verify-json`) so we
         // verify hook transitions preserve checks and binding_id.

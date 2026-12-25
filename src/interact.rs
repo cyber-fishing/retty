@@ -145,6 +145,13 @@ fn shortcut(mods: rune::Mods) -> bool {
     mods.cmd || (!cfg!(target_os = "macos") && mods.ctrl)
 }
 
+/// Holding either `Shift` or plain `Alt`/`Option` bypasses TUI mouse reporting so users can
+/// always drag-select text natively in full-screen apps (matching iTerm2/Ghostty/WezTerm),
+/// while keeping `Ctrl+Alt` chords available to TUIs.
+fn mouse_bypass(mods: rune::Mods) -> bool {
+    mods.shift || (mods.alt && !mods.ctrl && !mods.cmd)
+}
+
 /// Follow soft wraps only. Notebook URLs commonly split across three or more
 /// visual rows. A hard line break must never become part of the token.
 fn link_at_cell(screen: &retty_vt::Screen, row: u16, col: u16) -> Option<LinkHit> {
@@ -359,7 +366,7 @@ impl AppState {
     }
 
     fn update_link_hover(&mut self, id: usize, row: u16, col: u16, mods: rune::Mods) {
-        if mods.shift {
+        if mouse_bypass(mods) {
             self.link_hover = None;
             self.link_miss = None;
             return;
@@ -416,7 +423,7 @@ impl AppState {
         };
         let (row, col) = self.cell_at(slot, event.x, event.y);
         self.pointer_cell = Some((id, row, col));
-        if mods.shift {
+        if mouse_bypass(mods) {
             self.link_hover = None;
             self.link_miss = None;
             return;
@@ -489,18 +496,18 @@ impl AppState {
                 tx.focus(crate::app::pane_name(slot), false);
                 if let Some(session) = self.session(id)
                     && !shortcut
-                    && !mods.shift
+                    && !mouse_bypass(mods)
                     && let Some(bytes) =
                         encode_mouse(session.screen(), MouseKind::Press(0), row, col, mods)
                 {
                     session.send(bytes);
-                    self.mouse_hover = None;
+                    self.mouse_hover = Some((id, row, col));
                     self.mouse_report = Some((slot, 0));
                     return;
                 }
-                let allow_files = shortcut && !mods.shift;
+                let allow_files = shortcut && !mouse_bypass(mods);
                 if drag.clicks == 1
-                    && !mods.shift
+                    && !mouse_bypass(mods)
                     && (mods == rune::Mods::NONE || shortcut)
                     && let Some((hover, target)) = self.link_hover_at(id, row, col, allow_files)
                 {
@@ -514,11 +521,13 @@ impl AppState {
             Phase::Move => {
                 if let Some((report_slot, button)) = self.mouse_report {
                     if report_slot == slot
+                        && self.mouse_hover != Some((id, row, col))
                         && let Some(session) = self.session(id)
                         && let Some(bytes) =
                             encode_mouse(session.screen(), MouseKind::Drag(button), row, col, mods)
                     {
                         session.send(bytes);
+                        self.mouse_hover = Some((id, row, col));
                     }
                     return;
                 }
@@ -530,6 +539,7 @@ impl AppState {
             Phase::Up => {
                 self.selection_scroll = None;
                 if let Some((report_slot, button)) = self.mouse_report.take() {
+                    self.mouse_hover = None;
                     if report_slot == slot
                         && let Some(session) = self.session(id)
                         && let Some(bytes) = encode_mouse(
@@ -547,6 +557,7 @@ impl AppState {
                 if self.selections.get(&id).is_some_and(Selection::is_empty) {
                     self.selections.remove(&id);
                 }
+                let was_link = self.pressed_link.is_some();
                 // Output can scroll or change between press and release.
                 if let Some((pressed_id, target)) = self.pressed_link.take()
                     && pressed_id == id
@@ -557,6 +568,12 @@ impl AppState {
                     hover.flash_until = Some(tx.clock() + 0.32);
                     self.link_hover = Some(hover);
                     self.activate_link(id, target, tx);
+                } else if !was_link
+                    && !drag.cancelled()
+                    && self.config.copy_on_select
+                    && self.has_selection(id)
+                {
+                    self.copy_selection_of(id, tx);
                 }
             }
         }
@@ -805,7 +822,8 @@ impl AppState {
         } else {
             MouseKind::WheelDown
         };
-        if !event.mods.shift && encode_mouse(session.screen(), kind, row, col, event.mods).is_some()
+        if !mouse_bypass(event.mods)
+            && encode_mouse(session.screen(), kind, row, col, event.mods).is_some()
         {
             for _ in 0..lines.unsigned_abs() {
                 if let Some(bytes) = encode_mouse(session.screen(), kind, row, col, event.mods) {

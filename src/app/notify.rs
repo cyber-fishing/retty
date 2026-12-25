@@ -27,12 +27,16 @@ impl AppState {
         #[cfg(not(unix))]
         let terminal = None;
 
-        let agent = self.agent_run_state(id).map(|state| match state {
-            crate::scratchpad::AgentRunState::Idle => SessionActivity::Idle,
-            crate::scratchpad::AgentRunState::Working => SessionActivity::Working,
-            crate::scratchpad::AgentRunState::Blocked => SessionActivity::Blocked,
-            crate::scratchpad::AgentRunState::Done => SessionActivity::Done,
-        });
+        let agent = if self.config.agent_integration {
+            self.agent_run_state(id).map(|state| match state {
+                crate::scratchpad::AgentRunState::Idle => SessionActivity::Idle,
+                crate::scratchpad::AgentRunState::Working => SessionActivity::Working,
+                crate::scratchpad::AgentRunState::Blocked => SessionActivity::Blocked,
+                crate::scratchpad::AgentRunState::Done => SessionActivity::Done,
+            })
+        } else {
+            None
+        };
         merge_activity(terminal, agent)
     }
 
@@ -41,6 +45,8 @@ impl AppState {
             hud_enabled: self.config.notify_hud,
             sound_enabled: self.config.notify_sound,
             only_when_unfocused: true,
+            settle_delay_secs: self.config.notify_delay_secs,
+            scope: self.config.notify_scope,
         };
         let effects = self
             .notify_core
@@ -86,6 +92,10 @@ impl AppState {
 
     fn focus_notification_target(&mut self, session_id: usize, page_id: &str) {
         self.notify_center.mark_session_read(session_id);
+        if !self.config.agent_integration {
+            self.scratchpad.close_for(session_id);
+            self.scratchpad.dock.set_open(session_id, false);
+        }
         if self.config.page(page_id).is_some() {
             self.select_page(page_id);
         }
@@ -146,9 +156,10 @@ impl AppState {
                 .iter()
                 .find(|a| a.session_id == sid)
                 .map(|a| a.kind);
-            let has_unread_pad = self
-                .registered_scope(sid)
-                .is_some_and(|scope| self.scratchpad.unread_for(&scope) > 0);
+            let has_unread_pad = self.config.agent_integration
+                && self
+                    .registered_scope(sid)
+                    .is_some_and(|scope| self.scratchpad.unread_for(&scope) > 0);
             let has_unseen_bell =
                 session.bell_count() > self.bells_seen.get(&sid).copied().unwrap_or(0);
             #[cfg(unix)]
@@ -329,10 +340,13 @@ impl AppState {
                 .map(|m| m.display_name(lang).to_owned())
                 .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
             let tab_title = self.short_notification_title(id, &page_id, &home);
-            let agent_name = self
-                .session_scope(id)
-                .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
-                .map(|agent| agent.name.clone());
+            let agent_name = if self.config.agent_integration {
+                self.session_scope(id)
+                    .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
+                    .map(|agent| agent.name.clone())
+            } else {
+                None
+            };
             let snap = SessionSignalSnapshot {
                 session_id: id,
                 page_id,
@@ -348,7 +362,7 @@ impl AppState {
             );
         }
 
-        if !self.notify_core.active_alerts().is_empty() {
+        if !self.notify_core.active_alerts().is_empty() || self.notify_core.has_pending() {
             effects.extend(self.notify_core.step(NotifyEvent::Tick, clock));
         }
         self.apply_notify_effects(effects, Some(tx));

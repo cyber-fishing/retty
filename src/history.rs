@@ -242,11 +242,13 @@ impl AppState {
                 let first = lines.len().saturating_sub(count);
                 if first < lines.len() {
                     tx.copy(lines[first..].join("\n"));
+                    self.acknowledge(tr!("terminal.copied"));
                 }
             }
             Action::Copy(_) => {
                 if !lines.is_empty() {
                     tx.copy(lines.join("\n"));
+                    self.acknowledge(tr!("terminal.copied"));
                 }
             }
             Action::Block {

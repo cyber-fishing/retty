@@ -23,9 +23,9 @@ use super::freeze::{
 };
 use super::host_lifecycle::{HostEffect, HostEvent, HostIdentity, HostLifecycleCore};
 use super::notify::{
-    AlertKind, BELL_COOLDOWN_SECS, CHIME_MIN_GAP_SECS, MAX_VISIBLE_ALERTS, NotifyCore,
-    NotifyEffect, NotifyEvent, NotifyPolicy, SessionActivity, SessionSignalSnapshot,
-    merge_activity,
+    AlertKind, BELL_COOLDOWN_SECS, CHIME_MIN_GAP_SECS, DEFAULT_SETTLE_DELAY_SECS,
+    MAX_VISIBLE_ALERTS, NotifyCore, NotifyEffect, NotifyEvent, NotifyPolicy, NotifyScope,
+    SessionActivity, SessionSignalSnapshot, URGENT_SETTLE_DELAY_SECS, merge_activity,
 };
 use super::paste_guard::{
     PasteAck, PasteEffect, PasteEvent, PasteGuard, PasteSessionSnapshot, PasteUploadCore,
@@ -1963,15 +1963,34 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
     assert_eq!(core.tracked_session(T2), sib_before);
 
     // 4. Unfocused T1 transitions Working -> Blocked AND rings BEL in same frame:
-    //    emits exactly ONE Blocked card + ONE Blocked chime (dedups simultaneous BEL).
+    //    enters Pending (1s anti-jitter), deduplicates simultaneous BEL, then fires
+    //    exactly ONE Blocked card + ONE Blocked chime at fire_at.
     core.step(
         NotifyEvent::SessionObserved(snap(T1, SessionActivity::Working, 5)),
         12.0,
     );
-    let fx_blocked = core.step(
+    let fx_blk_pending = core.step(
         NotifyEvent::SessionObserved(snap(T1, SessionActivity::Blocked, 6)),
         13.0,
     );
+    assert_eq!(max_notify_radius(&fx_blk_pending), BlastRadius::L1LocalUi);
+    assert!(core.active_alerts().is_empty());
+    assert_eq!(core.pending_alert(T1), Some(AlertKind::Blocked));
+    assert!(
+        !fx_blk_pending
+            .iter()
+            .any(|e| matches!(e, NotifyEffect::SyncHud(_) | NotifyEffect::PlayChime(_)))
+    );
+    // Early tick strictly before URGENT_SETTLE_DELAY_SECS (1.0s) keeps alert pending.
+    let fx_blk_early = core.step(NotifyEvent::Tick, 13.5);
+    assert!(core.active_alerts().is_empty());
+    assert!(
+        !fx_blk_early
+            .iter()
+            .any(|e| matches!(e, NotifyEffect::SyncHud(_) | NotifyEffect::PlayChime(_)))
+    );
+    // Tick at fire_at emits Blocked card + chime.
+    let fx_blocked = core.step(NotifyEvent::Tick, 13.0 + URGENT_SETTLE_DELAY_SECS);
     assert_eq!(max_notify_radius(&fx_blocked), BlastRadius::L1LocalUi);
     assert!(fx_blocked.contains(&NotifyEffect::PlayChime(AlertKind::Blocked)));
     assert_eq!(core.active_alerts().len(), 1);
@@ -1982,7 +2001,7 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
     // 5. Trailing BEL within BELL_COOLDOWN_SECS (e.g. `agy` notifications + OSC 9;4;4) is L0 no-op.
     let fx_dedup_bell = core.step(
         NotifyEvent::SessionObserved(snap(T1, SessionActivity::Blocked, 7)),
-        13.0 + BELL_COOLDOWN_SECS - 0.5,
+        13.0 + URGENT_SETTLE_DELAY_SECS + BELL_COOLDOWN_SECS - 0.5,
     );
     assert_eq!(max_notify_radius(&fx_dedup_bell), BlastRadius::L0MemoryOnly);
     assert_eq!(core.active_alerts().len(), 1);
@@ -2007,8 +2026,10 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
     // Stale activation of an already dismissed card is L0 no-op.
     assert!(core.step(NotifyEvent::Activate(alert_id), 16.6).is_empty());
 
-    // 8. Window loses focus -> even focused session T2 triggers Done chime + HUD card,
-    //    and auto-dismisses when window regains focus on T2.
+    // 8. Window loses focus -> Done enters 5s settle delay (Herdr quiet confirm):
+    //    - Early tick at +4.9s emits WakeAfter only (zero HUD, zero chime).
+    //    - Resuming Working cancels silently (zero alert even at +10s).
+    //    - Once quiet for full 5s, Done fires HUD + chime, and second BEL in same idle cycle is L0!
     core.step(
         NotifyEvent::FocusChanged {
             window_focused: false,
@@ -2016,48 +2037,143 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
         },
         17.0,
     );
-    let fx_done = core.step(
+    let fx_done_pend = core.step(
         NotifyEvent::SessionObserved(snap(T2, SessionActivity::Done, 2)),
         18.0,
     );
+    assert!(core.active_alerts().is_empty());
+    assert_eq!(core.pending_alert(T2), Some(AlertKind::Done));
+    assert!(
+        !fx_done_pend
+            .iter()
+            .any(|e| matches!(e, NotifyEffect::SyncHud(_) | NotifyEffect::PlayChime(_)))
+    );
+    let fx_done_early = core.step(
+        NotifyEvent::Tick,
+        18.0 + DEFAULT_SETTLE_DELAY_SECS as f64 - 0.1,
+    );
+    assert!(core.active_alerts().is_empty());
+    assert!(
+        !fx_done_early
+            .iter()
+            .any(|e| matches!(e, NotifyEffect::SyncHud(_) | NotifyEffect::PlayChime(_)))
+    );
+    // Mid-task resume cancels pending Done silently (L0).
+    let fx_quiet_cancel = core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Working, 2)),
+        23.0,
+    );
+    assert_eq!(
+        max_notify_radius(&fx_quiet_cancel),
+        BlastRadius::L0MemoryOnly
+    );
+    assert_eq!(core.pending_alert(T2), None);
+    let fx_after_cancel = core.step(NotifyEvent::Tick, 30.0);
+    assert!(core.active_alerts().is_empty());
+    assert_eq!(
+        max_notify_radius(&fx_after_cancel),
+        BlastRadius::L0MemoryOnly
+    );
+
+    // Stay quiet for full 5s -> Done fires; regaining focus dismisses it cleanly.
+    core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Done, 2)),
+        31.0,
+    );
+    let fx_done = core.step(NotifyEvent::Tick, 31.0 + DEFAULT_SETTLE_DELAY_SECS as f64);
     assert!(fx_done.contains(&NotifyEffect::PlayChime(AlertKind::Done)));
     assert_eq!(core.active_alerts().len(), 1);
     assert_eq!(core.active_alerts()[0].kind, AlertKind::Done);
+
+    // Second BEL in same unfocused idle cycle (after cooldown) is STILL suppressed (once per cycle).
+    let fx_idle_bell = core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Done, 3)),
+        40.0,
+    );
+    assert_eq!(max_notify_radius(&fx_idle_bell), BlastRadius::L0MemoryOnly);
 
     let fx_regain = core.step(
         NotifyEvent::FocusChanged {
             window_focused: true,
             focused_session: Some(T2),
         },
-        18.5,
+        41.0,
     );
     assert!(fx_regain.contains(&NotifyEffect::SyncHud(Vec::new())));
     assert!(core.active_alerts().is_empty());
 
-    // 9. Stack cap (MAX_VISIBLE_ALERTS = 3) preserves Blocked cards over older Done/Bell cards,
-    //    global chime rate limit suppresses rapid overlapping chimes, and Tick expires cards cleanly.
+    // 8b. NotifyScope::ImportantOnly suppresses Done/Bell while keeping Blocked/Error.
+    core.step(
+        NotifyEvent::PolicyUpdated(NotifyPolicy {
+            hud_enabled: true,
+            sound_enabled: true,
+            only_when_unfocused: true,
+            settle_delay_secs: 0,
+            scope: NotifyScope::ImportantOnly,
+        }),
+        42.0,
+    );
     core.step(
         NotifyEvent::FocusChanged {
             window_focused: false,
             focused_session: None,
         },
-        20.0,
+        42.0,
+    );
+    core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Working, 3)),
+        42.0,
+    );
+    let fx_done_filtered = core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Done, 3)),
+        42.5,
+    );
+    assert_eq!(
+        max_notify_radius(&fx_done_filtered),
+        BlastRadius::L0MemoryOnly
+    );
+    let fx_bell_filtered = core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Done, 4)),
+        43.0,
+    );
+    assert_eq!(
+        max_notify_radius(&fx_bell_filtered),
+        BlastRadius::L0MemoryOnly
+    );
+    let fx_err_kept = core.step(
+        NotifyEvent::SessionObserved(snap(T2, SessionActivity::Error, 4)),
+        43.5,
+    );
+    assert!(fx_err_kept.contains(&NotifyEffect::PlayChime(AlertKind::Error)));
+    core.step(NotifyEvent::Dismiss(core.active_alerts()[0].id), 43.6);
+
+    // 9. With settle_delay_secs = 0 (immediate mode), test stack cap (MAX_VISIBLE_ALERTS = 3),
+    //    Blocked eviction priority, global chime rate limit, and Tick TTL expiry.
+    core.step(
+        NotifyEvent::PolicyUpdated(NotifyPolicy {
+            hud_enabled: true,
+            sound_enabled: true,
+            only_when_unfocused: true,
+            settle_delay_secs: 0,
+            scope: NotifyScope::All,
+        }),
+        44.0,
     );
     for sid in [10, 11, 12, 13] {
         core.step(
             NotifyEvent::SessionObserved(snap(sid, SessionActivity::Working, 0)),
-            20.0,
+            44.0,
         );
     }
     let fx_b = core.step(
         NotifyEvent::SessionObserved(snap(10, SessionActivity::Blocked, 0)),
-        21.0,
+        45.0,
     );
     assert!(fx_b.contains(&NotifyEffect::PlayChime(AlertKind::Blocked)));
     // Second alert inside CHIME_MIN_GAP_SECS shows HUD card but suppresses overlapping chime.
     let fx_d1 = core.step(
         NotifyEvent::SessionObserved(snap(11, SessionActivity::Done, 0)),
-        21.0 + CHIME_MIN_GAP_SECS * 0.5,
+        45.0 + CHIME_MIN_GAP_SECS * 0.5,
     );
     assert!(
         !fx_d1
@@ -2066,11 +2182,11 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
     );
     core.step(
         NotifyEvent::SessionObserved(snap(12, SessionActivity::Done, 0)),
-        22.0,
+        46.0,
     );
     core.step(
         NotifyEvent::SessionObserved(snap(13, SessionActivity::Done, 0)),
-        23.0,
+        47.0,
     );
     assert_eq!(core.active_alerts().len(), MAX_VISIBLE_ALERTS);
     assert!(
@@ -2081,17 +2197,17 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
     );
 
     // Verify early Tick strictly before Done TTL (6s) keeps all cards intact.
-    let fx_tick_early = core.step(NotifyEvent::Tick, 26.5);
+    let fx_tick_early = core.step(NotifyEvent::Tick, 50.5);
     assert!(
         !fx_tick_early
             .iter()
             .any(|e| matches!(e, NotifyEffect::SyncHud(_))),
-        "Tick before Done TTL (21.0 + 6.0 = 27.0) must not expire cards early"
+        "Tick before Done TTL (45.0 + 6.0 = 51.0) must not expire cards early"
     );
     assert_eq!(core.active_alerts().len(), MAX_VISIBLE_ALERTS);
 
     // Tick past Done TTL (6s) expires Done cards while Blocked card (15s TTL) remains.
-    let fx_tick_mid = core.step(NotifyEvent::Tick, 30.0);
+    let fx_tick_mid = core.step(NotifyEvent::Tick, 54.0);
     assert!(
         fx_tick_mid
             .iter()
@@ -2103,7 +2219,7 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
     // Resuming session 10 to Working auto-dismisses its Blocked card immediately.
     let fx_resume = core.step(
         NotifyEvent::SessionObserved(snap(10, SessionActivity::Working, 0)),
-        31.0,
+        55.0,
     );
     assert!(fx_resume.contains(&NotifyEffect::SyncHud(Vec::new())));
     assert!(core.active_alerts().is_empty());
@@ -2111,7 +2227,7 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
     // 10. Policy disabling HUD immediately clears active cards; disabling sound suppresses chimes.
     core.step(
         NotifyEvent::SessionObserved(snap(10, SessionActivity::Blocked, 0)),
-        32.0,
+        56.0,
     );
     assert_eq!(core.active_alerts().len(), 1);
     let fx_off = core.step(
@@ -2119,15 +2235,17 @@ fn notify_core_state_command_blast_radius_and_sibling_isolation_matrix() {
             hud_enabled: false,
             sound_enabled: false,
             only_when_unfocused: true,
+            settle_delay_secs: DEFAULT_SETTLE_DELAY_SECS,
+            scope: NotifyScope::All,
         }),
-        32.5,
+        56.5,
     );
     assert!(!core.policy().hud_enabled);
     assert!(fx_off.contains(&NotifyEffect::SyncHud(Vec::new())));
     assert!(core.active_alerts().is_empty());
     let fx_muted = core.step(
         NotifyEvent::SessionObserved(snap(11, SessionActivity::Blocked, 0)),
-        34.0,
+        58.0,
     );
     assert_eq!(max_notify_radius(&fx_muted), BlastRadius::L0MemoryOnly);
 }

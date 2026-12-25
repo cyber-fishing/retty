@@ -17,6 +17,8 @@ struct Summary {
     terminals: usize,
     servers: usize,
     unread: usize,
+    attention: usize,
+    unread_notifications: usize,
     network: Vec<(String, String, usize)>,
     language: Language,
 }
@@ -63,10 +65,14 @@ impl Summary {
         let unread = state.inbox.unread();
         #[cfg(not(unix))]
         let unread = 0;
+        let attention = state.attention_candidates().len();
+        let unread_notifications = state.notify_center.unread_count();
         Self {
             terminals,
             servers,
             unread,
+            attention,
+            unread_notifications,
             network,
             language,
         }
@@ -86,7 +92,7 @@ impl Summary {
                 }),
             )
         };
-        vec![
+        let mut items = vec![
             TrayItem::action("open", tr!(@get lang,"tray.open")),
             TrayItem::action(
                 "summary",
@@ -94,25 +100,57 @@ impl Summary {
             )
             .enabled(false),
             TrayItem::Separator,
-            #[cfg(unix)]
-            TrayItem::action("inbox", tr!(@get lang,"tray.inbox",unread=self.unread)),
+            TrayItem::action("new_terminal", tr!(@get lang,"tray.newTerminal")),
+            TrayItem::action("switcher", tr!(@get lang,"tray.switcher")),
+        ];
+        if self.attention > 0 {
+            items.push(TrayItem::action(
+                "next_attention",
+                tr!(@get lang,"tray.nextAttention",count=self.attention),
+            ));
+        }
+        items.push(TrayItem::action(
+            "notifications",
+            tr!(@get lang,"tray.notifications",unread=self.unread_notifications),
+        ));
+        #[cfg(unix)]
+        items.push(TrayItem::action(
+            "inbox",
+            tr!(@get lang,"tray.inbox",unread=self.unread),
+        ));
+        items.extend([
             links,
             TrayItem::Separator,
             TrayItem::action("settings", tr!(@get lang,"settings.title")),
+            TrayItem::action("help", tr!(@get lang,"tray.help")),
+            TrayItem::action("docs", tr!(@get lang,"tray.docs")),
+            TrayItem::Separator,
             TrayItem::action("quit", tr!(@get lang,"tray.quit")),
-        ]
+        ]);
+        items
     }
 }
 
 impl AppState {
-    fn tray_action(&mut self, action: &str) {
+    fn tray_action(&mut self, action: &str, tx: &mut rune::Tx) {
+        if action == "docs" {
+            self.open_docs_url(tx);
+            return;
+        }
         // Bringing Retty to the foreground must not discard edits in an open form.
         if !matches!(self.panel, Panel::None) {
             return;
         }
         match action {
+            "new_terminal" => self.add_terminal(),
+            "switcher" => self.open_switcher(),
+            "next_attention" => {
+                self.jump_next_attention();
+            }
+            "notifications" => self.open_notifications(),
             "inbox" => self.open_inbox(),
             "settings" => self.open_settings(),
+            "help" => self.open_help_settings(),
             "tools" => self.select_drawer_tab(crate::app::DrawerTab::Connections),
             _ => {
                 if let Some(id) = action.strip_prefix("server:")
@@ -149,8 +187,17 @@ impl AppState {
         if self.tray.last.as_ref() == Some(&next) {
             return false;
         }
+        let lang_changed = self
+            .tray
+            .last
+            .as_ref()
+            .is_some_and(|prev| prev.language != next.language);
         let items = next.items();
+        let next_lang = next.language;
         self.tray.last = Some(next);
+        if lang_changed && let Some(handle) = &self.tray.handle {
+            let _ = handle.set_menu(crate::menu::build_items(next_lang));
+        }
         if let Some(native) = &self.tray.native {
             native.set_menu(items);
             return false;
@@ -166,7 +213,7 @@ impl AppState {
             TrayEvent::Menu(id) if id == "quit" => app.quit(),
             TrayEvent::Menu(id) => {
                 app.open();
-                app.update(move |s, _| s.tray_action(&id));
+                app.update(move |s, tx| s.tray_action(&id, tx));
             }
             _ => {}
         }) {
@@ -204,37 +251,64 @@ mod tests {
 
     #[test]
     fn menu_reports_live_state_and_preserves_unsaved_edits() {
-        let mut state = AppState::with_config(Default::default());
-        assert_eq!(Summary::read(&state).terminals, 0);
-        state.add_terminal();
-        let summary = Summary::read(&state);
+        let mut rt = rune::Runtime::new(
+            AppState::with_config(Default::default()),
+            |_, _| rune::el(),
+            (800., 600.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        assert_eq!(Summary::read(&rt.state).terminals, 0);
+        rt.state.add_terminal();
+        let summary = Summary::read(&rt.state);
         assert_eq!(
             (summary.terminals, summary.servers, summary.unread),
             (1, 0, 0)
         );
+        let items = summary.items();
         #[cfg(unix)]
-        assert!(
-            summary
-                .items()
-                .iter()
-                .any(|item| matches!(item,TrayItem::Action{id,enabled:true,..} if id=="inbox"))
-        );
-        state.tray_action("settings");
-        state.form_field(0).text = "18".into();
-        state.tray_action("inbox");
-        assert!(matches!(state.panel, Panel::Settings(_)));
-        assert_eq!(state.form_field(0).text, "18");
-        state.close_panel();
+        assert!(items.iter().any(
+            |item| matches!(item, TrayItem::Action { id, enabled: true, .. } if id == "inbox")
+        ));
+        for required in ["new_terminal", "switcher", "notifications", "help", "docs"] {
+            assert!(
+                items
+                    .iter()
+                    .any(|item| matches!(item, TrayItem::Action { id, enabled: true, .. } if id == required)),
+                "missing tray action {required}"
+            );
+        }
+        rt.update(|s, tx| s.tray_action("settings", tx));
+        rt.state.form_field(0).text = "18".into();
+        rt.update(|s, tx| s.tray_action("inbox", tx));
+        assert!(matches!(rt.state.panel, Panel::Settings(_)));
+        assert_eq!(rt.state.form_field(0).text, "18");
+        rt.state.close_panel();
+        rt.update(|s, tx| s.tray_action("help", tx));
+        assert!(matches!(
+            &rt.state.panel,
+            Panel::Settings(f) if f.tab == crate::manage::SettingsTab::Help
+        ));
+        rt.state.close_panel();
         #[cfg(unix)]
         {
-            state.tray_action("inbox");
-            assert!(state.inbox_open());
+            rt.update(|s, tx| s.tray_action("inbox", tx));
+            assert!(rt.state.inbox_open());
         }
-        state.tray_action("tools");
-        assert!(state.connections_open());
+        rt.update(|s, tx| s.tray_action("tools", tx));
+        assert!(rt.state.connections_open());
+        rt.update(|s, tx| s.tray_action("notifications", tx));
+        assert!(rt.state.notifications_open());
+        rt.update(|s, tx| s.tray_action("switcher", tx));
+        assert!(matches!(rt.state.panel, Panel::Switcher { .. }));
+        rt.state.close_panel();
+        rt.update(|s, tx| s.tray_action("new_terminal", tx));
+        assert_eq!(Summary::read(&rt.state).terminals, 2);
         // Headless runs never publish a status item.
-        state.config.show_tray = true;
-        assert!(state.tray.handle.is_none());
-        assert!(state.tray.native.is_none());
+        rt.state.config.show_tray = true;
+        assert!(rt.state.tray.handle.is_none());
+        assert!(rt.state.tray.native.is_none());
     }
 }

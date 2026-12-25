@@ -556,10 +556,20 @@ pub struct AppConfig {
     pub show_tray: bool,
     pub notify_hud: bool,
     pub notify_sound: bool,
+    pub notify_delay_secs: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::core::notify::NotifyScope::is_default"
+    )]
+    pub notify_scope: crate::core::notify::NotifyScope,
     pub allow_clipboard: bool,
+    pub copy_on_select: bool,
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
+    /// Enable Agent adaptation (Scratchpad, hook bindings, live `PREFS.md` sync).
+    /// Defaults to `false` (pure terminal mode).
+    pub agent_integration: bool,
     /// Automatically open the Scratchpad when an Agent binds to the focused terminal.
     pub auto_open_scratchpad: bool,
     /// Show the non-intrusive bottom-right network status floating pill inside remote terminal panes.
@@ -596,11 +606,15 @@ impl Default for AppConfig {
             show_tray: cfg!(target_os = "macos"),
             notify_hud: true,
             notify_sound: true,
+            notify_delay_secs: crate::core::notify::DEFAULT_SETTLE_DELAY_SECS,
+            notify_scope: crate::core::notify::NotifyScope::All,
             allow_clipboard: true,
+            copy_on_select: false,
             confirm_paste: true,
             auto_receive: true,
             auto_check_updates: true,
-            auto_open_scratchpad: true,
+            agent_integration: false,
+            auto_open_scratchpad: false,
             show_network_badge: true,
             auto_rebuild_missing_remote: false,
             auto_resume_sessions: false,
@@ -694,6 +708,7 @@ impl AppConfig {
             self.font_size = DEFAULT_FONT_SIZE;
         }
         self.forward_idle_minutes = self.forward_idle_minutes.clamp(1, 24 * 60);
+        self.notify_delay_secs = self.notify_delay_secs.min(60);
         if !self.pages.iter().any(|page| page.id == self.active_page_id) {
             // A stale ID (including deletion) must never start a different
             // SSH destination just because it is first in the saved list.

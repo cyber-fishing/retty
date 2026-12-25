@@ -90,6 +90,15 @@ impl AppState {
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
+        env.push((
+            "RETTY_AGENT_INTEGRATION".into(),
+            if self.config.agent_integration {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        ));
         for (key, value) in extra_env {
             if let Some(slot) = env.iter_mut().find(|(k, _)| k == key) {
                 slot.1 = value.clone();

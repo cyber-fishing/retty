@@ -70,6 +70,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             )
         };
 
+    let mut row_count = 7usize;
     let mut items = col()
         .w_full()
         .gap(2.)
@@ -79,6 +80,13 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             if mac { "⌘ C" } else { "Ctrl Shift C" }.into(),
             has_selection,
             Box::new(move |s, tx| s.copy_selection_of(id, tx)),
+        ))
+        .child(item(
+            "ctx-copy-screen",
+            tr!(ui, "terminal.copyScreen"),
+            if mac { "⇧ ⌘ C" } else { "Ctrl Shift Alt C" }.into(),
+            state.session(id).is_some(),
+            Box::new(move |s, tx| s.copy_screen_of(id, tx)),
         ))
         .child(item(
             "ctx-paste",
@@ -107,8 +115,10 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 s.activate_terminal(id);
                 s.split_down();
             }),
-        ))
-        .child(item(
+        ));
+    if state.config.agent_integration {
+        row_count += 1;
+        items = items.child(item(
             "ctx-scratchpad",
             tr!(ui, "scratchpad.title"),
             state.shortcut_label(ShortcutAction::ToggleScratchpad),
@@ -117,7 +127,9 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 s.activate_terminal(id);
                 s.toggle_scratchpad();
             }),
-        ))
+        ));
+    }
+    items = items
         .child(sep(ui))
         .child(item(
             "ctx-find",
@@ -140,7 +152,6 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             }),
         ));
 
-    let mut row_count = 7usize;
     let mut sep_count = 2usize;
     if has_blocks {
         row_count += 4;
