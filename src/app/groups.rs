@@ -92,7 +92,7 @@ impl AppState {
         };
         if activate {
             self.cancel_ime();
-            self.scratchpad.clear_pad_ui_state();
+            self.scratchpad.clear_ui_transient();
             self.scratchpad.dock.editor_focused = false;
             self.mouse_report = None;
             self.wheel_accum = 0.;
@@ -101,10 +101,8 @@ impl AppState {
             }
             self.save();
         }
-        if let Some(scope) = self.session_scope(id)
-            && (self.scratchpad_open() || self.scratchpad_dock_visible())
-        {
-            self.scratchpad.sync_visible_for(&scope);
+        if self.scratchpad_open() || self.scratchpad_dock_visible() {
+            self.scratchpad.mark_read(id);
         }
         self.focus_requested = true;
     }

@@ -1975,9 +1975,9 @@ fn terminal_context_menu_hides_unused_osc133_items_and_runs_core_actions() {
     assert!(rt.find("ctx-paste").is_some());
     assert!(rt.find("ctx-split-right").is_some());
     assert!(rt.find("ctx-split-down").is_some());
-    // Pure-terminal default hides Scratchpad entry and exposes Copy Screen.
+    // Context menu always exposes Copy Screen and Canvas entry.
     assert!(rt.find("ctx-copy-screen").is_some());
-    assert!(rt.find("ctx-scratchpad").is_none());
+    assert!(rt.find("ctx-open-canvas").is_some());
     assert!(rt.find("ctx-find").is_some());
     assert!(rt.find("ctx-clear").is_some());
     assert!(
@@ -2255,7 +2255,7 @@ fn manual_port_forward_form_creates_pinned_mapping_and_validates_errors() {
 }
 
 #[test]
-fn add_server_save_and_connect_offline_sidebar_and_settings_agent_tab() {
+fn add_server_save_and_connect_and_offline_sidebar() {
     let mut rt = runtime(state_with_terminal());
     rt.frame(0.0);
 
@@ -2301,29 +2301,6 @@ fn add_server_save_and_connect_offline_sidebar_and_settings_agent_tab() {
         .id
         .clone();
     assert_eq!(rt.state.config.active_page().machine_id, gpu_b);
-
-    // 3. Dedicated Settings -> Agent tab defaults to pure terminal mode; enabling shows options.
-    assert!(!rt.state.config.agent_integration);
-    assert!(!rt.state.config.auto_open_scratchpad);
-    rt.state.open_agent_settings();
-    rt.frame(0.2);
-    assert!(rt.find("agent-tab").is_some());
-    assert!(rt.find("setting-agent-integration").is_some());
-    assert!(rt.find("settings-pure-terminal-card").is_some());
-    assert!(rt.find("setting-auto-open-scratchpad").is_none());
-    assert!(rt.find("settings-dirty-pill").is_none());
-
-    press_button(&mut rt, "setting-agent-integration");
-    rt.frame(0.2);
-    assert!(rt.find("setting-auto-open-scratchpad").is_some());
-    assert!(rt.find("settings-agent-skill-card").is_some());
-    assert!(rt.find("settings-dirty-pill").is_some());
-
-    // Escape discards uncommitted changes without persisting.
-    rt.state.dismiss_panel();
-    rt.frame(0.2);
-    assert!(!rt.state.config.agent_integration);
-    assert!(!rt.state.config.auto_open_scratchpad);
 }
 
 #[test]
@@ -2363,88 +2340,6 @@ fn horizontal_tab_drag_reorders_units_and_respects_pin_boundary() {
     rt.frame(0.1);
     assert_eq!(rt.state.active_view().units(), vec![t4, t3, t1]);
     assert_eq!(rt.state.active_view().groups.len(), 1);
-}
-
-#[test]
-fn pure_terminal_default_hides_agent_chrome_and_toggle_off_preserves_reply_prefs() {
-    use crate::core::notify::{NotifyEvent, NotifyScope, SessionActivity, SessionSignalSnapshot};
-
-    let defaults = AppConfig::default();
-    assert!(!defaults.agent_integration);
-    assert!(!defaults.auto_open_scratchpad);
-    assert!(!defaults.copy_on_select);
-    assert_eq!(defaults.notify_delay_secs, 5);
-    assert_eq!(defaults.notify_scope, NotifyScope::All);
-
-    let mut rt = runtime(state_with_terminal());
-    rt.frame(0.0);
-    let t1 = rt.state.focused_id().unwrap();
-    let page_id = rt.state.active_page_id();
-    assert!(!rt.state.scratchpad_available());
-    assert!(!rt.state.scratchpad_dock_enabled());
-    assert!(rt.find("tab-view-scratchpad").is_none());
-
-    let (x, y) = rt.find(app::PRIMARY_PANE).unwrap();
-    rt.secondary_down(x, y);
-    rt.secondary_up(x, y);
-    rt.frame(0.2);
-    assert!(rt.find("ctx-copy-screen").is_some());
-    assert!(rt.find("ctx-scratchpad").is_none());
-    rt.state.close_panel();
-    rt.frame(0.2);
-
-    // Background Blocked/Done notifications must never open or jump to Scratchpad in pure-terminal mode.
-    rt.state.add_terminal();
-    let t2 = rt.state.focused_id().unwrap();
-    rt.state.activate_terminal(t1);
-    rt.frame(0.2);
-    let fx0 = rt.state.notify_core.step(
-        NotifyEvent::SessionObserved(SessionSignalSnapshot {
-            session_id: t2,
-            page_id: page_id.clone(),
-            machine_name: "Local".into(),
-            tab_title: "worker".into(),
-            agent_name: None,
-            activity: SessionActivity::Working,
-            bell_count: 0,
-        }),
-        1.0,
-    );
-    rt.state.apply_notify_effects_for_test(fx0);
-    let fx1 = rt.state.notify_core.step(
-        NotifyEvent::SessionObserved(SessionSignalSnapshot {
-            session_id: t2,
-            page_id,
-            machine_name: "Local".into(),
-            tab_title: "worker".into(),
-            agent_name: None,
-            activity: SessionActivity::Blocked,
-            bell_count: 0,
-        }),
-        2.0,
-    );
-    rt.state.apply_notify_effects_for_test(fx1);
-    let fx2 = rt.state.notify_core.step(NotifyEvent::Tick, 3.5);
-    rt.state.apply_notify_effects_for_test(fx2);
-    let alert_id = rt.state.notify_core.active_alerts()[0].id;
-    rt.state.activate_notification(alert_id);
-    rt.frame(0.2);
-    assert_eq!(rt.state.focused_id(), Some(t2));
-    assert!(!rt.state.scratchpad_open());
-    assert!(!rt.state.scratchpad_dock_enabled());
-
-    // Opt in, open Scratchpad, set custom reply_prefs, then toggle off.
-    rt.state.config.agent_integration = true;
-    rt.state.config.reply_prefs = Some("custom style".into());
-    rt.state.apply_agent_integration_setting();
-    rt.state.open_scratchpad();
-    assert!(rt.state.scratchpad_open());
-
-    rt.state.config.agent_integration = false;
-    rt.state.apply_agent_integration_setting();
-    assert!(!rt.state.scratchpad_open());
-    assert!(!rt.state.scratchpad_dock_enabled());
-    assert_eq!(rt.state.config.reply_prefs.as_deref(), Some("custom style"));
 }
 
 #[test]

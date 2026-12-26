@@ -520,10 +520,6 @@ impl AppState {
             || self.ime_finished == Some((id, tx.clock()))
     }
 
-    pub(crate) fn terminal_composing(&self) -> bool {
-        self.ime_owner.is_some() && !self.ime_cancelled
-    }
-
     /// Input-method events for the terminal that opened the composition.
     pub fn ime(&mut self, event: &rune::Ime) -> bool {
         if self.pending_paste.is_some()
@@ -647,12 +643,12 @@ impl AppState {
                 ],
             ) {
                 match action {
-                    ShortcutAction::ToggleScratchpad if self.scratchpad_available() => {
+                    ShortcutAction::ToggleScratchpad => {
                         self.close_drawer();
                         self.toggle_scratchpad();
                         return true;
                     }
-                    ShortcutAction::ToggleScratchpadDock if self.scratchpad_available() => {
+                    ShortcutAction::ToggleScratchpadDock => {
                         self.close_drawer();
                         self.toggle_scratchpad_dock();
                         return true;
@@ -789,16 +785,10 @@ impl AppState {
                 && let Some(id) = self.focused_id()
                 && self.scratchpad.can_shortcut_inject(id)
             {
-                let bound = self.registered_scope(id).is_some();
-                let auto_submit = if bound {
-                    !event.mods.shift
-                } else {
-                    event.mods.shift
-                };
-                if auto_submit {
-                    self.inject_scratchpad();
-                } else {
+                if event.mods.shift {
                     self.inject_scratchpad_only();
+                } else {
+                    self.inject_scratchpad();
                 }
                 return true;
             }
@@ -822,10 +812,10 @@ impl AppState {
                 ],
             ) {
                 match action {
-                    ShortcutAction::ToggleScratchpad if self.scratchpad_available() => {
+                    ShortcutAction::ToggleScratchpad => {
                         self.toggle_scratchpad();
                     }
-                    ShortcutAction::ToggleScratchpadDock if self.scratchpad_available() => {
+                    ShortcutAction::ToggleScratchpadDock => {
                         self.toggle_scratchpad_dock();
                     }
                     ShortcutAction::AddTerminal => self.add_terminal(),
@@ -943,18 +933,10 @@ impl AppState {
                     #[cfg(unix)]
                     ShortcutAction::OpenInbox => self.open_inbox(),
                     ShortcutAction::ToggleScratchpad => {
-                        if self.scratchpad_available() {
-                            self.open_scratchpad();
-                        } else {
-                            return false;
-                        }
+                        self.toggle_scratchpad();
                     }
                     ShortcutAction::ToggleScratchpadDock => {
-                        if self.scratchpad_available() {
-                            self.toggle_scratchpad_dock();
-                        } else {
-                            return false;
-                        }
+                        self.toggle_scratchpad_dock();
                     }
                     ShortcutAction::NextTerminal => self.cycle_terminal(1),
                     ShortcutAction::PrevTerminal => self.cycle_terminal(-1),

@@ -255,40 +255,20 @@ impl AppState {
                 let Some(session) = self.session(id) else {
                     continue;
                 };
-                let agent = self
-                    .live_scratchpad_scope(id)
-                    .and_then(|s| self.scratchpad.agent_for_scope(&s));
-                let is_agent = agent.is_some();
-                let agent_busy = agent.is_some_and(|a| {
-                    matches!(
-                        a.run_state,
-                        Some(
-                            crate::scratchpad::AgentRunState::Working
-                                | crate::scratchpad::AgentRunState::Blocked
-                        )
-                    )
-                });
-                let has_resume_cmd = agent
-                    .and_then(|a| a.resume_cmd.as_deref())
-                    .or_else(|| {
-                        view.tab_meta
-                            .get(&id)
-                            .and_then(|m| m.restart_cmd.as_deref())
-                    })
+                let has_resume_cmd = view
+                    .tab_meta
+                    .get(&id)
+                    .and_then(|m| m.restart_cmd.as_deref())
                     .is_some();
-                let (env_var_count, redacted_env_count) = agent
-                    .and_then(|a| a.freeze.as_ref())
-                    .and_then(|f| f.runtime_env.as_ref())
-                    .map_or((0, 0), |env| (env.entry_count(), env.redacted_count));
                 items.push(FreezeSessionItem {
                     terminal_id: id,
                     host: page.machine_id.clone(),
-                    is_agent,
-                    agent_name: agent.map(|a| a.name.clone()),
-                    agent_busy,
+                    is_agent: false,
+                    agent_name: None,
+                    agent_busy: false,
                     has_resume_cmd,
-                    env_var_count,
-                    redacted_env_count,
+                    env_var_count: 0,
+                    redacted_env_count: 0,
                     alive: session.alive(),
                 });
             }
@@ -318,21 +298,10 @@ impl AppState {
                     continue;
                 };
                 let meta = view.tab_meta.get(&id);
-                let agent = self
-                    .live_scratchpad_scope(id)
-                    .and_then(|s| self.scratchpad.agent_for_scope(&s));
-                let cwd = agent
-                    .and_then(|a| a.freeze.as_ref())
-                    .and_then(|f| f.cwd.clone())
-                    .or_else(|| session.current_cwd())
-                    .unwrap_or_else(|| session.cwd.clone());
+                let cwd = session.current_cwd().unwrap_or_else(|| session.cwd.clone());
                 let resume_cmd = meta
                     .and_then(|m| m.restart_cmd.as_deref())
-                    .or_else(|| agent.and_then(|a| a.resume_cmd.as_deref()))
                     .and_then(|cmd| crate::config::sanitize_resume_cmd(cmd).ok().flatten());
-                let runtime_env = agent
-                    .and_then(|a| a.freeze.as_ref())
-                    .and_then(|f| f.runtime_env.clone());
                 tabs.push(FrozenTab {
                     page_id: page.id.clone(),
                     host: page.machine_id.clone(),
@@ -340,11 +309,11 @@ impl AppState {
                     title: meta.and_then(|m| m.title.clone()),
                     pinned: meta.is_some_and(|m| m.pinned),
                     restart_cmd: meta.and_then(|m| m.restart_cmd.clone()),
-                    is_agent: agent.is_some(),
-                    agent_id: agent.map(|a| a.id.clone()),
-                    agent_name: agent.map(|a| a.name.clone()),
+                    is_agent: false,
+                    agent_id: None,
+                    agent_name: None,
                     resume_cmd,
-                    runtime_env,
+                    runtime_env: None,
                 });
             }
         }

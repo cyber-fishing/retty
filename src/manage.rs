@@ -15,7 +15,6 @@ pub enum SettingsTab {
     #[default]
     Appearance,
     General,
-    Agent,
     Servers,
     Shortcuts,
     Help,
@@ -25,7 +24,6 @@ pub struct SettingsForm {
     pub tab: SettingsTab,
     return_to_inbox: bool,
     pub fields: [TextEdit; 2],
-    pub reply_prefs: TextEdit,
     pub appearance: crate::appearance::Appearance,
     pub persist: bool,
     pub reduce_motion: bool,
@@ -40,8 +38,6 @@ pub struct SettingsForm {
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
-    pub agent_integration: bool,
-    pub auto_open_scratchpad: bool,
     pub show_network_badge: bool,
     pub auto_rebuild_missing_remote: bool,
     pub auto_resume_sessions: bool,
@@ -67,18 +63,12 @@ impl SettingsForm {
             || self.confirm_paste != config.confirm_paste
             || self.auto_receive != config.auto_receive
             || self.auto_check_updates != config.auto_check_updates
-            || self.agent_integration != config.agent_integration
-            || self.auto_open_scratchpad != config.auto_open_scratchpad
             || self.show_network_badge != config.show_network_badge
             || self.auto_rebuild_missing_remote != config.auto_rebuild_missing_remote
             || self.auto_resume_sessions != config.auto_resume_sessions
             || self.shortcuts != config.shortcuts
             || self.fields[0].text != config.font_size.to_string()
             || self.fields[1].text != config.forward_idle_minutes.to_string()
-            || self.reply_prefs.text.trim()
-                != config
-                    .effective_reply_prefs(config.appearance.language.messages())
-                    .trim()
     }
 }
 use crate::terminal::is_env_name;
@@ -90,6 +80,7 @@ pub const RENAME_FIELD: &str = "rename-field";
 pub enum DeleteTarget {
     Machine(String),
     Page(String),
+    #[cfg_attr(not(unix), allow(dead_code))]
     KillHost(String),
 }
 
@@ -251,10 +242,8 @@ impl AppState {
                 if index < form.fields.len() {
                     &mut form.fields[index]
                 } else if index == form.fields.len() {
-                    &mut form.reply_prefs
-                } else if index == form.fields.len() + 1 {
                     &mut form.notify_push.target
-                } else if index == form.fields.len() + 2 {
+                } else if index == form.fields.len() + 1 {
                     &mut form.notify_push.keywords
                 } else {
                     &mut self.scratch
@@ -337,36 +326,6 @@ impl AppState {
 
     pub fn connections_open(&self) -> bool {
         self.tools_open && matches!(self.drawer_tab, DrawerTab::Connections)
-    }
-
-    pub fn scratchpad_available(&self) -> bool {
-        self.config.agent_integration
-            && self
-                .focused_id()
-                .and_then(|id| self.session(id))
-                .is_some_and(|s| s.alive())
-    }
-
-    pub fn scratchpad_open(&self) -> bool {
-        self.config.agent_integration
-            && self.focused_id().is_some_and(|id| {
-                self.scratchpad.is_open(id) && self.session(id).is_some_and(|s| s.alive())
-            })
-    }
-
-    pub fn scratchpad_unread_for_tab(&self, tab_id: usize) -> usize {
-        if !self.config.agent_integration {
-            return 0;
-        }
-        let unread = |id| {
-            self.registered_scope(id)
-                .map_or(0, |scope| self.scratchpad.unread_for(&scope))
-        };
-        if let Some(group) = self.current_view().and_then(|v| v.group_of(tab_id)) {
-            group.members.iter().copied().map(unread).sum()
-        } else {
-            unread(tab_id)
-        }
     }
 
     pub(crate) fn confirming_removal(&self) -> bool {
@@ -677,202 +636,6 @@ impl AppState {
         }
     }
 
-    pub fn open_scratchpad(&mut self) {
-        if !self.config.agent_integration {
-            return;
-        }
-        self.sync_agent_pad_core(None);
-        let Some(scope) = self
-            .focused_id()
-            .and_then(|id| self.live_scratchpad_scope(id))
-        else {
-            return;
-        };
-        self.begin_panel();
-        self.focus_form = false;
-        self.panel = Panel::None;
-        let selection = self.selected_text().filter(|v| !v.trim().is_empty());
-        self.scratchpad.dock.editor_focused = false;
-        self.scratchpad.open_for_with_quote(&scope, selection);
-        self.focus_requested = true;
-    }
-
-    pub fn quote_terminal_selection(&mut self) {
-        if !(self.scratchpad_open() || self.scratchpad_dock_visible()) {
-            return;
-        }
-        let Some(id) = self.focused_id() else { return };
-        if let Some(text) = self.scratchpad.take_selection_quote(id) {
-            let mut quoted = String::new();
-            for line in text.lines() {
-                quoted.push_str("> ");
-                quoted.push_str(line);
-                quoted.push('\n');
-            }
-            self.scratchpad.append_markdown_snippet(id, &quoted);
-            self.focus_requested = true;
-        }
-    }
-
-    pub fn close_scratchpad(&mut self) {
-        if let Some(id) = self.focused_id() {
-            self.scratchpad.close_for(id);
-            self.scratchpad.dock.set_open(id, false);
-        }
-        self.scratchpad.dock.editor_focused = false;
-        self.focus_requested = true;
-    }
-
-    pub fn toggle_scratchpad(&mut self) {
-        if self.scratchpad_open() {
-            self.close_scratchpad();
-        } else {
-            self.open_scratchpad();
-        }
-    }
-
-    pub fn accepts_scratchpad_drop(&self, paths: &[std::path::PathBuf]) -> bool {
-        if !(self.scratchpad_open() || self.scratchpad_dock_visible()) || paths.is_empty() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            crate::file_drop::acceptable_paths(paths)
-        }
-        #[cfg(not(unix))]
-        {
-            paths.len() <= 256
-                && paths
-                    .iter()
-                    .all(|p| p.to_str().is_some_and(|s| !s.chars().any(char::is_control)))
-        }
-    }
-
-    pub fn drop_scratchpad_files(&mut self, files: Vec<std::path::PathBuf>) {
-        self.scratchpad.drop_hover = false;
-        if !self.accepts_scratchpad_drop(&files) {
-            return;
-        }
-        let Some(session_id) = self.focused_id() else {
-            return;
-        };
-        #[cfg(unix)]
-        {
-            let target_host = self.config.active_page().machine_id.clone();
-            let remote_machine = self
-                .config
-                .machine(&target_host)
-                .filter(|m| !m.is_local())
-                .cloned();
-            let remote_target = if let Some(machine) = remote_machine {
-                if !machine.remote_daemon {
-                    self.warn(tr!("paste.cacheNeedsDaemon"));
-                    return;
-                }
-                match crate::upload::Target::new(&machine, self.hosts.control(&machine.id)) {
-                    Ok(target) => Some(target),
-                    Err(err) => {
-                        self.warn(err);
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            self.scratchpad
-                .stage_dropped_files(session_id, files, remote_target);
-        }
-        #[cfg(not(unix))]
-        {
-            self.scratchpad.stage_dropped_files(session_id, files);
-        }
-    }
-
-    /// Sends this tab's Scratchpad draft (plus validated attachments) to its registered Agent
-    /// by pasting cleanly and automatically submitting a standalone Enter after a short delay,
-    /// keeping the Scratchpad open for a seamless conversation loop.
-    pub fn inject_scratchpad(&mut self) {
-        self.deliver_scratchpad(true);
-    }
-
-    /// Inserts this tab's Scratchpad draft into its terminal without auto-submitting Enter
-    /// and returns focus to the terminal so the user can edit or submit manually.
-    pub fn inject_scratchpad_only(&mut self) {
-        self.deliver_scratchpad(false);
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn has_pending_submits(&self) -> bool {
-        self.scratchpad.core.pending_submit_count() > 0
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn pending_submit_count(&self) -> usize {
-        self.scratchpad.core.pending_submit_count()
-    }
-
-    /// Injects the one-time self-setup prompt into the focused terminal (waiting for Enter)
-    /// so the running Agent can configure Retty's Skill following its own conventions.
-    pub fn inject_agent_setup_prompt(&mut self) {
-        let Some(id) = self.focused_id() else {
-            self.warn(tr!("scratchpad.noTerminal"));
-            return;
-        };
-        let Some(session) = self.session(id) else {
-            self.warn(tr!("scratchpad.noTerminal"));
-            return;
-        };
-        if !session.alive() {
-            self.warn(tr!("scratchpad.noTerminal"));
-            return;
-        }
-        if session.has_pending_input() {
-            self.warn(tr!("scratchpad.promptBusy"));
-            return;
-        }
-        let prompt =
-            crate::scratchpad::agent_onboarding_prompt(self.appearance().language.messages());
-        session.paste(&prompt);
-        self.scratchpad.close_for(id);
-        self.close_panel();
-        self.acknowledge(tr!("scratchpad.setupInjected"));
-    }
-
-    #[cfg(unix)]
-    pub fn open_inbox_file_in_scratchpad(&mut self, id: retty_daemon::TransferId) {
-        let Some(scope) = self
-            .focused_id()
-            .and_then(|id| self.live_scratchpad_scope(id))
-        else {
-            return;
-        };
-        let Some((path, name, machine)) = self
-            .inbox
-            .entries
-            .iter()
-            .find(|e| e.record.file.id == id && e.phase == crate::inbox::Phase::Received)
-            .map(|e| {
-                (
-                    e.record.path(&self.inbox.root),
-                    e.record.file.name.clone(),
-                    e.record.machine.clone(),
-                )
-            })
-        else {
-            return;
-        };
-        match self
-            .scratchpad
-            .open_markdown_file(&scope, &path, &name, &machine)
-        {
-            Ok(()) => {
-                self.inbox.mark_read(id);
-                self.open_scratchpad();
-            }
-            Err(err) => self.warn(err),
-        }
-    }
-
     pub fn open_settings(&mut self) {
         let return_to_inbox = self.inbox_open();
         self.begin_panel();
@@ -880,9 +643,6 @@ impl AppState {
         self.font_pickers = Default::default();
         self.language_picker = Default::default();
         self.font_catalog.load(self.wake.clone());
-        let reply_prefs = self
-            .config
-            .effective_reply_prefs(self.config.appearance.language.messages());
         self.panel = Panel::Settings(Box::new(SettingsForm {
             tab: if return_to_inbox {
                 SettingsTab::General
@@ -895,7 +655,6 @@ impl AppState {
                 edit(self.config.font_size.to_string()),
                 edit(self.config.forward_idle_minutes.to_string()),
             ],
-            reply_prefs: TextEdit::new(reply_prefs),
             persist: self.config.persist_sessions,
             reduce_motion: self.config.reduce_motion,
             show_tray: self.config.show_tray,
@@ -909,8 +668,6 @@ impl AppState {
             confirm_paste: self.config.confirm_paste,
             auto_receive: self.config.auto_receive,
             auto_check_updates: self.config.auto_check_updates,
-            agent_integration: self.config.agent_integration,
-            auto_open_scratchpad: self.config.auto_open_scratchpad,
             show_network_badge: self.config.show_network_badge,
             auto_rebuild_missing_remote: self.config.auto_rebuild_missing_remote,
             auto_resume_sessions: self.config.auto_resume_sessions,
@@ -1009,14 +766,6 @@ impl AppState {
         }
     }
 
-    pub fn open_agent_settings(&mut self) {
-        self.open_settings();
-        self.focus_form = false;
-        if let Panel::Settings(form) = &mut self.panel {
-            form.tab = SettingsTab::Agent;
-        }
-    }
-
     pub fn check_for_updates(&mut self) {
         self.updater
             .check_now(true, std::sync::Arc::clone(&self.wake));
@@ -1105,19 +854,11 @@ impl AppState {
         self.config.confirm_paste = form.confirm_paste;
         self.config.auto_receive = form.auto_receive;
         self.config.auto_check_updates = form.auto_check_updates;
-        self.config.agent_integration = form.agent_integration;
-        self.config.auto_open_scratchpad = form.auto_open_scratchpad;
         let badge_changed = self.config.show_network_badge != form.show_network_badge;
         self.config.show_network_badge = form.show_network_badge;
         self.config.auto_rebuild_missing_remote = form.auto_rebuild_missing_remote;
         self.config.auto_resume_sessions = form.auto_resume_sessions;
         self.config.shortcuts = form.shortcuts.clone();
-        let default_prefs = crate::config::default_reply_prefs(form.appearance.language.messages());
-        let trimmed_prefs = form.reply_prefs.text.replace("\r\n", "\n");
-        let trimmed_prefs = trimmed_prefs.trim();
-        self.config.reply_prefs =
-            (trimmed_prefs != default_prefs.trim()).then(|| trimmed_prefs.to_owned());
-        self.apply_agent_integration_setting();
         self.forwards
             .set_idle_lease(std::time::Duration::from_secs(lease * 60));
         self.sync_notify_policy();

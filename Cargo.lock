@@ -729,7 +729,6 @@ name = "retty-core"
 version = "1.8.2"
 dependencies = [
  "serde",
- "sha2",
 ]
 
 [[package]]

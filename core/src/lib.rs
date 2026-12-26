@@ -7,7 +7,6 @@
 //!   returned as explicit `Effect` values executed by the Desktop Shell.
 //! - Derived views are computed on demand instead of stored as duplicated mutable state.
 
-pub mod agent_pad;
 pub mod freeze;
 pub mod host_lifecycle;
 pub mod network_mode;

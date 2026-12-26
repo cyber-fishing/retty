@@ -572,21 +572,12 @@ pub struct AppConfig {
     pub confirm_paste: bool,
     pub auto_receive: bool,
     pub auto_check_updates: bool,
-    /// Enable Agent adaptation (Scratchpad, hook bindings, live `PREFS.md` sync).
-    /// Defaults to `false` (pure terminal mode).
-    pub agent_integration: bool,
-    /// Automatically open the Scratchpad when an Agent binds to the focused terminal.
-    pub auto_open_scratchpad: bool,
     /// Show the non-intrusive bottom-right network status floating pill inside remote terminal panes.
     pub show_network_badge: bool,
     /// Automatically rebuild remote sessions reported as missing after a remote host reboot.
     pub auto_rebuild_missing_remote: bool,
     /// Automatically run saved reboot resume commands instead of showing a manual Resume button.
     pub auto_resume_sessions: bool,
-    /// User's live Reply Preferences synced to local & remote daemons (`PREFS.md`).
-    /// `None` uses the built-in localized default preset; `Some("")` explicitly disables it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_prefs: Option<String>,
     /// User-customized application keyboard shortcuts (only non-default overrides are stored).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<crate::shortcuts::ShortcutAction, crate::shortcuts::KeyBinding>,
@@ -619,29 +610,15 @@ impl Default for AppConfig {
             confirm_paste: true,
             auto_receive: true,
             auto_check_updates: true,
-            agent_integration: false,
-            auto_open_scratchpad: false,
             show_network_badge: true,
             auto_rebuild_missing_remote: false,
             auto_resume_sessions: false,
-            reply_prefs: None,
             shortcuts: BTreeMap::new(),
         }
     }
 }
 
-pub fn default_reply_prefs(messages: &I18n) -> String {
-    tr!(@get messages, "scratchpad.defaultReplyPrefs").to_owned()
-}
-
 impl AppConfig {
-    pub fn effective_reply_prefs(&self, messages: &I18n) -> String {
-        match &self.reply_prefs {
-            Some(custom) => custom.clone(),
-            None => default_reply_prefs(messages),
-        }
-    }
-
     pub fn load_from(path: &Path) -> io::Result<Self> {
         let mut config: Self = read_json(path)?;
         config.repair();
@@ -895,15 +872,6 @@ pub struct CapturedRuntimeEnv {
 }
 
 impl CapturedRuntimeEnv {
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub fn is_empty(&self) -> bool {
-        self.path_prepend.is_empty() && self.vars.is_empty() && self.redacted_count == 0
-    }
-
-    pub fn entry_count(&self) -> usize {
-        self.vars.len() + usize::from(!self.path_prepend.is_empty())
-    }
-
     /// Produces a safe `(KEY, VALUE)` list for injecting into a recreated PTY's environment.
     pub fn to_spawn_env(&self, base_path: Option<&str>) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
@@ -938,30 +906,6 @@ impl CapturedRuntimeEnv {
             }
         }
         out
-    }
-}
-
-/// Captured live context streamed from a registered Agent for freeze/thaw recovery.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AgentFreezeContext {
-    pub cwd: Option<PathBuf>,
-    pub runtime_env: Option<CapturedRuntimeEnv>,
-}
-
-impl AgentFreezeContext {
-    #[cfg(unix)]
-    pub fn from_daemon(
-        cwd: Option<String>,
-        env: Option<retty_daemon::CapturedEnv>,
-    ) -> Option<Self> {
-        let cwd = cwd.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
-        let runtime_env = env.map(|e| CapturedRuntimeEnv {
-            path_prepend: e.path_prepend,
-            vars: e.vars,
-            redacted_count: e.redacted_count,
-        });
-        (cwd.is_some() || runtime_env.as_ref().is_some_and(|e| !e.is_empty()))
-            .then_some(Self { cwd, runtime_env })
     }
 }
 

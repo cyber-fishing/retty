@@ -190,15 +190,7 @@ impl Session {
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "Retty");
         command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        let agent_enabled = crate::skill::env_enables_agent_integration(&spec.env);
-        let caps = if agent_enabled {
-            crate::skill::CAPABILITIES
-        } else {
-            command.env_remove("RETTY_SKILL");
-            command.env_remove("RETTY_PREFS");
-            crate::skill::BASE_CAPABILITIES
-        };
-        command.env("RETTY_CAPABILITIES", caps);
+        command.env("RETTY_CAPABILITIES", crate::skill::CAPABILITIES);
         crate::locale::apply_to_pty_command(&mut command, &spec.env, &[]);
         for (key, value) in &spec.env {
             if net_prep.strip_proxy_env && crate::net_driver::is_proxy_env_key(key) {

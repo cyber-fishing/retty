@@ -7,6 +7,7 @@
 use rune::TextEdit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum MarkdownAction {
     Bold,
     Italic,
@@ -369,75 +370,40 @@ pub(crate) const MAX_COMPOSER_HEIGHT: f32 = 460.0;
 
 impl super::Scratchpad {
     pub fn apply_markdown_action(&mut self, session_id: usize, action: MarkdownAction) {
-        let pad = self.pad_mut(session_id);
-        pad.ensure_composer_visible();
-        pad.composer.mode = super::Mode::Edit;
-        apply_markdown_action(&mut pad.composer.edit, action);
+        let canvas = self.canvas_mut(session_id);
+        canvas.view_mode = super::ArtifactViewMode::Read;
+        apply_markdown_action(&mut canvas.composer.edit, action);
     }
 
     pub fn indent_composer(&mut self, session_id: usize, unindent: bool) -> bool {
-        let pad = self.pad_mut(session_id);
-        if pad.composer.mode != super::Mode::Edit {
+        let canvas = self.canvas_mut(session_id);
+        if canvas.view_mode == super::ArtifactViewMode::Source {
             return false;
         }
-        indent_lines(&mut pad.composer.edit, unindent)
+        indent_lines(&mut canvas.composer.edit, unindent)
     }
 
     pub fn continue_composer_list(&mut self, session_id: usize) -> bool {
-        let pad = self.pad_mut(session_id);
-        if pad.composer.mode != super::Mode::Edit {
+        let canvas = self.canvas_mut(session_id);
+        if canvas.view_mode == super::ArtifactViewMode::Source {
             return false;
         }
-        continue_list_on_enter(&mut pad.composer.edit)
+        continue_list_on_enter(&mut canvas.composer.edit)
     }
 
     pub fn clear_composer_draft(&mut self, session_id: usize) {
-        let pad = self.pad_mut(session_id);
-        clear_draft_recorded(&mut pad.composer.edit);
-        for att in pad.composer.attachments.drain(..) {
+        let canvas = self.canvas_mut(session_id);
+        clear_draft_recorded(&mut canvas.composer.edit);
+        for att in canvas.composer.attachments.drain(..) {
             #[cfg(unix)]
             att.cancel.cancel();
             let _ = att;
         }
-        pad.composer.deliver_as_file = false;
-    }
-
-    pub fn toggle_composer_expanded(&mut self, session_id: usize) {
-        let pad = self.pad_mut(session_id);
-        pad.composer_expanded = !pad.composer_expanded;
+        canvas.composer.as_file = false;
     }
 
     pub fn resize_composer_height(&mut self, session_id: usize, drag: &rune::Drag) {
-        match drag.phase {
-            rune::Phase::Down => {
-                let current = self.pad(session_id).composer_height;
-                self.composer_drag_start = Some((session_id, current));
-            }
-            rune::Phase::Move => {
-                if let Some((owner, start)) = self.composer_drag_start
-                    && owner == session_id
-                {
-                    let pad = self.pad_mut(session_id);
-                    pad.composer_expanded = false;
-                    // Dragging divider UP (negative dy) grows the bottom Composer taller.
-                    pad.composer_height =
-                        (start - drag.dy).clamp(MIN_COMPOSER_HEIGHT, MAX_COMPOSER_HEIGHT);
-                }
-            }
-            rune::Phase::Up => {
-                if let Some((owner, start)) = self.composer_drag_start.take()
-                    && owner == session_id
-                {
-                    let pad = self.pad_mut(session_id);
-                    if drag.cancelled() {
-                        pad.composer_height = start;
-                    } else if drag.clicks >= 2 && drag.dy.abs() < 4.0 {
-                        pad.composer_height = DEFAULT_COMPOSER_HEIGHT;
-                        pad.composer_expanded = false;
-                    }
-                }
-            }
-        }
+        self.canvas_mut(session_id).composer.resize_height(drag);
     }
 
     /// Saves pasted PNG bytes into Retty's managed cache (falling back to a private temp

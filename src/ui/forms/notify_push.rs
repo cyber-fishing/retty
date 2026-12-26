@@ -109,7 +109,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .fill(ui.raised)
         .border(1., ui.border)
         .color(ui.foreground)
-        .on_edit(|s: &mut AppState| s.form_field(3));
+        .on_edit(|s: &mut AppState| s.form_field(2));
 
     let toggle_pill =
         |key: &'static str,
@@ -187,7 +187,7 @@ pub(super) fn card(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
         .fill(ui.raised)
         .border(1., ui.border)
         .color(ui.foreground)
-        .on_edit(|s: &mut AppState| s.form_field(4));
+        .on_edit(|s: &mut AppState| s.form_field(3));
 
     let mut cooldowns = row().gap(5.).center_y().flex_wrap();
     for secs in [15u64, 30, 60, 300] {

@@ -693,7 +693,6 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             for tab in [
                 manage::SettingsTab::Appearance,
                 manage::SettingsTab::General,
-                manage::SettingsTab::Agent,
                 manage::SettingsTab::Shortcuts,
                 manage::SettingsTab::Servers,
                 manage::SettingsTab::Help,
@@ -737,7 +736,6 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
             rt.state.config.appearance.language = crate::i18n::Language::English;
             for tab in [
                 manage::SettingsTab::General,
-                manage::SettingsTab::Agent,
                 manage::SettingsTab::Servers,
                 manage::SettingsTab::Help,
             ] {
@@ -811,7 +809,7 @@ fn universal_layout_audit_across_workspace_panels_viewports_and_themes() {
 #[cfg(unix)]
 #[test]
 fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
-    use crate::scratchpad::{Mode, TimelineLayout};
+    use crate::scratchpad::{ArtifactViewMode, CanvasLayout};
 
     let sample = "# 自动化排版与几何压测报告\n\n\
         包含中文、超长不可断链接 https://github.com/anomalyco/rune/issues/11131?parameter=super_long_unbreakable_segment_for_wrap_audit 与行内公式 $E = mc^2$。\n\n\
@@ -826,20 +824,19 @@ fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
         for (w, h) in [(820.0_f32, 560.0_f32), (1280.0_f32, 800.0_f32)] {
             let mut cfg = local_config();
             cfg.reduce_motion = true;
-            cfg.agent_integration = true;
             let mut state = AppState::with_config(cfg);
             state.add_terminal();
             let tab_id = state.focused_id().unwrap();
-            state.scratchpad.push_test_note_with_prompt(
+            state.scratchpad.push_artifact(
                 tab_id,
-                "几何回归压测报告",
-                sample,
-                Some("请检查文字出界与元素重叠"),
+                "几何回归压测报告".into(),
+                sample.into(),
+                None,
+                true,
             );
-            state.scratchpad.pad_mut(tab_id).composer.edit = rune::TextEdit::new(
-                "草稿输入：验证中文、Markdown 预览与分栏布局无溢出。\n\n- 第一项\n- 第二项",
+            state.scratchpad.canvas_mut(tab_id).composer.edit = rune::TextEdit::new(
+                "草稿输入：验证中文、引用与分栏布局无溢出。\n\n- 第一项\n- 第二项",
             );
-            state.open_scratchpad();
 
             let mut rt = app(AppSpec {
                 setup: Some(setup),
@@ -855,28 +852,15 @@ fn universal_layout_audit_scratchpad_markdown_math_mermaid_and_layouts() {
                     scale: 2.0,
                 },
             );
-            let scope = rt.state.session_scope(tab_id).unwrap();
-            for layout in [
-                TimelineLayout::Advance,
-                TimelineLayout::Split,
-                TimelineLayout::Stream,
-            ] {
-                rt.update(|s, _| {
-                    s.scratchpad.set_layout(&scope, layout);
-                    s.scratchpad.pad_mut(tab_id).composer.mode = Mode::Edit;
-                });
-                assert_clean_frame(
-                    &mut rt,
-                    &format!("scratchpad-{layout:?}-write(dark={dark})"),
-                    (w, h),
-                );
-                if layout != TimelineLayout::Stream {
+            for layout in [CanvasLayout::Docked, CanvasLayout::Full] {
+                for mode in [ArtifactViewMode::Read, ArtifactViewMode::Source] {
                     rt.update(|s, _| {
-                        s.scratchpad.pad_mut(tab_id).composer.mode = Mode::Preview;
+                        s.scratchpad.set_layout(tab_id, layout);
+                        s.scratchpad.set_view_mode(tab_id, mode);
                     });
                     assert_clean_frame(
                         &mut rt,
-                        &format!("scratchpad-{layout:?}-preview(dark={dark})"),
+                        &format!("canvas-{layout:?}-{mode:?}(dark={dark})"),
                         (w, h),
                     );
                 }

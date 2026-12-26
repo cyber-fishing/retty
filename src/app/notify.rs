@@ -25,18 +25,12 @@ impl AppState {
                 retty_daemon::program::State::Blocked => SessionActivity::Blocked,
             });
         #[cfg(not(unix))]
-        let terminal = None;
-
-        let agent = if self.config.agent_integration {
-            self.agent_run_state(id).map(|state| match state {
-                crate::scratchpad::AgentRunState::Idle => SessionActivity::Idle,
-                crate::scratchpad::AgentRunState::Working => SessionActivity::Working,
-                crate::scratchpad::AgentRunState::Blocked => SessionActivity::Blocked,
-                crate::scratchpad::AgentRunState::Done => SessionActivity::Done,
-            })
-        } else {
+        let terminal = {
+            let _ = id;
             None
         };
+
+        let agent: Option<SessionActivity> = None;
         merge_activity(terminal, agent)
     }
 
@@ -76,6 +70,7 @@ impl AppState {
     }
 
     /// Silences and purges all active, pending, and archived notifications for one session.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn clear_session_notifications(&mut self, id: usize) {
         self.reattaching_notify_seed.remove(&id);
         self.bells_seen.remove(&id);
@@ -117,10 +112,6 @@ impl AppState {
 
     fn focus_notification_target(&mut self, session_id: usize, page_id: &str) {
         self.notify_center.mark_session_read(session_id);
-        if !self.config.agent_integration {
-            self.scratchpad.close_for(session_id);
-            self.scratchpad.dock.set_open(session_id, false);
-        }
         if self.config.page(page_id).is_some() {
             self.select_page(page_id);
         }
@@ -163,10 +154,7 @@ impl AppState {
         {
             return Some(1);
         }
-        let has_unread_pad = self.config.agent_integration
-            && self
-                .registered_scope(sid)
-                .is_some_and(|scope| self.scratchpad.unread_for(&scope) > 0);
+        let has_unread_pad = self.scratchpad.unread(sid) > 0;
         #[cfg(unix)]
         let has_unseen_done = session.program_signal().is_some_and(|(seq, st)| {
             matches!(st, retty_daemon::program::State::Done)
@@ -389,13 +377,7 @@ impl AppState {
                 .map(|m| m.display_name(lang).to_owned())
                 .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
             let tab_title = self.short_notification_title(id, &page_id, home_ref);
-            let agent_name = if self.config.agent_integration {
-                self.session_scope(id)
-                    .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
-                    .map(|agent| agent.name.clone())
-            } else {
-                None
-            };
+            let agent_name = None;
             let snap = SessionSignalSnapshot {
                 session_id: id,
                 page_id,
@@ -453,13 +435,7 @@ impl AppState {
                 .map(|m| m.display_name(lang).to_owned())
                 .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
             let tab_title = self.short_notification_title(id, &page_id, home_ref);
-            let agent_name = if self.config.agent_integration {
-                self.session_scope(id)
-                    .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
-                    .map(|agent| agent.name.clone())
-            } else {
-                None
-            };
+            let agent_name = None;
             let meta = crate::notify::push::PushSessionMeta {
                 machine_name,
                 tab_title,

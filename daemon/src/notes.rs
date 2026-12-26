@@ -1,8 +1,8 @@
-//! Scratchpad Markdown notes and bundled local/remote images owned by the daemon.
+//! Stateless Canvas Artifact views and bundled local/remote images owned by the daemon.
 //!
-//! Agents submit notes via `retty note` (stdin or `--file`). Referenced local
-//! image files are validated, streamed over the daemon socket without base64
-//! JSON inflation, persisted under `<socket>.notes/`, and pushed live to every
+//! Users or programs push Markdown, code, or images via `retty view` (file or stdin).
+//! Referenced local image files are validated, streamed over the daemon socket without
+//! base64 JSON inflation, persisted under `<socket>.notes/`, and pushed live to every
 //! watching desktop client.
 
 use crate::protocol::{RESPONSE_LIMIT, Response, SessionId, write_message};
@@ -21,7 +21,6 @@ use tokio::sync::watch;
 pub type NoteId = uuid::Uuid;
 
 pub const MAX_NOTE_BODY_BYTES: usize = 256 * 1024;
-pub const MAX_NOTE_PROMPT_BYTES: usize = 16 * 1024;
 pub const MAX_NOTE_TITLE_BYTES: usize = 256;
 pub const MAX_NOTE_IMAGES: usize = 16;
 pub const MAX_NOTE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -50,19 +49,14 @@ pub struct NoteImage {
     pub sha256: String,
 }
 
-/// One Markdown note delivered from an agent or CLI command to the desktop Scratchpad.
+/// One stateless Canvas Artifact view delivered via `retty view` to the desktop Canvas.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub id: NoteId,
     pub title: String,
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
-    /// Stable per harness and conversation. Only the daemon may assign this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_key: Option<String>,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<NoteImage>,
@@ -119,21 +113,11 @@ impl Note {
         if self.id.is_nil() {
             return Err(invalid("nil note id"));
         }
-        if let Some(key) = &self.conversation_key {
-            check_sha256(key)?;
-        }
         if self.title.len() > MAX_NOTE_TITLE_BYTES || self.title.chars().any(char::is_control) {
             return Err(invalid("invalid note title"));
         }
         if self.body.len() > MAX_NOTE_BODY_BYTES {
             return Err(invalid("note body exceeds 256 KiB"));
-        }
-        if self
-            .prompt
-            .as_deref()
-            .is_some_and(|p| p.len() > MAX_NOTE_PROMPT_BYTES)
-        {
-            return Err(invalid("note prompt exceeds 16 KiB"));
         }
         if self.images.len() > MAX_NOTE_IMAGES {
             return Err(invalid("too many note images"));
@@ -411,27 +395,20 @@ fn remove_note_dir(dir: &Path) {
 
 #[derive(Default)]
 struct Store {
-    /// Newest note first.
+    /// Newest Canvas view first.
     items: VecDeque<Note>,
-    /// Eviction from the live subscription must not delete a bound conversation
-    /// or its images. Only retain the index in memory, oldest first.
-    older: Vec<(NoteId, String)>,
 }
 
 impl Store {
     fn push_with_cap(&mut self, note: Note, cap: usize) -> Vec<NoteId> {
         self.items.push_front(note);
-        let mut evicted_unbound = Vec::new();
+        let mut evicted = Vec::new();
         while self.items.len() > cap {
             if let Some(dropped) = self.items.pop_back() {
-                if let Some(key) = dropped.conversation_key {
-                    self.older.push((dropped.id, key));
-                } else {
-                    evicted_unbound.push(dropped.id);
-                }
+                evicted.push(dropped.id);
             }
         }
-        evicted_unbound
+        evicted
     }
 }
 
@@ -457,23 +434,22 @@ impl Notes {
                     && name == std::ffi::OsStr::new(&id.to_string())
                     && let Ok(note) = Self::read_note(&dir, id)
                 {
-                    loaded.push((note.created_at, id, note.conversation_key));
+                    loaded.push((note.created_at, id));
                 }
             }
         }
         // Newest first.
         loaded.sort_unstable_by(|a, b| b.cmp(a));
         let mut store = Store::default();
-        for (_, id, key) in loaded {
+        for (_, id) in loaded {
             if store.items.len() < MAX_STORED_NOTES {
                 if let Ok(note) = Self::read_note(&dir, id) {
                     store.items.push_back(note);
                 }
-            } else if let Some(key) = key {
-                store.older.push((id, key));
+            } else {
+                remove_note_dir(&dir.join(id.to_string()));
             }
         }
-        store.older.reverse();
         let (changed, _) = watch::channel(());
         Self {
             dir,
@@ -496,36 +472,6 @@ impl Notes {
         Ok(note)
     }
 
-    pub fn history(&self, key: &str, after: Option<NoteId>) -> io::Result<Vec<Note>> {
-        let ids: Vec<_> = {
-            let store = self.store.lock().unwrap();
-            let start = match after {
-                Some(cursor) => store
-                    .older
-                    .iter()
-                    .position(|(id, k)| *id == cursor && k == key)
-                    .map_or(store.older.len(), |i| i + 1),
-                None => 0,
-            };
-            // Bound the response even for heavily escaped JSON bodies.
-            store.older[start..]
-                .iter()
-                .filter(|(_, k)| k == key)
-                .take(8)
-                .map(|(id, _)| *id)
-                .collect()
-        };
-        ids.into_iter()
-            .map(|id| {
-                let note = Self::read_note(&self.dir, id)?;
-                if note.conversation_key.as_deref() != Some(key) {
-                    return Err(invalid("conversation mismatch"));
-                }
-                Ok(note)
-            })
-            .collect()
-    }
-
     pub fn list(&self) -> Vec<Note> {
         self.store.lock().unwrap().items.iter().cloned().collect()
     }
@@ -533,7 +479,6 @@ impl Notes {
     pub fn delete(&self, id: NoteId) -> io::Result<()> {
         let removed = {
             let mut store = self.store.lock().unwrap();
-            store.older.retain(|(old, _)| *old != id);
             let before = store.items.len();
             store.items.retain(|n| n.id != id);
             store.items.len() != before
@@ -548,9 +493,7 @@ impl Notes {
     pub fn clear(&self) -> io::Result<()> {
         let ids: Vec<NoteId> = {
             let mut store = self.store.lock().unwrap();
-            let mut ids: Vec<_> = store.older.drain(..).map(|(id, _)| id).collect();
-            ids.extend(store.items.drain(..).map(|n| n.id));
-            ids
+            store.items.drain(..).map(|n| n.id).collect()
         };
         for id in ids {
             remove_note_dir(&self.dir.join(id.to_string()));
@@ -563,12 +506,7 @@ impl Notes {
         &self,
         mut stream: UnixStream,
         title: String,
-        target: (
-            Option<SessionId>,
-            Option<SessionId>,
-            &crate::agents::AgentRegistry,
-        ),
-        prompt: Option<String>,
+        session_id: Option<SessionId>,
         body_bytes: u64,
         images: Vec<NoteImageOffer>,
     ) -> io::Result<()> {
@@ -576,7 +514,7 @@ impl Notes {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
-        let result = self.receive_post(&mut stream, title, target, prompt, body_bytes, images);
+        let result = self.receive_post(&mut stream, title, session_id, body_bytes, images);
         match result {
             Ok(note) => write_message(&mut stream, &Response::Note(note), RESPONSE_LIMIT),
             Err(err) => write_message(&mut stream, &Response::error(&err), RESPONSE_LIMIT),
@@ -587,27 +525,11 @@ impl Notes {
         &self,
         stream: &mut UnixStream,
         title: String,
-        target: (
-            Option<SessionId>,
-            Option<SessionId>,
-            &crate::agents::AgentRegistry,
-        ),
-        prompt: Option<String>,
+        session_id: Option<SessionId>,
         body_bytes: u64,
         images: Vec<NoteImageOffer>,
     ) -> io::Result<Note> {
-        let (session_id, binding_id, agents) = target;
-        agents.with_binding(session_id, binding_id, |_| Ok(()))?;
         let title = sanitize_title(&title);
-        let prompt = prompt
-            .map(|p| p.replace("\r\n", "\n").trim().to_owned())
-            .filter(|p| !p.is_empty());
-        if prompt
-            .as_deref()
-            .is_some_and(|p| p.len() > MAX_NOTE_PROMPT_BYTES)
-        {
-            return Err(invalid_input("note prompt exceeds 16 KiB limit"));
-        }
         if body_bytes as usize > MAX_NOTE_BODY_BYTES {
             return Err(invalid_input("note body exceeds 256 KiB limit"));
         }
@@ -678,28 +600,24 @@ impl Notes {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            agents.with_binding(session_id, binding_id, |conversation_key| {
-                let note = Note {
-                    conversation_key,
-                    id,
-                    title,
-                    body,
-                    prompt,
-                    session_id,
-                    created_at,
-                    images: stored_images,
-                };
-                note.validate()?;
+            let note = Note {
+                id,
+                title,
+                body,
+                session_id,
+                created_at,
+                images: stored_images,
+            };
+            note.validate()?;
 
-                let json = serde_json::to_vec(&note)?;
-                let tmp_meta = entry_dir.join("note.json.tmp");
-                let mut meta_file = private_file(&tmp_meta)?;
-                meta_file.write_all(&json)?;
-                meta_file.sync_all()?;
-                drop(meta_file);
-                fs::rename(&tmp_meta, entry_dir.join("note.json"))?;
-                Ok(note)
-            })
+            let json = serde_json::to_vec(&note)?;
+            let tmp_meta = entry_dir.join("note.json.tmp");
+            let mut meta_file = private_file(&tmp_meta)?;
+            meta_file.write_all(&json)?;
+            meta_file.sync_all()?;
+            drop(meta_file);
+            fs::rename(&tmp_meta, entry_dir.join("note.json"))?;
+            Ok(note)
         })();
 
         let note = match outcome {
@@ -734,15 +652,11 @@ impl Notes {
             let result = (|| -> io::Result<u64> {
                 check_sha256(sha256)?;
                 let store = self.store.lock().unwrap();
-                let from_disk;
-                let note = if let Some(live) = store.items.iter().find(|n| n.id == note_id) {
-                    live
-                } else if store.older.iter().any(|(id, _)| *id == note_id) {
-                    from_disk = Self::read_note(&self.dir, note_id)?;
-                    &from_disk
-                } else {
-                    return Err(io::Error::new(io::ErrorKind::NotFound, "note not found"));
-                };
+                let note = store
+                    .items
+                    .iter()
+                    .find(|n| n.id == note_id)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "note not found"))?;
                 let img = note
                     .images
                     .iter()
@@ -835,20 +749,19 @@ mod tests {
     }
 
     #[test]
-    fn reopen_indexes_only_bound_history_and_respects_deletions() {
+    fn reopen_keeps_newest_cap_and_prunes_older_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("daemon.sock");
-        let key = "a".repeat(64);
         let dir = socket.with_added_extension("notes");
-        for i in 0..MAX_STORED_NOTES + 11 {
+        let mut ids = Vec::new();
+        for i in 0..MAX_STORED_NOTES + 5 {
             let id = NoteId::new_v4();
+            ids.push((i, id));
             let note = Note {
                 id,
                 title: "test".into(),
                 body: i.to_string(),
-                prompt: None,
                 session_id: None,
-                conversation_key: (i != 1).then(|| key.clone()),
                 created_at: i as u64,
                 images: vec![],
             };
@@ -857,19 +770,16 @@ mod tests {
             fs::write(folder.join("note.json"), serde_json::to_vec(&note).unwrap()).unwrap();
         }
         let notes = Notes::open(&socket);
-        assert_eq!(notes.list().len(), MAX_STORED_NOTES);
-        let first = notes.history(&key, None).unwrap();
-        assert_eq!(first.len(), 8);
-        assert_eq!(first[0].body, "0");
-        assert_eq!(first[1].body, "2");
-        assert_eq!(notes.history(&key, Some(first[7].id)).unwrap().len(), 2);
-        assert!(notes.history(&"b".repeat(64), None).unwrap().is_empty());
-        notes.delete(first[0].id).unwrap();
+        let live = notes.list();
+        assert_eq!(live.len(), MAX_STORED_NOTES);
+        assert_eq!(live[0].body, (MAX_STORED_NOTES + 4).to_string());
+        for (_, old_id) in &ids[..5] {
+            assert!(!dir.join(old_id.to_string()).exists());
+        }
+        let newest = live[0].id;
+        notes.delete(newest).unwrap();
         drop(notes);
-        assert_eq!(
-            Notes::open(&socket).history(&key, None).unwrap()[0].body,
-            "2"
-        );
+        assert_eq!(Notes::open(&socket).list().len(), MAX_STORED_NOTES - 1);
     }
 
     #[test]
@@ -884,37 +794,26 @@ mod tests {
     }
 
     #[test]
-    fn scaled_eviction_preserves_bound_history_and_evicts_unbound_deterministically() {
-        // Test-time parameter scaling (`cap = 3` vs prod `MAX_STORED_NOTES = 32`)
-        // forces deep eviction & `older` promotion within 12 insertions.
+    fn scaled_eviction_fifo_drops_oldest_deterministically() {
         const SCALED_CAP: usize = 3;
         let mut store = Store::default();
-        let key = "c".repeat(64);
-        let mut total_evicted_unbound = 0usize;
+        let mut total_evicted = 0usize;
         for i in 0..12u64 {
-            let bound = i % 2 == 0;
             let note = Note {
                 id: NoteId::new_v4(),
                 title: format!("n-{i}"),
                 body: format!("body-{i}"),
-                prompt: None,
                 session_id: None,
-                conversation_key: bound.then(|| key.clone()),
                 created_at: i,
                 images: vec![],
             };
-            let evicted = store.push_with_cap(note, SCALED_CAP);
-            total_evicted_unbound += evicted.len();
+            total_evicted += store.push_with_cap(note, SCALED_CAP).len();
             assert!(store.items.len() <= SCALED_CAP);
         }
-        // 12 total -> 3 live + 9 dropped (5 bound promoted to `older` or live, 4+ unbound evicted).
         assert_eq!(store.items.len(), SCALED_CAP);
-        assert_eq!(
-            store.items.len() + store.older.len() + total_evicted_unbound,
-            12
-        );
-        assert!(store.older.len() >= 4);
-        assert!(total_evicted_unbound >= 4);
+        assert_eq!(total_evicted, 9);
+        assert_eq!(store.items[0].body, "body-11");
+        assert_eq!(store.items[2].body, "body-9");
     }
 
     #[test]

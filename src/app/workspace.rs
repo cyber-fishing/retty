@@ -90,15 +90,6 @@ impl AppState {
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        env.push((
-            "RETTY_AGENT_INTEGRATION".into(),
-            if self.config.agent_integration {
-                "1"
-            } else {
-                "0"
-            }
-            .into(),
-        ));
         for (key, value) in extra_env {
             if let Some(slot) = env.iter_mut().find(|(k, _)| k == key) {
                 slot.1 = value.clone();
@@ -656,10 +647,10 @@ impl AppState {
         self.focus_requested = true;
         self.cancel_ime();
         self.ensure_terminal();
-        if let Some(scope) = self.focused_scratchpad_scope()
-            && self.scratchpad_open()
+        if let Some(id) = self.focused_id()
+            && (self.scratchpad_open() || self.scratchpad_dock_visible())
         {
-            self.scratchpad.sync_visible_for(&scope);
+            self.scratchpad.mark_read(id);
             self.focus_requested = true;
         }
         self.save();

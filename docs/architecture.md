@@ -1,6 +1,6 @@
 # Retty 架构与状态约束
 
-本文定义 Retty（当前版本 `1.8.2`，Daemon 协议 `18`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
+本文定义 Retty（当前版本 `1.8.2`，Daemon 协议 `19`）的运行时拓扑、节点权限边界、持久化「唯一写者」矩阵、核心状态机与扩展规范。产品概念与交互详见 [产品设计](design.md)，跨平台验收清单见 [实现与验证](progress.md) 与 [终端兼容性](terminal-compatibility.md)。
 
 ---
 
@@ -119,57 +119,11 @@ flowchart TB
 
 桌面端最易出现竞态、串台、重连失步、模态穿透、透明网络驱动降级、通知轰炸与关机冻结/解冻的 8 条链路已全部收敛到独立零依赖 crate [`retty-core`](../core/src/lib.rs)，所有模块均配备声明式 `GraphSpec`（Tarjan `SCC=1` 死胡同机检 + 节点级 Store 权限 + Mermaid 零漂移校验）、覆盖引导随机行走（90% 合法/故障边 + 10% 非法边全覆盖）与严格 1-minimal `ddmin` 自动缩减。
 
-### 3.1 `AgentPadCore`（[`core/src/agent_pad.rs`](../core/src/agent_pad.rs)）
+### 3.1 无状态伴生画布（Canvas · `retty view`）
 
-Core **不猜测第三方 Agent 进程内部状态**，而是将终端上的 Agent 交互拆成两个正交状态机 + 对话主键寻址（远程暂存状态严格按终端 ID 隔离，单标签慢网上传绝不阻塞兄弟标签）：
-
-- **主键寻址（`PadKey`）**：具名对话草稿直接以 `PadKey::Conversation(ConversationId { host, conversation })` 存放，匿名终端以 `PadKey::Pty(terminal)` 存放。切换对话或新 PTY 接管（A → B → A）只切换引用指针，不再在多张 Map 间来回搬运草稿。
-- **同轮回复合并（`TimelineStep`）**：[`src/scratchpad.rs`](../src/scratchpad.rs) 以用户发送/捕获消息为轮次边界，将两次用户输入之间 AI 连续输出的多段 `note` 按单调时间轴合并到同一 `TimelineStep.notes: Vec<StoredNote>` 中展示。
-
-#### (A) 终端 Agent 租约状态机（`TerminalAttachment` · 由 `core/src/graphs.rs` 自动校验零漂移）
-
-<!-- BEGIN GENERATED MERMAID: agent_pad_attachment -->
-```mermaid
-stateDiagram-v2
-  [*] --> Unbound
-  Unbound --> PtyOnly: Sync(session_id, healthy)
-  Unbound --> Conversation: Sync(session_id + conv + binding_id)
-  PtyOnly --> Conversation: Sync(upgrade -> LoadPad + FetchHistory)
-  PtyOnly --> Unbound: [fault] Revoke / Unhealthy / TerminalClosed
-  Conversation --> Conversation: Sync(switch conv or binding_id -> Save + Load + Fetch)
-  Conversation --> Unbound: [fault] Revoke / Takeover / Unhealthy / TerminalClosed
-```
-<!-- END GENERATED MERMAID: agent_pad_attachment -->
-
-#### (B) 投递、损坏归档隔离与延迟提交事务状态机（`DeliveryTransaction` + `TargetGuard` · 自动校验零漂移）
-
-所有防误发、防串台守卫收敛为不可变令牌 `TargetGuard { terminal, session_instance, input_version, writer_id, payload_fingerprint }`：
-
-<!-- BEGIN GENERATED MERMAID: agent_pad_delivery -->
-```mermaid
-stateDiagram-v2
-  [*] --> Unbound
-  Unbound --> LocalDraft: OpenPad (unbound live terminal, zero disk archive)
-  LocalDraft --> LocalDraft: DeliverDraft(unbound) -> Paste + Enter (zero archive)
-  LocalDraft --> Idle: Sync(conv) -> keep open + AdoptLocalPad + LoadPad
-  LocalDraft --> Unbound: ClosePad / TerminalClosed
-  Unbound --> Idle: Sync + PadLoaded(Ok) + OpenPad / AutoOpen
-  Idle --> BlockedArchive: [fault] PadLoaded(Failed) -> Blocked
-  Idle --> AwaitingEnter: DeliverDraft(local, auto_submit) -> PasteCommitted
-  Idle --> StagingRemote: DeliverDraft(remote) -> StageRemoteDraft
-  Idle --> Unbound: [fault] Revoke / TerminalClosed
-  BlockedArchive --> Idle: Sync(healthy conv) -> zero SavePad on blocked
-  BlockedArchive --> Unbound: [fault] Revoke / TerminalClosed -> zero SavePad
-  StagingRemote --> AwaitingEnter: DraftStaged(Ok, guard match) -> PasteCommitted
-  StagingRemote --> Idle: [fault] DraftStaged(Err) -> Warn
-  StagingRemote --> Idle: [fault] DraftStaged(stale TargetGuard) -> Warn
-  StagingRemote --> Unbound: [fault] Revoke / TerminalClosed -> Cancel
-  AwaitingEnter --> AwaitingEnter: Tick(clock < fire_at) -> WakeAfter only
-  AwaitingEnter --> Idle: Tick(clock >= fire_at, guard match) -> SendEnter
-  AwaitingEnter --> Idle: [fault] Tick(input_version changed) -> silent abort
-  AwaitingEnter --> Unbound: [fault] Revoke / TerminalClosed -> abort Enter
-```
-<!-- END GENERATED MERMAID: agent_pad_delivery -->
+Retty 不再维护 `AgentPadCore` 租约状态机、`AgentRegistry`、`PREFS.md` 或 `retty hook` 生命周期运行时。所有终端默认随时可用右侧伴生画布（轻量 Artifact + 随手草稿箱）：
+- 远端/本机进程可通过无状态 CLI `retty view <file>` 或 `cmd | retty view` 直接推送 Markdown、代码、表格、公式、Mermaid 与图片到对应终端旁的画布。
+- Daemon 侧仅保留 `MAX_STORED_NOTES = 32` 的 FIFO 视图存储（[`daemon/src/notes.rs`](../daemon/src/notes.rs)），不绑定 `conversation_key` 或 `binding_id`。
 
 ### 3.2 `HostLifecycleCore`（[`core/src/host_lifecycle.rs`](../core/src/host_lifecycle.rs)）
 
@@ -303,16 +257,9 @@ stateDiagram-v2
 ```
 <!-- END GENERATED MERMAID: freeze_core -->
 
-### 3.9 Agent Trait 与 Daemon 公共 Hook 运行时（[`daemon/src/hook.rs`](../daemon/src/hook.rs)）
+### 3.9 无状态 `retty view` 与 `retty skill`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）
 
-Retty 对第三方 CLI Agent 采用**两层 Trait 契约**，严禁在 Daemon 内硬编码任何特定 Agent 名称或私有路径：
-
-1. **Agent 侧（Trait 实现）**：由 `retty skill --setup`（[`daemon/src/skill.rs`](../daemon/src/skill.rs)）要求 Agent 先自查自身官方文档与配置格式，决定哪些生命周期事件可原生接入 `retty hook <start|turn|stop|end>`，不支持的事件按契约显式降级（如 `manual-note` / `skill-read`）。
-2. **Daemon 侧（公共 Hook 运行时）**：[`daemon/src/hook.rs`](../daemon/src/hook.rs) 通过零 I/O 纯规划器 `plan_hook_action` + 薄执行器 `execute_hook`，把所有跨 Agent 共性不变量收口为单一真源：
-   - **Retty 外 `<1 ms` fail-open 空转**与 **`retty-verify` 合成探针隔离**（零脏写 `AgentRegistry`）。
-   - **通用机制级子代理防抢占**（仅消费规范载荷字段 `is_subagent` / `parent_conversation_id` / `root_conversation_id` / `subagent` 事件名，辅以未验证 `start` 的 `if_unbound` 保护与 Daemon 权威 `binding_id` 租约；各厂商私有子代理信号由 Agent 自身薄适配归一化，Daemon 零硬编码）。
-   - **权威 `binding_id` 实时查表**（彻底消除易漂移的宿主本地绑定缓存文件），在 `turn` 时自动自愈，在 `stop` / `end` 时拒绝过期或被接管对话。
-   - **权威 `AgentRunState`**（`Idle` / `Working` / `Blocked` / `Done`）随协议 16 `AgentProfile` 向桌面端实时广播，并在 `ensure` 状态更新时完整保留既有 `binding_id` 与验证 `checks`。
+Retty Daemon（协议 `19`）仅提供零绑定、无状态的伴生工具（`retty send` / `inbox`、`retty view`、`retty peers` / `exec`），并通过标准 `OSC 7501` / `OSC 9;4` / `OSC 9` / `777` / `99` / `BEL` 序列检测终端状态，不再包含 `retty hook`、`AgentRegistry`、`PREFS.md` 或第三方 Agent 配置耦合。
 
 ---
 

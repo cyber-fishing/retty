@@ -5,9 +5,7 @@
 
 #[macro_use]
 mod protocol;
-pub mod agents;
 pub mod cache;
-pub mod capture;
 mod cli;
 mod client;
 pub use cli::{FILE_HELP, file_cli, relay_cli};
@@ -16,7 +14,6 @@ mod flow_control;
 pub mod freeze;
 pub mod graphics;
 mod holder;
-pub mod hook;
 pub mod hyperlinks;
 pub mod locale;
 mod mesh;
@@ -30,9 +27,7 @@ mod session;
 pub mod shell;
 pub mod skill;
 mod transfer;
-pub mod verify;
 
-pub use agents::{AgentProfile, AgentRunState, CheckStatus, MAX_PREFS_BYTES, VerifyCheck};
 pub use freeze::{CapturedEnv, DaemonFreezeSnapshot, FrozenDaemonSession};
 
 pub use notes::{
@@ -42,8 +37,7 @@ pub use notes::{
 pub use transfer::{MAX_FILE_SIZE, Transfer, TransferId};
 
 pub use client::{
-    AgentSubscription, AttachOptions, Attachment, Client, FileSubscription, NoteSubscription,
-    ShutdownHandle,
+    AttachOptions, Attachment, Client, FileSubscription, NoteSubscription, ShutdownHandle,
 };
 pub use mesh::{MeshExecResult, MeshPeer, MeshPolicy, MeshSendResult};
 pub use protocol::{

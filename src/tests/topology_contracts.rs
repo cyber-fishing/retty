@@ -218,7 +218,6 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
             }
             if line.contains("write_json(")
                 && rel != "src/config.rs"
-                && rel != "src/scratchpad/archive.rs"
                 && rel != "src/inbox/changes.rs"
             {
                 panic!(
@@ -264,13 +263,11 @@ fn architecture_purity_single_writer_and_zero_vendor_guardrails() {
                     line.trim()
                 );
             }
-            if (line.contains("\"agents.json\"") || line.contains("\"PREFS.md\""))
-                && rel != "daemon/src/agents.rs"
-            {
+            if line.contains("\"agents.json\"") || line.contains("\"PREFS.md\"") {
                 panic!(
                     "[SINGLE-WRITER FAIL] {rel}:{line_no}\n\
-                     - 实测越界: 在 `daemon/src/agents.rs` 之外访问 agents.json/PREFS.md (`{}`)\n\
-                     - 修复指引: 请统一经由 `AgentRegistry` / `PrefsStore` 单写者接口访问。",
+                     - 实测越界: 已移除的 agents.json/PREFS.md 不应再出现在 daemon/src/ (`{}`)\n\
+                     - 修复指引: 保持无 hook、无 Agent 注册表的轻量架构。",
                     line.trim()
                 );
             }
@@ -358,213 +355,6 @@ fn core_shell_deskdb_single_writer_corrupt_archive_and_config_isolation() {
         corrupt_config_bytes,
         "corrupted config.json on DeskDB must remain byte-for-byte untouched"
     );
-
-    // Part B: Anonymous `PadKey::Pty` never writes any archive file to `scratchpads/`.
-    let clean_dir = tempfile::tempdir().unwrap();
-    let mut cfg = local_config();
-    cfg.persist_sessions = false;
-    cfg.save(&clean_dir.path().join("config.json")).unwrap();
-    {
-        let mut state = AppState::open(clean_dir.path().to_path_buf(), || Ok(None));
-        let t1 = state.focused_id().unwrap();
-        state.scratchpad.pad_mut(t1).composer.edit =
-            rune::TextEdit::new("ephemeral anonymous terminal draft");
-        let mut rt = runtime(state);
-        rt.frame(0.0);
-        rt.frame(0.5);
-    }
-    let anon_dir = clean_dir.path().join("scratchpads");
-    if anon_dir.exists() {
-        let count = std::fs::read_dir(&anon_dir).unwrap().count();
-        assert_eq!(count, 0, "anonymous PTY pad must never persist to DeskDB");
-    }
-
-    // Part C (Unix): Corrupted `scratchpads/<sha256>.json` loads as Blocked and preserves
-    // disk bytes verbatim across edits/tab switches/shutdown while healthy sibling persists.
-    #[cfg(unix)]
-    {
-        use crate::core::agent_pad::ConversationId;
-
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("daemon.sock");
-        let srv_sock = sock.clone();
-        let server = std::thread::spawn(move || {
-            let _ = retty_daemon::run_blocking(&srv_sock);
-        });
-        let mut cfg = local_config();
-        cfg.persist_sessions = true;
-        cfg.agent_integration = true;
-        let local_host = cfg
-            .machines
-            .iter()
-            .find(|m| m.is_local())
-            .unwrap()
-            .id
-            .clone();
-        cfg.save(&dir.path().join("config.json")).unwrap();
-
-        let key_for = |agent_id: &str, thread: &str| {
-            retty_daemon::AgentProfile {
-                id: agent_id.into(),
-                name: agent_id.into(),
-                version: None,
-                session_id: None,
-                agent_session_id: Some(thread.into()),
-                binding_id: None,
-                hook_mode: "turn-end-hook".into(),
-                prefs_mode: "hook-inject".into(),
-                skill_path: None,
-                hook_path: None,
-                capabilities: vec![],
-                checks: vec![],
-                run_state: None,
-                resume_cmd: None,
-                cwd: None,
-                runtime_env: None,
-                updated_at: 0,
-            }
-            .conversation_key()
-            .unwrap()
-        };
-        let bad_conv = ConversationId::new(&local_host, key_for("demo", "corrupt-thread"));
-        let good_conv = ConversationId::new(&local_host, key_for("demo", "healthy-thread"));
-        let pad_dir = dir.path().join("scratchpads");
-        std::fs::create_dir_all(&pad_dir).unwrap();
-        let bad_path = pad_dir.join(bad_conv.archive_filename());
-        let good_path = pad_dir.join(good_conv.archive_filename());
-        let corrupt_pad_bytes = b"{\"key\":\"corrupt-unparseable";
-        std::fs::write(&bad_path, corrupt_pad_bytes).unwrap();
-
-        let connect_sock = sock.clone();
-        let state = AppState::open(dir.path().to_path_buf(), || {
-            for _ in 0..200 {
-                if let Ok(link) = remote::DaemonLink::connect(connect_sock.clone()) {
-                    return Ok(Some(link));
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err("daemon did not start".to_owned())
-        });
-
-        {
-            let mut rt = runtime(state);
-            rt.frame(0.0);
-            let t_bad = rt.state.focused_id().unwrap();
-            rt.update(|s, _| s.add_terminal());
-            let t_good = rt.state.focused_id().unwrap();
-            rt.frame(0.1);
-
-            let mut client = retty_daemon::Client::connect(&sock).unwrap();
-            let reg_bad = client
-                .register_agent(retty_daemon::AgentProfile {
-                    id: "demo".into(),
-                    name: "Demo".into(),
-                    version: None,
-                    session_id: rt.state.session(t_bad).unwrap().daemon_id(),
-                    agent_session_id: Some("corrupt-thread".into()),
-                    binding_id: None,
-                    hook_mode: "turn-end-hook".into(),
-                    prefs_mode: "hook-inject".into(),
-                    skill_path: None,
-                    hook_path: None,
-                    capabilities: vec!["conversation-binding".into()],
-                    checks: vec![],
-                    run_state: Some(retty_daemon::AgentRunState::Idle),
-                    resume_cmd: None,
-                    cwd: None,
-                    runtime_env: None,
-                    updated_at: 0,
-                })
-                .unwrap();
-            let reg_good = client
-                .register_agent(retty_daemon::AgentProfile {
-                    id: "demo".into(),
-                    name: "Demo".into(),
-                    version: None,
-                    session_id: rt.state.session(t_good).unwrap().daemon_id(),
-                    agent_session_id: Some("healthy-thread".into()),
-                    binding_id: None,
-                    hook_mode: "turn-end-hook".into(),
-                    prefs_mode: "hook-inject".into(),
-                    skill_path: None,
-                    hook_path: None,
-                    capabilities: vec!["conversation-binding".into()],
-                    checks: vec![],
-                    run_state: Some(retty_daemon::AgentRunState::Idle),
-                    resume_cmd: None,
-                    cwd: None,
-                    runtime_env: None,
-                    updated_at: 0,
-                })
-                .unwrap();
-
-            assert!(wait(&mut rt, |s| {
-                s.registered_scope(t_bad)
-                    .is_some_and(|sc| sc.conversation_key == reg_bad.conversation_key())
-                    && s.registered_scope(t_good)
-                        .is_some_and(|sc| sc.conversation_key == reg_good.conversation_key())
-            }));
-            rt.frame(0.2);
-            assert!(
-                rt.state.scratchpad.core.is_blocked(&bad_conv),
-                "corrupt archive must mark bad_conv as ArchiveState::Blocked on LoadPad"
-            );
-            assert!(
-                !rt.state.scratchpad.core.is_blocked(&good_conv),
-                "healthy sibling conversation must NOT be blocked"
-            );
-
-            // Edit both composers and post a bound note to the healthy sibling.
-            rt.state.scratchpad.pad_mut(t_bad).composer.edit =
-                rune::TextEdit::new("must NOT overwrite corrupt archive");
-            rt.state.scratchpad.core.mark_dirty(bad_conv.clone());
-            rt.state.scratchpad.pad_mut(t_good).composer.edit =
-                rune::TextEdit::new("healthy sibling draft");
-            rt.state.scratchpad.core.mark_dirty(good_conv.clone());
-            retty_daemon::Client::post_bound_note(
-                &sock,
-                "Healthy Reply".into(),
-                reg_good.session_id,
-                reg_good.binding_id,
-                Some("check healthy".into()),
-                "healthy body",
-                &mut [],
-            )
-            .unwrap();
-            assert!(wait(&mut rt, |s| {
-                s.scratchpad
-                    .notes
-                    .iter()
-                    .any(|n| n.title == "Healthy Reply")
-            }));
-            rt.frame(1.5);
-            // Switch tabs and close cleanly to flush all pending writers.
-            rt.state.activate_terminal(t_bad);
-            rt.frame(0.5);
-            rt.state.activate_terminal(t_good);
-            rt.frame(0.5);
-        }
-
-        // Corrupt archive MUST remain byte-for-byte untouched on disk.
-        assert_eq!(
-            std::fs::read(&bad_path).unwrap(),
-            corrupt_pad_bytes,
-            "ArchiveState::Blocked must prevent overwriting corrupt scratchpad archive"
-        );
-        // Healthy sibling archive MUST be persisted cleanly.
-        assert!(
-            good_path.is_file(),
-            "healthy sibling conversation archive must persist atomically"
-        );
-        let good_json = std::fs::read_to_string(&good_path).unwrap();
-        assert!(good_json.contains("healthy sibling draft"));
-        assert!(good_json.contains("healthy body"));
-
-        if let Ok(mut c) = retty_daemon::Client::connect(&sock) {
-            let _ = c.shutdown(true);
-        }
-        let _ = server.join();
-    }
 }
 
 #[test]
@@ -984,10 +774,13 @@ fn shell_daemon_edge_osc_confluence_hostile_text_quarantine_and_upgrade_generati
     .unwrap();
     assert!(
         wait(&mut rt, |s| {
-            s.scratchpad
-                .notes
-                .iter()
-                .any(|n| n.title == "Post-Upgrade Note")
+            s.focused_id().is_some_and(|id| {
+                s.scratchpad
+                    .canvas(id)
+                    .artifacts
+                    .iter()
+                    .any(|a| a.title == "Post-Upgrade Note")
+            })
         }),
         "forced Watch after DaemonUpgraded must restore Notes subscription on same socket"
     );
@@ -998,11 +791,7 @@ fn shell_daemon_edge_osc_confluence_hostile_text_quarantine_and_upgrade_generati
 
 #[cfg(unix)]
 #[test]
-fn five_node_closed_loop_agent_hook_daemon_shell_core_ui_and_sibling_isolation() {
-    use crate::core::agent_pad::ConversationId;
-    use crate::core::notify::AlertKind;
-    use std::ffi::OsString;
-
+fn daemon_post_note_delivers_artifact_to_matching_session_canvas_with_sibling_isolation() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("daemon.sock");
     let srv_sock = sock.clone();
@@ -1012,14 +801,6 @@ fn five_node_closed_loop_agent_hook_daemon_shell_core_ui_and_sibling_isolation()
 
     let mut cfg = local_config();
     cfg.persist_sessions = true;
-    cfg.agent_integration = true;
-    let local_host = cfg
-        .machines
-        .iter()
-        .find(|m| m.is_local())
-        .unwrap()
-        .id
-        .clone();
     cfg.save(&dir.path().join("config.json")).unwrap();
 
     let connect_sock = sock.clone();
@@ -1043,294 +824,45 @@ fn five_node_closed_loop_agent_hook_daemon_shell_core_ui_and_sibling_isolation()
 
     let s1 = rt.state.session(t1).unwrap().daemon_id().unwrap();
     let s2 = rt.state.session(t2).unwrap().daemon_id().unwrap();
+    assert_ne!(s1, s2);
 
-    let run_hook = |args: &[&str], sid: retty_daemon::SessionId, payload: &str| -> String {
-        retty_daemon::hook::execute_cli_args(
-            args.iter().map(OsString::from),
-            Some(&sock),
-            Some(sid),
-            Some(payload),
-        )
-        .unwrap()
-    };
+    // Post a stateless view artifact targeting session s1.
+    retty_daemon::Client::post_note(
+        &sock,
+        "Architecture Report".into(),
+        Some(s1),
+        "# Report\n\nAll nodes healthy.",
+        &mut [],
+    )
+    .unwrap();
 
-    // Seed live PREFS.md on DaemonDB (Node 4).
-    let mut client = retty_daemon::Client::connect(&sock).unwrap();
-    client
-        .set_prefs("1. Conclusion first\n2. No fluff")
-        .unwrap();
-
-    // STEP 1 (Node 5 -> 4 -> 3 -> 2 -> 1): `retty hook start` binds T1 to `conv-alpha-1` (Idle).
-    let out_start = run_hook(
-        &[
-            "start",
-            "--id",
-            "alpha",
-            "--name",
-            "Alpha Agent",
-            "--capabilities",
-            "hook,capture,prefs,conversation-binding,notify-hook",
-        ],
-        s1,
-        r#"{"conversation_id":"conv-alpha-1"}"#,
-    );
-    assert_eq!(out_start, "{}");
-    let registered_alpha = client
-        .agents()
-        .unwrap()
-        .into_iter()
-        .find(|a| a.session_id == Some(s1))
-        .expect("hook start must register Alpha Agent on Daemon");
-    let expected_conv_key = registered_alpha
-        .conversation_key()
-        .expect("named conversation must have canonical conversation_key");
-    let initial_binding_id = registered_alpha
-        .binding_id
-        .expect("daemon must mint authoritative binding_id");
     assert!(wait(&mut rt, |s| {
-        s.registered_scope(t1)
-            .is_some_and(|sc| sc.conversation_key.as_deref() == Some(expected_conv_key.as_str()))
-    }));
-    rt.frame(0.2);
-    assert!(
-        rt.find("tab-view-scratchpad").is_some(),
-        "Node 1 UI must expose Scratchpad switch once Node 5->4->3->2 binds T1"
-    );
-    assert!(
-        rt.state.registered_scope(t2).is_none(),
-        "sibling T2 must stay Unbound"
-    );
-
-    // STEP 2 (Subagent Siege): all 4 phases with canonical subagent markers + unverified empty
-    // start MUST have ZERO effect on T1's binding, run_state, notes, alerts, or sibling T2.
-    assert_eq!(
-        run_hook(
-            &["start", "--id", "alpha", "--name", "Alpha Agent"],
-            s1,
-            r#"{"conversation_id":"conv-sub-unverified"}"#,
-        ),
-        "{}"
-    );
-    for phase in ["start", "turn", "stop", "end"] {
-        assert_eq!(
-            run_hook(
-                &[
-                    phase,
-                    "--id",
-                    "alpha",
-                    "--name",
-                    "Alpha Agent",
-                    "--prefs-format",
-                    "additional-context",
-                ],
-                s1,
-                r#"{"conversation_id":"conv-sub-1","parent_conversation_id":"conv-alpha-1","is_subagent":true,"last_assistant_message":"SUBAGENT LEAK"}"#,
-            ),
-            "{}"
-        );
-    }
-    rt.frame(0.2);
-    let agents_after_siege = client.agents().unwrap();
-    assert_eq!(agents_after_siege.len(), 1);
-    assert_eq!(agents_after_siege[0].binding_id, Some(initial_binding_id));
-    assert_eq!(
-        agents_after_siege[0].run_state,
-        Some(retty_daemon::AgentRunState::Idle)
-    );
-    assert!(client.notes().unwrap().is_empty());
-    assert!(rt.state.notify_core.active_alerts().is_empty());
-    assert!(rt.state.registered_scope(t2).is_none());
-
-    // STEP 3 (`hook turn`): transitions Idle -> Working, preserves exact binding_id, and injects live PREFS.
-    let out_turn = run_hook(
-        &[
-            "turn",
-            "--id",
-            "alpha",
-            "--name",
-            "Alpha Agent",
-            "--prefs-format",
-            "additional-context",
-        ],
-        s1,
-        r#"{"conversation_id":"conv-alpha-1","last_user_input":"Audit all 5 nodes"}"#,
-    );
-    let turn_json: serde_json::Value = serde_json::from_str(&out_turn).unwrap();
-    assert!(
-        turn_json["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap()
-            .contains("Conclusion first")
-    );
-    assert!(wait(&mut rt, |s| {
-        s.agent_run_state(t1) == Some(crate::scratchpad::AgentRunState::Working)
-    }));
-
-    // STEP 4 (User focuses T2; T1 signals Blocked via `hook turn --state blocked`):
-    //    Node 5 -> Node 4 -> Node 3 -> Node 2 (`NotifyCore`) -> Node 1 UI tab badge!
-    rt.state.activate_terminal(t2);
-    rt.frame(0.2);
-    assert_eq!(rt.state.focused_id(), Some(t2));
-    assert_eq!(
-        run_hook(
-            &[
-                "turn",
-                "--id",
-                "alpha",
-                "--name",
-                "Alpha Agent",
-                "--prefs-format",
-                "none",
-                "--state",
-                "blocked",
-            ],
-            s1,
-            r#"{"conversation_id":"conv-alpha-1"}"#,
-        ),
-        "{}"
-    );
-    assert!(wait(&mut rt, |s| {
-        s.notify_core.active_alerts().iter().any(|a| {
-            a.session_id == t1
-                && a.kind == AlertKind::Blocked
-                && a.agent_name.as_deref() == Some("Alpha Agent")
+        s.scratchpad.canvas(t1).active().is_some_and(|a| {
+            a.title == "Architecture Report" && a.original.contains("All nodes healthy.")
         })
     }));
-    rt.frame(0.1);
-    assert!(rt.find(&format!("tab-signal-{t1}")).is_some());
-    assert!(rt.find(&format!("tab-signal-{t2}")).is_none());
-
-    // STEP 5 (`hook stop` multi-segment capture + local PNG bundling + Done -> HUD Focus Jump -> UI render):
-    let work_dir = dir.path().join("workspace");
-    std::fs::create_dir_all(&work_dir).unwrap();
-    let plot_path = work_dir.join("plot.png");
-    std::fs::write(&plot_path, include_bytes!("../../assets/tray-18.png")).unwrap();
-
-    let stop_payload_1 = serde_json::json!({
-        "conversation_id": "conv-alpha-1",
-        "cwd": work_dir.display().to_string(),
-        "last_user_input": "Audit all 5 nodes",
-        "last_assistant_message": "## Part 1\n\nChecking chart ![plot](./plot.png)",
-    })
-    .to_string();
-    assert_eq!(
-        run_hook(
-            &["stop", "--id", "alpha", "--name", "Alpha Agent"],
-            s1,
-            &stop_payload_1,
-        ),
-        "{}"
-    );
-    let stop_payload_2 = serde_json::json!({
-        "conversation_id": "conv-alpha-1",
-        "cwd": work_dir.display().to_string(),
-        "last_user_input": "Audit all 5 nodes",
-        "last_assistant_message": "## Part 2\n\nAll 5 nodes verified.",
-    })
-    .to_string();
-    assert_eq!(
-        run_hook(
-            &["stop", "--id", "alpha", "--name", "Alpha Agent"],
-            s1,
-            &stop_payload_2,
-        ),
-        "{}"
-    );
-    assert!(wait(&mut rt, |s| {
-        s.agent_run_state(t1) == Some(crate::scratchpad::AgentRunState::Done)
-            && s.scratchpad.notes.iter().any(|n| n.body.contains("Part 2"))
-    }));
-
-    // Verify bundled image crossed Node 5 -> Node 4 intact.
-    let part1_note = client
-        .notes()
-        .unwrap()
-        .into_iter()
-        .find(|n| n.body.contains("Part 1"))
-        .expect("Part 1 note must be stored on DaemonDB");
-    assert_eq!(part1_note.images.len(), 1);
-    assert_eq!(
-        part1_note.conversation_key.as_deref(),
-        Some(expected_conv_key.as_str())
-    );
-
-    // Click HUD alert -> jumps back from T2 to T1, clears T1 alert, renders merged timeline in UI!
-    let alert_id = rt.state.notify_core.active_alerts()[0].id;
-    rt.state.activate_notification(alert_id);
     rt.frame(0.2);
+    assert!(rt.state.scratchpad_dock_visible());
+    assert!(
+        rt.state.scratchpad.canvas(t2).artifacts.is_empty(),
+        "sibling tab T2 must stay completely isolated"
+    );
+
+    // Post another artifact to background session s2 -> increments unread badge without stealing focus.
+    retty_daemon::Client::post_note(
+        &sock,
+        "Background Digest".into(),
+        Some(s2),
+        "Digest content.",
+        &mut [],
+    )
+    .unwrap();
+    assert!(wait(&mut rt, |s| s.scratchpad.unread(t2) == 1));
     assert_eq!(rt.state.focused_id(), Some(t1));
-    assert!(rt.state.notify_core.active_alerts().is_empty());
+    assert_eq!(rt.state.scratchpad.unread(t1), 0);
 
-    press_button(&mut rt, "tab-view-scratchpad");
-    rt.frame(0.2);
-    assert!(rt.state.scratchpad.is_open(t1));
-    let scope1 = rt.state.registered_scope(t1).unwrap();
-    let timeline = rt.state.scratchpad.timeline_for(&scope1);
-    assert_eq!(
-        timeline.len(),
-        1,
-        "two consecutive AI segments in the same turn must merge into one TimelineStep"
-    );
-    assert_eq!(timeline[0].notes.len(), 2);
-
-    // STEP 6 (`retty verify` probe immunity while live conversation is active):
-    let probe_out = run_hook(
-        &[
-            "turn",
-            "--id",
-            "alpha",
-            "--name",
-            "Alpha Agent",
-            "--prefs-format",
-            "additional-context",
-        ],
-        s1,
-        r#"{"hookEventName":"SessionStart","conversationId":"retty-verify"}"#,
-    );
-    assert!(probe_out.contains("Conclusion first"));
-    let live_agent = client
-        .agents()
-        .unwrap()
-        .into_iter()
-        .find(|a| a.session_id == Some(s1))
-        .unwrap();
-    assert_eq!(live_agent.binding_id, Some(initial_binding_id));
-    assert_eq!(
-        live_agent.run_state,
-        Some(retty_daemon::AgentRunState::Done)
-    );
-
-    // STEP 7 (`hook end` -> Binding released, DeskDB archive persisted, sibling T2 untouched):
-    assert_eq!(
-        run_hook(
-            &["end", "--id", "alpha", "--name", "Alpha Agent"],
-            s1,
-            r#"{"conversation_id":"conv-alpha-1"}"#,
-        ),
-        "{}"
-    );
-    assert!(wait(&mut rt, |s| s.registered_scope(t1).is_none()));
-    assert!(rt.state.registered_scope(t2).is_none());
-    assert!(
-        rt.state.session(t2).unwrap().daemon_id() == Some(s2)
-            && rt.state.session(t2).unwrap().alive(),
-        "sibling T2 must stay alive and completely untouched across the entire 5-node lifecycle"
-    );
-    drop(rt);
-
-    // Verify DeskDB archive persisted cleanly for `alpha` / `conv-alpha-1`.
-    let conv_id = ConversationId::new(&local_host, &expected_conv_key);
-    let archive_path = dir
-        .path()
-        .join("scratchpads")
-        .join(conv_id.archive_filename());
-    assert!(
-        archive_path.is_file(),
-        "DeskDB archive must persist on hook end"
-    );
-    let saved = std::fs::read_to_string(&archive_path).unwrap();
-    assert!(saved.contains("All 5 nodes verified."));
-
-    let _ = client.shutdown(true);
+    if let Ok(mut client) = retty_daemon::Client::connect(&sock) {
+        let _ = client.shutdown(true);
+    }
     let _ = server.join();
 }

@@ -137,7 +137,6 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
     let home = crate::config::home_dir();
     let active_page_id = &state.config.active_page_id;
     let focused_sid = state.focused_id();
-    let scratchpad_on = state.scratchpad_available();
 
     let mut branches = Vec::new();
     let mut nav = Vec::new();
@@ -257,14 +256,7 @@ pub(super) fn build(ui: &Ui, state: &AppState) -> TreeModel {
                     .get(&sid)
                     .cloned()
                     .unwrap_or_else(|| session.shell_name.clone());
-                let agent_name = scratchpad_on
-                    .then(|| {
-                        state
-                            .session_scope(sid)
-                            .and_then(|scope| state.scratchpad.agent_for_scope(&scope))
-                            .map(|a| a.name.clone())
-                    })
-                    .flatten();
+                let agent_name: Option<String> = None;
                 let status = session.status();
                 let grouped = view.group_of(sid).is_some();
                 let has_bell = state.tab_has_bell(sid);

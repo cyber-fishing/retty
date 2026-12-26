@@ -9,25 +9,12 @@ use std::path::{Path, PathBuf};
 pub const FILE_HELP: &str = "  retty sessions                   list hosted terminals
   retty observe SESSION_ID         follow a read-only screen, Ctrl+C to leave
   retty freeze [--timeout SECS] [--force] [--no-stop] [--json]
-                                   snapshot live Agent cwd/env/resume_cmd and gracefully stop sessions before reboot
+                                   snapshot live session cwd and gracefully stop sessions before reboot
   retty thaw [--no-resume] [--keep] [--json]
-                                   recreate frozen sessions with restored env/PATH and launch saved Agent resume commands
-  retty note [--binding-id UUID] [--title TITLE] [--file PATH] [--cwd DIR] [--json]
-                                   push Markdown (+ LaTeX math & auto-bundled images) to Scratchpad
-  retty capture [--binding-id UUID] [--cwd DIR] [--title TITLE] [--dry-run] [JSON]
-                                   turn-end hook sink: zero-token auto-capture into this tab's Scratchpad
-  retty hook <start|turn|stop|end> --id ID|--name NAME [--prefs-format FORMAT] [--state STATE] [JSON]
-                                   agent-agnostic lifecycle hook runtime (binding, subagent guard, prefs, capture, state)
-  retty prefs [--hook] [--format auto|plain|inject-steps|additional-context] [--json]
-                                   read live user Reply Preferences synced from Retty Settings
-  retty verify [--json] [--hook-cmd CMD] [--prefs-hook-cmd CMD] [--transcript PATH]
-                                   run end-to-end bootstrap diagnostics with structured fix hints
-  retty register --name NAME [--agent-session-id ID] [--ensure] [--hook-stdin] [--if-unbound] [--hook-mode MODE] [--prefs-mode MODE] [--verify-json PATH|-]
-                                   self-register this Agent's profile and verified health status
-  retty agents [--json] [--delete ID [--binding-id UUID]]
-                                   list or remove self-registered Agent profiles on this daemon
-  retty notes [--json]             list stored Scratchpad notes on this daemon
-  retty skill [--setup]            print slim runtime SKILL.md (or full --setup bootstrap guide)
+                                   recreate frozen sessions with restored env/PATH
+  retty view [FILE] [--file FILE] [--title TITLE] [--session UUID] [--json]
+                                   display Markdown, code, tables, math, Mermaid, or images in the Canvas beside the terminal
+  retty skill [--json]             print embedded runtime SKILL.md
   retty context [--json]           inspect Retty session environment and capabilities
   retty peers [--json]             list online daemon peers on connected hubs
   retty exec NODE [--cwd DIR] [--timeout SECS] [--json] [--] CMD [ARGS...]
@@ -648,60 +635,23 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
             writeln!(stdout)?;
             return Ok(true);
         }
-        Some("note") => {
+        Some("view") => {
             let path = resolve_socket()?;
-            note_cli(args, &path, implicit)?;
-            return Ok(true);
-        }
-        Some("capture") => {
-            crate::capture::run(args, explicit.as_deref())?;
-            return Ok(true);
-        }
-        Some("hook") => {
-            crate::hook::run(args, explicit.as_deref())?;
-            return Ok(true);
-        }
-        Some("prefs") => {
-            crate::agents::prefs_cli(args, explicit.as_deref())?;
-            return Ok(true);
-        }
-        Some("verify") => {
-            crate::verify::run(args, explicit.as_deref())?;
-            return Ok(true);
-        }
-        Some("register") => {
-            crate::agents::register_cli(args, explicit.as_deref())?;
-            return Ok(true);
-        }
-        Some("agents") => {
-            crate::agents::agents_cli(args, explicit.as_deref())?;
-            return Ok(true);
-        }
-        Some("notes") => {
-            let path = resolve_socket()?;
-            notes_cli(args, &path, implicit)?;
+            view_cli(args, &path, implicit)?;
             return Ok(true);
         }
         Some("skill") => {
-            let mut setup = false;
             let mut json = false;
             for arg in args {
-                if arg == "--setup" {
-                    setup = true;
-                } else if arg == "--json" {
+                if arg == "--json" {
                     json = true;
                 } else if arg == "--help" || arg == "-h" {
-                    println!("usage: retty skill [--setup] [--json]");
+                    println!("usage: retty skill [--json]");
                     return Ok(true);
                 } else {
-                    return Err(invalid("usage: retty skill [--setup] [--json]"));
+                    return Err(invalid("usage: retty skill [--json]"));
                 }
             }
-            let markdown = if setup {
-                crate::skill::SETUP_MD
-            } else {
-                crate::skill::SKILL_MD
-            };
             if json {
                 let payload = serde_json::json!({
                     "version": crate::skill::VERSION,
@@ -709,11 +659,11 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
                     "protocol": crate::PROTOCOL_VERSION,
                     "repository": crate::skill::REPOSITORY,
                     "sha256": crate::skill::skill_sha256(),
-                    "markdown": markdown,
+                    "markdown": crate::skill::SKILL_MD,
                 });
                 println!("{payload}");
             } else {
-                print!("{markdown}");
+                print!("{}", crate::skill::SKILL_MD);
             }
             return Ok(true);
         }
@@ -864,28 +814,97 @@ pub fn file_cli(args: impl IntoIterator<Item = OsString>) -> io::Result<bool> {
     Ok(true)
 }
 
-fn note_cli(
+fn code_lang_for_path(path: &Path) -> Option<&'static str> {
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match fname {
+        "Dockerfile" => return Some("dockerfile"),
+        "Makefile" => return Some("makefile"),
+        _ => {}
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "py" => Some("python"),
+        "ts" => Some("ts"),
+        "tsx" => Some("tsx"),
+        "js" | "mjs" | "cjs" => Some("js"),
+        "jsx" => Some("jsx"),
+        "go" => Some("go"),
+        "c" | "h" => Some("c"),
+        "cpp" | "hpp" | "cc" => Some("cpp"),
+        "java" => Some("java"),
+        "kt" => Some("kotlin"),
+        "swift" => Some("swift"),
+        "rb" => Some("ruby"),
+        "sh" | "bash" | "zsh" => Some("sh"),
+        "json" => Some("json"),
+        "toml" => Some("toml"),
+        "yaml" | "yml" => Some("yaml"),
+        "xml" => Some("xml"),
+        "html" => Some("html"),
+        "css" => Some("css"),
+        "scss" => Some("scss"),
+        "sql" => Some("sql"),
+        "diff" | "patch" => Some("diff"),
+        "lua" => Some("lua"),
+        "zig" => Some("zig"),
+        "nix" => Some("nix"),
+        "dockerfile" => Some("dockerfile"),
+        _ => None,
+    }
+}
+
+fn wrap_code_fence(lang: &str, content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for b in content.bytes() {
+        if b == b'`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat((max_run + 1).max(3));
+    if content.ends_with('\n') {
+        format!("{fence}{lang}\n{content}{fence}\n")
+    } else {
+        format!("{fence}{lang}\n{content}\n{fence}\n")
+    }
+}
+
+fn truncate_chars(s: &str, limit: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn view_cli(
     mut args: impl Iterator<Item = OsString>,
     socket: &Path,
     implicit: bool,
 ) -> io::Result<()> {
-    use std::io::Read;
-    let usage =
-        "usage: retty note [--binding-id UUID] [--title TITLE] [--file PATH] [--cwd DIR] [--json]";
-    let mut binding_id = None;
+    use std::io::{IsTerminal, Read};
+    let usage = "usage: retty view [FILE] [--file FILE] [--title TITLE] [--session UUID] [--json]";
     let mut title: Option<String> = None;
     let mut file_path: Option<PathBuf> = None;
-    let mut cwd: Option<PathBuf> = None;
+    let mut session_arg: Option<crate::SessionId> = None;
     let mut json = false;
     while let Some(arg) = args.next() {
         if arg == "--json" {
             json = true;
-        } else if arg == "--binding-id" {
-            binding_id = Some(
+        } else if arg == "--session" {
+            session_arg = Some(
                 args.next()
                     .and_then(|v| v.to_str()?.parse().ok())
-                    .ok_or_else(|| invalid("invalid binding id"))?,
+                    .ok_or_else(|| invalid("invalid --session UUID"))?,
             );
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--session=")) {
+            session_arg = Some(val.parse().map_err(|_| invalid("invalid --session UUID"))?);
         } else if arg == "--title" {
             let val = args
                 .next()
@@ -902,23 +921,23 @@ fn note_cli(
             file_path = Some(val);
         } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--file=")) {
             file_path = Some(PathBuf::from(val));
-        } else if arg == "--cwd" {
-            let val = args
-                .next()
-                .map(PathBuf::from)
-                .ok_or_else(|| invalid("--cwd requires a directory"))?;
-            cwd = Some(val);
-        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--cwd=")) {
-            cwd = Some(PathBuf::from(val));
         } else if arg == "-h" || arg == "--help" {
             println!("{usage}");
             return Ok(());
+        } else if arg == "-" {
+            if file_path.is_some() {
+                return Err(invalid(usage));
+            }
+            file_path = Some(PathBuf::from("-"));
+        } else if !arg.to_string_lossy().starts_with('-') && file_path.is_none() {
+            file_path = Some(PathBuf::from(arg));
         } else {
             return Err(invalid(usage));
         }
     }
 
-    let (body, fallback_title, base_dir) = if let Some(path) = file_path {
+    let from_file = file_path.filter(|p| p != Path::new("-"));
+    let (body, fallback_title, mut bundled, warnings) = if let Some(path) = from_file {
         let mut f = OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -926,77 +945,105 @@ fn note_cli(
             .map_err(|e| Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         let meta = f.metadata()?;
         if !meta.is_file() {
-            return Err(invalid("expected a regular Markdown file"));
+            return Err(invalid("expected a regular file"));
         }
-        if meta.len() as usize > crate::MAX_NOTE_BODY_BYTES {
-            return Err(invalid("note file exceeds 256 KiB limit"));
-        }
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        f.read_to_end(&mut buf)?;
-        let body = String::from_utf8(buf).map_err(|_| invalid("note file must be valid UTF-8"))?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .map(ToOwned::to_owned);
-        let dir = cwd.or_else(|| path.parent().map(Path::to_path_buf));
-        (body, name, dir)
+            .ok_or_else(|| invalid("non-UTF-8 file name"))?
+            .to_owned();
+        if crate::notes::is_supported_image_extension(&path) {
+            crate::Transfer::check_name(&name)?;
+            let bytes = meta.len();
+            if bytes == 0 || bytes > crate::MAX_NOTE_IMAGE_BYTES {
+                return Err(invalid("image size outside 1 B..=16 MiB"));
+            }
+            let body = format!("![{name}]({name})");
+            let bundled = vec![(
+                crate::NoteImageOffer {
+                    src: name.clone(),
+                    name: name.clone(),
+                    bytes,
+                },
+                f,
+            )];
+            (body, Some(name), bundled, Vec::new())
+        } else {
+            if meta.len() as usize > crate::MAX_NOTE_BODY_BYTES {
+                return Err(invalid("file exceeds 256 KiB limit"));
+            }
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            f.read_to_end(&mut buf)?;
+            let raw = String::from_utf8(buf).map_err(|_| invalid("file must be valid UTF-8"))?;
+            if let Some(lang) = code_lang_for_path(&path) {
+                let fenced = wrap_code_fence(lang, &raw);
+                if fenced.len() > crate::MAX_NOTE_BODY_BYTES {
+                    return Err(invalid("fenced file exceeds 256 KiB limit"));
+                }
+                (fenced, Some(name), Vec::new(), Vec::new())
+            } else {
+                let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                let (bundled, warnings) = bundle_note_images(&raw, base_dir);
+                (raw, Some(name), bundled, warnings)
+            }
+        }
     } else {
+        if io::stdin().is_terminal() {
+            return Err(invalid(usage));
+        }
         let mut buf = Vec::new();
         io::stdin()
             .take((crate::MAX_NOTE_BODY_BYTES + 1) as u64)
             .read_to_end(&mut buf)?;
         if buf.len() > crate::MAX_NOTE_BODY_BYTES {
-            return Err(invalid("note stdin exceeds 256 KiB limit"));
+            return Err(invalid("stdin exceeds 256 KiB limit"));
         }
-        let body = String::from_utf8(buf).map_err(|_| invalid("note input must be valid UTF-8"))?;
-        (body, None, cwd)
+        let raw = String::from_utf8(buf).map_err(|_| invalid("input must be valid UTF-8"))?;
+        let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (bundled, warnings) = bundle_note_images(&raw, &base_dir);
+        let first_line = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| truncate_chars(l.trim_start_matches('#').trim(), 60));
+        (raw, first_line, bundled, warnings)
     };
 
     if body.trim().is_empty() {
-        return Err(invalid("note body is empty"));
+        return Err(invalid("content is empty"));
     }
     let resolved_title = match title {
         Some(t) if !t.trim().is_empty() => crate::notes::sanitize_title(&t),
-        _ => crate::notes::infer_title(&body, fallback_title.as_deref()),
+        _ => crate::notes::infer_title(&body, fallback_title.as_deref().or(Some("Canvas"))),
     };
-    let session_id = std::env::var("RETTY_SESSION_ID")
-        .ok()
-        .and_then(|raw| raw.parse().ok());
-    let base_dir = base_dir
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    let (mut bundled, warnings) = bundle_note_images(&body, &base_dir);
+    let session_id = session_arg.or_else(|| {
+        std::env::var("RETTY_SESSION_ID")
+            .or_else(|_| std::env::var("RETTY_SESSION"))
+            .ok()
+            .and_then(|raw| raw.parse().ok())
+    });
 
     if implicit {
         ensure_installed(socket)?;
     }
-    let note = Client::post_bound_note(
-        socket,
-        resolved_title,
-        session_id,
-        binding_id,
-        None,
-        &body,
-        &mut bundled,
-    )
-    .map_err(|e| Error::new(e.kind(), format!("post note via {}: {e}", socket.display())))?;
+    let note = Client::post_note(socket, resolved_title, session_id, &body, &mut bundled)
+        .map_err(|e| Error::new(e.kind(), format!("view via {}: {e}", socket.display())))?;
 
     if json {
         let out = serde_json::json!({
-            "note": note,
+            "view": note,
             "warnings": warnings,
         });
         println!("{}", serde_json::to_string(&out)?);
     } else {
         for warn in &warnings {
-            eprintln!("retty note warning: {warn}");
+            eprintln!("retty view warning: {warn}");
         }
         if note.images.is_empty() {
-            println!("posted {}  {}", note.id, note.title);
+            println!("viewed {}  {}", note.id, note.title);
         } else {
             println!(
-                "posted {}  {}  ({} image(s))",
+                "viewed {}  {}  ({} image(s))",
                 note.id,
                 note.title,
                 note.images.len()
@@ -1076,42 +1123,6 @@ pub(crate) fn bundle_note_images(
     (bundled, warnings)
 }
 
-fn notes_cli(
-    mut args: impl Iterator<Item = OsString>,
-    socket: &Path,
-    implicit: bool,
-) -> io::Result<()> {
-    let json = match args.next() {
-        None => false,
-        Some(flag) if flag == "--json" && args.next().is_none() => true,
-        Some(flag) if flag == "-h" || flag == "--help" => {
-            println!("usage: retty notes [--json]");
-            return Ok(());
-        }
-        _ => return Err(invalid("usage: retty notes [--json]")),
-    };
-    if implicit {
-        ensure_installed(socket)?;
-    }
-    let items = Client::connect(socket)?.notes()?;
-    if json {
-        println!("{}", serde_json::to_string(&items)?);
-    } else if items.is_empty() {
-        println!("No notes");
-    } else {
-        for item in &items {
-            println!(
-                "{}  {}  ({} B, {} image(s))",
-                item.id,
-                item.title,
-                item.body.len(),
-                item.images.len()
-            );
-        }
-    }
-    Ok(())
-}
-
 fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) -> io::Result<()> {
     let json = match args.next() {
         None => false,
@@ -1126,7 +1137,6 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
     let retty_socket = std::env::var("RETTY_SOCKET").ok().filter(|s| !s.is_empty());
     let retty_cli = std::env::var("RETTY_CLI").ok().filter(|s| !s.is_empty());
     let retty_skill = std::env::var("RETTY_SKILL").ok().filter(|s| !s.is_empty());
-    let retty_prefs = std::env::var("RETTY_PREFS").ok().filter(|s| !s.is_empty());
     let session_id = std::env::var("RETTY_SESSION_ID")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1142,9 +1152,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         .collect();
     let mut daemon_connected = false;
     let mut daemon_protocol: Option<u32> = None;
-    let mut notes_count: Option<usize> = None;
-    let mut prefs_bytes: Option<usize> = None;
-    let mut registered_agents: Vec<crate::AgentProfile> = Vec::new();
+    let mut views_count: Option<usize> = None;
     if let Some(sock) = socket
         && let Ok(mut client) = Client::connect(sock)
         && let Ok(info) = client.hello()
@@ -1152,11 +1160,7 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         daemon_connected = true;
         daemon_protocol = Some(info.protocol);
         if info.supports_notes() {
-            notes_count = client.notes().ok().map(|n| n.len());
-        }
-        if info.supports_agents() {
-            prefs_bytes = client.prefs().ok().map(|p| p.len());
-            registered_agents = client.agents().unwrap_or_default();
+            views_count = client.notes().ok().map(|n| n.len());
         }
     }
     let inbox_files = crate::cache::inbox().unwrap_or_default();
@@ -1171,34 +1175,22 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
         .filter(|s| !s.is_empty());
     let helper_probe = crate::net_driver::probe_helper();
     if json {
-        let pty = session_id.as_deref().and_then(|id| id.parse().ok());
-        let current = registered_agents
-            .iter()
-            .find(|a| pty.is_some() && a.session_id == pty);
         let payload = serde_json::json!({
-            "agent_session_id": current.and_then(|a| a.agent_session_id.as_deref()),
-            "binding_id": current.and_then(|a| a.binding_id),
-            "run_state": current.and_then(|a| a.run_state),
             "in_retty": in_retty,
-            "agent_integration": crate::skill::agent_integration_enabled(),
             "term_program": term_program,
             "version": env!("CARGO_PKG_VERSION"),
+            "protocol": crate::PROTOCOL_VERSION,
             "skill_version": crate::skill::VERSION,
             "skill_sha256": crate::skill::skill_sha256(),
             "session_id": session_id,
             "socket": retty_socket.or_else(|| socket.map(|p| p.display().to_string())),
             "cli": retty_cli,
             "skill": retty_skill,
-            "prefs": retty_prefs,
-            "prefs_bytes": prefs_bytes,
             "capabilities": capabilities,
             "terminal_signals": ["osc-7501", "osc-9-4", "osc-9", "osc-777", "osc-99", "bel"],
-            "scratchpad_formats": ["gfm", "latex-math", "embedded-images", "mermaid", "rune-note"],
             "daemon_connected": daemon_connected,
             "daemon_protocol": daemon_protocol,
-            "notes_count": notes_count,
-            "session_agents": current.map(|a|a.id.as_str()).into_iter().collect::<Vec<_>>(),
-            "registered_agents": registered_agents,
+            "views_count": views_count,
             "inbox_count": inbox_files.len(),
             "network": {
                 "driver": net_driver,
@@ -1235,8 +1227,8 @@ fn context_cli(mut args: impl Iterator<Item = OsString>, socket: Option<&Path>) 
             }
         );
         println!("inbox_files: {}", inbox_files.len());
-        if let Some(n) = notes_count {
-            println!("notes: {n}");
+        if let Some(n) = views_count {
+            println!("views: {n}");
         }
     }
     Ok(())

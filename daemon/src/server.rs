@@ -28,8 +28,6 @@ struct Shared {
     stopping: std::sync::atomic::AtomicBool,
     outbox: crate::transfer::Outbox,
     notes: crate::notes::Notes,
-    prefs: crate::agents::PrefsStore,
-    agents: crate::agents::AgentRegistry,
     relay: crate::relay_host::RelayHost,
     socket: std::path::PathBuf,
     sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
@@ -93,8 +91,6 @@ async fn run(path: &Path, public: &Path, private: bool, split: bool) -> io::Resu
         stopping: Default::default(),
         outbox: crate::transfer::Outbox::open(path),
         notes: crate::notes::Notes::open(path),
-        prefs: crate::agents::PrefsStore::open(&abs_public),
-        agents: crate::agents::AgentRegistry::open(&abs_public),
         relay: if private {
             crate::relay_host::RelayHost::disabled()
         } else {
@@ -411,7 +407,6 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                             Ok(Response::Ack)
                         )
                     {
-                        forget_agent(&state, *id).await;
                         let pool = Arc::clone(pool);
                         let id = *id;
                         tokio::task::spawn_blocking(move || pool.closed(id));
@@ -423,7 +418,6 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                 if let Request::Close { id } = &req
                     && matches!(response, Response::Ack)
                 {
-                    forget_agent(&state, *id).await;
                     reclaim = Some((Arc::clone(pool), *id));
                 }
                 Ok(response)
@@ -444,10 +438,8 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     .await;
             }
             Ok(Request::PostNote {
-                binding_id,
                 title,
                 session_id,
-                prompt,
                 body_bytes,
                 images,
             }) => {
@@ -456,14 +448,9 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     .map_err(io::Error::other)?
                     .into_std()?;
                 return blocking(move || {
-                    state.notes.serve_post(
-                        socket,
-                        title,
-                        (session_id, binding_id, &state.agents),
-                        prompt,
-                        body_bytes,
-                        images,
-                    )
+                    state
+                        .notes
+                        .serve_post(socket, title, session_id, body_bytes, images)
                 })
                 .await;
             }
@@ -479,17 +466,6 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                 let mut updates = state.notes.changed.subscribe();
                 loop {
                     let list = Response::Notes(state.notes.list());
-                    write_response(&mut writer, &list).await?;
-                    tokio::select! {
-                        _ = reader.read_u8() => return Ok(()),
-                        _ = updates.changed() => {}
-                    }
-                }
-            }
-            Ok(Request::Agents { watch: true }) => {
-                let mut updates = state.agents.changed.subscribe();
-                loop {
-                    let list = active_agents(&state).await?;
                     write_response(&mut writer, &list).await?;
                     tokio::select! {
                         _ = reader.read_u8() => return Ok(()),
@@ -593,53 +569,6 @@ fn prepare_shutdown(state: &Shared, force: bool) -> io::Result<()> {
     state.outbox.shutdown(force)
 }
 
-// The public core routes PTYs to one or more holders across rolling upgrades.
-// Never bind a profile to a UUID supplied by a caller without checking that owner.
-// Closing a PTY already succeeded. A failed profile cleanup must not undo the close.
-async fn forget_agent(state: &State, id: SessionId) {
-    let state = state.clone();
-    let _ = blocking(move || state.agents.forget_session(id)).await;
-}
-
-async fn running_sessions(state: &State) -> io::Result<Vec<SessionId>> {
-    if let Some(pool) = &state.holder {
-        let mut ids = vec![];
-        for holder in pool.all() {
-            let mut stream = UnixStream::connect(&holder.path).await?;
-            let Response::Sessions(sessions) =
-                crate::holder::request(&mut stream, &Request::List).await?
-            else {
-                return Err(protocol::invalid("holder list failed"));
-            };
-            ids.extend(
-                sessions
-                    .into_iter()
-                    .filter(|s| s.status == Status::Running)
-                    .map(|s| s.id),
-            );
-        }
-        Ok(ids)
-    } else {
-        Ok(state
-            .sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(id, s)| (s.info().status == Status::Running).then_some(*id))
-            .collect())
-    }
-}
-
-// Persist across daemon upgrades that preserve PTYs, never across a lost session.
-async fn active_agents(state: &State) -> io::Result<Response> {
-    let mut agents = state.agents.list();
-    if !agents.is_empty() {
-        let live = running_sessions(state).await?;
-        agents.retain(|p| p.session_id.is_some_and(|sid| live.contains(&sid)));
-    }
-    Ok(Response::Agents(agents))
-}
-
 async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
     Ok(match request {
         Request::Hello => Response::Hello(DaemonInfo {
@@ -664,18 +593,6 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         }),
         Request::Outbox { watch: false } => Response::Files(state.outbox.list()),
         Request::Notes { watch: false } => Response::Notes(state.notes.list()),
-        Request::ConversationHistory {
-            session_id,
-            binding_id,
-            after,
-        } => {
-            let state = state.clone();
-            let key = state
-                .agents
-                .with_binding(Some(session_id), Some(binding_id), Ok)?
-                .ok_or_else(|| protocol::invalid("missing conversation binding"))?;
-            Response::Notes(blocking(move || state.notes.history(&key, after)).await?)
-        }
         Request::DeleteNote { id } => {
             let state = state.clone();
             blocking(move || state.notes.delete(id)).await?;
@@ -684,33 +601,6 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         Request::ClearNotes => {
             let state = state.clone();
             blocking(move || state.notes.clear()).await?;
-            Response::Ack
-        }
-        Request::SetPrefs { text } => {
-            let state = state.clone();
-            let saved = blocking(move || state.prefs.set(&text)).await?;
-            Response::Prefs(saved)
-        }
-        Request::GetPrefs => Response::Prefs(state.prefs.get()),
-        Request::RegisterAgent { profile, ensure } => {
-            let live = running_sessions(state).await?;
-            let state = state.clone();
-            let registered = blocking(move || state.agents.upsert(*profile, ensure, &live)).await?;
-            Response::Agent(registered)
-        }
-        Request::Agents { watch: false } => active_agents(state).await?,
-        Request::UnregisterAgent {
-            id,
-            session_id,
-            binding_id,
-        } => {
-            let state = state.clone();
-            blocking(move || state.agents.delete_bound(&id, Some(session_id), binding_id)).await?;
-            Response::Ack
-        }
-        Request::DeleteAgent { id } => {
-            let state = state.clone();
-            blocking(move || state.agents.delete(&id, None)).await?;
             Response::Ack
         }
         Request::Received { id, sha256 } => {
@@ -803,21 +693,13 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             args,
             mut env,
         } => {
-            // The agent in this PTY can always use "$RETTY_CLI" send …,
-            // including with a custom socket path or a nonstandard shell.
-            let agent_enabled = crate::skill::env_enables_agent_integration(&env);
+            // Processes inside this PTY can always use "$RETTY_CLI" send / view / peers / exec.
             env.push((
                 "RETTY_SOCKET".into(),
                 state.socket.to_string_lossy().into_owned(),
             ));
-            if agent_enabled {
-                if let Some(skill) = state.skill_path.as_ref() {
-                    env.push(("RETTY_SKILL".into(), skill.to_string_lossy().into_owned()));
-                }
-                env.push((
-                    "RETTY_PREFS".into(),
-                    state.prefs.path().to_string_lossy().into_owned(),
-                ));
+            if let Some(skill) = state.skill_path.as_ref() {
+                env.push(("RETTY_SKILL".into(), skill.to_string_lossy().into_owned()));
             }
             if let Some(exe) = state.exe.as_ref() {
                 env.push(("RETTY_CLI".into(), exe.to_string_lossy().into_owned()));
@@ -896,7 +778,6 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
             let session =
                 (state.sessions.lock().unwrap().remove(&id)).ok_or_else(|| not_found(id))?;
             session.close();
-            forget_agent(state, id).await;
             Response::Ack
         }
         Request::Signal { id, signal } => {
@@ -919,7 +800,6 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
         | Request::PostNote { .. }
         | Request::FetchNoteImage { .. }
         | Request::Notes { watch: true }
-        | Request::Agents { watch: true }
         | Request::Outbox { watch: true } => {
             unreachable!("handled by the connection loop")
         }

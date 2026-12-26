@@ -180,18 +180,8 @@ pub(super) fn view(ui: &Ui, _state: &AppState) -> El {
         ))
         .child(legend_row(
             ui,
-            col()
-                .gap(2.)
-                .center()
-                .child(
-                    row()
-                        .gap(2.)
-                        .center_y()
-                        .child(symbol(&PROMPT, 9., ui.body))
-                        .child(symbol(&SPLIT, 9., ui.muted)),
-                )
-                .child(symbol(&DOCUMENT, 9., ui.muted)),
-            tr!(ui, "help.iconViewsTitle"),
+            symbol(&DOCUMENT, 15., ui.body),
+            tr!(ui, "canvas.title"),
             tr!(ui, "help.iconViewsDesc"),
         ));
 

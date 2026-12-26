@@ -186,13 +186,6 @@ jobs:
           RETTY_WALK_STEPS: '6000'
         run: 'cargo test -p retty-core --locked graph_walks:: -- --nocapture'
 
-      - name: Run deep daemon AgentRegistry graph random walks
-        if: runner.os != 'Windows'
-        env:
-          RETTY_WALK_SEEDS: '12'
-          RETTY_WALK_STEPS: '2000'
-        run: cargo test -p retty-daemon --lib --locked agent_registry_coverage_guided_graph_walk -- --nocapture
-
       - name: Run deep VT stateful fuzzer
         env:
           RETTY_FUZZ_SEEDS: ${{ inputs.seeds || '24' }}
@@ -276,7 +269,7 @@ jobs:
       - name: Run mutation sampling across retty-core state machines
         run: |
           cargo mutants -p retty-core --timeout 60 --output target/mutants \
-            -f core/src/agent_pad.rs -f core/src/host_lifecycle.rs -f core/src/paste_guard.rs \
+            -f core/src/host_lifecycle.rs -f core/src/paste_guard.rs \
             -f core/src/notify.rs -f core/src/recovery.rs -f core/src/overlay.rs -- --locked
 
       - name: Upload mutation audit report

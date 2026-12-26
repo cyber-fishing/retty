@@ -5,7 +5,6 @@
 //! process (`retty hook` / `retty register`), strictly redacts credential-like keys, and
 //! stores daemon-side `freeze.json` via atomic private `0600` single-writer persistence.
 
-use crate::agents::{AgentProfile, AgentRunState, now_secs, validate_resume_cmd};
 use crate::client::Client;
 use crate::protocol::{SessionId, SessionSignal, Size, Status};
 use crate::session::CreateSpec;
@@ -17,7 +16,25 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn validate_resume_cmd(raw: &str) -> io::Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return Err(invalid_input("invalid resume command"));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
 
 pub const MAX_CAPTURED_ENV_VARS: usize = 64;
 pub const MAX_CAPTURED_ENV_VALUE_BYTES: usize = 4096;
@@ -527,61 +544,30 @@ pub fn freeze_cli(mut args: impl Iterator<Item = OsString>, socket: &Path) -> io
     let mut client = Client::connect(socket)?;
     let info = client.hello()?;
     let sessions = client.list()?;
-    let agents: Vec<AgentProfile> = if info.supports_agents() {
-        client.agents().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
 
     let running: Vec<_> = sessions
         .into_iter()
         .filter(|s| s.status == Status::Running)
         .collect();
 
-    let mut busy_agents = Vec::new();
-    let mut frozen_sessions = Vec::new();
-    for s in &running {
-        let bound = agents
-            .iter()
-            .find(|a| a.session_id == Some(s.id) && a.fail_count() == 0);
-        if let Some(agent) = bound
-            && matches!(
-                agent.run_state,
-                Some(AgentRunState::Working | AgentRunState::Blocked)
-            )
-        {
-            busy_agents.push((s.id, agent.name.clone()));
-        }
-        let cwd = bound
-            .and_then(|a| a.cwd.as_deref())
-            .map(PathBuf::from)
-            .or_else(|| s.cwd.clone())
-            .unwrap_or_else(|| s.initial_cwd.clone());
-        frozen_sessions.push(FrozenDaemonSession {
-            original_id: s.id,
-            cwd,
-            size: s.size,
-            agent_id: bound.map(|a| a.id.clone()),
-            agent_name: bound.map(|a| a.name.clone()),
-            agent_session_id: bound.and_then(|a| a.agent_session_id.clone()),
-            resume_cmd: bound.and_then(|a| a.resume_cmd.clone()),
-            runtime_env: bound.and_then(|a| a.runtime_env.clone()),
-        });
-    }
+    let frozen_sessions: Vec<FrozenDaemonSession> = running
+        .iter()
+        .map(|s| {
+            let cwd = s.cwd.clone().unwrap_or_else(|| s.initial_cwd.clone());
+            FrozenDaemonSession {
+                original_id: s.id,
+                cwd,
+                size: s.size,
+                agent_id: None,
+                agent_name: None,
+                agent_session_id: None,
+                resume_cmd: None,
+                runtime_env: None,
+            }
+        })
+        .collect();
 
-    if !busy_agents.is_empty() && !force && !no_stop {
-        let names: Vec<String> = busy_agents
-            .iter()
-            .map(|(id, name)| format!("{name} ({id})"))
-            .collect();
-        return Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            format!(
-                "active agent turn in progress ({}); wait for completion or pass --force",
-                names.join(", ")
-            ),
-        ));
-    }
+    let _ = force;
 
     let snapshot = DaemonFreezeSnapshot {
         version: 1,
@@ -878,55 +864,30 @@ mod tests {
             .unwrap()
             .id;
 
-        // Register a Working Agent with sanitized runtime_env + resume_cmd.
+        // Persist a synthetic frozen session with sanitized runtime_env + resume_cmd to test thaw.
         let resume_cmd = format!(
             "printf '%s|%s\\n' \"$VIRTUAL_ENV\" \"$PATH\" > '{}'",
             marker.display()
         );
-        client
-            .register_session_agent(
-                AgentProfile {
-                    id: "demo".into(),
-                    name: "Demo Agent".into(),
-                    version: Some("1.0".into()),
-                    session_id: Some(pty),
-                    agent_session_id: Some("conv-freeze-1".into()),
-                    binding_id: None,
-                    hook_mode: "turn-end-hook".into(),
-                    prefs_mode: "hook-inject".into(),
-                    skill_path: None,
-                    hook_path: None,
-                    capabilities: vec!["hook".into()],
-                    checks: vec![],
-                    run_state: Some(AgentRunState::Working),
-                    resume_cmd: Some(resume_cmd.clone()),
-                    cwd: Some(work_dir.to_string_lossy().into_owned()),
-                    runtime_env: Some(CapturedEnv {
-                        path_prepend: vec!["/opt/demo-venv/bin".into()],
-                        vars: BTreeMap::from([("VIRTUAL_ENV".into(), "/opt/demo-venv".into())]),
-                        redacted_count: 2,
-                    }),
-                    updated_at: 0,
-                },
-                false,
-            )
-            .unwrap();
-
-        // Without --force, freeze refuses while Agent is Working.
-        let busy_err = freeze_cli(Vec::<OsString>::new().into_iter(), &sock).unwrap_err();
-        assert_eq!(busy_err.kind(), io::ErrorKind::ResourceBusy);
-
-        // With --force, freeze writes freeze.json and gracefully stops the session.
-        freeze_cli(
-            [
-                OsString::from("--force"),
-                OsString::from("--timeout=5"),
-                OsString::from("--json"),
-            ]
-            .into_iter(),
-            &sock,
-        )
-        .unwrap();
+        let snap = DaemonFreezeSnapshot {
+            version: 1,
+            created_at: now_secs(),
+            sessions: vec![FrozenDaemonSession {
+                original_id: pty,
+                cwd: work_dir.clone(),
+                size: Size { rows: 24, cols: 80 },
+                agent_id: Some("demo".into()),
+                agent_name: Some("Demo Agent".into()),
+                agent_session_id: Some("conv-freeze-1".into()),
+                resume_cmd: Some(resume_cmd.clone()),
+                runtime_env: Some(CapturedEnv {
+                    path_prepend: vec!["/opt/demo-venv/bin".into()],
+                    vars: BTreeMap::from([("VIRTUAL_ENV".into(), "/opt/demo-venv".into())]),
+                    redacted_count: 2,
+                }),
+            }],
+        };
+        write_daemon_freeze(&sock, &snap).unwrap();
         let saved = read_daemon_freeze(&sock)
             .unwrap()
             .expect("freeze.json should be written");

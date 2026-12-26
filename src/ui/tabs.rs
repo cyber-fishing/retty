@@ -70,9 +70,11 @@ pub(super) fn titles(state: &AppState) -> std::collections::HashMap<usize, Strin
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SignalBadge {
     Working,
+    #[cfg_attr(not(unix), allow(dead_code))]
     Done,
     Network,
     Error,
+    #[cfg_attr(not(unix), allow(dead_code))]
     Blocked,
 }
 
@@ -94,27 +96,6 @@ pub(crate) fn signal_badge_for(
                 State::Done => Some(SignalBadge::Done),
                 State::Error => Some(SignalBadge::Error),
                 State::Blocked => Some(SignalBadge::Blocked),
-            };
-            best = best.max(badge);
-        }
-        if let Some(run_state) = state.agent_run_state(id) {
-            use crate::scratchpad::AgentRunState;
-            let badge = match run_state {
-                AgentRunState::Blocked => Some(SignalBadge::Blocked),
-                AgentRunState::Working if state.focused_id() != Some(id) => {
-                    Some(SignalBadge::Working)
-                }
-                AgentRunState::Done
-                    if state.focused_id() != Some(id)
-                        && state
-                            .notify_core
-                            .active_alerts()
-                            .iter()
-                            .any(|a| a.session_id == id) =>
-                {
-                    Some(SignalBadge::Done)
-                }
-                _ => None,
             };
             best = best.max(badge);
         }
@@ -809,143 +790,68 @@ pub(super) fn tab_bar(
                 ),
         );
     }
-    if state.scratchpad_available() {
-        bar = bar.child(tab_view_switch(ui, state, avail_w > 640., avail_w >= 680.));
+    if state
+        .focused_id()
+        .is_some_and(|id| state.session(id).is_some_and(|s| s.alive()))
+    {
+        bar = bar.child(canvas_toggle_button(ui, state));
     }
     bar.child(tools_toggle_button(ui, state))
 }
 
-fn tab_view_switch(ui: &Ui, state: &AppState, show_labels: bool, show_dock: bool) -> El {
-    let sp_open = state.scratchpad_open();
-    let dock_open = !sp_open && state.scratchpad_dock_visible();
-    let term_active = !sp_open && !dock_open;
+fn canvas_toggle_button(ui: &Ui, state: &AppState) -> El {
+    let active = state.scratchpad_open() || state.scratchpad_dock_visible();
     let unread = state
-        .focused_scratchpad_scope()
-        .map_or(0, |scope| state.scratchpad.unread_for(&scope));
-
-    let mut term_btn = button(ui, row())
-        .key("tab-view-terminal")
-        .role("tab")
-        .checked(term_active)
-        .label(tr!(ui, "scratchpad.terminalView"))
-        .help(tr!(ui, "scratchpad.terminalView"))
-        .h(24.)
-        .px(if show_labels { 8. } else { 6. })
-        .gap(4.)
-        .center_y()
-        .radius(6.)
-        .fill(if term_active {
-            ui.raised
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .on_press(|s: &mut AppState| s.close_scratchpad())
-        .child(symbol(
-            &PROMPT,
-            12.5,
-            if term_active { ui.accent } else { ui.muted },
-        ));
-    if show_labels {
-        term_btn = term_btn.child(
-            text(tr!(ui, "scratchpad.terminalView"))
-                .font(label_font(11.5, if term_active { 650. } else { 500. }))
-                .color(if term_active { ui.foreground } else { ui.muted }),
-        );
-    }
-
-    let dock_btn = show_dock.then(|| {
-        let mut btn = button(ui, row())
-            .key("tab-view-dock")
-            .role("tab")
-            .checked(dock_open)
-            .label(tr!(ui, "scratchpad.dockView"))
-            .help(tr!(ui, "scratchpad.dockToggleHelp"))
-            .h(24.)
-            .px(if show_labels { 7. } else { 6. })
-            .gap(4.)
-            .center_y()
-            .radius(6.)
-            .fill(if dock_open {
-                ui.raised
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .on_press(|s: &mut AppState| s.open_scratchpad_dock())
-            .child(symbol(
-                &SPLIT,
-                12.5,
-                if dock_open { ui.accent } else { ui.muted },
-            ));
-        if show_labels {
-            btn = btn.child(
-                text(tr!(ui, "scratchpad.dockView"))
-                    .font(label_font(11.5, if dock_open { 650. } else { 500. }))
-                    .color(if dock_open { ui.foreground } else { ui.muted }),
-            );
-        }
-        btn
+        .focused_id()
+        .map_or(0, |id| state.scratchpad_unread_for_tab(id));
+    let badge = (unread > 0).then(|| {
+        row()
+            .key("canvas-unread-count")
+            .inert()
+            .min_w(16.)
+            .px(4.)
+            .h(16.)
+            .center()
+            .radius(5.5)
+            .fill(ui.accent.alpha(0.18))
+            .child(
+                text(unread.to_string())
+                    .font(label_font(10., 700.))
+                    .color(ui.accent),
+            )
     });
-
-    let mut sp_btn = button(ui, row())
-        .key("tab-view-scratchpad")
-        .role("tab")
-        .checked(sp_open)
-        .label(tr!(ui, "scratchpad.title"))
-        .help(tr!(ui, "scratchpad.tabToggleHelp"))
-        .h(24.)
-        .px(if show_labels { 8. } else { 6. })
+    let name = tr!(ui, "canvas.title");
+    let label = if unread > 0 {
+        format!("{name} · {unread}")
+    } else {
+        name.to_owned()
+    };
+    let shortcut = state.shortcut_label(crate::shortcuts::ShortcutAction::ToggleScratchpad);
+    let help = format!("{} ({shortcut})", tr!(ui, "canvas.open"));
+    let ink = if active || unread > 0 {
+        ui.accent
+    } else {
+        ui.body
+    };
+    button(ui, row())
+        .key("toggle-canvas")
+        .role("button")
+        .label(label)
+        .help(help)
+        .h(30.)
+        .min_w(30.)
+        .px(if unread > 0 { 6. } else { 0. })
         .gap(4.)
-        .center_y()
-        .radius(6.)
-        .fill(if sp_open {
-            ui.raised
+        .center()
+        .radius(7.)
+        .fill(if active {
+            ui.selected_bg
         } else {
             rune::Color::TRANSPARENT
         })
-        .on_press(|s: &mut AppState| s.open_scratchpad())
-        .child(symbol(
-            &DOCUMENT,
-            12.5,
-            if sp_open { ui.accent } else { ui.muted },
-        ));
-    if show_labels {
-        sp_btn = sp_btn.child(
-            text(tr!(ui, "scratchpad.title"))
-                .font(label_font(11.5, if sp_open { 650. } else { 500. }))
-                .color(if sp_open { ui.foreground } else { ui.muted }),
-        );
-    }
-    if unread > 0 {
-        sp_btn = sp_btn.child(
-            row()
-                .key("tab-view-scratchpad-count")
-                .inert()
-                .min_w(16.)
-                .h(16.)
-                .px(4.)
-                .center()
-                .radius(5.)
-                .fill(ui.accent.alpha(0.18))
-                .child(
-                    text(unread.to_string())
-                        .font(label_font(10., 700.))
-                        .color(ui.accent),
-                ),
-        );
-    }
-
-    row()
-        .key("tab-view-switch")
-        .h(28.)
-        .px(2.)
-        .gap(2.)
-        .center_y()
-        .radius(8.)
-        .fill(ui.field_bg)
-        .border(1., ui.hairline)
-        .child(term_btn)
-        .children(dock_btn)
-        .child(sp_btn)
+        .on_press(|s: &mut AppState| s.toggle_scratchpad())
+        .child(symbol(&DOCUMENT, 17., ink))
+        .children(badge)
 }
 
 fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {

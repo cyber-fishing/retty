@@ -70,7 +70,7 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
             )
         };
 
-    let mut row_count = 7usize;
+    let mut row_count = 8usize;
     let mut items = col()
         .w_full()
         .gap(2.)
@@ -116,19 +116,29 @@ pub(super) fn menu(ui: &Ui, state: &AppState) -> Option<El> {
                 s.split_down();
             }),
         ));
-    if state.config.agent_integration {
-        row_count += 1;
-        items = items.child(item(
-            "ctx-scratchpad",
-            tr!(ui, "scratchpad.title"),
+    items = items.child(if has_selection {
+        item(
+            "ctx-open-canvas",
+            tr!(ui, "canvas.openSelection"),
+            String::new(),
+            alive,
+            Box::new(move |s, _| {
+                s.activate_terminal(id);
+                s.open_selection_in_canvas(id);
+            }),
+        )
+    } else {
+        item(
+            "ctx-open-canvas",
+            tr!(ui, "canvas.open"),
             state.shortcut_label(ShortcutAction::ToggleScratchpad),
             alive,
             Box::new(move |s, _| {
                 s.activate_terminal(id);
                 s.toggle_scratchpad();
             }),
-        ));
-    }
+        )
+    });
     items = items
         .child(sep(ui))
         .child(item(

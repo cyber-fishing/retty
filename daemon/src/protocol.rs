@@ -14,7 +14,7 @@ pub(crate) const BINARY_INPUT_FRAME: u8 = 0x82;
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        18
+        19
     };
 }
 
@@ -75,29 +75,14 @@ impl DaemonInfo {
         (4..=PROTOCOL_VERSION).contains(&self.protocol)
     }
 
-    /// Protocol 13 adds Scratchpad notes and bundled image delivery.
+    /// Protocol 13 adds stateless Canvas views (notes) and bundled image delivery.
     pub fn supports_notes(&self) -> bool {
         (13..=PROTOCOL_VERSION).contains(&self.protocol)
     }
 
-    /// Protocol 14 adds live Reply Preferences (`PREFS.md`) and Agent Self-Registration.
-    pub fn supports_agents(&self) -> bool {
-        (14..=PROTOCOL_VERSION).contains(&self.protocol)
-    }
-
-    /// Protocol 16 adds portable conversation identities and fenced hook writes.
-    pub fn supports_conversations(&self) -> bool {
-        (16..=PROTOCOL_VERSION).contains(&self.protocol)
-    }
-
-    /// Protocol 17 adds graceful session signals (`SIGTERM`/`SIGHUP`/`SIGINT`) and Agent runtime env capture.
+    /// Protocol 17 adds graceful session signals (`SIGTERM`/`SIGHUP`/`SIGINT`).
     pub fn supports_freeze(&self) -> bool {
         (17..=PROTOCOL_VERSION).contains(&self.protocol)
-    }
-
-    /// Protocol 15 binds each registration and revocation to one live PTY.
-    pub fn supports_session_agents(&self) -> bool {
-        (15..=PROTOCOL_VERSION).contains(&self.protocol)
     }
 }
 
@@ -468,69 +453,32 @@ pub(crate) enum Request {
         name: String,
         bytes: u64,
     },
-    /// Submits a Markdown Scratchpad note with optional bundled local images.
+    /// Submits a stateless Canvas Artifact view with optional bundled local images.
     /// After `Response::Ack`, the caller streams `body_bytes` UTF-8 Markdown
     /// followed by each image's exact raw bytes in `images` order.
     PostNote {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        binding_id: Option<SessionId>,
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt: Option<String>,
         body_bytes: u64,
         #[serde(default)]
         images: Vec<crate::NoteImageOffer>,
     },
-    /// Lists or live-watches stored Scratchpad notes on this daemon.
+    /// Lists or live-watches stored Canvas views on this daemon.
     Notes {
         watch: bool,
     },
-    /// Fetch the next page outside the live window for this writer (oldest first).
-    ConversationHistory {
-        session_id: SessionId,
-        binding_id: SessionId,
-        after: Option<crate::NoteId>,
-    },
-    /// Streams one bundled image blob belonging to a stored note after `Response::Ack`.
+    /// Streams one bundled image blob belonging to a stored Canvas view after `Response::Ack`.
     FetchNoteImage {
         note_id: crate::NoteId,
         sha256: String,
     },
-    /// Removes one stored Scratchpad note from this daemon.
+    /// Removes one stored Canvas view from this daemon.
     DeleteNote {
         id: crate::NoteId,
     },
-    /// Removes all stored Scratchpad notes from this daemon.
+    /// Removes all stored Canvas views from this daemon.
     ClearNotes,
-    /// Persists the user's live Reply Preferences (`PREFS.md`) synced from Desktop Settings.
-    SetPrefs {
-        text: String,
-    },
-    /// Reads the daemon's currently synced Reply Preferences (`PREFS.md`).
-    GetPrefs,
-    /// Registers or updates an Agent's self-reported profile & verification status.
-    RegisterAgent {
-        profile: Box<crate::AgentProfile>,
-        #[serde(default)]
-        ensure: bool,
-    },
-    /// Lists or live-watches self-registered Agent profiles on this daemon.
-    Agents {
-        watch: bool,
-    },
-    /// Protocol 15. A distinct request prevents old daemons from deleting every sibling.
-    UnregisterAgent {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        binding_id: Option<SessionId>,
-        id: String,
-        session_id: SessionId,
-    },
-    /// Removes all registrations for an Agent ID (administrative operation).
-    DeleteAgent {
-        id: String,
-    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,9 +547,6 @@ pub(crate) enum Response {
     MeshSent(crate::MeshSendResult),
     Note(crate::Note),
     Notes(Vec<crate::Note>),
-    Prefs(String),
-    Agent(crate::AgentProfile),
-    Agents(Vec<crate::AgentProfile>),
     Ack,
     Error { code: ErrorCode, message: String },
 }

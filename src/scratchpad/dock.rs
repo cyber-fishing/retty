@@ -21,10 +21,6 @@ pub(crate) struct DockState {
 }
 
 impl DockState {
-    pub fn is_open(&self, id: usize) -> bool {
-        self.open_tabs.contains(&id)
-    }
-
     pub fn set_open(&mut self, id: usize, open: bool) {
         if open {
             self.open_tabs.insert(id);

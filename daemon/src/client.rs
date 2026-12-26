@@ -488,36 +488,8 @@ impl ShutdownHandle {
 /// A connection used only for receiving outbox changes, including the initial snapshot.
 pub struct FileSubscription(UnixStream);
 
-/// A connection used only for receiving Scratchpad note updates, including the initial snapshot.
+/// A connection used only for receiving stateless Canvas view updates, including the initial snapshot.
 pub struct NoteSubscription(UnixStream);
-
-/// A connection used only for receiving registered Agent profile updates, including the initial snapshot.
-pub struct AgentSubscription(UnixStream);
-
-fn agent_list(response: Response) -> io::Result<Vec<crate::AgentProfile>> {
-    let Response::Agents(items) = response else {
-        return Err(unexpected(response));
-    };
-    if items.len() > crate::agents::MAX_REGISTERED_AGENTS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "too many registered agents",
-        ));
-    }
-    items
-        .into_iter()
-        .map(crate::AgentProfile::sanitize_and_validate)
-        .collect()
-}
-
-impl AgentSubscription {
-    pub fn recv(&mut self) -> io::Result<Vec<crate::AgentProfile>> {
-        agent_list(check(read_message(&mut self.0, RESPONSE_LIMIT)?)?)
-    }
-    pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
-        Ok(ShutdownHandle(self.0.try_clone()?, Default::default()))
-    }
-}
 
 fn note_list(response: Response) -> io::Result<Vec<crate::Note>> {
     let Response::Notes(items) = response else {
@@ -689,19 +661,6 @@ impl Client {
         note_list(self.call(&Request::Notes { watch: false })?)
     }
 
-    pub fn conversation_history(
-        &mut self,
-        session_id: SessionId,
-        binding_id: SessionId,
-        after: Option<crate::NoteId>,
-    ) -> io::Result<Vec<crate::Note>> {
-        note_list(self.call(&Request::ConversationHistory {
-            session_id,
-            binding_id,
-            after,
-        })?)
-    }
-
     pub fn delete_note(&mut self, id: crate::NoteId) -> io::Result<()> {
         self.ack(&Request::DeleteNote { id })
     }
@@ -710,119 +669,11 @@ impl Client {
         self.ack(&Request::ClearNotes)
     }
 
-    pub fn prefs(&mut self) -> io::Result<String> {
-        match self.call(&Request::GetPrefs)? {
-            Response::Prefs(text) => Ok(text),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    pub fn set_prefs(&mut self, text: &str) -> io::Result<String> {
-        if text.len() > crate::agents::MAX_PREFS_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "reply preferences exceed 32 KiB limit",
-            ));
-        }
-        match self.call(&Request::SetPrefs {
-            text: text.to_owned(),
-        })? {
-            Response::Prefs(saved) => Ok(saved),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    pub fn register_agent(
-        &mut self,
-        profile: crate::AgentProfile,
-    ) -> io::Result<crate::AgentProfile> {
-        self.register_session_agent(profile, false)
-    }
-
-    pub(crate) fn register_session_agent(
-        &mut self,
-        profile: crate::AgentProfile,
-        ensure: bool,
-    ) -> io::Result<crate::AgentProfile> {
-        match self.call(&Request::RegisterAgent {
-            profile: Box::new(profile),
-            ensure,
-        })? {
-            Response::Agent(saved) => saved.sanitize_and_validate(),
-            other => Err(unexpected(other)),
-        }
-    }
-
-    pub fn agents(&mut self) -> io::Result<Vec<crate::AgentProfile>> {
-        agent_list(self.call(&Request::Agents { watch: false })?)
-    }
-
-    pub fn subscribe_agents(path: &Path) -> io::Result<AgentSubscription> {
-        let mut client = Self::connect(path)?;
-        write_message(
-            &mut client.stream,
-            &Request::Agents { watch: true },
-            REQUEST_LIMIT,
-        )?;
-        client.stream.set_read_timeout(None)?;
-        Ok(AgentSubscription(client.stream))
-    }
-
-    pub fn unregister_agent(&mut self, id: &str, session_id: SessionId) -> io::Result<()> {
-        self.unregister_binding(id, session_id, None)
-    }
-
-    pub fn unregister_binding(
-        &mut self,
-        id: &str,
-        session_id: SessionId,
-        binding_id: Option<SessionId>,
-    ) -> io::Result<()> {
-        if binding_id.is_some() && !self.hello()?.supports_conversations() {
-            return Err(io::Error::other(
-                "daemon does not support conversation bindings",
-            ));
-        }
-        self.ack(&Request::UnregisterAgent {
-            binding_id,
-            id: id.to_owned(),
-            session_id,
-        })
-    }
-
-    pub fn delete_agent(&mut self, id: &str) -> io::Result<()> {
-        self.ack(&Request::DeleteAgent { id: id.to_owned() })
-    }
-
-    /// Submits a Markdown note and streams any already-open bundled images.
+    /// Submits a stateless Canvas view and streams any already-open bundled images.
     pub fn post_note(
         path: &Path,
         title: String,
         session_id: Option<SessionId>,
-        body: &str,
-        images: &mut [(crate::NoteImageOffer, std::fs::File)],
-    ) -> io::Result<crate::Note> {
-        Self::post_note_with_prompt(path, title, session_id, None, body, images)
-    }
-
-    /// Submits a Markdown note paired with the triggering user prompt (for timeline pairing).
-    pub fn post_note_with_prompt(
-        path: &Path,
-        title: String,
-        session_id: Option<SessionId>,
-        prompt: Option<String>,
-        body: &str,
-        images: &mut [(crate::NoteImageOffer, std::fs::File)],
-    ) -> io::Result<crate::Note> {
-        Self::post_bound_note(path, title, session_id, None, prompt, body, images)
-    }
-
-    pub fn post_bound_note(
-        path: &Path,
-        title: String,
-        session_id: Option<SessionId>,
-        binding_id: Option<SessionId>,
-        prompt: Option<String>,
         body: &str,
         images: &mut [(crate::NoteImageOffer, std::fs::File)],
     ) -> io::Result<crate::Note> {
@@ -831,15 +682,6 @@ impl Client {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "note body exceeds 256 KiB limit",
-            ));
-        }
-        if prompt
-            .as_deref()
-            .is_some_and(|p| p.len() > crate::notes::MAX_NOTE_PROMPT_BYTES)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "note prompt exceeds 16 KiB limit",
             ));
         }
         if images.len() > crate::MAX_NOTE_IMAGES {
@@ -869,16 +711,9 @@ impl Client {
         client
             .stream
             .set_write_timeout(Some(Duration::from_secs(60)))?;
-        if binding_id.is_some() && !client.hello()?.supports_conversations() {
-            return Err(io::Error::other(
-                "daemon does not support conversation bindings",
-            ));
-        }
         client.ack(&Request::PostNote {
-            binding_id,
             title,
             session_id,
-            prompt,
             body_bytes: body.len() as u64,
             images: offers,
         })?;

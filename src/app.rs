@@ -277,7 +277,7 @@ pub struct AppState {
     pub(crate) chime_player: crate::notify::sound::ChimePlayer,
     pub(crate) notify_push: crate::notify::push::PushRuntime,
     pub(crate) attention_return: Option<(String, usize)>,
-    last_clock: f64,
+    pub(crate) last_clock: f64,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
     pub(crate) scratch: TextEdit,
     pub updater: crate::update::Manager,
@@ -474,7 +474,6 @@ impl AppState {
             state.inbox = crate::inbox::Inbox::new(dir.join("inbox"), wake.clone());
         }
         state.scratchpad.set_waker(wake.clone());
-        state.scratchpad.enable_archive(dir.join("scratchpads"));
         state.wake = wake;
         state.persistence = Some(persistence);
         if state.config.persist_sessions && std::env::var_os("RETTY_NO_DAEMON").is_none() {
@@ -543,16 +542,7 @@ impl AppState {
         let notify_sound_enabled = config.notify_sound;
         let notify_delay_secs = config.notify_delay_secs;
         let notify_scope = config.notify_scope;
-        let reply_prefs = if config.agent_integration {
-            config.effective_reply_prefs(config.appearance.language.messages())
-        } else {
-            String::new()
-        };
-        let mut scratchpad = crate::scratchpad::Scratchpad::new(Default::default());
-        scratchpad.configure(
-            reply_prefs,
-            config.agent_integration && config.auto_open_scratchpad,
-        );
+        let scratchpad = crate::scratchpad::Scratchpad::new(Default::default());
         #[cfg(unix)]
         let (file_send_tx, file_send_rx) = std::sync::mpsc::channel();
         #[cfg(unix)]
@@ -1434,48 +1424,37 @@ impl AppState {
             }
         }
         {
-            let mut drained = self.scratchpad.drain_events();
+            let drained = self.scratchpad.drain_events();
             changed |= drained.changed;
-            if self
-                .scratchpad
-                .core
-                .needs_sync(!self.scratchpad.agents.is_empty())
-            {
-                changed |= self.sync_agent_pad_core(Some(tx));
-            }
-            if drained.has_notes_or_history() {
-                let scopes: Vec<crate::scratchpad::SessionScope> = self
+            #[cfg(unix)]
+            if !drained.notes.is_empty() {
+                let sessions: Vec<(usize, String, Option<String>)> = self
                     .sessions
                     .iter()
-                    .filter_map(|s| self.session_scope(s.id))
+                    .filter_map(|s| {
+                        let page = self.config.page(&s.page_id)?;
+                        Some((
+                            s.id,
+                            page.machine_id.clone(),
+                            s.daemon_id().map(|id| id.to_string()),
+                        ))
+                    })
                     .collect();
-                let active_scope = self.focused_scratchpad_scope();
-                let active_visible = self.scratchpad_interactive();
-                let arrived = self.scratchpad.apply_drained_notes(
-                    &mut drained,
-                    &scopes,
-                    active_scope.as_ref(),
-                    active_visible,
-                );
-                if let Some(title) = arrived
-                    && self.scratchpad_available()
-                {
+                let arrived =
+                    self.scratchpad
+                        .apply_daemon_notes(drained.notes, &sessions, self.focused_id());
+                if let Some(title) = arrived {
                     self.acknowledge(tr!("scratchpad.arrived", title = title));
                 }
-            }
-            #[cfg(unix)]
-            if let Some(error) = drained.deletion_error {
-                self.warn(tr!("scratchpad.revokeFailed", error = error));
             }
             #[cfg(unix)]
             for done in drained.staged {
                 self.finish_staged_injection(done);
             }
-            if self.scratchpad.core.needs_tick() {
-                changed |= self.tick_agent_pad_core(clock, tx);
-            }
-            if let Some(error) = self.scratchpad.archive_error() {
-                self.warn(tr!("config.save", error = error));
+            changed |= self.tick_canvas_submits(clock);
+            if let Some(due) = self.scratchpad.next_submit_due() {
+                let wait_ms = ((due - clock).max(0.005) * 1000.0).ceil() as u64;
+                tx.wake_after(Duration::from_millis(wait_ms.min(500)));
             }
         }
         let focused = self.focused_id();
@@ -1787,13 +1766,6 @@ impl AppState {
             SessionStatus::Missing => Some(tr!("host.missing").into()),
             SessionStatus::Lost(reason) => Some(reason.clone()),
         }
-    }
-
-    pub(crate) fn agent_run_state(&self, id: usize) -> Option<crate::scratchpad::AgentRunState> {
-        let scope = self.session_scope(id)?;
-        self.scratchpad
-            .agent_for_scope(&scope)
-            .and_then(|agent| agent.run_state)
     }
 
     #[cfg(test)]

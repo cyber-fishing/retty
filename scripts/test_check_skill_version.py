@@ -36,7 +36,7 @@ def write_fixture_repo(root: Path, version: str = "1.7.0") -> None:
     skill_rs.parent.mkdir(parents=True, exist_ok=True)
     skill_rs.write_text(
         'pub const SKILL_MD: &str = concat!(env!("CARGO_PKG_VERSION"), '
-        '"retty_version: protocol: repository: https://github.com/isitlive/retty RETTY_AGENT_INTEGRATION=0");\n',
+        '"retty_version: protocol: repository: https://github.com/isitlive/retty retty view");\n',
         encoding="utf-8",
     )
     docs = root / "docs"

@@ -11,14 +11,7 @@
       "line_pct": 80.93
     }
   },
-  "files": {
-    "daemon/src/agents.rs": {
-      "line_pct": 80.82
-    },
-    "daemon/src/hook.rs": {
-      "line_pct": 91.43
-    }
-  },
+  "files": {},
   "ignore_files": [
     "core/src/contracts.rs",
     "core/src/graph_walks.rs",

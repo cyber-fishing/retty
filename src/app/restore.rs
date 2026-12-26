@@ -70,16 +70,6 @@ impl AppState {
                         command,
                         label: None,
                     })
-                    .or_else(|| {
-                        let scope = self.live_scratchpad_scope(id)?;
-                        let agent = self.scratchpad.agent_for_scope(&scope)?;
-                        let cmd = agent.resume_cmd.as_deref()?;
-                        let command = crate::config::sanitize_resume_cmd(cmd).ok().flatten()?;
-                        Some(crate::config::SessionResume {
-                            command,
-                            label: Some(agent.name.clone()),
-                        })
-                    })
                     .or_else(|| self.pending_resumes.get(&id).cloned());
                 if let Some(resume) = resume {
                     session_resumes.insert(key, resume);

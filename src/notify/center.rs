@@ -132,6 +132,7 @@ impl NotificationCenter {
         changed
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn remove_session(&mut self, session_id: usize) -> bool {
         let before = self.records.len();
         self.records.retain(|r| r.session_id != session_id);
