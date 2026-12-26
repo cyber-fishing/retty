@@ -613,12 +613,31 @@ fn multiline_and_long_voice_dictation_wraps_in_place_and_recovers_cleanly() {
 
     assert!(rt.presented("terminal-preedit-0").is_none());
     assert!(rt.find("preedit-commit-0").is_none());
-    let output = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("terminal-output-0"))
-        .and_then(|e| e.text)
-        .unwrap();
+    assert!(rt.presented("terminal-output-0").is_some());
+    let output = {
+        let session = rt.state.session(id).unwrap();
+        let font = rune::TextStyle::new(rt.state.font_size(), 400.0)
+            .mono()
+            .lh(rt.state.line_height());
+        let mut cache = crate::render::GridRenderCache::default();
+        let rendered = crate::render::render_grid(
+            session.screen(),
+            &crate::render::Palette::default(),
+            font,
+            crate::render::Overlay {
+                preedit: &rt.state.preedit,
+                preedit_cursor: rt.state.preedit_cursor,
+                ..Default::default()
+            },
+            &mut cache,
+        );
+        rendered
+            .rows
+            .iter()
+            .map(|r| r.reading().0)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     assert!(output.ends_with(dictation), "{output:?}");
     assert_eq!(output.split('\n').count(), usize::from(rows));
     assert_eq!(rt.state.grid, grid);
@@ -1008,7 +1027,10 @@ fn history_viewport_is_stable_under_flood_and_can_return_to_live_output() {
     window.frame(0.0);
     type_text(&mut window, "yes 'HISTORY_FLOOD_0123456789'");
     window.key(KeyEvent::from(Key::Enter));
-    assert!(wait(&mut window, |s| screen(s).contains("HISTORY_FLOOD")));
+    assert!(wait(&mut window, |s| {
+        s.focused_session()
+            .is_some_and(|t| screen(s).contains("HISTORY_FLOOD") && t.screen().scrollback_len() > 0)
+    }));
     let (cx, cy) = window.find(app::PRIMARY_PANE).unwrap();
     window.wheel_event(rune::WheelEvent::new(0.0, 200.0).at(cx, cy));
     window.frame(1.0 / 60.0);
@@ -1886,8 +1908,29 @@ pub(super) fn verify_inline_status_cursor(rt: &mut Runtime<AppState>) {
             let term = rt.state.focused_session().unwrap();
             assert_eq!(term.screen().cursor_position(), (5, col));
             assert!(!term.screen().hide_cursor());
-            assert!(rt.presented("terminal-background-0").is_some());
+            assert!(rt.presented("terminal-output-0").is_some());
             assert!(rt.presented("terminal-cursor-0").is_none());
+            let mut cache = crate::render::GridRenderCache::default();
+            let font = rune::TextStyle::new(rt.state.font_size(), 400.0)
+                .mono()
+                .lh(rt.state.line_height());
+            let rendered = crate::render::render_grid(
+                term.screen(),
+                &crate::render::Palette::default(),
+                font,
+                crate::render::Overlay {
+                    cursor: true,
+                    cursor_layer: false,
+                    cursor_invert: true,
+                    cursor_style: term.screen().cursor_style(),
+                    ..Default::default()
+                },
+                &mut cache,
+            );
+            assert!(
+                rendered.rows[5].fill_count() >= 1,
+                "static inline block cursor must paint a cell background fill"
+            );
         }
         rt.state.focused_session().unwrap().send("\r");
     }

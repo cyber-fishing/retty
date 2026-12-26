@@ -180,37 +180,20 @@ impl Links {
 
     #[cfg(unix)]
     pub fn visible(&self, screen: &Screen) -> Vec<Hyperlink> {
-        if self.spans.is_empty() {
+        if self.spans.is_empty() || !screen.has_visible_hyperlinks() {
             return Vec::new();
         }
         let mut links = Vec::new();
-        let (rows, cols) = screen.size();
-        'rows: for row in 0..rows.get() {
-            let mut col = 0;
-            while col < cols.get() {
-                let id = screen.hyperlink(row, col);
-                if id == 0 {
-                    col += 1;
-                    continue;
-                }
-                let start = col;
-                col += 1;
-                while col < cols.get() && screen.hyperlink(row, col) == id {
-                    col += 1;
-                }
-                let Some(span) = self.spans.iter().find(|span| span.id == id) else {
-                    continue;
-                };
-                links.push(Hyperlink {
-                    row,
-                    start,
-                    end: col,
-                    url: span.url.clone(),
-                });
-                if links.len() == MAX_SPANS {
-                    break 'rows;
-                }
-            }
+        for (row, start, end, id) in screen.visible_hyperlink_runs(MAX_SPANS) {
+            let Some(span) = self.spans.iter().find(|span| span.id == id) else {
+                continue;
+            };
+            links.push(Hyperlink {
+                row,
+                start,
+                end,
+                url: span.url.clone(),
+            });
         }
         links
     }

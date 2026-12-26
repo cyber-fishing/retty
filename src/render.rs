@@ -6,7 +6,9 @@
 mod preedit;
 
 use preedit::Mark;
-use rune::{Color, DecorationStyle, Span, SpanStyle, TextDecoration};
+#[cfg(test)]
+use rune::SpanStyle;
+use rune::{Color, DecorationStyle, GridRow, Span, TextDecoration, TextStyle};
 
 /// Colors the renderer needs from the surrounding theme.
 #[derive(Clone, Copy, Debug)]
@@ -177,6 +179,7 @@ impl Style {
 ///
 /// Unlike a text-span background, this covers the complete terminal row height and is not tied to
 /// font metrics. Adjacent runs derive their shared edge from the same cell coordinate.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellBackground {
     pub row: u16,
@@ -185,6 +188,7 @@ pub struct CellBackground {
     pub color: u32,
 }
 
+#[cfg(test)]
 impl CellBackground {
     pub fn rect(self, cell_width: f32, line_height: f32) -> [f32; 4] {
         [
@@ -196,6 +200,7 @@ impl CellBackground {
     }
 }
 
+#[cfg(test)]
 fn push_background(
     backgrounds: &mut Vec<CellBackground>,
     row: u16,
@@ -220,6 +225,7 @@ fn push_background(
 }
 
 /// Styled text and cell-precise backgrounds ready for a terminal canvas and text element.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct Rendered {
     pub text: String,
@@ -236,6 +242,7 @@ pub struct Rendered {
     pub row_shift: u16,
 }
 
+#[cfg(test)]
 impl Rendered {
     /// Batches every horizontal run into one Rune shape. `Shape::rect` uses the same window-space
     /// device-pixel snapping as ordinary box fills, so shared row and column edges meet exactly.
@@ -329,12 +336,15 @@ pub struct Overlay<'a> {
     pub search: &'a str,
     /// Per-glyph letter spacing (in logical points) applied to wide CJK cells so each spans
     /// exactly `2.0 * cell_width` instead of drifting at the fallback CJK font's natural advance.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub wide_letter_spacing: f32,
     /// Measured monospace single-cell advance in logical points, used to pad bundled single-cell
     /// glyphs whose Unicode display width is 2 (such as `⚡`, `｛`, `｝`) to `2.0 * cell_width`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub cell_width: f32,
 }
 
+#[cfg(test)]
 fn selected(selection: Option<(Point, Point)>, row: i32, col: u16) -> bool {
     selection.is_some_and(|(start, end)| (row, col) >= start && (row, col) <= end)
 }
@@ -397,7 +407,7 @@ pub fn cursor_cell(screen: &retty_vt::Screen) -> (u16, u16) {
 
 enum RenderCell<'a> {
     Cell(retty_vt::Cell),
-    Literal(&'a str, u16),
+    Literal(&'a str, #[cfg_attr(not(test), allow(dead_code))] u16),
 }
 
 impl RenderCell<'_> {
@@ -409,6 +419,7 @@ impl RenderCell<'_> {
         }
     }
 
+    #[cfg(test)]
     fn wide_spacing(&self, overlay: &Overlay<'_>) -> Option<f32> {
         let text = match self {
             Self::Cell(cell) if cell.is_wide() => cell.contents(),
@@ -450,6 +461,7 @@ impl RenderCell<'_> {
 }
 
 /// Renders the visible viewport of `screen` (honoring its scrollback offset).
+#[cfg(test)]
 pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
     let (rows, cols) = screen.size();
     let (rows, cols) = (rows.get(), cols.get());
@@ -652,6 +664,468 @@ pub fn render(screen: &retty_vt::Screen, palette: &Palette, overlay: Overlay<'_>
     }
     out.cursor = cursor;
     out
+}
+
+/// Per-pane memoized `rune::GridRow` cache so unchanged rows and 1-line scrolls reuse
+/// the same `Rc<GridRow>` (keeping Rune's shaped layout and GPU draw instances intact).
+#[derive(Default)]
+pub struct GridRenderCache {
+    style_sig: [u64; 9],
+    rows: Vec<(u64, std::rc::Rc<GridRow>)>,
+}
+
+/// Output of [`render_grid`] ready to mount in `rune::grid`.
+pub struct RenderedGrid {
+    pub rows: Vec<std::rc::Rc<GridRow>>,
+    pub cursor: Option<Cursor>,
+    pub preedit_caret: Option<(u16, u16)>,
+    pub row_shift: u16,
+    pub blank: bool,
+}
+
+#[inline]
+fn hash_u64(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+#[inline]
+fn hash_str(h: &mut u64, s: &str) {
+    for &b in s.as_bytes() {
+        hash_u64(h, u64::from(b));
+    }
+    hash_u64(h, 0xff);
+}
+
+fn is_pinned_special_width(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    let has_vs16 = chars.any(|c| c == '\u{FE0F}');
+    !has_vs16 && matches!(ch, '\u{26A1}' | '\u{FE62}' | '\u{FF5B}' | '\u{FF5D}')
+}
+
+fn write_cell_style_decorations(
+    style: &Style,
+    start: usize,
+    end: usize,
+    palette: &Palette,
+    decorations: &mut Vec<TextDecoration>,
+) {
+    style.write_decorations(start, end, palette, decorations);
+}
+
+fn pinned_text_style(base: TextStyle, style: &Style) -> TextStyle {
+    let mut out = base;
+    if style.bold {
+        out.weight = 700.0;
+    }
+    if style.italic {
+        out = out.italic();
+    }
+    out
+}
+
+fn push_pinned_cell(
+    grid_row: GridRow,
+    col: u16,
+    width: u16,
+    text: &str,
+    style: &Style,
+    base_font: TextStyle,
+    palette: &Palette,
+) -> GridRow {
+    let fg = if style.concealed {
+        Color::srgba(0)
+    } else {
+        Color::srgb(style.fg.unwrap_or(palette.foreground))
+    };
+    let mut row = grid_row.cell(col, width, text, pinned_text_style(base_font, style), fg);
+    if !style.concealed {
+        let len = text.len();
+        let color = Color::srgb(style.fg.unwrap_or(palette.foreground));
+        let underline = match style.underline {
+            1 => Some(DecorationStyle::Solid),
+            2 => Some(DecorationStyle::Double),
+            3 => Some(DecorationStyle::Wavy),
+            4 => Some(DecorationStyle::Dotted),
+            5 => Some(DecorationStyle::Dashed),
+            _ => None,
+        };
+        if let Some(ds) = underline {
+            row = row.cell_decoration(
+                col,
+                TextDecoration::underline(0..len).style(ds).color(color),
+            );
+        }
+        if style.strikethrough {
+            row = row.cell_decoration(col, TextDecoration::strikethrough(0..len).color(color));
+        }
+    }
+    row
+}
+
+fn selection_cols_for_row(
+    selection: Option<(Point, Point)>,
+    row: i32,
+    cols: u16,
+) -> Option<(u16, u16)> {
+    let (start, end) = selection?;
+    if row < start.0 || row > end.0 {
+        return None;
+    }
+    let from = if row == start.0 { start.1 } else { 0 };
+    let to = if row == end.0 {
+        end.1.min(cols.saturating_sub(1))
+    } else {
+        cols.saturating_sub(1)
+    };
+    (from <= to).then_some((from, to))
+}
+
+/// Renders the visible viewport of `screen` as memoized `rune::GridRow` entries.
+pub fn render_grid(
+    screen: &retty_vt::Screen,
+    palette: &Palette,
+    font: TextStyle,
+    overlay: Overlay<'_>,
+    cache: &mut GridRenderCache,
+) -> RenderedGrid {
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let style_sig = [
+        u64::from(palette.foreground),
+        u64::from(palette.background),
+        u64::from(palette.cursor),
+        u64::from(palette.preedit),
+        u64::from(palette.selection),
+        u64::from(palette.search),
+        palette.ansi.as_ptr() as u64,
+        (u64::from(font.size.to_bits()) << 32) | u64::from(font.line_height.to_bits()),
+        u64::from(cols),
+    ];
+    if cache.style_sig != style_sig {
+        cache.style_sig = style_sig;
+        cache.rows.clear();
+    }
+    let (cursor_row, cursor_col) = cursor_cell(screen);
+    let layout = preedit::Layout::new(screen, overlay.preedit, overlay.preedit_cursor);
+    let show_cursor = overlay.cursor
+        && layout.caret.is_none()
+        && !screen.hide_cursor()
+        && screen.scrollback() == 0;
+    let shape = cursor_shape(overlay.cursor_style);
+    let active_selection = overlay.selection.or(overlay.command);
+    let needle: Vec<_> = overlay
+        .search
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect();
+    let mut chars = Vec::new();
+    let mut matches = vec![
+        false;
+        if needle.is_empty() {
+            0
+        } else {
+            usize::from(cols)
+        }
+    ];
+    let mut cells: Vec<(RenderCell<'_>, Style, u16, u16)> = Vec::with_capacity(cols as usize);
+    let mut cursor = None;
+    let mut blank = true;
+    let prev_rows = std::mem::take(&mut cache.rows);
+    let mut next_rows = Vec::with_capacity(usize::from(rows));
+    let mut out_rows = Vec::with_capacity(usize::from(rows));
+
+    for row in 0..rows {
+        let source = row.saturating_add(layout.shift);
+        let marks = layout.line(row);
+        let has_preedit = marks.iter().any(|m| !matches!(m, Mark::Unmarked));
+        let sel_span = selection_cols_for_row(active_selection, i32::from(source), cols);
+        let cursor_on_row = show_cursor && row == cursor_row;
+
+        if cursor_on_row {
+            let cells_wide = if screen
+                .cell(source, cursor_col)
+                .is_some_and(|c| c.is_wide() && cursor_col + 1 < cols)
+            {
+                2
+            } else {
+                1
+            };
+            cursor = Some(Cursor {
+                row,
+                col: cursor_col,
+                cells: cells_wide,
+                style: overlay.cursor_style,
+            });
+        }
+
+        let mut key = 0xcbf2_9ce4_8422_2325_u64;
+        let row_hash = if source < rows {
+            screen.visible_row_hash(source)
+        } else {
+            0
+        };
+        hash_u64(&mut key, row_hash);
+        if cursor_on_row {
+            hash_u64(&mut key, 0x01);
+            hash_u64(&mut key, u64::from(cursor_col));
+            hash_u64(&mut key, shape as u64);
+            hash_u64(
+                &mut key,
+                u64::from(overlay.cursor_layer) | (u64::from(overlay.cursor_invert) << 1),
+            );
+        }
+        if let Some((from, to)) = sel_span {
+            hash_u64(&mut key, 0x02);
+            hash_u64(&mut key, (u64::from(from) << 16) | u64::from(to));
+        }
+        if has_preedit {
+            hash_u64(&mut key, 0x03);
+            hash_str(&mut key, overlay.preedit);
+            hash_u64(
+                &mut key,
+                overlay.preedit_cursor.unwrap_or(usize::MAX) as u64,
+            );
+            hash_u64(&mut key, u64::from(row));
+        }
+        if !needle.is_empty() && source < rows {
+            hash_u64(&mut key, 0x04);
+            hash_str(&mut key, overlay.search);
+        }
+
+        let cached = prev_rows
+            .get(usize::from(row))
+            .filter(|(k, _)| *k == key)
+            .or_else(|| {
+                prev_rows
+                    .get(usize::from(row) + 1)
+                    .filter(|(k, _)| *k == key)
+            })
+            .or_else(|| prev_rows.iter().find(|(k, _)| *k == key));
+
+        if let Some((_, rc)) = cached {
+            if blank && (!rc.text().trim().is_empty() || rc.cell_count() > 0 || rc.fill_count() > 0)
+            {
+                blank = false;
+            }
+            next_rows.push((key, std::rc::Rc::clone(rc)));
+            out_rows.push(std::rc::Rc::clone(rc));
+            continue;
+        }
+
+        cells.clear();
+        if !needle.is_empty() && source < rows {
+            match_columns(screen, source, &needle, &mut chars, &mut matches);
+        }
+        let mut cursor_index = None;
+        let mut fills: Vec<(u16, u16, u32)> = Vec::new();
+        for col in 0..cols {
+            match marks.get(usize::from(col)) {
+                Some(Mark::Text(text, width)) => {
+                    cells.push((
+                        RenderCell::Literal(text, *width),
+                        Style {
+                            fg: Some(palette.preedit),
+                            underline: 1,
+                            ..Style::default()
+                        },
+                        col,
+                        *width,
+                    ));
+                    continue;
+                }
+                Some(Mark::Continuation) => continue,
+                Some(Mark::Blank) => {
+                    cells.push((RenderCell::Literal(" ", 1), Style::default(), col, 1));
+                    continue;
+                }
+                Some(Mark::Unmarked) | None => {}
+            }
+            let Some(cell) = screen.cell(source, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                if usize::from(col) == marks.len()
+                    && matches!(marks.last(), Some(Mark::Text(..) | Mark::Continuation))
+                {
+                    cells.push((RenderCell::Literal(" ", 1), Style::default(), col, 1));
+                }
+                continue;
+            }
+            let mut fg = resolve(cell.fgcolor(), palette);
+            let mut bg = resolve(cell.bgcolor(), palette);
+            if cell.bold()
+                && let retty_vt::Color::Idx(index @ 0..=7) = cell.fgcolor()
+            {
+                fg = Some(indexed(index + 8, palette.ansi));
+            }
+            if cell.dim() && fg.is_none() {
+                fg = Some(palette.ansi[8]);
+            }
+            if cell.inverse() {
+                let (f, b) = (
+                    fg.unwrap_or(palette.foreground),
+                    bg.unwrap_or(palette.background),
+                );
+                fg = Some(b);
+                bg = Some(f);
+            }
+            if !matches.is_empty() && matches[usize::from(col)] {
+                bg = Some(palette.search);
+                fg = Some(palette.foreground);
+            }
+            if sel_span.is_some_and(|(from, to)| col >= from && col <= to) {
+                bg = Some(palette.selection);
+            }
+            let mut style = Style {
+                fg,
+                bg,
+                bold: cell.bold(),
+                italic: cell.italic(),
+                underline: cell.underline_style(),
+                strikethrough: cell.strikethrough(),
+                concealed: cell.concealed(),
+            };
+            let width = if cell.is_wide() && col + 1 < cols {
+                2
+            } else {
+                1
+            };
+            let at_cursor = cursor_on_row && col == cursor_col;
+            if at_cursor {
+                cursor_index = Some(cells.len());
+                if shape == CursorShape::Block {
+                    if !overlay.cursor_layer {
+                        style.fg = Some(palette.background);
+                        style.bg = Some(palette.cursor);
+                    } else {
+                        // Let the animated cursor element below `rune::grid` show through.
+                        style.bg = None;
+                        if overlay.cursor_invert {
+                            style.fg = Some(palette.background);
+                        }
+                    }
+                }
+            }
+            if let Some(bg) = style.bg {
+                if let Some(last) = fills.last_mut()
+                    && last.1 == col
+                    && last.2 == bg
+                {
+                    last.1 = col + width;
+                } else {
+                    fills.push((col, col + width, bg));
+                }
+            }
+            cells.push((RenderCell::Cell(cell), style, col, width));
+        }
+
+        let keep = cells
+            .iter()
+            .rposition(|(text, style, _, _)| {
+                text.as_str() != " " || style.bg.is_some() || style.has_decoration()
+            })
+            .map_or(0, |index| index + 1)
+            .max(cursor_index.map_or(0, |index| index + 1));
+
+        let mut line_text = String::with_capacity(usize::from(cols));
+        let mut spans = Vec::new();
+        let mut decorations = Vec::new();
+        let mut pinned: Vec<(u16, u16, &str, Style)> = Vec::new();
+        let mut run: Option<(usize, Style)> = None;
+
+        for (cell_ref, style, col, width) in &cells[..keep] {
+            let text = cell_ref.as_str();
+            let pin = *width == 2 || !text.is_ascii() || is_pinned_special_width(text);
+            if pin {
+                if let Some((start, current)) = run.take() {
+                    if let Some(span) = current.span(start, line_text.len(), palette) {
+                        spans.push(span);
+                    }
+                    write_cell_style_decorations(
+                        &current,
+                        start,
+                        line_text.len(),
+                        palette,
+                        &mut decorations,
+                    );
+                }
+                for _ in 0..*width {
+                    line_text.push(' ');
+                }
+                pinned.push((*col, *width, text, *style));
+            } else {
+                match run {
+                    Some((_, current)) if current == *style => {}
+                    _ => {
+                        if let Some((start, current)) = run.take() {
+                            if let Some(span) = current.span(start, line_text.len(), palette) {
+                                spans.push(span);
+                            }
+                            write_cell_style_decorations(
+                                &current,
+                                start,
+                                line_text.len(),
+                                palette,
+                                &mut decorations,
+                            );
+                        }
+                        run = Some((line_text.len(), *style));
+                    }
+                }
+                line_text.push_str(text);
+            }
+        }
+        if let Some((start, current)) = run {
+            if let Some(span) = current.span(start, line_text.len(), palette) {
+                spans.push(span);
+            }
+            write_cell_style_decorations(
+                &current,
+                start,
+                line_text.len(),
+                palette,
+                &mut decorations,
+            );
+        }
+
+        let wraps = source < rows && screen.row_wrapped(source);
+        let mut grid_row = GridRow::new(line_text, spans, font)
+            .color(Color::srgb(palette.foreground))
+            .byte_order(true)
+            .wraps(wraps);
+        if !decorations.is_empty() {
+            grid_row = grid_row.text_decorations(decorations);
+        }
+        for (start, end, bg) in fills {
+            grid_row = grid_row.fill(start, end, Color::srgb(bg));
+        }
+        for (col, width, text, style) in pinned {
+            grid_row = push_pinned_cell(grid_row, col, width, text, &style, font, palette);
+        }
+        if blank
+            && (!grid_row.text().trim().is_empty()
+                || grid_row.cell_count() > 0
+                || grid_row.fill_count() > 0)
+        {
+            blank = false;
+        }
+        let rc = std::rc::Rc::new(grid_row);
+        next_rows.push((key, std::rc::Rc::clone(&rc)));
+        out_rows.push(rc);
+    }
+
+    cache.rows = next_rows;
+    RenderedGrid {
+        rows: out_rows,
+        cursor,
+        preedit_caret: layout.caret,
+        row_shift: layout.shift,
+        blank,
+    }
 }
 
 #[cfg(test)]
@@ -1247,5 +1721,119 @@ mod tests {
         assert_eq!(compose(&parser, "宽", None).text, "a宽bc\n\n\n");
         assert_eq!(compose(&parser, "yz", None).text, "ayzbc\n\n\n");
         assert_eq!(compose(&parser, "", None).text, "a中bc\n\n\n");
+    }
+
+    #[test]
+    fn render_grid_reuses_unchanged_rows_and_pins_wide_cells() {
+        let mut parser = retty_vt::Parser::new(4.try_into().unwrap(), 20.try_into().unwrap(), 10);
+        parser.process("hello\r\n\x1b[41;32m你\x1b[0m end\r\nrow3\r\nrow4".as_bytes());
+        let palette = Palette::default();
+        let font = TextStyle::new(13.0, 400.0).mono().lh(20.0);
+        let mut cache = GridRenderCache::default();
+
+        let first = render_grid(
+            parser.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        assert_eq!(first.rows.len(), 4);
+        assert!(!first.blank);
+        assert_eq!(first.rows[0].reading().0, "hello");
+        assert_eq!(first.rows[1].cell_count(), 1);
+        assert_eq!(first.rows[1].fill_count(), 1);
+        assert_eq!(first.rows[1].reading().0, "你 end");
+
+        // Re-rendering without changes hits every cached Rc<GridRow>.
+        let second = render_grid(
+            parser.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        for (a, b) in first.rows.iter().zip(second.rows.iter()) {
+            assert!(std::rc::Rc::ptr_eq(a, b), "unchanged row must reuse Rc");
+        }
+
+        // Scrolling by 1 line reuses rows 1..4 verbatim and only rebuilds the new bottom row.
+        parser.process(b"\r\nrow5");
+        let scrolled = render_grid(
+            parser.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+        assert!(std::rc::Rc::ptr_eq(&second.rows[1], &scrolled.rows[0]));
+        assert!(std::rc::Rc::ptr_eq(&second.rows[2], &scrolled.rows[1]));
+        assert!(std::rc::Rc::ptr_eq(&second.rows[3], &scrolled.rows[2]));
+        assert!(!std::rc::Rc::ptr_eq(&second.rows[3], &scrolled.rows[3]));
+        assert_eq!(scrolled.rows[3].reading().0, "row5");
+
+        // Selection and search overlays invalidate only affected rows cleanly.
+        let sel = Overlay {
+            selection: Some(((2, 0), (2, 3))),
+            ..Overlay::default()
+        };
+        let with_sel = render_grid(parser.screen(), &palette, font, sel, &mut cache);
+        assert!(std::rc::Rc::ptr_eq(&scrolled.rows[0], &with_sel.rows[0]));
+        assert!(!std::rc::Rc::ptr_eq(&scrolled.rows[2], &with_sel.rows[2]));
+        assert_eq!(with_sel.rows[2].fill_count(), 1);
+
+        let search = Overlay {
+            search: "row5",
+            ..Overlay::default()
+        };
+        let with_search = render_grid(parser.screen(), &palette, font, search, &mut cache);
+        assert_eq!(with_search.rows[3].fill_count(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_render_grid_incremental() {
+        let mut parser = retty_vt::Parser::new(40.try_into().unwrap(), 120.try_into().unwrap(), 0);
+        for row in 0..40 {
+            let line = format!(
+                "\x1b[38;5;{}m行{:02} hello world 你好世界 {:03} \x1b[0m",
+                (row % 200) + 16,
+                row,
+                row
+            );
+            parser.process(line.as_bytes());
+            if row < 39 {
+                parser.process(b"\r\n");
+            }
+        }
+        let palette = Palette::default();
+        let font = TextStyle::new(13.0, 400.0).mono().lh(20.0);
+        let mut cache = GridRenderCache::default();
+        let _ = render_grid(
+            parser.screen(),
+            &palette,
+            font,
+            Overlay::default(),
+            &mut cache,
+        );
+
+        let mut samples = Vec::with_capacity(500);
+        for i in 0..500 {
+            parser.process(format!("\x1b[40;1H\x1b[32m{:06}\x1b[0m", i).as_bytes());
+            let started = std::time::Instant::now();
+            let _ = render_grid(
+                parser.screen(),
+                &palette,
+                font,
+                Overlay::default(),
+                &mut cache,
+            );
+            samples.push(started.elapsed());
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "perf_render_grid_incremental (120x40, 1 row dirty): p50={:?} p95={:?} max={:?}",
+            samples[250], samples[475], samples[499]
+        );
     }
 }

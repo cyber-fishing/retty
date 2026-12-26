@@ -112,7 +112,22 @@ impl HelperServer {
         let _ = fs::set_permissions(&self.socket_path, fs::Permissions::from_mode(0o666));
         listener.set_nonblocking(true)?;
 
+        let mut pfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         while !stop.load(Ordering::Relaxed) {
+            let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                continue;
+            }
             match listener.accept() {
                 Ok((stream, _)) => {
                     let srv = Arc::clone(&self);
@@ -122,9 +137,7 @@ impl HelperServer {
                             let _ = srv.handle_client(stream);
                         });
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(std::time::Duration::from_millis(20));
-                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(_) => break,
             }
         }
@@ -137,6 +150,9 @@ impl HelperServer {
 
     fn handle_client(&self, mut stream: UnixStream) -> io::Result<()> {
         let _ = stream.set_nonblocking(false);
+        let timeout = Some(std::time::Duration::from_secs(2));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
         let cred = peer_cred(&stream)?;
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut line = String::new();
@@ -192,11 +208,25 @@ impl HelperServer {
                 client_port,
                 family,
             } => match self.backend.take_orig_dst(family, client_port) {
-                Ok(Some((addr, cgroup_id))) => HelperResponse::OrigDst {
-                    ip: addr.ip().to_string(),
-                    port: addr.port(),
-                    cgroup_id,
-                },
+                Ok(Some((addr, cgroup_id))) => {
+                    let foreign_owner = cred.uid != 0
+                        && self.sessions.lock().is_ok_and(|sessions| {
+                            sessions.iter().any(|((owner_uid, _), entry)| {
+                                entry.cgroup_id == cgroup_id && *owner_uid != cred.uid
+                            })
+                        });
+                    if foreign_owner {
+                        HelperResponse::Error {
+                            message: "orig_dst belongs to another uid".into(),
+                        }
+                    } else {
+                        HelperResponse::OrigDst {
+                            ip: addr.ip().to_string(),
+                            port: addr.port(),
+                            cgroup_id,
+                        }
+                    }
+                }
                 Ok(None) => HelperResponse::Error {
                     message: format!("no original destination for port {client_port}"),
                 },

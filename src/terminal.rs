@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rune::Waker;
 
-use crate::render::{self, Overlay, Palette, Rendered};
+#[cfg(test)]
+use crate::render::{Overlay, Palette};
 
 pub const INITIAL_ROWS: u16 = 30;
 pub const INITIAL_COLS: u16 = 100;
@@ -649,7 +650,7 @@ impl TerminalSession {
         std::thread::Builder::new()
             .name(format!("retty-pty-read-{id}"))
             .spawn(move || {
-                let mut buffer = [0_u8; 16 * 1024];
+                let mut buffer = [0_u8; 64 * 1024];
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
@@ -1073,20 +1074,20 @@ impl TerminalSession {
     /// Applies queued output within this terminal's share of a frame budget.
     #[cfg(all(test, unix))]
     pub fn drain_output(&mut self) -> (bool, bool) {
-        self.drain_output_within(&mut DrainBudget::default())
+        self.drain_output_within(&mut DrainBudget::default(), true)
     }
 
     /// Drains output without letting one session, or all sessions together,
     /// monopolize input and rendering. Only terminal bytes are split; every byte
     /// is still passed to the incremental parser in its original order.
-    pub(crate) fn drain_output_within(&mut self, budget: &mut DrainBudget) -> (bool, bool) {
+    pub(crate) fn drain_output_within(&mut self, b: &mut DrainBudget, exit: bool) -> (bool, bool) {
         let mut changed = self.parser.callbacks_mut().replies.expire();
         let per_session = if self.visible == Some(false) {
             HIDDEN_DRAIN_BYTE_BUDGET
         } else {
             VISIBLE_DRAIN_BYTE_BUDGET
         };
-        let mut allowance = per_session.min(budget.remaining);
+        let mut allowance = per_session.min(b.remaining);
         let mut more = false;
         #[cfg(unix)]
         let mut latest_frame: Option<Box<retty_daemon::Frame>> = None;
@@ -1134,7 +1135,7 @@ impl TerminalSession {
             let accounted = chunk.len().min(self.queued_output.load(Ordering::Relaxed));
             self.queued_output.fetch_sub(accounted, Ordering::Relaxed);
             let count = chunk.len();
-            budget.remaining = budget.remaining.saturating_sub(count);
+            b.remaining = b.remaining.saturating_sub(count);
             allowance -= count;
             if end < bytes.len() {
                 self.pending_output = Some((bytes, end));
@@ -1152,7 +1153,7 @@ impl TerminalSession {
                 if let Some(daemon) = self.daemon() {
                     daemon.invalidate_viewport();
                 }
-                budget.remaining = budget.remaining.saturating_sub(frame.vt.len());
+                b.remaining = b.remaining.saturating_sub(frame.vt.len());
                 self.apply_frame(&frame);
             } else {
                 // Keep the reading position anchored while live output appends scrollback.
@@ -1205,7 +1206,8 @@ impl TerminalSession {
             }
             changed = true;
         }
-        if let Backend::Direct(pty) = &mut self.backend
+        if exit
+            && let Backend::Direct(pty) = &mut self.backend
             && let Ok(Some(exit)) = pty.child.try_wait()
             && !matches!(self.status, SessionStatus::Exited(Some(_)))
         {
@@ -1594,21 +1596,6 @@ impl TerminalSession {
     /// Plain text of the visible screen, mainly for tests and copying.
     pub fn contents(&self) -> String {
         self.screen().contents()
-    }
-
-    pub fn render(&self, palette: &Palette, overlay: Overlay<'_>) -> Rendered {
-        let screen = self.screen();
-        let overlay = Overlay {
-            cursor: overlay.cursor && self.alive() && self.scroll == 0,
-            preedit: if self.alive() && self.scroll == 0 {
-                overlay.preedit
-            } else {
-                ""
-            },
-            cursor_style: screen.cursor_style(),
-            ..overlay
-        };
-        render::render(screen, palette, overlay)
     }
 
     pub fn scroll_offset(&self) -> usize {
@@ -2150,19 +2137,17 @@ mod tests {
         }
         term.queued_output.store(corpus.len(), Ordering::Relaxed);
 
-        assert!(
-            term.drain_output_within(&mut DrainBudget { remaining: 0 })
-                .1
-        );
-        let mut first_budget = DrainBudget { remaining: 11 };
-        assert_eq!(term.drain_output_within(&mut first_budget), (true, true));
-        assert_eq!(first_budget.remaining, 0);
+        let mut zero = DrainBudget { remaining: 0 };
+        assert!(term.drain_output_within(&mut zero, true).1);
+        let mut fb = DrainBudget { remaining: 11 };
+        assert_eq!(term.drain_output_within(&mut fb, true), (true, true));
+        assert_eq!(fb.remaining, 0);
         assert_eq!(term.queued_output_bytes(), corpus.len() - 11);
         for _ in 0..corpus.len() {
             if term.queued_output_bytes() == 0 {
                 break;
             }
-            let changed = term.drain_output_within(&mut DrainBudget { remaining: 13 });
+            let changed = term.drain_output_within(&mut DrainBudget { remaining: 13 }, true);
             assert!(changed.0 && changed.1);
         }
         assert_eq!(term.queued_output_bytes(), 0);
@@ -2192,9 +2177,9 @@ mod tests {
         terminals[1].set_visible(false);
 
         let mut budget = DrainBudget::default();
-        let first = terminals[0].drain_output_within(&mut budget);
-        let second = terminals[1].drain_output_within(&mut budget);
-        let third = terminals[2].drain_output_within(&mut budget);
+        let first = terminals[0].drain_output_within(&mut budget, true);
+        let second = terminals[1].drain_output_within(&mut budget, true);
+        let third = terminals[2].drain_output_within(&mut budget, true);
         assert!(first.1 && second.1);
         assert!(third.1);
         assert_eq!(terminals[0].queued_output_bytes(), 4 * 1024);
@@ -2307,7 +2292,7 @@ mod tests {
         grew.vt = "live-112".into();
         event_tx.send(Event::Frame(Box::new(grew))).unwrap();
         let mut budget = DrainBudget::default();
-        let (changed, _) = term.drain_output_within(&mut budget);
+        let (changed, _) = term.drain_output_within(&mut budget, true);
         assert!(changed);
         assert_eq!(term.history_len(), 112);
         assert_eq!(term.scroll_offset(), 52);
@@ -2557,10 +2542,12 @@ mod tests {
             term.screen().cursor_style(),
             retty_vt::CursorStyle::BlinkUnderline
         );
-        let rendered = term.render(
+        let rendered = crate::render::render(
+            term.screen(),
             &Palette::default(),
             Overlay {
                 cursor: true,
+                cursor_style: term.screen().cursor_style(),
                 ..Overlay::default()
             },
         );

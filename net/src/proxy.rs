@@ -559,19 +559,37 @@ fn handle_socks4(
 
 fn read_nul_string(stream: &mut TcpStream, limit: usize) -> io::Result<String> {
     let mut out = Vec::new();
-    let mut b = [0u8; 1];
+    let mut peek_buf = [0u8; 512];
     loop {
-        stream.read_exact(&mut b)?;
-        if b[0] == 0 {
+        let cap = peek_buf
+            .len()
+            .min(limit.saturating_sub(out.len()).saturating_add(1));
+        let n = stream.peek(&mut peek_buf[..cap])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF while reading SOCKS4 field",
+            ));
+        }
+        if let Some(nul) = peek_buf[..n].iter().position(|&b| b == 0) {
+            if out.len() + nul > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SOCKS4 field too long",
+                ));
+            }
+            stream.read_exact(&mut peek_buf[..=nul])?;
+            out.extend_from_slice(&peek_buf[..nul]);
             break;
         }
-        if out.len() >= limit {
+        if out.len() + n > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "SOCKS4 field too long",
             ));
         }
-        out.push(b[0]);
+        stream.read_exact(&mut peek_buf[..n])?;
+        out.extend_from_slice(&peek_buf[..n]);
     }
     String::from_utf8(out).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))
 }
@@ -724,11 +742,13 @@ fn read_http_head(stream: &mut TcpStream, first: Option<u8>) -> io::Result<(Vec<
         buf.push(b);
     }
     let mut chunk = [0u8; 4096];
+    let mut scanned_from = 0usize;
     loop {
-        if let Some(end) = find_header_end(&buf) {
+        if let Some(end) = find_header_end(&buf, scanned_from) {
             let tail = buf.split_off(end);
             return Ok((buf, tail));
         }
+        scanned_from = buf.len().saturating_sub(3);
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -746,10 +766,11 @@ fn read_http_head(stream: &mut TcpStream, first: Option<u8>) -> io::Result<(Vec<
     }
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
+fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
+    buf.get(start..)?
+        .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
+        .map(|pos| start + pos + 4)
 }
 
 fn parse_http_target(target: &str, headers: &[&str]) -> Option<(String, u16, String, String)> {
@@ -917,22 +938,37 @@ fn dial_via_http_connect(
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
-    // Read status line & headers byte-by-byte until `\r\n\r\n` so we never over-read
+    // Peek in chunks and consume only through `\r\n\r\n` so we never over-read
     // any application payload sent immediately after the proxy's `200` response.
     let mut head = Vec::with_capacity(256);
-    let mut b = [0u8; 1];
+    let mut peek_buf = [0u8; 2048];
+    let mut scanned_from = 0usize;
     loop {
-        stream.read_exact(&mut b)?;
-        head.push(b[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            break;
-        }
-        if head.len() >= MAX_HTTP_HEADER_BYTES {
+        let remain = MAX_HTTP_HEADER_BYTES.saturating_sub(head.len());
+        if remain == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "upstream HTTP proxy header too large",
             ));
         }
+        let peek_cap = peek_buf.len().min(remain);
+        let n = stream.peek(&mut peek_buf[..peek_cap])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF reading upstream HTTP proxy response",
+            ));
+        }
+        let prev_len = head.len();
+        head.extend_from_slice(&peek_buf[..n]);
+        if let Some(end) = find_header_end(&head, scanned_from) {
+            let consume = end - prev_len;
+            stream.read_exact(&mut peek_buf[..consume])?;
+            head.truncate(end);
+            break;
+        }
+        stream.read_exact(&mut peek_buf[..n])?;
+        scanned_from = head.len().saturating_sub(3);
     }
     let status_line = std::str::from_utf8(&head)
         .ok()

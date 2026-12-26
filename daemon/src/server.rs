@@ -920,6 +920,18 @@ async fn history_frame(session: Arc<Session>, offset: usize) -> io::Result<crate
     }
 }
 
+/// Keep frame pacing bypassed briefly after keyboard input on default-cadence streams
+/// so echoes are not caught behind a 16 ms sleep when background output arrives first.
+/// Explicitly throttled attachments (`interval > MIN_FRAME_INTERVAL_MS`) keep honoring
+/// their requested cadence, and flow-control credits (`Semaphore::new(2)`) still bound
+/// in-flight frames.
+const INPUT_WINDOW: Duration = Duration::from_millis(30);
+
+fn interactive_echo(interval: &watch::Receiver<Duration>, session: &Session) -> bool {
+    *interval.borrow() <= Duration::from_millis(MIN_FRAME_INTERVAL_MS)
+        && session.in_input_window(INPUT_WINDOW)
+}
+
 async fn send_frames(
     session: Arc<Session>,
     mut interval: watch::Receiver<Duration>,
@@ -928,6 +940,7 @@ async fn send_frames(
 ) -> io::Result<()> {
     let mut visible = Vec::new();
     let mut changes = session.subscribe();
+    let mut input_rx = session.subscribe_input();
     // The first frame reports a fresh process cwd; later frames reuse it (lsof is slow).
     let refreshed = Arc::clone(&session);
     blocking(move || {
@@ -945,24 +958,29 @@ async fn send_frames(
         // A saturated kernel PTY read (>= 1 KiB) is often part of a multi-read TUI
         // redraw without DEC 2026. Briefly coalesce back-to-back burst reads (<= 2 ms)
         // so mid-redraw cursor positions are not shipped as standalone frames; small
-        // interactive keystroke echoes proceed with zero added latency.
-        if session.sync_deadline().is_none() && session.output_burst_saturated() {
+        // interactive keystroke echoes and active input windows proceed with zero delay.
+        if !interactive_echo(&interval, &session)
+            && session.sync_deadline().is_none()
+            && session.output_burst_saturated()
+        {
             let coalesce_until = Instant::now() + Duration::from_millis(2);
             while !session.is_closed()
+                && !interactive_echo(&interval, &session)
                 && session.sync_deadline().is_none()
                 && session.output_burst_saturated()
                 && Instant::now() < coalesce_until
             {
                 tokio::select! {
                     changed = changes.changed() => if changed.is_err() { return Ok(()) },
+                    input = input_rx.changed() => if input.is_ok() && interactive_echo(&interval, &session) { break },
                     _ = sleep_until(coalesce_until) => break,
                 }
             }
         }
-        // Linux has a cheap /proc cwd lookup. On macOS the initial refresh
-        // plus OSC 7 avoids spawning lsof on each update.
+        // Linux has a cheap /proc cwd lookup, throttled to 500 ms on active streams.
+        // On macOS the initial refresh plus OSC 7 avoids spawning lsof on each update.
         #[cfg(target_os = "linux")]
-        session.refresh_cwd();
+        session.refresh_cwd_throttled(Duration::from_millis(500));
         // Keep the credit while the cursor is away. A return wakes us
         // immediately. Both wake paths recheck the current update under
         // the parser lock, including updates started as a timer fired.
@@ -995,17 +1013,26 @@ async fn send_frames(
         if exited {
             return writer.shutdown().await;
         }
-        // Wait for a change, then for the rest of the interval. Interval updates apply at once.
+        // Wait for a change, then for the rest of the interval. Active input windows
+        // and interval updates bypass the remaining pacing sleep.
         loop {
             tokio::select! {
                 changed = changes.changed() => if changed.is_err() { return Ok(()) } else { break },
                 control = interval.changed() => if control.is_err() { return Ok(()) },
             }
         }
+        if interactive_echo(&interval, &session) {
+            continue;
+        }
         loop {
             let wait = *interval.borrow_and_update();
             tokio::select! {
                 _ = sleep_until(sent + wait) => break,
+                input = input_rx.changed() => {
+                    if input.is_ok() && interactive_echo(&interval, &session) {
+                        break;
+                    }
+                }
                 control = interval.changed() => if control.is_err() { return Ok(()) },
             }
         }

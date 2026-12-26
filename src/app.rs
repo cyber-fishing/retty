@@ -188,6 +188,9 @@ pub struct AppState {
     cursor_blink: CursorBlink,
     /// Per-pane live spring tracks for smooth cursor gliding.
     pub(crate) cursor_tracks: std::cell::RefCell<HashMap<usize, CursorTrack>>,
+    /// Per-session memoized `rune::GridRow` caches for incremental terminal rendering.
+    pub(crate) grid_caches: std::cell::RefCell<HashMap<usize, crate::render::GridRenderCache>>,
+    last_exit_check: f64,
     /// Brief visual bell pulse deadline per focused terminal: `(bell_count, until_clock)`.
     pub(crate) bell_flash: HashMap<usize, (u64, f64)>,
     pub pending_paste: Option<PendingPaste>,
@@ -607,6 +610,8 @@ impl AppState {
             ime_reset_shown: std::cell::Cell::new(false),
             cursor_blink: CursorBlink::default(),
             cursor_tracks: std::cell::RefCell::new(HashMap::new()),
+            grid_caches: std::cell::RefCell::new(HashMap::new()),
+            last_exit_check: -1.0,
             bell_flash: HashMap::new(),
             pending_paste: None,
             pending_file_send: None,
@@ -1482,56 +1487,77 @@ impl AppState {
         let terminal_active = self.terminal_active();
         let colors = self.terminal_colors();
         let session_count = self.sessions.len();
-        let mut drain_budget = DrainBudget::default();
         if session_count != 0 {
             self.drain_cursor %= session_count;
-        }
-        for offset in 0..session_count {
-            // Rotate the first consumer so a continuously busy terminal cannot
-            // permanently starve the sessions behind it of the shared budget.
-            let index = (self.drain_cursor + offset) % session_count;
-            let session = &mut self.sessions[index];
-            session.set_palette(colors);
-            let title_rev_before = (session.page_id == self.config.active_page_id)
-                .then(|| session.tab_title_revision());
-            let (session_changed, session_more) = session.drain_output_within(&mut drain_budget);
-            if session_changed {
-                self.reattaching_notify_seed.remove(&session.id);
+            let check_exit = self.last_exit_check < 0.0 || clock - self.last_exit_check >= 0.25;
+            if check_exit {
+                self.last_exit_check = clock;
             }
-            if let Some(before) = title_rev_before
-                && session.tab_title_revision() != before
-            {
-                active_tab_titles_changed = true;
+            let drain_deadline = std::time::Instant::now() + Duration::from_millis(4);
+            for round in 0..64 {
+                let mut drain_budget = DrainBudget::default();
+                let mut round_more = false;
+                for offset in 0..session_count {
+                    // Rotate the first consumer so a continuously busy terminal cannot
+                    // permanently starve the sessions behind it of the shared budget.
+                    let index = (self.drain_cursor + offset) % session_count;
+                    let session = &mut self.sessions[index];
+                    session.set_palette(colors);
+                    let title_rev_before = (session.page_id == self.config.active_page_id)
+                        .then(|| session.tab_title_revision());
+                    let (session_changed, session_more) =
+                        session.drain_output_within(&mut drain_budget, check_exit && round == 0);
+                    if session_changed {
+                        self.reattaching_notify_seed.remove(&session.id);
+                    }
+                    if let Some(before) = title_rev_before
+                        && session.tab_title_revision() != before
+                    {
+                        active_tab_titles_changed = true;
+                    }
+                    session.report_focus(terminal_active && Some(session.id) == focused);
+                    if let Some(delay) = session.sync_delay() {
+                        tx.wake_after(delay);
+                    }
+                    if session_changed
+                        && self.link_hover.as_ref().is_some_and(|h| h.id == session.id)
+                    {
+                        self.link_hover = None;
+                    }
+                    if session_changed
+                        && self.link_miss.is_some_and(|(id, _, _, _)| id == session.id)
+                    {
+                        self.link_miss = None;
+                    }
+                    if session_changed
+                        && let Some(scroll) = self.selection_scroll
+                        && scroll.id == session.id
+                    {
+                        tx.recheck_held_drag(pane_name(scroll.slot));
+                    }
+                    changed |= session_changed;
+                    round_more |= session_more;
+                    // Programs may set the clipboard (OSC 52), as in other terminals.
+                    if let Some(text) = session.take_clipboard()
+                        && self.config.allow_clipboard
+                        && !text.is_empty()
+                    {
+                        tx.copy(text);
+                        self.acknowledge(tr!("terminal.copied"));
+                    }
+                }
+                self.drain_cursor = (self.drain_cursor + 1) % session_count;
+                more = round_more;
+                if !round_more || std::time::Instant::now() >= drain_deadline {
+                    break;
+                }
             }
-            session.report_focus(terminal_active && Some(session.id) == focused);
-            if let Some(delay) = session.sync_delay() {
-                tx.wake_after(delay);
+            if self.grid_caches.borrow().len() > session_count {
+                let ids: HashSet<usize> = self.sessions.iter().map(|s| s.id).collect();
+                self.grid_caches
+                    .borrow_mut()
+                    .retain(|id, _| ids.contains(id));
             }
-            if session_changed && self.link_hover.as_ref().is_some_and(|h| h.id == session.id) {
-                self.link_hover = None;
-            }
-            if session_changed && self.link_miss.is_some_and(|(id, _, _, _)| id == session.id) {
-                self.link_miss = None;
-            }
-            if session_changed
-                && let Some(scroll) = self.selection_scroll
-                && scroll.id == session.id
-            {
-                tx.recheck_held_drag(pane_name(scroll.slot));
-            }
-            changed |= session_changed;
-            more |= session_more;
-            // Programs may set the clipboard (OSC 52), as in other terminals.
-            if let Some(text) = session.take_clipboard()
-                && self.config.allow_clipboard
-                && !text.is_empty()
-            {
-                tx.copy(text);
-                self.acknowledge(tr!("terminal.copied"));
-            }
-        }
-        if session_count != 0 {
-            self.drain_cursor = (self.drain_cursor + 1) % session_count;
         }
         if let Some(hit) = &mut self.link_hover
             && let Some(until) = hit.flash_until
@@ -1606,7 +1632,7 @@ impl AppState {
             changed = true;
         }
         if more {
-            tx.wake_after(Duration::from_millis(8));
+            tx.wake_after(Duration::from_millis(1));
         }
         if let Some(id) = self.focused_id()
             && let Some(bells) = self.session(id).map(TerminalSession::bell_count)

@@ -7,7 +7,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthChar as _;
 
 use crate::capture::{BasicFormattedCaptureRange, BasicFormattedCaptureState, row_wrapped};
-use crate::cell::{Attrs, Cell, Color};
+use crate::cell::{Attrs, CONTENT_BYTES, Cell, Color};
 use crate::screen::{CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen};
 
 fn push_u8(buf: &mut String, n: u8) {
@@ -150,7 +150,20 @@ fn push_cup(buf: &mut String, row: u16, col: u16) {
 }
 
 fn would_extend_grapheme(prev: &str, next: char) -> bool {
-    let mut candidate = String::with_capacity(prev.len() + next.len_utf8());
+    if prev.is_ascii() && next.is_ascii() {
+        return false;
+    }
+    let needed = prev.len() + next.len_utf8();
+    let mut stack = [0u8; CONTENT_BYTES + 8];
+    if needed <= stack.len() {
+        stack[..prev.len()].copy_from_slice(prev.as_bytes());
+        next.encode_utf8(&mut stack[prev.len()..]);
+        if let Ok(candidate) = std::str::from_utf8(&stack[..needed]) {
+            let mut graphemes = candidate.graphemes(true);
+            return graphemes.next().is_some() && graphemes.next().is_none();
+        }
+    }
+    let mut candidate = String::with_capacity(needed);
     candidate.push_str(prev);
     candidate.push(next);
     let mut graphemes = candidate.graphemes(true);
@@ -210,12 +223,12 @@ pub(crate) fn write_row_formatted_basic(
 
 impl Screen {
     fn needs_grapheme_cluster_for_replay(&self) -> bool {
-        let (rows, cols) = self.size();
-        for row in 0..rows.get() {
-            for col in 0..cols.get() {
-                if self
-                    .cell(row, col)
-                    .is_some_and(|c| c.needs_grapheme_cluster(cols.get()))
+        let cols = self.size().1.get();
+        for row in self.visible_alac_rows() {
+            for col in 0..row.len() {
+                let alac = &row[Column(col)];
+                if alac.zerowidth().is_some_and(|z| !z.is_empty())
+                    && Cell::from_alac(alac).needs_grapheme_cluster(cols)
                 {
                     return true;
                 }

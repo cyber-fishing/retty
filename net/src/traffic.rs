@@ -94,13 +94,17 @@ impl TrafficErrorKind {
     }
 }
 
+#[repr(align(64))]
+#[derive(Debug)]
+struct CachePadded<T>(T);
+
 /// Shared lock-free atomic counter bank for one data-plane component.
 #[derive(Debug)]
 pub struct TrafficCounters {
     source: TrafficSource,
     epoch: Instant,
-    tx_bytes: AtomicU64,
-    rx_bytes: AtomicU64,
+    tx_bytes: CachePadded<AtomicU64>,
+    rx_bytes: CachePadded<AtomicU64>,
     active_conns: AtomicU64,
     total_conns: AtomicU64,
     failed_conns: AtomicU64,
@@ -114,8 +118,8 @@ impl TrafficCounters {
         Arc::new(Self {
             source,
             epoch: Instant::now(),
-            tx_bytes: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
+            tx_bytes: CachePadded(AtomicU64::new(0)),
+            rx_bytes: CachePadded(AtomicU64::new(0)),
             active_conns: AtomicU64::new(0),
             total_conns: AtomicU64::new(0),
             failed_conns: AtomicU64::new(0),
@@ -141,15 +145,23 @@ impl TrafficCounters {
 
     pub fn record_tx(&self, bytes: u64) {
         if bytes > 0 {
-            self.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.tx_bytes.0.fetch_add(bytes, Ordering::Relaxed);
             self.touch_activity();
         }
     }
 
     pub fn record_rx(&self, bytes: u64) {
         if bytes > 0 {
-            self.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.rx_bytes.0.fetch_add(bytes, Ordering::Relaxed);
             self.touch_activity();
+        }
+    }
+
+    fn record_bytes_quiet(&self, bytes: u64, is_tx: bool) {
+        if is_tx {
+            self.tx_bytes.0.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.rx_bytes.0.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -174,8 +186,8 @@ impl TrafficCounters {
         };
         TrafficSnapshot {
             source: self.source,
-            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
-            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            tx_bytes: self.tx_bytes.0.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.0.load(Ordering::Relaxed),
             active_conns: self.active_conns.load(Ordering::Relaxed),
             total_conns: self.total_conns.load(Ordering::Relaxed),
             failed_conns: self.failed_conns.load(Ordering::Relaxed),
@@ -301,23 +313,43 @@ pub fn copy_counted<R: Read + ?Sized, W: Write + ?Sized>(
 ) -> io::Result<u64> {
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0u64;
+    let mut chunks = 0u64;
+    let mut dirty_activity = false;
     loop {
         match reader.read(&mut buf) {
-            Ok(0) => return Ok(total),
+            Ok(0) => {
+                if dirty_activity && let Some(c) = counters {
+                    c.touch_activity();
+                }
+                return Ok(total);
+            }
             Ok(n) => {
-                writer.write_all(&buf[..n])?;
+                if let Err(err) = writer.write_all(&buf[..n]) {
+                    if dirty_activity && let Some(c) = counters {
+                        c.touch_activity();
+                    }
+                    return Err(err);
+                }
                 let added = n as u64;
                 total = total.saturating_add(added);
                 if let Some(c) = counters {
-                    if is_tx {
-                        c.record_tx(added);
+                    c.record_bytes_quiet(added, is_tx);
+                    if chunks == 0 || chunks.is_multiple_of(16) {
+                        c.touch_activity();
+                        dirty_activity = false;
                     } else {
-                        c.record_rx(added);
+                        dirty_activity = true;
                     }
+                    chunks += 1;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                if dirty_activity && let Some(c) = counters {
+                    c.touch_activity();
+                }
+                return Err(err);
+            }
         }
     }
 }

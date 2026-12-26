@@ -10,10 +10,12 @@ pub const NERD_FONT: &str = "JetBrainsMonoNL Nerd Font Mono";
 pub const UI_FONT: &str = "Manrope";
 pub const SYSTEM_UI: &str = "system-ui";
 pub const SYSTEM_MONO: &str = "ui-monospace";
-pub const FACES: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMonoNLNerdFontMono-Bold.ttf"),
-];
+pub const UI_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Manrope.ttf");
+pub const MONO_REGULAR_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf");
+pub const MONO_BOLD_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/JetBrainsMonoNLNerdFontMono-Bold.ttf");
+pub const FACES: &[&[u8]] = &[MONO_REGULAR_BYTES, MONO_BOLD_BYTES];
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -116,7 +118,7 @@ impl Fonts {
 
     pub fn apply(&self, tx: &mut Tx, first: bool) {
         if first {
-            tx.add_static_font(include_bytes!("../assets/fonts/Manrope.ttf"));
+            tx.add_static_font(UI_FONT_BYTES);
             for face in FACES {
                 tx.add_static_font(face);
             }

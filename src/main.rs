@@ -100,10 +100,19 @@ fn app(spec: AppSpec<AppState>) -> App<AppState> {
         })
 }
 
-fn init() -> AppState {
-    if rune::tooling::headless_run().is_some()
-        || std::env::args_os().any(|arg| arg == "--snap" || arg == "--scene")
+fn is_headless_run() -> bool {
+    #[cfg(any(test, feature = "tooling"))]
     {
+        rune::tooling::headless_run().is_some()
+    }
+    #[cfg(not(any(test, feature = "tooling")))]
+    {
+        false
+    }
+}
+
+fn init() -> AppState {
+    if is_headless_run() || std::env::args_os().any(|arg| arg == "--snap" || arg == "--scene") {
         // Previews must never reconnect a real remote host or mutate the workspace.
         let mut state = AppState::with_config(config::AppConfig::default());
         state.ensure_terminal();
@@ -291,9 +300,7 @@ fn main() {
     }
     let mut application = app(spec());
     // Test runtimes and screenshot scenes must never register a system icon, overlay, or audio.
-    if rune::tooling::headless_run().is_none()
-        && !std::env::args_os().any(|a| a == "--scene" || a == "--snap")
-    {
+    if !is_headless_run() && !std::env::args_os().any(|a| a == "--scene" || a == "--snap") {
         for item in menu::build_items(crate::i18n::Language::System) {
             application = application.menu_item(item);
         }

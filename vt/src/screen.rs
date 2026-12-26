@@ -698,6 +698,116 @@ impl Screen {
         ))
     }
 
+    /// Fast FNV-1a content+style fingerprint of visible `row` (honoring scrollback offset).
+    #[must_use]
+    pub fn visible_row_hash(&self, row: u16) -> u64 {
+        #[inline]
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        #[inline]
+        fn mix_color(h: &mut u64, color: alacritty_terminal::vte::ansi::Color) {
+            use alacritty_terminal::vte::ansi::Color as C;
+            match color {
+                C::Named(n) => mix(h, 0x100 | u64::from(n as u16)),
+                C::Indexed(i) => mix(h, 0x200 | u64::from(i)),
+                C::Spec(rgb) => {
+                    mix(
+                        h,
+                        0x1_000_000
+                            | (u64::from(rgb.r) << 16)
+                            | (u64::from(rgb.g) << 8)
+                            | u64::from(rgb.b),
+                    );
+                }
+            }
+        }
+        let Some(line) = self.visible_line(row) else {
+            return 0;
+        };
+        let grid_row = &self.term.grid()[line];
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        mix(&mut h, u64::from(row_wrapped(grid_row)));
+        mix(&mut h, grid_row.len() as u64);
+        for c in 0..grid_row.len() {
+            let cell = &grid_row[Column(c)];
+            mix(&mut h, u64::from(cell.c as u32));
+            mix(&mut h, u64::from(cell.flags.bits()));
+            mix_color(&mut h, cell.fg);
+            mix_color(&mut h, cell.bg);
+            if let Some(extra) = cell.zerowidth() {
+                mix(&mut h, extra.len() as u64);
+                for &zw in extra {
+                    mix(&mut h, u64::from(zw as u32));
+                }
+            }
+        }
+        h
+    }
+
+    /// Returns `true` if any visible cell carries an OSC 8 hyperlink attachment.
+    #[must_use]
+    pub fn has_visible_hyperlinks(&self) -> bool {
+        let cols = self.term.columns();
+        for row in self.visible_alac_rows() {
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if !cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                    && cell.hyperlink().is_some()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Collects contiguous visible OSC 8 hyperlink runs as `(row, start, end, id)`.
+    #[must_use]
+    pub fn visible_hyperlink_runs(&self, max_spans: usize) -> Vec<(u16, u16, u16, u32)> {
+        let mut runs = Vec::new();
+        let cols = self.term.columns();
+        'rows: for (row_idx, row) in self.visible_alac_rows().enumerate() {
+            let mut col = 0usize;
+            while col < cols {
+                let cell = &row[Column(col)];
+                let id = if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                    0
+                } else {
+                    cell.hyperlink()
+                        .and_then(|link| link.id().parse::<u32>().ok())
+                        .unwrap_or(0)
+                };
+                if id == 0 {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                col += 1;
+                while col < cols {
+                    let next = &row[Column(col)];
+                    let next_id = if next.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                        0
+                    } else {
+                        next.hyperlink()
+                            .and_then(|link| link.id().parse::<u32>().ok())
+                            .unwrap_or(0)
+                    };
+                    if next_id != id {
+                        break;
+                    }
+                    col += 1;
+                }
+                runs.push((row_idx as u16, start as u16, col as u16, id));
+                if runs.len() == max_spans {
+                    break 'rows;
+                }
+            }
+        }
+        runs
+    }
+
     /// Set opaque application-owned OSC 8 hyperlink ID applied to newly written cells (`0` clears).
     pub fn set_active_hyperlink(&mut self, id: u32) {
         self.active_hyperlink = id;

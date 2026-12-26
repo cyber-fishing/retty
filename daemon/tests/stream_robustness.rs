@@ -78,6 +78,8 @@ impl Callbacks for Events {
         self.log.push(Event::OscCancelled);
     }
 
+    const CAPTURE_SCROLL_ROWS: bool = true;
+
     fn on_scroll(&mut self, contents: retty_vt::capture::RowContents<'_>, alternate_screen: bool) {
         let mut row = String::new();
         let mut state = retty_vt::capture::BasicFormattedCaptureState::default();

@@ -109,7 +109,28 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         wide_letter_spacing: state.wide_letter_spacing(),
         cell_width: state.cell_width,
     };
-    let rendered = session.render(&ui.terminal, overlay);
+    let font = terminal_font(state);
+    let effective_overlay = Overlay {
+        cursor: overlay.cursor && session.alive() && session.scroll_offset() == 0,
+        preedit: if session.alive() && session.scroll_offset() == 0 {
+            overlay.preedit
+        } else {
+            ""
+        },
+        cursor_style: session.screen().cursor_style(),
+        ..overlay
+    };
+    let rendered = {
+        let mut caches = state.grid_caches.borrow_mut();
+        let cache = caches.entry(id).or_default();
+        crate::render::render_grid(
+            session.screen(),
+            &ui.terminal,
+            font,
+            effective_overlay,
+            cache,
+        )
+    };
     let composing = rendered.preedit_caret.is_some();
     let (cursor_row, cursor_col) = rendered
         .preedit_caret
@@ -199,9 +220,13 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
 
     // Zero-height rows that take no space: two measure ASCII and CJK cell advances so wide
     // glyphs stay pinned to 2× cell_width, and the third anchors the IME candidate window.
+    const CELL_PROBE_TEXT: &str = "MMMMMMMMMMMMMMMMMMMM";
+    const WIDE_PROBE_TEXT: &str = "中中中中中中中中中中中中中中中中中中中中";
+    debug_assert_eq!(CELL_PROBE_TEXT.len(), PROBE_CELLS);
+    debug_assert_eq!(WIDE_PROBE_TEXT.chars().count(), PROBE_CELLS);
     let probe = row().key(format!("cell-probe-{slot}")).h(0.0).child(
-        text("M".repeat(PROBE_CELLS))
-            .font(terminal_font(state))
+        text(CELL_PROBE_TEXT)
+            .font(font)
             .nowrap()
             .color(rune::Color::srgba(0))
             .on_layout(|s: &mut AppState, rect| {
@@ -209,8 +234,8 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
             }),
     );
     let wide_probe = row().key(format!("wide-probe-{slot}")).h(0.0).child(
-        text("中".repeat(PROBE_CELLS))
-            .font(terminal_font(state))
+        text(WIDE_PROBE_TEXT)
+            .font(font)
             .nowrap()
             .color(rune::Color::srgba(0))
             .on_layout(|s: &mut AppState, rect| {
@@ -274,27 +299,14 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
         .child(probe)
         .child(wide_probe)
         .child(row().h(0.0).child(caret));
-    let blank = rendered.text.trim().is_empty();
-    if !blank || session.alive() {
-        let (rows, cols) = session.screen().size();
+    if !rendered.blank || session.alive() {
+        let (_, cols) = session.screen().size();
         let mut output = col()
             .motion(Spring::NONE)
             .w_full()
             .min_h(0.0)
             .shrink()
             .clip_rounded(0.0);
-        if !rendered.backgrounds.is_empty() {
-            output = output.child(
-                rune::canvas(rendered.background_shape(cell, line_height))
-                    .key(format!("terminal-background-{slot}"))
-                    .motion(Spring::NONE)
-                    .absolute(0.0, 0.0)
-                    .size(
-                        f32::from(cols.get()) * cell,
-                        f32::from(rows.get()) * line_height,
-                    ),
-            );
-        }
         if let Some((shape, target, rect_live, op_live)) = animated_cursor {
             let is_block = shape == crate::render::CursorShape::Block;
             output = output.child(
@@ -322,27 +334,22 @@ fn grid(ui: &Ui, state: &AppState, slot: usize, id: usize) -> El {
                     ),
             );
         }
-        body = body.child(
-            output.child(
-                text(rendered.text)
-                    .key(format!("terminal-output-{slot}"))
-                    .motion(Spring::NONE)
-                    .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
-                        if s.ime_owns_pointer(id, tx) {
-                            return;
-                        }
-                        s.focus_slot(slot);
-                        tx.focus(crate::app::pane_name(slot), false);
-                        s.open_command_menu(id, press.x, press.y);
-                    })
-                    .spans(rendered.spans)
-                    .span_styles(rendered.span_styles)
-                    .text_decorations(rendered.decorations)
-                    .font(terminal_font(state))
-                    .nowrap()
-                    .color(ui.foreground),
-            ),
-        );
+        let mut grid_el = rune::grid(cols.get(), cell, line_height, rendered.rows)
+            .key(format!("terminal-output-{slot}"))
+            .motion(Spring::NONE)
+            .color(ui.foreground)
+            .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
+                if s.ime_owns_pointer(id, tx) {
+                    return;
+                }
+                s.focus_slot(slot);
+                tx.focus(crate::app::pane_name(slot), false);
+                s.open_command_menu(id, press.x, press.y);
+            });
+        if !composing && let Some(cursor) = rendered.cursor {
+            grid_el = grid_el.grid_caret(cursor.col, cursor.row);
+        }
+        body = body.child(output.child(grid_el));
     }
     #[cfg(unix)]
     {

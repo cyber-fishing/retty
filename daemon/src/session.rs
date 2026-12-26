@@ -6,7 +6,7 @@ use nix::unistd::Pid;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -117,6 +117,14 @@ pub(crate) struct Session {
     readers_waiting: AtomicUsize,
     /// Size of the most recent PTY read, used to coalesce multi-read TUI redraw bursts.
     last_read_bytes: AtomicUsize,
+    /// Monotonic timestamp (ms + 1; 0 = never) of the most recent `input()` write, so
+    /// `send_frames` skips pacing sleep during a brief interactive echo window.
+    last_input_ms: AtomicU64,
+    input_epoch: watch::Sender<u64>,
+    /// Monotonic baseline shared by interactive echo windows and Linux `/proc` cwd polling.
+    spawn_epoch: Instant,
+    #[cfg(target_os = "linux")]
+    last_cwd_refresh_ms: AtomicU64,
     network: Mutex<Option<crate::net_driver::ActiveSessionNetwork>>,
     changed: watch::Sender<()>,
 }
@@ -247,6 +255,11 @@ impl Session {
             closed: AtomicBool::new(false),
             readers_waiting: AtomicUsize::new(0),
             last_read_bytes: AtomicUsize::new(0),
+            last_input_ms: AtomicU64::new(0),
+            input_epoch: watch::Sender::new(0),
+            spawn_epoch: Instant::now(),
+            #[cfg(target_os = "linux")]
+            last_cwd_refresh_ms: AtomicU64::new(0),
             network: Mutex::new(active_network),
             changed: watch::Sender::new(()),
         });
@@ -358,6 +371,29 @@ impl Session {
         self.last_read_bytes.load(Ordering::Acquire) >= 1024
     }
 
+    fn monotonic_ms(&self) -> u64 {
+        self.spawn_epoch
+            .elapsed()
+            .as_millis()
+            .min((u64::MAX - 1) as u128) as u64
+    }
+
+    pub(crate) fn subscribe_input(&self) -> watch::Receiver<u64> {
+        self.input_epoch.subscribe()
+    }
+
+    pub(crate) fn in_input_window(&self, window: Duration) -> bool {
+        let last = self.last_input_ms.load(Ordering::Acquire);
+        if last == 0 {
+            return false;
+        }
+        self.monotonic_ms().saturating_sub(last - 1) < window.as_millis() as u64
+    }
+
+    fn is_running(&self) -> bool {
+        self.term().info.status == Status::Running
+    }
+
     pub(crate) fn info(&self) -> SessionInfo {
         self.term().info()
     }
@@ -375,6 +411,23 @@ impl Session {
         if let Some(cwd) = process_cwd(pid) {
             self.term().process_cwd = Some(cwd);
         }
+        #[cfg(target_os = "linux")]
+        {
+            let ms = self.monotonic_ms();
+            self.last_cwd_refresh_ms
+                .store(ms.saturating_add(1), Ordering::Release);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refresh_cwd_throttled(&self, min_interval: Duration) {
+        let last = self.last_cwd_refresh_ms.load(Ordering::Acquire);
+        if last != 0
+            && self.monotonic_ms().saturating_sub(last - 1) < min_interval.as_millis() as u64
+        {
+            return;
+        }
+        self.refresh_cwd();
     }
 
     pub(crate) fn is_reaped(&self) -> bool {
@@ -507,7 +560,7 @@ impl Session {
     }
 
     pub(crate) fn input(&self, bytes: &[u8]) -> io::Result<()> {
-        if self.info().status != Status::Running {
+        if !self.is_running() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "session has exited",
@@ -515,7 +568,11 @@ impl Session {
         }
         let mut writer = lock(&self.writer);
         writer.write_all(bytes)?;
-        writer.flush()
+        writer.flush()?;
+        let stamp = self.monotonic_ms().saturating_add(1);
+        self.last_input_ms.store(stamp, Ordering::Release);
+        self.input_epoch.send_modify(|v| *v = v.wrapping_add(1));
+        Ok(())
     }
 
     pub(crate) fn resize(&self, size: Size) -> io::Result<()> {

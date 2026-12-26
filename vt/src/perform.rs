@@ -19,6 +19,11 @@ use crate::screen::{CursorStyle, Screen, sanitize_grid_wide_chars, sanitize_row_
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/= \t\r\n";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
 
+enum Evicted {
+    Count(usize),
+    Rows(Vec<Row<AlacCell>>),
+}
+
 pub(crate) struct WrappedScreen<CB: Callbacks> {
     pub(crate) screen: Screen,
     pub(crate) callbacks: CB,
@@ -47,9 +52,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             .resize_term_preserving_bottom_blanks(new_rows, new_cols);
         self.screen.scroll_regions = [(0, rows.get() - 1); 2];
 
-        for row in &evicted {
-            self.callbacks.on_scroll(RowContents(row), alt);
-        }
+        self.emit_evicted(evicted, alt);
     }
 
     fn capture_resize_evictions(
@@ -58,7 +61,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         old_cols: usize,
         new_rows: usize,
         new_cols: usize,
-    ) -> Vec<Row<AlacCell>> {
+    ) -> Evicted {
         let grid = self.screen.term.grid();
         let history = grid.history_size();
         let cap = self.screen.scrollback_capacity();
@@ -67,35 +70,38 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             let cursor_line = grid.cursor.point.line.0.max(0) as usize;
             let required_scroll = (cursor_line + 1).saturating_sub(new_rows);
             let evicted = (history + required_scroll).saturating_sub(cap);
-            return self.clone_top_rows(evicted);
+            return self.capture_top_evictions(evicted);
         }
 
-        Vec::new()
+        Evicted::Count(0)
     }
 
-    fn clone_top_rows(&self, count: usize) -> Vec<Row<AlacCell>> {
+    fn capture_top_evictions(&self, count: usize) -> Evicted {
         if count == 0 {
-            return Vec::new();
+            return Evicted::Count(0);
         }
         let grid = self.screen.term.grid();
-        let history = grid.history_size() as i32;
         let max_lines = grid.total_lines();
         let n = count.min(max_lines);
+        if !CB::CAPTURE_SCROLL_ROWS {
+            return Evicted::Count(n);
+        }
+        let history = grid.history_size() as i32;
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             rows.push(grid[Line(-history + i as i32)].clone());
         }
-        rows
+        Evicted::Rows(rows)
     }
 
     fn active_scroll_region(&self) -> (u16, u16) {
         self.screen.scroll_regions[usize::from(self.screen.alternate_screen())]
     }
 
-    fn capture_scroll_up_evictions(&self, lines: usize) -> Vec<Row<AlacCell>> {
+    fn capture_scroll_up_evictions(&self, lines: usize) -> Evicted {
         let (top, bottom) = self.active_scroll_region();
         if top != 0 || lines == 0 {
-            return Vec::new();
+            return Evicted::Count(0);
         }
         let region_height = usize::from(bottom - top) + 1;
         let actual = lines.min(region_height);
@@ -103,12 +109,23 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let cap = self.screen.scrollback_capacity();
         let free = cap.saturating_sub(history);
         let evicted = actual.saturating_sub(free);
-        self.clone_top_rows(evicted)
+        self.capture_top_evictions(evicted)
     }
 
-    fn emit_evicted(&mut self, evicted: &[Row<AlacCell>], alt: bool) {
-        for row in evicted {
-            self.callbacks.on_scroll(RowContents(row), alt);
+    fn emit_evicted(&mut self, evicted: Evicted, alt: bool) {
+        match evicted {
+            Evicted::Count(0) => {}
+            Evicted::Count(n) => {
+                let empty = Row::new(1);
+                for _ in 0..n {
+                    self.callbacks.on_scroll(RowContents(&empty), alt);
+                }
+            }
+            Evicted::Rows(rows) => {
+                for row in &rows {
+                    self.callbacks.on_scroll(RowContents(row), alt);
+                }
+            }
         }
     }
 
@@ -121,11 +138,11 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let evicted = if top == 0 && cursor_line == bottom {
             self.capture_scroll_up_evictions(1)
         } else {
-            Vec::new()
+            Evicted::Count(0)
         };
         self.screen.term.linefeed();
         self.screen.clamp_display_offset();
-        self.emit_evicted(&evicted, alt);
+        self.emit_evicted(evicted, alt);
     }
 
     fn do_scroll_up(&mut self, lines: usize) {
@@ -135,7 +152,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let evicted = self.capture_scroll_up_evictions(lines);
         self.screen.term.scroll_up(lines);
         self.screen.clamp_display_offset();
-        self.emit_evicted(&evicted, alt);
+        self.emit_evicted(evicted, alt);
     }
 
     fn do_delete_lines(&mut self, lines: usize) {
@@ -149,7 +166,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             let max_lines = usize::from(bottom) + 1;
             self.capture_scroll_up_evictions(lines.min(max_lines))
         } else {
-            Vec::new()
+            Evicted::Count(0)
         };
         self.screen.term.delete_lines(lines);
         if in_region {
@@ -157,7 +174,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             self.screen.term.grid_mut().cursor.point.column = Column(0);
         }
         self.screen.clamp_display_offset();
-        self.emit_evicted(&evicted, alt);
+        self.emit_evicted(evicted, alt);
     }
 
     fn move_cursor_up(&mut self, lines: u16, carriage_return: bool) {
@@ -256,6 +273,53 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         self.screen.has_saved_cursor = false;
         self.callbacks.clear_display(false);
         self.callbacks.clear_display(true);
+    }
+
+    fn do_soft_reset(&mut self) {
+        // DECSTR (CSI ! p): reset input/mouse/cursor/SGR modes without clearing the screen,
+        // scrollback history, or exiting the alternate screen buffer.
+        self.screen.term.unset_mode(Mode::Named(NamedMode::Insert));
+        for mode in [
+            NamedPrivateMode::Origin,
+            NamedPrivateMode::CursorKeys,
+            NamedPrivateMode::BracketedPaste,
+            NamedPrivateMode::ReportFocusInOut,
+            NamedPrivateMode::ReportMouseClicks,
+            NamedPrivateMode::ReportCellMouseMotion,
+            NamedPrivateMode::ReportAllMouseMotion,
+            NamedPrivateMode::Utf8Mouse,
+            NamedPrivateMode::SgrMouse,
+        ] {
+            set_named_private(&mut self.screen, mode, false);
+        }
+        self.screen.term.unset_keypad_application_mode();
+        for mode in [
+            NamedPrivateMode::ShowCursor,
+            NamedPrivateMode::LineWrap,
+            NamedPrivateMode::AlternateScroll,
+        ] {
+            set_named_private(&mut self.screen, mode, true);
+        }
+        self.screen.mouse_press_mode = false;
+        self.screen.report_color_scheme = false;
+        self.screen.grapheme_cluster = false;
+        self.screen.set_active_hyperlink(0);
+        self.screen.set_alac_cursor_style(CursorStyle::Default);
+        self.screen.last_char = None;
+        let slot = usize::from(self.screen.alternate_screen());
+        self.screen.keyboard[slot] = Default::default();
+        self.screen.term.terminal_attribute(Attr::Reset);
+        let (rows, _) = self.screen.size();
+        self.screen.scroll_regions[slot] = (0, rows.get() - 1);
+        self.screen.term.set_scrolling_region(1, None);
+        let grid = self.screen.term.grid_mut();
+        grid.cursor.input_needs_wrap = false;
+        grid.saved_cursor = alacritty_terminal::grid::Cursor::default();
+        self.screen.has_saved_cursor = false;
+        self.screen
+            .term
+            .configure_charset(CharsetIndex::G0, StandardCharset::Ascii);
+        self.screen.term.set_active_charset(CharsetIndex::G0);
     }
 
     fn enter_alt_1049(&mut self) {
@@ -380,6 +444,9 @@ impl<CB: Callbacks> WrappedScreen<CB> {
             base_col -= 1;
         }
         let base_cell = &grid[line][Column(base_col)];
+        if c.is_ascii() && base_cell.c.is_ascii() && base_cell.zerowidth().is_none() {
+            return false;
+        }
         if !cell_has_visible_content(base_cell) || !cell_extends_grapheme(base_cell, c) {
             return false;
         }
@@ -424,11 +491,11 @@ impl<CB: Callbacks> WrappedScreen<CB> {
                 let evicted = if top == 0 && cursor_line == bottom {
                     self.capture_scroll_up_evictions(1)
                 } else {
-                    Vec::new()
+                    Evicted::Count(0)
                 };
                 self.screen.term.linefeed();
                 self.screen.clamp_display_offset();
-                self.emit_evicted(&evicted, alt);
+                self.emit_evicted(evicted, alt);
 
                 let new_line = self.screen.term.grid().cursor.point.line;
                 let autowrap = self.screen.autowrap();
@@ -549,7 +616,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         let evicted = if will_scroll {
             self.capture_scroll_up_evictions(1)
         } else {
-            Vec::new()
+            Evicted::Count(0)
         };
 
         // Clean wide-char partner cells (including hyperlinks) before overwriting.
@@ -591,7 +658,7 @@ impl<CB: Callbacks> WrappedScreen<CB> {
         }
 
         self.screen.last_char = Some(c);
-        self.emit_evicted(&evicted, alt);
+        self.emit_evicted(evicted, alt);
     }
 
     fn apply_sgr(&mut self, params: &Params) {
@@ -1242,6 +1309,10 @@ impl<CB: Callbacks> Perform for WrappedScreen<CB> {
                     };
                     self.screen.set_alac_cursor_style(style);
                 }
+                _ => unhandled(self),
+            },
+            [b'!'] => match c {
+                'p' => self.do_soft_reset(),
                 _ => unhandled(self),
             },
             [b'?'] => match c {

@@ -283,3 +283,42 @@ fn osc52_ignores_empty_payload_and_allows_ascii_whitespace() {
     p.process(b"\x1b]52;c;aGVs\r\n bG8=\x07");
     assert_eq!(p.callbacks().0, vec![b"aGVs bG8=".to_vec()]);
 }
+
+#[test]
+fn decstr_soft_reset_clears_mouse_and_input_modes_without_erasing_screen() {
+    use retty_vt::{MouseProtocolEncoding, MouseProtocolMode};
+
+    let mut p = parser(6, 24, 10);
+    p.process(
+        b"prompt$ \x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[?25l\x1b[?1h\x1b[>1u\x1b[31m",
+    );
+    assert_eq!(
+        p.screen().mouse_protocol_mode(),
+        MouseProtocolMode::AnyMotion
+    );
+    assert_eq!(
+        p.screen().mouse_protocol_encoding(),
+        MouseProtocolEncoding::Sgr
+    );
+    assert!(p.screen().bracketed_paste());
+    assert!(p.screen().report_focus());
+    assert!(p.screen().hide_cursor());
+    assert!(p.screen().application_cursor());
+    assert_ne!(p.screen().keyboard_flags(), 0);
+    assert_ne!(p.screen().fgcolor(), Color::Default);
+
+    // DECSTR soft reset clears leaked mouse/input modes while preserving visible output.
+    p.process(b"\x1b[!p");
+    assert!(p.screen().contents().contains("prompt$"));
+    assert_eq!(p.screen().mouse_protocol_mode(), MouseProtocolMode::None);
+    assert_eq!(
+        p.screen().mouse_protocol_encoding(),
+        MouseProtocolEncoding::Default
+    );
+    assert!(!p.screen().bracketed_paste());
+    assert!(!p.screen().report_focus());
+    assert!(!p.screen().hide_cursor());
+    assert!(!p.screen().application_cursor());
+    assert_eq!(p.screen().keyboard_flags(), 0);
+    assert_eq!(p.screen().fgcolor(), Color::Default);
+}

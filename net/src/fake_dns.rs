@@ -11,7 +11,7 @@
 //! upstream SOCKS5 reverse tunnel with `ATYP=DOMAINNAME`, so DNS resolution and
 //! IPv6/IPv4 address selection always happen inside the desktop's shared network.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -133,7 +133,9 @@ pub struct FakeDnsPool {
     next_offset: u32,
     domain_to_slot: HashMap<String, u32>,
     slot_to_domain: HashMap<u32, String>,
-    lru_order: VecDeque<u32>,
+    lru_links: HashMap<u32, (Option<u32>, Option<u32>)>,
+    lru_head: Option<u32>,
+    lru_tail: Option<u32>,
 }
 
 impl Default for FakeDnsPool {
@@ -155,7 +157,9 @@ impl FakeDnsPool {
             next_offset: 0,
             domain_to_slot: HashMap::with_capacity(cap.min(256)),
             slot_to_domain: HashMap::with_capacity(cap.min(256)),
-            lru_order: VecDeque::with_capacity(cap.min(256)),
+            lru_links: HashMap::with_capacity(cap.min(256)),
+            lru_head: None,
+            lru_tail: None,
         }
     }
 
@@ -188,7 +192,7 @@ impl FakeDnsPool {
 
         let slot = if self.slot_to_domain.len() >= self.capacity {
             // Reuse the least-recently-used slot cleanly (evicts paired v4 + v6 atomically).
-            let evicted = self.lru_order.pop_front()?;
+            let evicted = self.pop_front()?;
             if let Some(old_domain) = self.slot_to_domain.remove(&evicted) {
                 self.domain_to_slot.remove(&old_domain);
             }
@@ -199,7 +203,7 @@ impl FakeDnsPool {
 
         self.domain_to_slot.insert(norm.clone(), slot);
         self.slot_to_domain.insert(slot, norm);
-        self.lru_order.push_back(slot);
+        self.push_back(slot);
         Some(slot)
     }
 
@@ -293,11 +297,58 @@ impl FakeDnsPool {
         None
     }
 
-    fn touch(&mut self, slot: u32) {
-        if let Some(pos) = self.lru_order.iter().position(|&v| v == slot) {
-            self.lru_order.remove(pos);
-            self.lru_order.push_back(slot);
+    fn pop_front(&mut self) -> Option<u32> {
+        let head = self.lru_head?;
+        let (_, next) = self.lru_links.remove(&head).unwrap_or((None, None));
+        self.lru_head = next;
+        match next {
+            Some(n) => {
+                if let Some(link) = self.lru_links.get_mut(&n) {
+                    link.0 = None;
+                }
+            }
+            None => self.lru_tail = None,
         }
+        Some(head)
+    }
+
+    fn push_back(&mut self, slot: u32) {
+        let prev = self.lru_tail;
+        if let Some(p) = prev
+            && let Some(link) = self.lru_links.get_mut(&p)
+        {
+            link.1 = Some(slot);
+        } else {
+            self.lru_head = Some(slot);
+        }
+        self.lru_links.insert(slot, (prev, None));
+        self.lru_tail = Some(slot);
+    }
+
+    fn touch(&mut self, slot: u32) {
+        if self.lru_tail == Some(slot) {
+            return;
+        }
+        let Some(&(prev, next)) = self.lru_links.get(&slot) else {
+            return;
+        };
+        match prev {
+            Some(p) => {
+                if let Some(link) = self.lru_links.get_mut(&p) {
+                    link.1 = next;
+                }
+            }
+            None => self.lru_head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(link) = self.lru_links.get_mut(&n) {
+                    link.0 = prev;
+                }
+            }
+            None => self.lru_tail = prev,
+        }
+        self.push_back(slot);
     }
 }
 

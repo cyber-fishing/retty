@@ -480,12 +480,23 @@ pub(crate) fn plain_forward(control: &Path, share: NetworkShare, enable: bool) -
     run(cmd, Stdio::null(), TIMEOUT).map(|_| ())
 }
 
+fn parse_master_probe(text: &str) -> Option<(&str, &str, &str, bool, bool)> {
+    let (_, tail) = text.split_once("\nRETTY\t")?;
+    let (line, _) = tail.split_once('\n')?;
+    match line.split('\t').collect::<Vec<_>>().as_slice() {
+        [os, arch, home, risk, bin_ok] => Some((os, arch, home, *risk == "logout", *bin_ok == "1")),
+        [os, arch, home, risk] => Some((os, arch, home, *risk == "logout", false)),
+        _ => None,
+    }
+}
+
 struct Master {
     child: Child,
     dir: tempfile::TempDir,
     machine: Machine,
     destination: String,
     logout_risk: bool,
+    remote_bin_ready: bool,
 }
 
 impl Drop for Master {
@@ -528,7 +539,6 @@ impl Master {
             .tempdir_in("/tmp")
             .map_err(err)?;
         let mut errors = tempfile::tempfile().map_err(err)?;
-        let mut probe = tempfile::tempfile().map_err(err)?;
         let mut cmd = ssh_with_timeout(machine, &dir.path().join("cm"), connect_timeout_secs);
         // This is an SSH session scope, not a systemd user service. Linger
         // alone cannot protect it from logind killing the session on logout.
@@ -539,48 +549,99 @@ if test -r /proc/self/cgroup && grep -q '/session-[^/]*[.]scope' /proc/self/cgro
     test "$(busctl --timeout=1s get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)" = 'b true'; then
     risk=logout
 fi
-printf '\nRETTY\t%s\t%s\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME" "$risk"; exec cat >/dev/null"#;
-        let child = cmd
+bin_ok=0
+if test -x "$HOME/.retty/remote/daemon" && test ! -L "$HOME/.retty/remote/bin" && test -L "$HOME/.retty/remote/bin/retty"; then
+    bin_ok=1
+fi
+printf '\nRETTY\t%s\t%s\t%s\t%s\t%s\n' "$(uname -s)" "$(uname -m)" "$HOME" "$risk" "$bin_ok"
+exec >/dev/null
+exec cat >/dev/null"#;
+        let mut child = cmd
             .args(["-M", "-oClearAllForwardings=yes", "--", &destination])
             .arg(format!("sh -c {}", shell_quote(script)))
             .stdin(Stdio::piped())
-            .stdout(probe.try_clone().map_err(err)?)
+            .stdout(Stdio::piped())
             .stderr(errors.try_clone().map_err(err)?)
             .spawn()
             .map_err(|e| tr!("deploy.spawn", error = e))?;
+        let stdout = child.stdout.take().ok_or(tr!("deploy.probeTimeout"))?;
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("retty-ssh-probe".into())
+            .spawn(move || {
+                let mut reader = stdout;
+                let mut buf = Vec::with_capacity(512);
+                let mut chunk = [0u8; 512];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let take = n.min(65536usize.saturating_sub(buf.len()));
+                            buf.extend_from_slice(&chunk[..take]);
+                            let text = String::from_utf8_lossy(&buf);
+                            if let Some((_, tail)) = text.split_once("\nRETTY\t")
+                                && tail.contains('\n')
+                            {
+                                let _ = probe_tx.send(text.into_owned());
+                                return;
+                            }
+                            if buf.len() >= 65536 {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = probe_tx.send(String::from_utf8_lossy(&buf).into_owned());
+            })
+            .map_err(err)?;
         let mut master = Self {
             child,
             dir,
             destination,
             logout_risk: false,
+            remote_bin_ready: false,
             machine: machine.clone(),
         };
         let deadline = Instant::now() + probe_timeout;
         loop {
             if master.child.try_wait().map_err(err)?.is_some() {
-                return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
-            }
-            if probe.metadata().map_err(err)?.len() > 0 {
-                probe.rewind().map_err(err)?;
-                let mut text = String::new();
-                (&mut probe)
-                    .take(65536)
-                    .read_to_string(&mut text)
-                    .map_err(err)?;
-                if let Some((_, tail)) = text.split_once("\nRETTY\t")
-                    && let Some((line, _)) = tail.split_once('\n')
-                    && let [os, arch, home, risk] = line.split('\t').collect::<Vec<_>>().as_slice()
-                {
-                    master.logout_risk = *risk == "logout";
+                let text = probe_rx.try_recv().unwrap_or_default();
+                if let Some((os, arch, home, risk, bin_ok)) = parse_master_probe(&text) {
+                    master.logout_risk = risk;
+                    master.remote_bin_ready = bin_ok;
                     let platform = Platform::parse(os, arch)?;
                     let base = PathBuf::from(home).join(".retty/remote");
                     return Ok((master, platform, base));
                 }
+                return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
             }
-            if Instant::now() >= deadline {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            if wait.is_zero() {
                 return Err(tr!("deploy.probeTimeout").into());
             }
-            std::thread::sleep(Duration::from_millis(35));
+            match probe_rx.recv_timeout(wait) {
+                Ok(text) => {
+                    if let Some((os, arch, home, risk, bin_ok)) = parse_master_probe(&text) {
+                        master.logout_risk = risk;
+                        master.remote_bin_ready = bin_ok;
+                        let platform = Platform::parse(os, arch)?;
+                        let base = PathBuf::from(home).join(".retty/remote");
+                        return Ok((master, platform, base));
+                    }
+                    if master.child.try_wait().map_err(err)?.is_some() {
+                        return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
+                    }
+                    return Err(tr!("deploy.probeTimeout").into());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(tr!("deploy.signIn", error = log_text(&mut errors)));
+                }
+            }
         }
     }
 
@@ -810,6 +871,16 @@ impl Connection {
             .and_then(Path::parent)
             .ok_or(tr!("deploy.home"))?
             .to_owned();
+        let using_default_base = {
+            #[cfg(test)]
+            {
+                test_install_dir(&routed).is_none()
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
         #[cfg(test)]
         let base = test_install_dir(&routed).unwrap_or(base);
         let socket = base.join("daemon.sock");
@@ -832,9 +903,18 @@ impl Connection {
         ])?;
         let running = DaemonLink::connect(local.clone()).ok();
         let state = daemon_state(running.as_ref().and_then(|link| link.info.as_ref()));
-        master.install(&base, &platform, state, progress)?;
-        progress(tr!("deploy.tunnel"));
-        let link = DaemonLink::connect(local.clone())?;
+        let link = if state == DaemonState::Current
+            && master.remote_bin_ready
+            && using_default_base
+            && let Some(link) = running.filter(|l| l.info.as_ref().is_some_and(|i| i.compatible()))
+        {
+            progress(tr!("deploy.tunnel"));
+            link
+        } else {
+            master.install(&base, &platform, state, progress)?;
+            progress(tr!("deploy.tunnel"));
+            DaemonLink::connect(local.clone())?
+        };
         let info = link
             .info
             .as_ref()

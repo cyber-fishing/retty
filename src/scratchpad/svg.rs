@@ -13,11 +13,10 @@ use std::sync::{Arc, OnceLock};
 /// Leave headroom below `rune-svg`'s 64 MiB combined font budget for Retty's bundled fonts (~5 MiB).
 const MAX_SYSTEM_FONT_BYTES: usize = 54 << 20;
 
-const BUNDLED_MANROPE: &[u8] = include_bytes!("../../assets/fonts/Manrope.ttf");
-const BUNDLED_JETBRAINS_REGULAR: &[u8] =
-    include_bytes!("../../assets/fonts/JetBrainsMonoNLNerdFontMono-Regular.ttf");
-const BUNDLED_JETBRAINS_BOLD: &[u8] =
-    include_bytes!("../../assets/fonts/JetBrainsMonoNLNerdFontMono-Bold.ttf");
+use crate::appearance::{
+    MONO_BOLD_BYTES as BUNDLED_JETBRAINS_BOLD, MONO_REGULAR_BYTES as BUNDLED_JETBRAINS_REGULAR,
+    UI_FONT_BYTES as BUNDLED_MANROPE,
+};
 
 const PROBE_LATIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><text x="1" y="13" font-size="12" fill="#ffffff">A</text></svg>"##;
 const PROBE_CJK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><text x="1" y="13" font-size="12" fill="#ffffff">&#x4E2D;</text></svg>"##;
