@@ -1002,7 +1002,7 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
             rune::Color::TRANSPARENT
         })
         .on_press(|s: &mut AppState| s.toggle_tools())
-        .child(symbol(&SQUARE_ACTIVITY, 15.5, ink))
+        .child(symbol(&PANEL_RIGHT, 15.5, ink))
         .children(badge)
 }
 

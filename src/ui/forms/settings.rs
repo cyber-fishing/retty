@@ -195,6 +195,7 @@ fn general(ui: &Ui, state: &AppState, form: &SettingsForm) -> El {
             },
         ))
         .child(notify_options_card(ui, form))
+        .child(notify_push::card(ui, state, form))
         .child(switch(
             ui,
             "setting-show-network-badge",

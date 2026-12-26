@@ -55,10 +55,24 @@ impl AppState {
     }
 
     pub(crate) fn notify_session_removed(&mut self, id: usize) {
+        self.notify_push.remove_session(id);
         let effects = self
             .notify_core
             .step(NotifyEvent::SessionRemoved(id), self.last_clock);
         self.apply_notify_effects(effects, None);
+    }
+
+    pub fn test_notify_push(&mut self) {
+        let cfg = match &self.panel {
+            crate::app::Panel::Settings(form) => form.notify_push.to_config(),
+            _ => self.config.notify_push.clone(),
+        };
+        let lang = match &self.panel {
+            crate::app::Panel::Settings(form) => form.appearance.language.messages(),
+            _ => self.config.appearance.language.messages(),
+        };
+        self.notify_push
+            .send_test(&cfg, lang, std::sync::Arc::clone(&self.wake));
     }
 
     /// Silences and purges all active, pending, and archived notifications for one session.
@@ -401,6 +415,97 @@ impl AppState {
             effects.extend(self.notify_core.step(NotifyEvent::Tick, clock));
         }
         self.apply_notify_effects(effects, Some(tx));
+        self.poll_notify_push(clock, tx);
+    }
+
+    fn poll_notify_push(&mut self, clock: f64, tx: &mut Tx) {
+        let _ = self.notify_push.poll_test_result();
+        let push_cfg = self.config.notify_push.clone();
+        if !push_cfg.enabled || !push_cfg.is_configured() {
+            return;
+        }
+        let lang = self.config.appearance.language.messages();
+        let focused_sid = self.focused_id();
+        let window_focused = self.window_focused;
+        let scan_kw = !push_cfg.keywords.is_empty();
+        let delay_secs = self.config.notify_delay_secs;
+        let mut home: Option<std::path::PathBuf> = None;
+        let mut to_send = Vec::new();
+        for idx in 0..self.sessions.len() {
+            let (id, bell_count, alive) = {
+                let s = &self.sessions[idx];
+                (s.id, s.bell_count(), s.alive())
+            };
+            if !alive || self.reattaching_notify_seed.contains(&id) {
+                continue;
+            }
+            let activity = self.session_activity(id);
+            let focused = window_focused && focused_sid == Some(id);
+            let home_ref = home.get_or_insert_with(crate::config::home_dir);
+            let Some(session) = self.session(id) else {
+                continue;
+            };
+            let page_id = session.page_id.clone();
+            let machine_name = self
+                .config
+                .page(&page_id)
+                .and_then(|p| self.config.machine(&p.machine_id))
+                .map(|m| m.display_name(lang).to_owned())
+                .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
+            let tab_title = self.short_notification_title(id, &page_id, home_ref);
+            let agent_name = if self.config.agent_integration {
+                self.session_scope(id)
+                    .and_then(|scope| self.scratchpad.agent_for_scope(&scope))
+                    .map(|agent| agent.name.clone())
+            } else {
+                None
+            };
+            let meta = crate::notify::push::PushSessionMeta {
+                machine_name,
+                tab_title,
+                agent_name,
+            };
+            let snap = crate::notify::push::PushSessionSnap {
+                session_id: id,
+                activity,
+                bell_count,
+                meta: meta.clone(),
+            };
+            to_send.extend(
+                self.notify_push
+                    .monitor
+                    .observe_session(&push_cfg, delay_secs, clock, focused, &snap),
+            );
+            if scan_kw {
+                let screen = self.sessions[idx].screen();
+                let rows = screen.size().0.get();
+                let hash = (0..rows).fold(0u64, |acc, r| {
+                    acc.rotate_left(7) ^ screen.visible_row_hash(r)
+                });
+                to_send.extend(self.notify_push.monitor.scan_keywords(
+                    &push_cfg,
+                    clock,
+                    focused,
+                    id,
+                    hash,
+                    || screen.contents(),
+                    meta,
+                ));
+            }
+        }
+        to_send.extend(self.notify_push.monitor.tick(
+            &push_cfg,
+            clock,
+            window_focused,
+            focused_sid,
+        ));
+        for msg in to_send {
+            self.notify_push
+                .enqueue(&push_cfg, msg, lang, std::sync::Arc::clone(&self.wake));
+        }
+        if let Some(wait) = self.notify_push.monitor.next_wake(clock) {
+            tx.wake_after(wait);
+        }
     }
 
     #[cfg(test)]

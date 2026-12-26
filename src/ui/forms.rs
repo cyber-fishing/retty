@@ -1,4 +1,5 @@
 mod help;
+mod notify_push;
 mod servers;
 mod settings;
 

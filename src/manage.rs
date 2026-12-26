@@ -34,6 +34,7 @@ pub struct SettingsForm {
     pub notify_sound: bool,
     pub notify_delay_secs: u64,
     pub notify_scope: crate::core::notify::NotifyScope,
+    pub notify_push: crate::notify::push::PushFormState,
     pub allow_clipboard: bool,
     pub copy_on_select: bool,
     pub confirm_paste: bool,
@@ -60,6 +61,7 @@ impl SettingsForm {
             || self.notify_sound != config.notify_sound
             || self.notify_delay_secs != config.notify_delay_secs
             || self.notify_scope != config.notify_scope
+            || self.notify_push.is_dirty(&config.notify_push)
             || self.allow_clipboard != config.allow_clipboard
             || self.copy_on_select != config.copy_on_select
             || self.confirm_paste != config.confirm_paste
@@ -250,6 +252,10 @@ impl AppState {
                     &mut form.fields[index]
                 } else if index == form.fields.len() {
                     &mut form.reply_prefs
+                } else if index == form.fields.len() + 1 {
+                    &mut form.notify_push.target
+                } else if index == form.fields.len() + 2 {
+                    &mut form.notify_push.keywords
                 } else {
                     &mut self.scratch
                 }
@@ -897,6 +903,7 @@ impl AppState {
             notify_sound: self.config.notify_sound,
             notify_delay_secs: self.config.notify_delay_secs,
             notify_scope: self.config.notify_scope,
+            notify_push: crate::notify::push::PushFormState::from_config(&self.config.notify_push),
             allow_clipboard: self.config.allow_clipboard,
             copy_on_select: self.config.copy_on_select,
             confirm_paste: self.config.confirm_paste,
@@ -1084,7 +1091,15 @@ impl AppState {
         self.config.notify_hud = form.notify_hud;
         self.config.notify_sound = form.notify_sound;
         self.config.notify_delay_secs = form.notify_delay_secs;
+        let push_cfg = form.notify_push.to_config();
+        if push_cfg.enabled
+            && let Err(err) = push_cfg.validate_target()
+        {
+            form.error = Some(err);
+            return false;
+        }
         self.config.notify_scope = form.notify_scope;
+        self.config.notify_push = push_cfg;
         self.config.allow_clipboard = form.allow_clipboard;
         self.config.copy_on_select = form.copy_on_select;
         self.config.confirm_paste = form.confirm_paste;

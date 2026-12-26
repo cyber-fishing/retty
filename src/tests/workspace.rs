@@ -679,10 +679,14 @@ fn overview_horizontal_tree_organizes_machines_configs_and_terminal_titles() {
     let p_work = rt.presented(&format!("overview-page-{work_id}")).unwrap().0;
     let t1_rect = rt.presented(&format!("overview-terminal-{t1}")).unwrap().0;
     assert!(rt.find(&format!("overview-terminal-{t2}")).is_some());
-    assert!(rt.find(&format!("overview-machine-{remote_id}")).is_some());
+    assert!(
+        rt.find(&format!("overview-machine-{remote_id}")).is_none(),
+        "offline remote machine must be hidden from the overview tree"
+    );
     assert!(
         rt.find(&format!("overview-page-{remote_page_id}"))
-            .is_some()
+            .is_none(),
+        "offline remote page must be hidden from the overview tree"
     );
     assert!(
         m_local[0] + m_local[2] < p_work[0] && p_work[0] + p_work[2] < t1_rect[0],
@@ -735,6 +739,122 @@ fn overview_horizontal_tree_organizes_machines_configs_and_terminal_titles() {
     rt.frame(0.4);
     assert_eq!(rt.state.active_page_id(), work_id);
     assert_eq!(rt.state.focused_id(), Some(t1));
+}
+
+#[test]
+fn overview_tree_hides_offline_nodes_and_shows_connected_network_and_shared_links() {
+    use crate::network_state::{
+        CachedTerminalNet, TerminalNetCapability, TerminalNetDriver, TerminalNetHealth,
+        TerminalNetRequested, TerminalNetworkInfo,
+    };
+    use crate::terminal::{SessionStatus, TerminalSession};
+
+    let mut cfg = local_config();
+    let offline = config::Machine::ssh("OfflineGPU", "ops@offline.example.invalid");
+    let offline_id = offline.id.clone();
+    let offline_page = config::WorkPage::new("IdlePage", &offline);
+    cfg.upsert_machine(offline);
+    cfg.pages.push(offline_page);
+
+    let mut prod = config::Machine::ssh("Prod", "ops@prod.example.invalid");
+    prod.proxy_jump = Some("bastion.example.invalid".into());
+    let prod_id = prod.id.clone();
+    let prod_page = config::WorkPage::new("Service", &prod);
+    let prod_page_id = prod_page.id.clone();
+    cfg.upsert_machine(prod);
+    cfg.pages.push(prod_page);
+
+    let mut state = AppState::with_config(cfg);
+    let sid = state.next_id;
+    state.next_id += 1;
+    let mut term = TerminalSession::pending(
+        sid,
+        prod_page_id.clone(),
+        std::path::PathBuf::from("/srv/app"),
+        "ops@prod.example.invalid".into(),
+        None,
+    );
+    term.disconnect(SessionStatus::Connecting("connecting".into()));
+    state.sessions.push(term);
+    state
+        .pages
+        .entry(prod_page_id.clone())
+        .or_default()
+        .tabs
+        .push(sid);
+    state.net_ui.session_meta.insert(
+        sid,
+        CachedTerminalNet {
+            info: TerminalNetworkInfo {
+                requested: TerminalNetRequested::Auto,
+                actual_driver: TerminalNetDriver::Ebpf,
+                health: TerminalNetHealth::Working,
+                capability: TerminalNetCapability::DualStack,
+                reason: None,
+                upstream_port: Some(18432),
+                upstream_generation: 1,
+                cgroup_id: None,
+            },
+            helper_generation: 0,
+        },
+    );
+
+    let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let local_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    state.net_ui.forward_remote = rune::TextEdit::new("127.0.0.1:8080");
+    state.net_ui.forward_local = rune::TextEdit::new(local_port.to_string());
+    assert!(state.submit_manual_forward(&prod_id));
+    let fwd_id = state.forwards.list()[0].id;
+    let expected_url = format!("http://127.0.0.1:{local_port}/");
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.state.open_switcher();
+    rt.frame(0.2);
+
+    assert!(rt.find("overview-machine-local").is_none());
+    assert!(rt.find(&format!("overview-machine-{offline_id}")).is_none());
+    assert!(rt.find(&format!("overview-machine-{prod_id}")).is_some());
+    assert!(rt.find(&format!("overview-page-{prod_page_id}")).is_some());
+    assert!(rt.find(&format!("overview-terminal-{sid}")).is_some());
+    assert!(rt.find(&format!("overview-net-{prod_id}")).is_some());
+    assert!(rt.find(&format!("overview-forward-{fwd_id}")).is_some());
+    assert!(rt.find("overview-status-strip").is_some());
+    let overlay_rect = rt.presented("overlay").unwrap().0;
+    let dialog_rect = rt.presented("dialog").unwrap().0;
+    assert!(
+        (dialog_rect[0] - overlay_rect[0]).abs() < 1.0
+            && (dialog_rect[2] - overlay_rect[2]).abs() < 1.0
+            && (dialog_rect[3] - overlay_rect[3]).abs() < 1.0,
+        "overview overlay must cover the full window: overlay={overlay_rect:?} dialog={dialog_rect:?}"
+    );
+
+    let elements = rt.elements();
+    let texts: Vec<&str> = elements
+        .iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert!(texts.contains(&expected_url.as_str()));
+    assert!(texts.iter().any(|t| t.contains("127.0.0.1:8080")));
+    let msgs = rt.state.appearance().language.messages();
+    let jump_label = tr!(@get msgs, "servers.routeKindJump");
+    let stale_label = tr!(@get msgs, "switch.treeNetStale");
+    let connecting_label = tr!(@get msgs, "switch.treeConnecting");
+    assert!(
+        texts.contains(&jump_label),
+        "expected Jump badge in {texts:?}"
+    );
+    assert!(
+        texts.contains(&stale_label),
+        "expected Stale badge in {texts:?}"
+    );
+    assert!(
+        texts.contains(&connecting_label),
+        "expected Connecting activity badge in {texts:?}"
+    );
+    rt.state.forwards.shutdown();
 }
 
 #[test]
@@ -1911,6 +2031,58 @@ fn unified_switcher_finds_offline_servers_tabs_agents_and_commands_without_conne
     rt.frame(0.7);
     assert_eq!(rt.state.active_page_id(), p2_id);
     assert_eq!(rt.state.focused_id(), Some(t2));
+}
+
+#[test]
+fn notify_push_settings_round_trip_and_ui_renders() {
+    use crate::app::Panel;
+    use crate::manage::SettingsTab;
+    use crate::notify::push::PushTransport;
+
+    let mut rt = runtime(state_with_terminal());
+    rt.frame(0.0);
+    rt.state.open_settings();
+    if let Panel::Settings(form) = &mut rt.state.panel {
+        form.tab = SettingsTab::General;
+    }
+    rt.frame(0.2);
+    rt.update(|_, tx| tx.scroll_into_view("setting-notify-push-enabled"));
+    rt.frame(0.2);
+    assert!(rt.find("settings-notify-push").is_some());
+    press_button(&mut rt, "setting-notify-push-enabled");
+    rt.update(|_, tx| tx.scroll_into_view("setting-push-test"));
+    rt.frame(0.2);
+    assert!(rt.find("setting-push-transport-webhook").is_some());
+    assert!(rt.find("setting-push-transport-command").is_some());
+    assert!(rt.find("setting-push-target").is_some());
+    assert!(rt.find("setting-push-keywords").is_some());
+    assert!(rt.find("setting-push-test").is_some());
+
+    rt.update(|_, tx| tx.scroll_into_view("setting-push-transport-command"));
+    rt.frame(0.2);
+    press_button(&mut rt, "setting-push-transport-command");
+    rt.frame(0.2);
+
+    if let Panel::Settings(form) = &mut rt.state.panel {
+        form.notify_push.target = rune::TextEdit::new("my-notify-hook");
+        form.notify_push.keywords = rune::TextEdit::new("waiting for approval, CUDA OOM");
+        form.notify_push.on_done = true;
+    }
+    rt.update(|_, tx| tx.scroll_into_view("setting-push-cooldown-60"));
+    rt.frame(0.2);
+    press_button(&mut rt, "setting-push-cooldown-60");
+    rt.frame(0.2);
+    assert!(rt.state.save_settings());
+    let saved = &rt.state.config.notify_push;
+    assert!(saved.enabled);
+    assert_eq!(saved.transport, PushTransport::Command);
+    assert_eq!(saved.target, "my-notify-hook");
+    assert!(saved.on_done);
+    assert_eq!(saved.cooldown_secs, 60);
+    assert_eq!(
+        saved.keywords,
+        vec!["waiting for approval".to_owned(), "CUDA OOM".to_owned()]
+    );
 }
 
 #[test]

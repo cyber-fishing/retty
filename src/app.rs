@@ -275,6 +275,7 @@ pub struct AppState {
     pub(crate) notify_center: crate::notify::center::NotificationCenter,
     pub(crate) notify_hud: crate::notify::hud::NotificationHud,
     pub(crate) chime_player: crate::notify::sound::ChimePlayer,
+    pub(crate) notify_push: crate::notify::push::PushRuntime,
     pub(crate) attention_return: Option<(String, usize)>,
     last_clock: f64,
     /// Edited when a field's form is gone, so `on_edit` always has a target.
@@ -682,6 +683,7 @@ impl AppState {
             notify_center: crate::notify::center::NotificationCenter::default(),
             notify_hud: crate::notify::hud::NotificationHud::default(),
             chime_player: crate::notify::sound::ChimePlayer::new(false),
+            notify_push: Default::default(),
             attention_return: None,
             last_clock: 0.0,
             scratch: TextEdit::new(""),

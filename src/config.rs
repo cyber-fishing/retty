@@ -562,6 +562,11 @@ pub struct AppConfig {
         skip_serializing_if = "crate::core::notify::NotifyScope::is_default"
     )]
     pub notify_scope: crate::core::notify::NotifyScope,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::notify::push::NotifyPushConfig::is_default"
+    )]
+    pub notify_push: crate::notify::push::NotifyPushConfig,
     pub allow_clipboard: bool,
     pub copy_on_select: bool,
     pub confirm_paste: bool,
@@ -608,6 +613,7 @@ impl Default for AppConfig {
             notify_sound: true,
             notify_delay_secs: crate::core::notify::DEFAULT_SETTLE_DELAY_SECS,
             notify_scope: crate::core::notify::NotifyScope::All,
+            notify_push: Default::default(),
             allow_clipboard: true,
             copy_on_select: false,
             confirm_paste: true,
@@ -709,6 +715,7 @@ impl AppConfig {
         }
         self.forward_idle_minutes = self.forward_idle_minutes.clamp(1, 24 * 60);
         self.notify_delay_secs = self.notify_delay_secs.min(60);
+        self.notify_push.normalize();
         if !self.pages.iter().any(|page| page.id == self.active_page_id) {
             // A stale ID (including deletion) must never start a different
             // SSH destination just because it is first in the saved list.

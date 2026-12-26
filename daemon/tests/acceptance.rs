@@ -2397,3 +2397,273 @@ fn protocol_18_binary_input_and_incremental_observe_through_holder() {
     pipe.close(id).unwrap();
     pipe.finish().unwrap();
 }
+
+#[test]
+fn protocol_18_public_daemon_downgrades_observe_delta_and_binary_input_for_protocol_17_holder() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join("run");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&run_dir)
+        .unwrap();
+    let public = run_dir.join("daemon.sock");
+    let legacy_socket = public.with_added_extension("i");
+    let legacy_id = SessionId::new_v4();
+    let cwd = dir.path().to_path_buf();
+    let session_json = serde_json::json!({
+        "id": legacy_id,
+        "pid": std::process::id(),
+        "shell": "/bin/sh",
+        "args": [],
+        "initial_cwd": cwd,
+        "size": { "rows": 24, "cols": 80 },
+        "status": "running",
+        "revision": 1
+    });
+
+    let listener = UnixListener::bind(&legacy_socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let saw_delta_field = Arc::new(AtomicBool::new(false));
+    let saw_binary_input = Arc::new(AtomicBool::new(false));
+    let saw_credit = Arc::new(AtomicBool::new(false));
+    let received_input = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+    let server_stop = Arc::clone(&stop);
+    let server_delta = Arc::clone(&saw_delta_field);
+    let server_binary = Arc::clone(&saw_binary_input);
+    let server_credit = Arc::clone(&saw_credit);
+    let server_input = Arc::clone(&received_input);
+    let server_socket = legacy_socket.clone();
+    let server_thread = std::thread::spawn(move || {
+        let mut handlers = Vec::new();
+        while !server_stop.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                sleep(Duration::from_millis(10));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let stop = Arc::clone(&server_stop);
+            let saw_delta = Arc::clone(&server_delta);
+            let saw_binary = Arc::clone(&server_binary);
+            let saw_credit = Arc::clone(&server_credit);
+            let received_input = Arc::clone(&server_input);
+            let session_json = session_json.clone();
+            let server_socket = server_socket.clone();
+            handlers.push(std::thread::spawn(move || {
+                let write_json = |s: &mut std::os::unix::net::UnixStream,
+                                  val: &serde_json::Value| {
+                    let body = serde_json::to_vec(val).unwrap();
+                    let mut frame = Vec::with_capacity(5 + body.len());
+                    frame.push(1);
+                    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(&body);
+                    s.write_all(&frame)
+                };
+                while !stop.load(Ordering::Acquire) {
+                    let mut header = [0u8; 5];
+                    match stream.read_exact(&mut header) {
+                        Ok(()) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                    let len =
+                        u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                    let mut body = vec![0u8; len.min(1024 * 1024)];
+                    if stream.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    if header[0] != 1 {
+                        saw_binary.store(true, Ordering::Release);
+                        let _ = write_json(
+                            &mut stream,
+                            &serde_json::json!({
+                                "error": {
+                                    "code": "invalid_data",
+                                    "message": "unsupported IPC version"
+                                }
+                            }),
+                        );
+                        continue;
+                    }
+                    let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    match req.get("op").and_then(|v| v.as_str()) {
+                        Some("hello") => {
+                            let _ = write_json(
+                                &mut stream,
+                                &serde_json::json!({
+                                    "hello": {
+                                        "protocol": 17,
+                                        "build": "1.7.2+protocol.17+legacy",
+                                        "pid": std::process::id(),
+                                        "sessions": 1
+                                    }
+                                }),
+                            );
+                        }
+                        Some("list") => {
+                            let _ = write_json(
+                                &mut stream,
+                                &serde_json::json!({ "sessions": [session_json] }),
+                            );
+                        }
+                        Some("observe") => {
+                            if req.get("delta").is_some() {
+                                saw_delta.store(true, Ordering::Release);
+                                let _ = write_json(
+                                    &mut stream,
+                                    &serde_json::json!({
+                                        "error": {
+                                            "code": "invalid_data",
+                                            "message": "unknown field `delta`, expected `id`"
+                                        }
+                                    }),
+                                );
+                                continue;
+                            }
+                            let _ = write_json(
+                                &mut stream,
+                                &serde_json::json!({
+                                    "frame": {
+                                        "session": session_json,
+                                        "offset": 0,
+                                        "history_rows": 0,
+                                        "alternate_screen": false,
+                                        "title": "",
+                                        "application_cursor": false,
+                                        "bracketed_paste": false,
+                                        "vt": "legacy_ok"
+                                    }
+                                }),
+                            );
+                        }
+                        Some("credit") => {
+                            saw_credit.store(true, Ordering::Release);
+                        }
+                        Some("input") => {
+                            if let Some(arr) = req.get("bytes").and_then(|v| v.as_array()) {
+                                let mut buf = received_input.lock().unwrap();
+                                for b in arr {
+                                    buf.push(b.as_u64().unwrap() as u8);
+                                }
+                            }
+                            let _ = write_json(&mut stream, &serde_json::json!("ack"));
+                        }
+                        Some("shutdown") => {
+                            let _ = write_json(&mut stream, &serde_json::json!("ack"));
+                            stop.store(true, Ordering::Release);
+                            let _ = std::fs::remove_file(&server_socket);
+                            break;
+                        }
+                        _ => {
+                            let _ = write_json(&mut stream, &serde_json::json!("ack"));
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handlers {
+            let _ = h.join();
+        }
+    });
+
+    let mut daemon = Daemon::start_in(dir);
+    let mut client = daemon.client();
+    assert_eq!(client.hello().unwrap().protocol, PROTOCOL_VERSION);
+    assert!(client.list().unwrap().iter().any(|s| s.id == legacy_id));
+
+    let mut att = Client::observe_delta(&public, legacy_id).unwrap();
+    let frame = att.recv().unwrap();
+    assert_eq!(frame.session.id, legacy_id);
+    assert!(!frame.incremental);
+    assert_eq!(frame.vt, "legacy_ok");
+
+    let deadline = Instant::now() + TIMEOUT;
+    while !saw_credit.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "credit never reached p17 holder");
+        sleep(Duration::from_millis(10));
+    }
+
+    let mut pipe = daemon
+        .client()
+        .pipeline_with_options(true, None, |_| {})
+        .unwrap();
+    pipe.input(legacy_id, b"hello_p17\r").unwrap();
+    pipe.finish().unwrap();
+    assert_eq!(*received_input.lock().unwrap(), b"hello_p17\r");
+    assert!(!saw_delta_field.load(Ordering::Acquire));
+    assert!(!saw_binary_input.load(Ordering::Acquire));
+
+    let modern = client.create(spec(daemon._dir.path())).unwrap();
+    assert_ne!(modern.id, legacy_id);
+    let mut modern_obs = Client::observe_delta(&public, modern.id).unwrap();
+    let modern_first = modern_obs.recv().unwrap();
+    assert!(!modern_first.incremental);
+    let modern_rx = frames(modern_obs);
+    let mut modern_pipe = daemon
+        .client()
+        .pipeline_with_options(true, None, |_| {})
+        .unwrap();
+    modern_pipe
+        .input(modern.id, b"echo MODERN_P18_OK\r")
+        .unwrap();
+    let mut modern_mirror = retty_vt::Parser::new(
+        modern_first.session.size.rows.try_into().unwrap(),
+        modern_first.session.size.cols.try_into().unwrap(),
+        0,
+    );
+    modern_mirror.process(modern_first.vt.as_bytes());
+    let mut saw_modern_inc = false;
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        if let Ok(Ok(f)) = modern_rx.recv_timeout(Duration::from_millis(200)) {
+            if f.incremental {
+                modern_mirror.process(f.vt.as_bytes());
+                if modern_mirror.screen().contents().contains("MODERN_P18_OK") {
+                    saw_modern_inc = true;
+                    break;
+                }
+            } else {
+                modern_mirror.reset_for_frame(
+                    f.session.size.rows.try_into().unwrap(),
+                    f.session.size.cols.try_into().unwrap(),
+                );
+                if f.alternate_screen {
+                    modern_mirror.process(b"\x1b[?1049h");
+                }
+                modern_mirror.process(f.vt.as_bytes());
+            }
+        }
+    }
+    assert!(
+        saw_modern_inc,
+        "expected incremental frame on modern p18 holder; screen:\n{}",
+        modern_mirror.screen().contents()
+    );
+    modern_pipe.finish().unwrap();
+    drop(modern_rx);
+    drop(att);
+
+    client.shutdown(true).unwrap();
+    daemon.wait_exit();
+    stop.store(true, Ordering::Release);
+    server_thread.join().unwrap();
+}

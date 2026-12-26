@@ -390,6 +390,25 @@ fn layer(ui: &Ui, state: &AppState, body: El, width: f32, height: f32, drawer: b
 fn dialog(ui: &Ui, state: &AppState, body: El, width: f32, height: f32) -> El {
     layer(ui, state, body, width, height, false)
 }
+
+/// Full-window opaque overlay matching the entire application window surface.
+/// Used by Page Overview so active machines, work status, and network topology
+/// cover the underlying workspace completely without peeking chrome.
+fn full_overlay(ui: &Ui, state: &AppState, body: El) -> El {
+    let panel = ui.panel;
+    let surface = col()
+        .key("dialog")
+        .absolute(0., 0.)
+        .size(panel.width, panel.height)
+        .fill(ui.panel_bg)
+        .modal(true, |s: &mut AppState| s.back())
+        .child(body);
+    col()
+        .key("overlay")
+        .absolute(0., panel.chrome.top)
+        .size(panel.width, panel.height)
+        .child(present(state, surface, 0., 8.))
+}
 fn ui_kit(ui: &Ui) -> rune_kit_core::Kit {
     let mut kit = rune_kit_core::Kit::neutral(ui.dark);
     kit.c.bg_accent = ui.accent;

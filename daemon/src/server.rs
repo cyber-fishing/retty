@@ -376,12 +376,25 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                         _ => {}
                     }
                 }
+                let mut downgrade_observe = false;
+                if h.protocol < 18
+                    && let Request::Observe { delta, .. } = &mut req
+                {
+                    *delta = false;
+                    downgrade_observe = true;
+                }
                 if !matches!(&pipe, Some((path, _)) if path == &h.path) {
                     pipe = Some((h.path.clone(), UnixStream::connect(&h.path).await?));
                 }
                 let (_, upstream) = pipe.as_mut().unwrap();
                 if matches!(req, Request::Attach { .. } | Request::Observe { .. }) {
-                    upstream.write_all(&raw).await?;
+                    if downgrade_observe {
+                        upstream
+                            .write_all(&protocol::encode(&req, REQUEST_LIMIT)?)
+                            .await?;
+                    } else {
+                        upstream.write_all(&raw).await?;
+                    }
                     let mut socket = reader.reunite(writer).map_err(io::Error::other)?;
                     // Forward the frame stream verbatim, including credits.
                     tokio::io::copy_bidirectional(&mut socket, upstream).await?;

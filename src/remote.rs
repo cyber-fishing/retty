@@ -288,7 +288,18 @@ impl DaemonLink {
         let proto = self.info.as_ref().map_or(0, |i| i.protocol);
         let p18 = proto >= 18;
         let mut attachment = if p18 {
-            Client::observe_delta(&self.socket, id)
+            match Client::observe_delta(&self.socket, id) {
+                Ok(attachment) => Ok(attachment),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    Client::observe(&self.socket, id)
+                }
+                Err(error) => Err(error),
+            }
         } else if proto >= 7 {
             Client::observe(&self.socket, id)
         } else {
@@ -683,5 +694,168 @@ mod tests {
         };
         assert!(message.contains("channel interrupted"));
         assert!(!message.contains("token"));
+    }
+
+    #[test]
+    fn open_guarded_falls_back_from_observe_delta_on_invalid_data() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let id = SessionId::new_v4();
+        let info = SessionInfo {
+            id,
+            pid: std::process::id(),
+            shell: PathBuf::from("/bin/sh"),
+            args: Vec::new(),
+            initial_cwd: dir.path().to_path_buf(),
+            size: Size { rows: 24, cols: 80 },
+            status: Status::Running,
+            revision: 1,
+            cwd: None,
+            capabilities: SessionCapabilities::default(),
+            network: None,
+        };
+        let session_json = serde_json::to_value(&info).unwrap();
+        let build = retty_daemon::build_id().to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let delta_attempts = Arc::new(AtomicUsize::new(0));
+        let plain_attempts = Arc::new(AtomicUsize::new(0));
+
+        let server_stop = Arc::clone(&stop);
+        let server_delta = Arc::clone(&delta_attempts);
+        let server_plain = Arc::clone(&plain_attempts);
+        let server_thread = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !server_stop.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let stop = Arc::clone(&server_stop);
+                let delta_attempts = Arc::clone(&server_delta);
+                let plain_attempts = Arc::clone(&server_plain);
+                let session_json = session_json.clone();
+                let build = build.clone();
+                handlers.push(std::thread::spawn(move || {
+                    let write_json = |s: &mut std::os::unix::net::UnixStream,
+                                      val: &serde_json::Value|
+                     -> io::Result<()> {
+                        let body = serde_json::to_vec(val).unwrap();
+                        let mut frame = Vec::with_capacity(5 + body.len());
+                        frame.push(1);
+                        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&body);
+                        s.write_all(&frame)
+                    };
+                    while !stop.load(Ordering::Acquire) {
+                        let mut header = [0u8; 5];
+                        match stream.read_exact(&mut header) {
+                            Ok(()) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]])
+                            as usize;
+                        let mut body = vec![0u8; len];
+                        if stream.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        if header[0] != 1 {
+                            let _ = write_json(&mut stream, &serde_json::json!("ack"));
+                            continue;
+                        }
+                        let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        match req.get("op").and_then(|v| v.as_str()) {
+                            Some("hello") => {
+                                let _ = write_json(
+                                    &mut stream,
+                                    &serde_json::json!({
+                                        "hello": {
+                                            "protocol": retty_daemon::PROTOCOL_VERSION,
+                                            "build": build,
+                                            "pid": std::process::id(),
+                                            "sessions": 1
+                                        }
+                                    }),
+                                );
+                            }
+                            Some("observe") if req.get("delta").is_some() => {
+                                delta_attempts.fetch_add(1, Ordering::AcqRel);
+                                let _ = write_json(
+                                    &mut stream,
+                                    &serde_json::json!({
+                                        "error": {
+                                            "code": "invalid_data",
+                                            "message": "unknown field `delta`, expected `id`"
+                                        }
+                                    }),
+                                );
+                                break;
+                            }
+                            Some("observe") => {
+                                plain_attempts.fetch_add(1, Ordering::AcqRel);
+                                let _ = write_json(
+                                    &mut stream,
+                                    &serde_json::json!({
+                                        "frame": {
+                                            "session": session_json,
+                                            "offset": 0,
+                                            "history_rows": 0,
+                                            "alternate_screen": false,
+                                            "title": "",
+                                            "application_cursor": false,
+                                            "bracketed_paste": false,
+                                            "vt": "fallback_ok"
+                                        }
+                                    }),
+                                );
+                            }
+                            _ => {
+                                let _ = write_json(&mut stream, &serde_json::json!("ack"));
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let link = DaemonLink::connect(socket).unwrap();
+        let waker: crate::terminal::SharedWaker = Arc::new(Mutex::new(None));
+        let session = link.open_guarded(&info, waker, ()).unwrap();
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while frames.is_empty() && Instant::now() < deadline {
+            let _ = session.drain_frames(&mut frames);
+            if frames.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].vt, "fallback_ok");
+        assert!(!frames[0].incremental);
+        assert_eq!(delta_attempts.load(Ordering::Acquire), 1);
+        assert_eq!(plain_attempts.load(Ordering::Acquire), 1);
+
+        drop(session);
+        stop.store(true, Ordering::Release);
+        server_thread.join().unwrap();
     }
 }

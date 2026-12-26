@@ -13,6 +13,8 @@ enum Target {
         session_id: usize,
     },
     Machine(String),
+    OpenUrl(String),
+    NetworkTools(String),
     #[cfg(unix)]
     Disconnect(String),
     #[cfg(unix)]
@@ -41,6 +43,13 @@ impl Target {
                 }
             }
             Self::Machine(id) => state.connect_machine(id),
+            Self::OpenUrl(url) => {
+                state.close_panel();
+                if let Err(e) = tx.open_url(url) {
+                    state.warn(tr!("tools.openError", error = format_args!("{e:?}")));
+                }
+            }
+            Self::NetworkTools(id) => state.machine_tools(id),
             #[cfg(unix)]
             Self::Disconnect(id) => {
                 state.close_panel();
@@ -272,7 +281,7 @@ fn choices(ui: &Ui, state: &AppState, connect: bool, query: &str) -> Vec<Choice>
         }),
         #[cfg(unix)]
         (&INBOX, ShortcutAction::OpenInbox, |s, _| s.open_inbox()),
-        (&SQUARE_ACTIVITY, ShortcutAction::ToggleTools, |s, _| {
+        (&PANEL_RIGHT, ShortcutAction::ToggleTools, |s, _| {
             s.toggle_tools()
         }),
         (&SIDE, ShortcutAction::ToggleSidebar, |s, _| {
@@ -481,8 +490,10 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
     let overview = !connect && query.text.trim().is_empty();
     let available = ui.panel.width - 48.;
 
-    let (items, count, active, choice, width, height, tree_nav_moves) = if overview {
+    let (items, count, active, choice, width, height, tree_nav_moves, overview_stats) = if overview
+    {
         let model = tree::build(ui, state);
+        let stats = model.stats;
         let count = model.nav.len();
         let active = if selected_for == tree::OVERVIEW_INIT_MARKER {
             model.default_selected.min(count.saturating_sub(1))
@@ -502,7 +513,7 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
         if count == 0 {
             scroller = scroller.child(
                 row().key("switch-empty").w_full().h(68.).center().child(
-                    text(tr!(ui, "switch.noPages"))
+                    text(tr!(ui, "switch.noActiveConnections"))
                         .font(field_font())
                         .color(ui.muted),
                 ),
@@ -510,11 +521,16 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
         } else {
             scroller = scroller.child(tree::view(ui, state, &model, active));
         }
-        let width = f32::min(860., available);
-        let height = (118. + 54. * model.estimated_rows.max(1) as f32)
-            .clamp(240., 600.)
-            .min(ui.panel.height - 52.);
-        (scroller, count, active, choice, width, height, Some(moves))
+        (
+            scroller,
+            count,
+            active,
+            choice,
+            0.,
+            0.,
+            Some(moves),
+            Some(stats),
+        )
     } else {
         let results = choices(ui, state, connect, query.text.trim());
         let count = results.len();
@@ -524,12 +540,12 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
             0
         };
         let choice = results.get(active).map(|c| c.target.clone());
-        let width = f32::min(if connect { 490. } else { 560. }, available);
+        let width = f32::min(490., available);
         let mut scroller = col()
             .w_full()
             .gap(2.)
-            .px(14.)
-            .py(10.)
+            .px(if connect { 14. } else { 20. })
+            .py(if connect { 10. } else { 12. })
             .min_h(0.)
             .grow(1.)
             .scroll(rune::ScrollSpec::default())
@@ -552,13 +568,10 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
                     .child(text(label).font(field_font()).color(ui.muted)),
             );
         }
-        let height = if connect {
-            (126. + 44. * count as f32).clamp(192., 475.)
-        } else {
-            (75. + 44. * count as f32).clamp(150., 472.)
-        }
-        .min(ui.panel.height - 52.);
-        (scroller, count, active, choice, width, height, None)
+        let height = (126. + 44. * count as f32)
+            .clamp(192., 475.)
+            .min(ui.panel.height - 52.);
+        (scroller, count, active, choice, width, height, None, None)
     };
     let title = if connect {
         tr!(ui, "sidebar.connectMachine")
@@ -620,19 +633,31 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
             }
         })
         .on_escape(|s: &mut AppState, _: &mut Tx| s.close_panel());
+    let header = if connect {
+        row()
+            .w_full()
+            .h(55.)
+            .px(17.)
+            .gap(11.)
+            .center_y()
+            .border_sides([0., 0., 1., 0.], ui.hairline)
+    } else {
+        row()
+            .w_full()
+            .h(56.)
+            .pl(20. + ui.panel.chrome.leading)
+            .pr(20. + ui.panel.chrome.trailing)
+            .gap(12.)
+            .center_y()
+            .border_sides([0., 0., 1., 0.], ui.hairline)
+    };
     let mut body = col()
         .key("quick-switcher")
         .label(title)
         .w_full()
         .h_full()
         .child(
-            row()
-                .w_full()
-                .h(55.)
-                .px(17.)
-                .gap(11.)
-                .center_y()
-                .border_sides([0., 0., 1., 0.], ui.hairline)
+            header
                 .child(symbol(if connect { &LINK } else { &GRID }, 17., ui.accent))
                 .child(field)
                 .child(glyph_button(
@@ -642,8 +667,76 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
                     &CLOSE,
                     |s, _| s.close_panel(),
                 )),
-        )
-        .child(items);
+        );
+    if !connect
+        && let Some(stats) = overview_stats
+        && count > 0
+    {
+        let stat_pill = |label: String, color: rune::Color, fill_alpha: f32| {
+            row()
+                .shrink_by(0.)
+                .h(22.)
+                .px(8.)
+                .gap(5.)
+                .center_y()
+                .radius(6.)
+                .fill(color.alpha(fill_alpha))
+                .border(1., color.alpha((fill_alpha * 1.8).min(0.5)))
+                .child(dot(color).shrink_by(0.))
+                .child(
+                    text(label)
+                        .font(label_font(11., 600.))
+                        .color(color)
+                        .nowrap(),
+                )
+        };
+        let mut strip = row()
+            .key("overview-status-strip")
+            .w_full()
+            .min_h(36.)
+            .px(20.)
+            .py(6.)
+            .gap(10.)
+            .center_y()
+            .flex_wrap()
+            .fill(ui.field_bg.alpha(0.55))
+            .border_sides([0., 0., 1., 0.], ui.hairline)
+            .child(stat_pill(
+                tr!(ui, "switch.treeStatOnline", count = stats.machines),
+                ui.online,
+                0.12,
+            ))
+            .child(stat_pill(
+                tr!(ui, "switch.treeStatWorking", count = stats.working),
+                if stats.working > 0 {
+                    ui.accent
+                } else {
+                    ui.muted
+                },
+                if stats.working > 0 { 0.14 } else { 0.08 },
+            ));
+        if stats.attention > 0 {
+            strip = strip.child(stat_pill(
+                tr!(ui, "switch.treeStatAttention", count = stats.attention),
+                ui.warning,
+                0.15,
+            ));
+        }
+        strip = strip.child(stat_pill(
+            tr!(ui, "switch.treeStatIdle", count = stats.idle),
+            ui.muted,
+            0.08,
+        ));
+        if stats.shared_links > 0 {
+            strip = strip.child(stat_pill(
+                tr!(ui, "switch.treeForwardsCount", count = stats.shared_links),
+                ui.online,
+                0.12,
+            ));
+        }
+        body = body.child(strip);
+    }
+    body = body.child(items);
     if connect {
         body = body.child(
             row()
@@ -660,6 +753,8 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
                     |s, _| s.open_servers_settings(),
                 )),
         );
+        dialog(ui, state, body, width, height)
+    } else {
+        full_overlay(ui, state, body)
     }
-    dialog(ui, state, body, width, height)
 }
