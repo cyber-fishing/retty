@@ -473,7 +473,7 @@ fn machine_card(ui: &Ui, branch: &MachineBranch, selected: bool, target: Target)
             },
         )
         .hover_border(ui.accent.alpha(0.65))
-        .on_press(move |s: &mut AppState, tx: &mut Tx| target.open(s, tx))
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(header)
         .child(
             text(summary)
@@ -546,7 +546,7 @@ fn page_card(ui: &Ui, state: &AppState, page: &PageBranch, selected: bool, targe
             },
         )
         .hover_border(ui.accent.alpha(0.65))
-        .on_press(move |s: &mut AppState, tx: &mut Tx| target.open(s, tx))
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(header)
         .child(
             text(meta.clone())
@@ -658,7 +658,7 @@ fn terminal_card(ui: &Ui, leaf: &TerminalLeaf, selected: bool, target: Target) -
             },
         )
         .hover_border(ui.accent.alpha(0.65))
-        .on_press(move |s: &mut AppState, tx: &mut Tx| target.open(s, tx))
+        .on_press(move |s: &mut AppState, _: &mut Tx| target.open(s))
         .child(header);
     if let Some(sub) = &leaf.subtitle {
         card = card.child(
@@ -679,14 +679,21 @@ enum PlacedNode<'a> {
     Terminal(&'a TerminalLeaf),
 }
 
-pub(super) fn view(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) -> El {
+pub(super) fn view(
+    ui: &Ui,
+    state: &AppState,
+    model: &TreeModel,
+    active: usize,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> El {
     let wide = ui.panel.width >= 960.;
     let pad_x = if wide { 24. } else { 16. };
     let col_gap = if wide { 44. } else { 32. };
     let machine_w = if wide { 244. } else { 212. };
     let page_w = if wide { 196. } else { 172. };
     let terminal_w =
-        (ui.panel.width - pad_x * 2. - machine_w - page_w - col_gap * 2.).clamp(260., 460.);
+        (ui.panel.width - pad_x * 2. - machine_w - page_w - col_gap * 2.).clamp(260., 380.);
 
     let mut specs = Vec::new();
     let mut placed = Vec::new();
@@ -768,9 +775,11 @@ pub(super) fn view(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) 
         .collect();
     let scene = graph_canvas::build_edge_scene(layout.width, layout.height, &edges);
 
-    let header_w = (pad_x * 2. + machine_w + col_gap + page_w + col_gap + terminal_w)
-        .max(layout.width)
-        .max(ui.panel.width);
+    let content_w = layout.width;
+    let header_h = 28.;
+    let content_h = header_h + 6. + layout.height + 8.;
+    let extra_x = ((viewport_w - content_w) * 0.5).max(0.);
+    let extra_y = ((viewport_h - content_h) * 0.5).max(0.);
     let mut graph =
         el().size(layout.width, layout.height)
             .shrink_by(0.)
@@ -811,18 +820,19 @@ pub(super) fn view(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) 
         graph = graph.child(node_el);
     }
 
-    col()
+    let canvas = col()
         .key("overview-tree-canvas")
-        .w(header_w)
+        .w(content_w)
         .shrink_by(0.)
         .gap(6.)
         .pb(8.)
         .child(
             row()
                 .key("overview-tree-headers")
-                .w(header_w)
+                .w(content_w)
+                .h(header_h)
                 .px(pad_x)
-                .pt(12.)
+                .pt(10.)
                 .center_y()
                 .child(
                     text(tr!(ui, "switch.treeMachine"))
@@ -854,5 +864,6 @@ pub(super) fn view(ui: &Ui, state: &AppState, model: &TreeModel, active: usize) 
                         .color(ui.faint),
                 ),
         )
-        .child(graph)
+        .child(graph);
+    col().shrink_by(0.).pl(extra_x).pt(extra_y).child(canvas)
 }

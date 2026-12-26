@@ -108,6 +108,12 @@ pub fn build_items(language: Language) -> Vec<MenuItem<AppState>> {
             |s, _| s.open_switcher(),
         ),
         item(
+            tr!(@get lang, "freeze.command"),
+            "shell-freeze-workspace",
+            Some(shell),
+            |s, _| s.begin_workspace_freeze(),
+        ),
+        item(
             tr!(@get lang, "terminal.close"),
             "shell-close-terminal",
             Some(shell),

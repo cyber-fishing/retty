@@ -461,6 +461,7 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     let remote = config::WorkPage::new("Model training", &machine);
     let machine_key = format!("machine-{machine_id}");
     let page_key = format!("page-{}", remote.id);
+    let remote_page_key = format!("overview-page-{}", remote.id);
     config.upsert_machine(machine);
     config.pages.push(remote);
     let mut state = AppState::with_config(config);
@@ -494,37 +495,27 @@ fn disconnected_hosts_stay_hidden_and_connect_from_settings() {
     press_button(&mut rt, "quick-switch");
     rt.frame(1.4);
     rt.frame(2.);
+    assert!(rt.find("quick-query").is_none());
+    assert!(rt.find(&format!("overview-machine-{machine_id}")).is_none());
+    assert!(rt.find(&remote_page_key).is_none());
     type_text(&mut rt, "gpu model research@studio.invalid");
     rt.frame(2.4);
-    assert!(rt.find("switch-item-0").is_some());
-    assert!(rt.find("switch-item-1").is_none());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some("Model training"))
-    );
     rt.key(Key::Escape.into());
     rt.frame(2.8);
     assert_eq!(rt.state.sessions.len(), 1);
     assert_eq!(rt.state.focused_id(), Some(first));
     assert!(!screen(&rt.state).contains("gpu model research@studio.invalid"));
 
-    rt.key(Key::Command('k').into());
+    press_button(&mut rt, "connect-machine");
     rt.frame(3.);
-    rt.frame(3.5);
-    type_text(&mut rt, "reports");
-    rt.key(Key::Enter.into());
-    rt.frame(4.);
-    rt.frame(4.3);
-    assert_eq!(rt.state.active_page_id(), "reports");
-    assert_eq!(rt.state.sessions.len(), 2);
-    assert!(
-        !rt.state
-            .session(first)
-            .unwrap()
-            .contents()
-            .contains("reports")
-    );
+    type_text(&mut rt, "gpu");
+    rt.frame(3.4);
+    assert!(rt.find("switch-item-0").is_some());
+    assert!(rt.find("switch-item-1").is_none());
+    rt.key(Key::Escape.into());
+    rt.frame(3.8);
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert!(!screen(&rt.state).contains("gpu"));
 }
 
 #[cfg(unix)]
@@ -2012,7 +2003,7 @@ fn terminal_context_menu_hides_unused_osc133_items_and_runs_core_actions() {
 }
 
 #[test]
-fn unified_switcher_finds_offline_servers_tabs_agents_and_commands_without_connecting() {
+fn overview_is_centered_without_search_bar_and_connect_picker_still_filters_servers() {
     let mut cfg = local_config();
     let offline = config::Machine::ssh("gpu-cluster", "ops@gpu-cluster.invalid");
     let offline_id = offline.id.clone();
@@ -2024,45 +2015,48 @@ fn unified_switcher_finds_offline_servers_tabs_agents_and_commands_without_conne
 
     let mut state = AppState::with_config(cfg);
     state.add_terminal();
-    let t1 = state.focused_id().unwrap();
     state.select_page(&p2_id);
     state.add_terminal();
-    let t2 = state.focused_id().unwrap();
-    state
-        .pages
-        .get_mut(&p2_id)
-        .unwrap()
-        .tab_meta
-        .entry(t2)
-        .or_default()
-        .title = Some("trainer-log".into());
     state.select_page(&state.config.pages[0].id.clone());
-    assert_eq!(state.focused_id(), Some(t1));
 
     let mut rt = runtime(state);
     rt.frame(0.0);
 
-    // Searching a saved-but-disconnected SSH server finds it without connecting.
+    // Page Overview has no search bar and centers the forest within its viewport.
     rt.state.open_switcher();
     rt.frame(0.2);
-    type_text(&mut rt, "gpu-cluster");
+    assert!(rt.find("quick-query").is_none());
+    let list = rt.presented("quick-list").unwrap().0;
+    let canvas = rt.presented("overview-tree-canvas").unwrap().0;
+    let left_margin = canvas[0] - list[0];
+    let right_margin = (list[0] + list[2]) - (canvas[0] + canvas[2]);
+    let top_margin = canvas[1] - list[1];
+    let bottom_margin = (list[1] + list[3]) - (canvas[1] + canvas[3]);
+    assert!(
+        (left_margin - right_margin).abs() < 2.0,
+        "overview should be horizontally centered: left={left_margin} right={right_margin} list={list:?} canvas={canvas:?}"
+    );
+    assert!(
+        (top_margin - bottom_margin).abs() < 4.0,
+        "overview should be vertically centered: top={top_margin} bottom={bottom_margin} list={list:?} canvas={canvas:?}"
+    );
+
+    // Pressing Cmd/Ctrl+K again toggles Page Overview closed.
+    rt.key(KeyEvent::from(Key::Command('k')));
     rt.frame(0.3);
+    assert!(matches!(rt.state.panel, app::Panel::None));
+
+    // Connection picker still keeps its search bar and filters saved servers without connecting.
+    rt.state.open_connection_picker();
+    rt.frame(0.4);
+    assert!(rt.find("quick-query").is_some());
+    type_text(&mut rt, "gpu-cluster");
+    rt.frame(0.5);
     assert!(rt.find("switch-item-0").is_some());
     assert!(!rt.state.machine_active(&offline_id));
     rt.key(KeyEvent::from(Key::Escape));
-    rt.frame(0.4);
-    assert!(!rt.state.machine_active(&offline_id));
-
-    // Searching an individual tab title on another page jumps directly to that tab.
-    rt.state.open_switcher();
-    rt.frame(0.5);
-    type_text(&mut rt, "trainer-log");
     rt.frame(0.6);
-    assert!(rt.find("switch-item-0").is_some());
-    rt.key(KeyEvent::from(Key::Enter));
-    rt.frame(0.7);
-    assert_eq!(rt.state.active_page_id(), p2_id);
-    assert_eq!(rt.state.focused_id(), Some(t2));
+    assert!(!rt.state.machine_active(&offline_id));
 }
 
 #[test]

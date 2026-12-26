@@ -1728,8 +1728,12 @@ impl AppState {
             let field = self.form_field(index);
             field.anchor = 0;
             field.focus = field.text.len();
-            if let Panel::Switcher { selected, .. } = &self.panel {
-                tx.focus("quick-query", false);
+            if let Panel::Switcher { mode, selected, .. } = &self.panel {
+                if matches!(mode, SwitchMode::Connect) {
+                    tx.focus("quick-query", false);
+                } else {
+                    tx.focus("quick-switcher", false);
+                }
                 tx.scroll_into_view(format!("switch-item-{selected}"));
             } else {
                 tx.focus(format!("form-field-{index}"), false);
