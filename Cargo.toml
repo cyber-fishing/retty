@@ -13,7 +13,7 @@ default-members = [".", "daemon"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "1.7.2"
+version = "1.8.0"
 
 [profile.release]
 lto = "thin"
@@ -45,7 +45,7 @@ rune = { default-features = false, features = ["tooling"], git = "https://github
 retty-core = { path = "core" }
 rune-i18n = { workspace = true, features = ["runtime"] }
 rune-kit-core = { default-features = false, features = ["markdown", "syntax", "mermaid", "math", "zoom-pan"], git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
-rune = { default-features = false, features = ["full-runtime", "desktop-shell", "retained-paint", "partial-damage", "layer-effects", "cpu-boot", "text-full", "text-edit", "text-selection", "virtual-list", "aat", "autohint", "tt-hinting", "segmenter-dictionaries", "accessibility", "a11y-tree", "icons", "png", "jpeg", "webp", "svg", "svg-raster", "svg-text", "native-file-dialog", "dbus", "x11", "metal-backend", "macos-standard-menus", "media", "macos-media", "windows-media"], git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune = { default-features = false, features = ["full-runtime", "desktop-shell", "retained-paint", "partial-damage", "layer-effects", "cpu-boot", "text-full", "text-edit", "text-selection", "virtual-list", "aat", "autohint", "tt-hinting", "segmenter-dictionaries", "accessibility", "a11y-tree", "icons", "animated", "bmp", "icc", "png", "jpeg", "webp", "svg", "svg-raster", "svg-text", "native-file-dialog", "dbus", "x11", "metal-backend", "macos-standard-menus", "media", "macos-media", "windows-media"], git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 portable-pty = "0.9.0"
 retty-vt = { path = "vt" }
 serde = { version = "1", features = ["derive"] }

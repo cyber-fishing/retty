@@ -51,7 +51,7 @@ Source: [scripts/install-macos.sh](https://github.com/isitlive/retty/blob/main/s
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # Pin a specific stable tag
-curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v1.7.2
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v1.8.0
 
 # Remove Retty.app and CLI symlink (never touches settings, scratchpads, or running daemons)
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
@@ -74,8 +74,8 @@ Download from [GitHub Releases](https://github.com/isitlive/retty/releases/lates
 
 ```bash
 # Debian / Ubuntu
-sha256sum -c retty_1.7.2_amd64.deb.sha256
-sudo apt install ./retty_1.7.2_amd64.deb
+sha256sum -c retty_1.8.0_amd64.deb.sha256
+sudo apt install ./retty_1.8.0_amd64.deb
 
 # Generic Linux tarball
 sha256sum -c retty-linux-x86_64.tar.gz.sha256
@@ -89,7 +89,7 @@ tar -xzf retty-linux-x86_64.tar.gz
 Download `Retty-<version>-windows-x86_64.msi` (per-user installer with clean upgrade/uninstall) or `Retty-<version>-windows-x86_64.zip` from [GitHub Releases](https://github.com/isitlive/retty/releases/latest):
 
 ```powershell
-Get-FileHash .\Retty-1.7.2-windows-x86_64.msi -Algorithm SHA256
+Get-FileHash .\Retty-1.8.0-windows-x86_64.msi -Algorithm SHA256
 ```
 
 ::: info Built-in updater

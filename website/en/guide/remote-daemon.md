@@ -1,6 +1,6 @@
-# Remote Daemon & Protocol 16
+# Remote Daemon & Protocol 18
 
-Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 17**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
+Persistent sessions in Retty are powered by **`retty-daemon`** (currently **Protocol 18**). Local desktop sessions run `retty --daemon` in the background; remote Linux hosts receive an embedded static musl binary installed atomically at `~/.retty/remote/daemon`.
 
 ---
 
@@ -23,7 +23,7 @@ Because `retty-daemon` splits the **control core** from **`pty-holder` child pro
 | Missing or stale socket | Upload matching static musl daemon, verify SHA-256, install atomically, and start |
 | Current build running | Reuse directly with zero upload |
 | Older build idle (no active terminals/transfers) | Atomically replace and switch cleanly |
-| Protocol 7–16 build with active terminals, idle transfers | Retire and replace the control core immediately; **new tabs use the new PTY holder while existing tabs stay alive on their original `pty-holder`** |
+| Protocol 7–17 build with active terminals, idle transfers | Retire and replace the control core immediately; **new tabs use the new PTY holder while existing tabs stay alive on their original `pty-holder`** |
 | Incompatible protocol with active tasks | Keep the running daemon and warn rather than killing user tasks |
 
 After every upgrade or route switch, `HostLifecycleCore` advances `HostGeneration` and forces a clean subscription restart for Inbox and Scratchpad watchers.
@@ -84,10 +84,11 @@ Observation uses Protocol 16 credit-paced frame streaming (at most 2 frames in f
 
 ---
 
-## Protocol 16 Highlights
+## Protocol 18 Highlights
 
-Control frames use a `1-byte version + 4-byte big-endian length + UTF-8 JSON` envelope (300 KiB max request, 16 MiB max response, 64 KiB max input chunk):
+Control frames use a `1-byte version + 4-byte big-endian length + payload` envelope (version `1` for UTF-8 JSON with a 300 KiB max request; version `0x82` for binary `Input` frames carrying a 16-byte `SessionId` plus up to 64 KiB of raw bytes; 16 MiB max response):
 
 - **Adaptive frame coalescing**: initial `attach` sends a full snapshot; subsequent updates coalesce at `16 ms` in foreground and throttle up to `5 s` in background tabs.
+- **Incremental diffs & zero-copy passthrough**: Protocol 18 adds `observe { id, delta: true }` incremental row-diff VT frames (eliding unchanged OSC 52 `clipboard` payloads), binary `Input` frames (`0x82`), and zero-copy `pty-holder` forwarding while remaining backward-compatible with older protocol peers.
 - **Structured frame metadata**: carries formatted VT state, scrollback depth, title, cwd (`OSC 7` / process cwd), `OSC 8` hyperlinks, `OSC 133` command blocks, `OSC 52` clipboard sequence numbers, `OSC 7501` program signals, and inline bitmaps deduplicated by serial.
 - **Conversation leases**: Protocol 16 adds `agent_session_id` and daemon-issued `binding_id` tokens for cross-terminal Scratchpad recovery and paginated note history.
