@@ -168,7 +168,7 @@ pub(super) fn view(ui: &Ui, _state: &AppState) -> El {
         ))
         .child(legend_row(
             ui,
-            symbol(&PANEL_RIGHT, 15., ui.accent),
+            symbol(&PANEL_RIGHT, 15., ui.body),
             tr!(ui, "help.iconActivityTitle"),
             tr!(ui, "help.iconActivityDesc"),
         ))

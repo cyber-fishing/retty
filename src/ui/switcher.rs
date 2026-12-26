@@ -13,8 +13,6 @@ enum Target {
         session_id: usize,
     },
     Machine(String),
-    OpenUrl(String),
-    NetworkTools(String),
     #[cfg(unix)]
     Disconnect(String),
     #[cfg(unix)]
@@ -43,13 +41,6 @@ impl Target {
                 }
             }
             Self::Machine(id) => state.connect_machine(id),
-            Self::OpenUrl(url) => {
-                state.close_panel();
-                if let Err(e) = tx.open_url(url) {
-                    state.warn(tr!("tools.openError", error = format_args!("{e:?}")));
-                }
-            }
-            Self::NetworkTools(id) => state.machine_tools(id),
             #[cfg(unix)]
             Self::Disconnect(id) => {
                 state.close_panel();
@@ -672,20 +663,15 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
         && let Some(stats) = overview_stats
         && count > 0
     {
-        let stat_pill = |label: String, color: rune::Color, fill_alpha: f32| {
+        let stat_item = |icon_el: El, label: String, color: rune::Color| {
             row()
                 .shrink_by(0.)
-                .h(22.)
-                .px(8.)
                 .gap(5.)
                 .center_y()
-                .radius(6.)
-                .fill(color.alpha(fill_alpha))
-                .border(1., color.alpha((fill_alpha * 1.8).min(0.5)))
-                .child(dot(color).shrink_by(0.))
+                .child(row().size(14., 14.).center().shrink_by(0.).child(icon_el))
                 .child(
                     text(label)
-                        .font(label_font(11., 600.))
+                        .font(label_font(11.5, 550.))
                         .color(color)
                         .nowrap(),
                 )
@@ -696,44 +682,41 @@ pub(super) fn view(ui: &Ui, state: &AppState) -> El {
             .min_h(36.)
             .px(20.)
             .py(6.)
-            .gap(10.)
+            .gap(16.)
             .center_y()
             .flex_wrap()
             .fill(ui.field_bg.alpha(0.55))
             .border_sides([0., 0., 1., 0.], ui.hairline)
-            .child(stat_pill(
+            .child(stat_item(
+                symbol(&SERVER, 13., ui.online),
                 tr!(ui, "switch.treeStatOnline", count = stats.machines),
-                ui.online,
-                0.12,
+                ui.body,
             ))
-            .child(stat_pill(
+            .child(stat_item(
+                if stats.working > 0 {
+                    spinner(ui, 12., ui.accent)
+                } else {
+                    symbol(&PROMPT, 12.5, ui.faint)
+                },
                 tr!(ui, "switch.treeStatWorking", count = stats.working),
                 if stats.working > 0 {
                     ui.accent
                 } else {
                     ui.muted
                 },
-                if stats.working > 0 { 0.14 } else { 0.08 },
             ));
         if stats.attention > 0 {
-            strip = strip.child(stat_pill(
+            strip = strip.child(stat_item(
+                symbol(&ALERT, 13., ui.warning),
                 tr!(ui, "switch.treeStatAttention", count = stats.attention),
                 ui.warning,
-                0.15,
             ));
         }
-        strip = strip.child(stat_pill(
+        strip = strip.child(stat_item(
+            symbol(&PROMPT, 12.5, ui.muted),
             tr!(ui, "switch.treeStatIdle", count = stats.idle),
             ui.muted,
-            0.08,
         ));
-        if stats.shared_links > 0 {
-            strip = strip.child(stat_pill(
-                tr!(ui, "switch.treeForwardsCount", count = stats.shared_links),
-                ui.online,
-                0.12,
-            ));
-        }
         body = body.child(strip);
     }
     body = body.child(items);

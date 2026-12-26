@@ -742,7 +742,7 @@ fn overview_horizontal_tree_organizes_machines_configs_and_terminal_titles() {
 }
 
 #[test]
-fn overview_tree_hides_offline_nodes_and_shows_connected_network_and_shared_links() {
+fn overview_tree_is_pure_connected_terminal_navigation_without_network_clutter() {
     use crate::network_state::{
         CachedTerminalNet, TerminalNetCapability, TerminalNetDriver, TerminalNetHealth,
         TerminalNetRequested, TerminalNetworkInfo,
@@ -818,9 +818,9 @@ fn overview_tree_hides_offline_nodes_and_shows_connected_network_and_shared_link
     assert!(rt.find(&format!("overview-machine-{prod_id}")).is_some());
     assert!(rt.find(&format!("overview-page-{prod_page_id}")).is_some());
     assert!(rt.find(&format!("overview-terminal-{sid}")).is_some());
-    assert!(rt.find(&format!("overview-net-{prod_id}")).is_some());
-    assert!(rt.find(&format!("overview-forward-{fwd_id}")).is_some());
     assert!(rt.find("overview-status-strip").is_some());
+    assert!(rt.find(&format!("overview-net-{prod_id}")).is_none());
+    assert!(rt.find(&format!("overview-forward-{fwd_id}")).is_none());
     let overlay_rect = rt.presented("overlay").unwrap().0;
     let dialog_rect = rt.presented("dialog").unwrap().0;
     assert!(
@@ -831,28 +831,58 @@ fn overview_tree_hides_offline_nodes_and_shows_connected_network_and_shared_link
     );
 
     let elements = rt.elements();
+    let overview_root = elements
+        .iter()
+        .position(|e| e.key.as_deref() == Some("quick-switcher"))
+        .unwrap();
+    let mut in_overview = vec![false; elements.len()];
+    in_overview[overview_root] = true;
+    for idx in 0..elements.len() {
+        let mut cur = elements[idx].parent;
+        while let Some(p) = cur {
+            if in_overview[p] {
+                in_overview[idx] = true;
+                break;
+            }
+            cur = elements[p].parent;
+        }
+    }
     let texts: Vec<&str> = elements
         .iter()
-        .filter(|e| !e.exiting)
-        .filter_map(|e| e.text.as_deref())
+        .enumerate()
+        .filter(|(idx, e)| in_overview[*idx] && !e.exiting)
+        .filter_map(|(_, e)| e.text.as_deref())
         .collect();
-    assert!(texts.contains(&expected_url.as_str()));
-    assert!(texts.iter().any(|t| t.contains("127.0.0.1:8080")));
     let msgs = rt.state.appearance().language.messages();
     let jump_label = tr!(@get msgs, "servers.routeKindJump");
-    let stale_label = tr!(@get msgs, "switch.treeNetStale");
     let connecting_label = tr!(@get msgs, "switch.treeConnecting");
-    assert!(
-        texts.contains(&jump_label),
-        "expected Jump badge in {texts:?}"
+    let signal_key = format!("overview-term-signal-{sid}");
+    let signal_el = elements
+        .iter()
+        .enumerate()
+        .find(|(idx, e)| in_overview[*idx] && !e.exiting && e.key.as_deref() == Some(&signal_key))
+        .map(|(_, e)| e)
+        .expect("terminal status icon must render inside overview");
+    assert_eq!(
+        signal_el.label.as_deref(),
+        Some(connecting_label),
+        "terminal status icon should carry the Connecting accessibility label"
     );
     assert!(
-        texts.contains(&stale_label),
-        "expected Stale badge in {texts:?}"
+        !texts.contains(&expected_url.as_str()),
+        "shared forward URL must not clutter overview: {texts:?}"
     );
     assert!(
-        texts.contains(&connecting_label),
-        "expected Connecting activity badge in {texts:?}"
+        !texts.iter().any(|t| t.contains("127.0.0.1:8080")),
+        "forward target must not clutter overview: {texts:?}"
+    );
+    assert!(
+        !texts.contains(&jump_label),
+        "route badge must not clutter overview: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("eBPF")),
+        "terminal network badge must not clutter overview: {texts:?}"
     );
     rt.state.forwards.shutdown();
 }
@@ -1628,8 +1658,10 @@ fn unified_right_drawer_switches_between_connections_and_inbox_without_left_entr
     assert!(rt.find("toggle-notifications").is_none());
     let (toggle_rect, _) = rt.presented("toggle-tools").expect("toggle-tools visible");
     assert!(
-        toggle_rect[2] <= 32.0,
-        "pure-icon Activity button without unread badge should stay compact: {toggle_rect:?}"
+        toggle_rect[2] <= 32.0
+            && (toggle_rect[2] - 30.0).abs() < 0.5
+            && (toggle_rect[3] - 30.0).abs() < 0.5,
+        "pure-icon Activity button without unread badge should match SIDE 30x30 chrome: {toggle_rect:?}"
     );
 
     // Clicking the top-right toggle opens the unified right drawer on Connections.

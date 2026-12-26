@@ -169,6 +169,26 @@ pub(super) fn signal(
     Some(symbol(icon, 13., color).key(key).label(label).help(label))
 }
 
+pub(super) fn program_icon(label: &str, grouped: bool) -> &'static rune::Icon {
+    if grouped {
+        &SPLIT
+    } else if label
+        .split(" · ")
+        .next()
+        .is_some_and(|name| name.ends_with("top"))
+    {
+        &ACTIVITY
+    } else if label
+        .split(" · ")
+        .next()
+        .is_some_and(|name| name.ends_with(".py"))
+    {
+        &FILE_CODE
+    } else {
+        &PROMPT
+    }
+}
+
 fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     let view = state.current_view()?;
     let session = state.session(id)?;
@@ -197,23 +217,7 @@ fn tab(ui: &Ui, state: &AppState, id: usize, max_w: f32) -> Option<El> {
     } else {
         tr!(ui, "terminal.close")
     };
-    let program_icon = if grouped {
-        &SPLIT
-    } else if label
-        .split(" · ")
-        .next()
-        .is_some_and(|name| name.ends_with("top"))
-    {
-        &ACTIVITY
-    } else if label
-        .split(" · ")
-        .next()
-        .is_some_and(|name| name.ends_with(".py"))
-    {
-        &FILE_CODE
-    } else {
-        &PROMPT
-    };
+    let program_icon = program_icon(&label, grouped);
     let leading_child = if let Some(indicator) = signal(
         ui,
         state,
@@ -990,9 +994,9 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
         .role("button")
         .label(label)
         .help(help)
-        .h(28.)
-        .min_w(28.)
-        .px(if total_unread > 0 { 6. } else { 5. })
+        .h(30.)
+        .min_w(30.)
+        .px(if total_unread > 0 { 6. } else { 0. })
         .gap(4.)
         .center()
         .radius(7.)
@@ -1002,7 +1006,7 @@ fn tools_toggle_button(ui: &Ui, state: &AppState) -> El {
             rune::Color::TRANSPARENT
         })
         .on_press(|s: &mut AppState| s.toggle_tools())
-        .child(symbol(&PANEL_RIGHT, 15.5, ink))
+        .child(symbol(&PANEL_RIGHT, 17., ink))
         .children(badge)
 }
 
