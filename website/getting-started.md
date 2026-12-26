@@ -51,7 +51,7 @@ curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --dry-run
 
 # 安装指定版本
-curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v1.8.0
+curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --version v1.8.1
 
 # 卸载 Retty.app 与 CLI 软链（不删除配置、草稿本、收发箱或后台 daemon）
 curl -fsSL https://isitlive.github.io/retty/install-macos.sh | bash -s -- --uninstall
@@ -74,8 +74,8 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 
 - **Debian / Ubuntu（`.deb`）**：
   ```bash
-  sha256sum -c retty_1.8.0_amd64.deb.sha256
-  sudo apt install ./retty_1.8.0_amd64.deb
+  sha256sum -c retty_1.8.1_amd64.deb.sha256
+  sudo apt install ./retty_1.8.1_amd64.deb
   ```
 - **通用发行版（`.tar.gz`）**：
   ```bash
@@ -95,7 +95,7 @@ xattr -dr com.apple.quarantine /Applications/Retty.app
 PowerShell 校验 SHA-256：
 
 ```powershell
-Get-FileHash .\Retty-1.8.0-windows-x86_64.msi -Algorithm SHA256
+Get-FileHash .\Retty-1.8.1-windows-x86_64.msi -Algorithm SHA256
 ```
 
 ::: info 自动更新
