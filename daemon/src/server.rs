@@ -235,17 +235,20 @@ async fn bind(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// `Ok(None)` when the peer closed the connection between messages.
-async fn read_request(
+async fn read_raw_frame(
     reader: &mut (impl AsyncRead + Unpin),
-) -> io::Result<Option<io::Result<Request>>> {
+    limit: usize,
+) -> io::Result<Option<Vec<u8>>> {
     let mut header = [0; 5];
     match reader.read_exact(&mut header).await {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         result => result?,
     };
-    let mut body = vec![0; protocol::length(header, REQUEST_LIMIT)?];
-    reader.read_exact(&mut body).await?;
-    Ok(Some(protocol::decode(&body)))
+    let (_, body_len) = protocol::raw_frame_length(header, limit)?;
+    let mut raw = vec![0; 5 + body_len];
+    raw[..5].copy_from_slice(&header);
+    reader.read_exact(&mut raw[5..]).await?;
+    Ok(Some(raw))
 }
 
 async fn write_response(
@@ -289,7 +292,54 @@ fn clamp_interval(ms: Option<u64>) -> Duration {
 async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut pipe = None;
-    while let Some(request) = read_request(&mut reader).await? {
+    while let Some(raw) = read_raw_frame(&mut reader, REQUEST_LIMIT).await? {
+        if raw[0] == protocol::BINARY_INPUT_FRAME {
+            let (id, bytes) = match protocol::decode_binary_input_body(&raw[5..]) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    write_response(&mut writer, &Response::error(&error)).await?;
+                    continue;
+                }
+            };
+            if let Some(pool) = &state.holder {
+                let h = pool.owner_by_id(&id);
+                if !matches!(&pipe, Some((path, _)) if path == &h.path) {
+                    pipe = Some((h.path.clone(), UnixStream::connect(&h.path).await?));
+                }
+                let (_, upstream) = pipe.as_mut().unwrap();
+                if h.protocol >= 18 {
+                    upstream.write_all(&raw).await?;
+                    let raw_resp = read_raw_frame(upstream, RESPONSE_LIMIT)
+                        .await?
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                    writer.write_all(&raw_resp).await?;
+                    continue;
+                }
+                let req = Request::Input {
+                    id,
+                    bytes: bytes.to_vec(),
+                };
+                let response = crate::holder::request(upstream, &req).await?;
+                write_response(&mut writer, &response).await?;
+                continue;
+            }
+            let response = match find(&state, id) {
+                Ok(session) => {
+                    let payload = bytes.to_vec();
+                    blocking(move || session.input(&payload))
+                        .await
+                        .map(|()| Response::Ack)
+                }
+                Err(error) => Err(error),
+            };
+            write_response(
+                &mut writer,
+                &response.unwrap_or_else(|error| Response::error(&error)),
+            )
+            .await?;
+            continue;
+        }
+        let request: io::Result<Request> = protocol::decode(&raw[5..]);
         let mut reclaim = None;
         if state.private
             && let Ok(req) = &request
@@ -331,13 +381,30 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                 }
                 let (_, upstream) = pipe.as_mut().unwrap();
                 if matches!(req, Request::Attach { .. } | Request::Observe { .. }) {
-                    upstream
-                        .write_all(&protocol::encode(&req, REQUEST_LIMIT)?)
-                        .await?;
+                    upstream.write_all(&raw).await?;
                     let mut socket = reader.reunite(writer).map_err(io::Error::other)?;
                     // Forward the frame stream verbatim, including credits.
                     tokio::io::copy_bidirectional(&mut socket, upstream).await?;
                     return Ok(());
+                }
+                if h.protocol >= 9 {
+                    upstream.write_all(&raw).await?;
+                    let raw_resp = read_raw_frame(upstream, RESPONSE_LIMIT)
+                        .await?
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                    if let Request::Close { id } = &req
+                        && matches!(
+                            protocol::decode::<Response>(&raw_resp[5..]),
+                            Ok(Response::Ack)
+                        )
+                    {
+                        forget_agent(&state, *id).await;
+                        let pool = Arc::clone(pool);
+                        let id = *id;
+                        tokio::task::spawn_blocking(move || pool.closed(id));
+                    }
+                    writer.write_all(&raw_resp).await?;
+                    continue;
                 }
                 let response = crate::holder::request(upstream, &req).await?;
                 if let Request::Close { id } = &req
@@ -430,16 +497,18 @@ async fn handle(stream: UnixStream, state: State) -> io::Result<()> {
                     }
                 }
             }
-            Ok(req @ (Request::Attach { id, .. } | Request::Observe { id })) => {
+            Ok(req @ (Request::Attach { id, .. } | Request::Observe { id, .. })) => {
                 match find(&state, id) {
                     Ok(session) => {
-                        let (interval, paced) = match req {
+                        let (interval, paced, delta) = match req {
                             Request::Attach { interval_ms, .. } => {
-                                (clamp_interval(interval_ms), false)
+                                (clamp_interval(interval_ms), false, false)
                             }
-                            _ => (clamp_interval(None), true),
+                            Request::Observe { delta, .. } => (clamp_interval(None), true, delta),
+                            _ => unreachable!(),
                         };
-                        return stream_frames(session, interval, paced, reader, writer).await;
+                        return stream_frames(session, interval, paced, delta, reader, writer)
+                            .await;
                     }
                     Err(error) => Err(error),
                 }
@@ -844,6 +913,18 @@ async fn dispatch(state: &State, request: Request) -> io::Result<Response> {
     })
 }
 
+async fn read_request(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<io::Result<Request>>> {
+    let Some(raw) = read_raw_frame(reader, REQUEST_LIMIT).await? else {
+        return Ok(None);
+    };
+    if raw[0] != 1 {
+        return Err(protocol::invalid("unsupported IPC version"));
+    }
+    Ok(Some(protocol::decode(&raw[5..])))
+}
+
 /// Keep a bounded count of outstanding *complete* screens. No deltas
 /// depend on an intermediate revision and PTY reads never wait for credit.
 async fn read_controls(
@@ -877,13 +958,14 @@ async fn stream_frames(
     session: Arc<Session>,
     interval: Duration,
     paced: bool,
+    delta: bool,
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
 ) -> io::Result<()> {
     let (interval_tx, interval_rx) = watch::channel(interval);
     let credits = paced.then(|| Arc::new(tokio::sync::Semaphore::new(2)));
     let controls = tokio::spawn(read_controls(reader, interval_tx, credits.clone()));
-    let result = send_frames(session, interval_rx, credits, writer).await;
+    let result = send_frames(session, interval_rx, credits, delta, writer).await;
     controls.abort();
     result
 }
@@ -936,9 +1018,12 @@ async fn send_frames(
     session: Arc<Session>,
     mut interval: watch::Receiver<Duration>,
     credits: Option<Arc<tokio::sync::Semaphore>>,
+    delta: bool,
     mut writer: OwnedWriteHalf,
 ) -> io::Result<()> {
     let mut visible = Vec::new();
+    let mut inc_state = delta.then(retty_vt::IncrementalState::default);
+    let mut sent_clipboard_seq = 0u64;
     let mut changes = session.subscribe();
     let mut input_rx = session.subscribe_input();
     // The first frame reports a fresh process cwd; later frames reuse it (lsof is slow).
@@ -989,7 +1074,11 @@ async fn send_frames(
             if session.is_closed() {
                 return Ok(());
             }
-            let until = match session.ready_frame(0, std::time::Instant::now()) {
+            let result = match inc_state.as_mut() {
+                Some(state) => session.ready_frame_incremental(0, std::time::Instant::now(), state),
+                None => session.ready_frame(0, std::time::Instant::now()),
+            };
+            let until = match result {
                 Ok(frame) => break frame,
                 Err(until) => until,
             };
@@ -1007,6 +1096,19 @@ async fn send_frames(
         }
         visible.clear();
         visible.extend(frame.pictures.iter().map(|p| p.serial));
+        if delta {
+            if frame.incremental {
+                if let Some((seq, _)) = &frame.clipboard {
+                    if *seq == sent_clipboard_seq {
+                        frame.clipboard = None;
+                    } else {
+                        sent_clipboard_seq = *seq;
+                    }
+                }
+            } else {
+                sent_clipboard_seq = frame.clipboard.as_ref().map_or(0, |(seq, _)| *seq);
+            }
+        }
         let exited = frame.session.status != Status::Running;
         let sent = Instant::now();
         write_response(&mut writer, &Response::Frame(Box::new(frame))).await?;

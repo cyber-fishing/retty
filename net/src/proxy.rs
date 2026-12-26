@@ -288,7 +288,6 @@ impl MixedProxy {
     fn start_with_source(listen: &str, upstream: Arc<UpstreamSource>) -> io::Result<Self> {
         let listener = TcpListener::bind(listen)?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let counters = TrafficCounters::new(TrafficSource::ReverseShare);
@@ -297,19 +296,18 @@ impl MixedProxy {
         let handle = thread::Builder::new()
             .name("retty-mixed-proxy".into())
             .spawn(move || {
-                while !stop_flag.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            let _ = stream.set_nonblocking(false);
+                for incoming in listener.incoming() {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match incoming {
+                        Ok(stream) => {
                             configure_tcp(&stream);
                             let upstream = Arc::clone(&upstream);
                             let stats = Arc::clone(&accept_counters);
                             let _ = thread::Builder::new()
                                 .name("retty-proxy-conn".into())
                                 .spawn(move || handle_client(stream, addr, &upstream, stats));
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
                         }
                         Err(_) => {
                             thread::sleep(Duration::from_millis(50));
@@ -343,7 +341,9 @@ impl MixedProxy {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            crate::wake_tcp_listener(self.addr);
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1855,5 +1855,13 @@ mod tests {
         assert!(snap.failed_conns >= 1);
         assert_eq!(snap.active_conns, 0);
         assert_ne!(snap.last_error, TrafficErrorKind::None);
+    }
+
+    #[test]
+    fn mixed_proxy_stops_promptly_without_polling() {
+        let mut proxy = MixedProxy::start_direct().unwrap();
+        let started = Instant::now();
+        proxy.stop();
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 }

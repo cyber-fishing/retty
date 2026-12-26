@@ -3,29 +3,68 @@ use super::*;
 /// One label per session across tabs, pane headers and the split picker.
 /// Manual names win; automatic duplicates gain only the shortest useful path.
 pub(super) fn titles(state: &AppState) -> std::collections::HashMap<usize, String> {
+    use std::hash::{Hash as _, Hasher as _};
+    let page_id = &state.config.active_page_id;
+    let tab_meta = state.current_view().map(|view| &view.tab_meta);
+    let hash_custom = |sid: usize| -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        tab_meta
+            .and_then(|m| m.get(&sid))
+            .and_then(|meta| meta.title.as_deref())
+            .hash(&mut h);
+        h.finish()
+    };
+    {
+        let cache = state.tab_title_cache.borrow();
+        if cache.page_id == *page_id {
+            let mut count = 0usize;
+            let mut matched = true;
+            for session in state.sessions.iter().filter(|s| s.page_id == *page_id) {
+                let entry_key = (
+                    session.id,
+                    session.tab_title_revision(),
+                    hash_custom(session.id),
+                );
+                if cache.key.get(count) != Some(&entry_key) {
+                    matched = false;
+                    break;
+                }
+                count += 1;
+            }
+            if matched && count == cache.key.len() {
+                return cache.titles.clone();
+            }
+        }
+    }
     let home = crate::config::home_dir();
-    let entries = state
-        .sessions
-        .iter()
-        .filter(|s| s.page_id == state.config.active_page_id)
-        .map(|session| {
-            let custom = state
-                .current_view()
-                .and_then(|view| view.tab_meta.get(&session.id))
-                .and_then(|meta| meta.title.as_deref());
-            crate::tab_title::entry(
-                session.id,
-                crate::tab_title::TitleInput {
-                    shell: &session.shell_name,
-                    program: session.program_title(),
-                    cwd: session.display_cwd(),
-                    home: &home,
-                },
-                custom,
-            )
-        })
-        .collect::<Vec<_>>();
-    crate::tab_title::titles(&entries)
+    let mut key = Vec::new();
+    let mut entries = Vec::new();
+    for session in state.sessions.iter().filter(|s| s.page_id == *page_id) {
+        let custom = tab_meta
+            .and_then(|m| m.get(&session.id))
+            .and_then(|meta| meta.title.as_deref());
+        key.push((
+            session.id,
+            session.tab_title_revision(),
+            hash_custom(session.id),
+        ));
+        entries.push(crate::tab_title::entry(
+            session.id,
+            crate::tab_title::TitleInput {
+                shell: &session.shell_name,
+                program: session.program_title(),
+                cwd: session.display_cwd(),
+                home: &home,
+            },
+            custom,
+        ));
+    }
+    let built = crate::tab_title::titles(&entries);
+    let mut cache = state.tab_title_cache.borrow_mut();
+    cache.page_id.clone_from(page_id);
+    cache.key = key;
+    cache.titles = built.clone();
+    built
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -731,11 +770,10 @@ pub(super) fn tab_bar(
         ));
     }
     let avail_w = width - chrome.leading - chrome.trailing;
-    let attention = state.attention_candidates();
-    if let Some(&(priority, _, _)) = attention.first()
+    let attention = state.attention_summary();
+    if let Some((priority, count)) = attention
         && avail_w > 600.
     {
-        let count = attention.len();
         let tint = match priority {
             0 => ui.warning,
             1 => ui.danger,

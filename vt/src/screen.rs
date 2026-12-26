@@ -609,10 +609,48 @@ impl Screen {
     /// Escape sequences reproducing the visible contents and input modes of this screen.
     #[must_use]
     pub fn state_formatted(&self) -> String {
-        let mut contents = String::new();
+        let (rows, cols) = self.size();
+        let mut contents =
+            String::with_capacity(usize::from(rows.get()) * usize::from(cols.get()) / 2 + 256);
         self.write_contents_formatted(&mut contents);
         self.write_input_mode_formatted(&mut contents);
         contents
+    }
+
+    /// Resets terminal state in place without reallocating the backing grid.
+    pub(crate) fn reset_in_place(&mut self) {
+        self.term.reset_state();
+        let (rows, _) = self.size();
+        self.scroll_regions = [(0, rows.get() - 1); 2];
+        self.keyboard = Default::default();
+        self.active_hyperlink = 0;
+        self.grapheme_cluster = false;
+        self.report_color_scheme = false;
+        self.mouse_press_mode = false;
+        self.cursor_style = CursorStyle::Default;
+        self.last_char = None;
+        self.saved_primary_cursor = None;
+        self.saved_alt_cursor = Cursor::default();
+        self.has_saved_cursor = false;
+    }
+
+    /// Clears OSC 8 hyperlink IDs from all currently visible cells without altering glyphs/attrs.
+    pub fn clear_visible_hyperlinks(&mut self) {
+        let grid = self.term.grid_mut();
+        let rows = grid.screen_lines();
+        let cols = grid.columns();
+        let offset = grid.display_offset().min(grid.history_size()) as i32;
+        for r in 0..rows {
+            let row = &mut grid[Line(r as i32 - offset)];
+            for c in 0..cols {
+                row[Column(c)].set_hyperlink(None);
+            }
+        }
+    }
+
+    pub(crate) fn visible_row_ref(&self, row: u16) -> Option<&Row<AlacCell>> {
+        let line = self.visible_line(row)?;
+        Some(&self.term.grid()[line])
     }
 
     /// Escape sequences turning `prev` into `self`.

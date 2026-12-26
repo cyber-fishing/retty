@@ -67,3 +67,19 @@ pub fn compression_option() -> &'static str {
         _ => "-oCompression=yes",
     }
 }
+
+/// Wakes a blocking loopback or wildcard [`std::net::TcpListener::accept`] loop
+/// during shutdown without requiring non-blocking polling sleeps.
+pub(crate) fn wake_tcp_listener(addr: std::net::SocketAddr) {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    let target = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
+        }
+        _ => addr,
+    };
+    let _ = TcpStream::connect_timeout(&target, std::time::Duration::from_millis(200));
+}

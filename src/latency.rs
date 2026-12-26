@@ -662,10 +662,17 @@ impl Probes {
             if let Some(pending) = &sample.pending
                 && !pending.expired
             {
-                tx.wake_after(PROBE_TIMEOUT.saturating_sub(pending.started.elapsed()));
+                tx.wake_after(
+                    PROBE_TIMEOUT
+                        .saturating_sub(pending.started.elapsed())
+                        .max(Duration::from_millis(10)),
+                );
             }
             if sample.due > clock {
-                tx.wake_after(Duration::from_secs_f64((sample.due - clock).min(30.)));
+                tx.wake_after(
+                    Duration::from_secs_f64((sample.due - clock).min(30.))
+                        .max(Duration::from_millis(10)),
+                );
             }
         }
         changed
@@ -752,6 +759,12 @@ impl AppState {
     }
 
     pub(crate) fn poll_latency(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
+        if self.probes.0.is_empty()
+            && matches!(self.panel, Panel::None)
+            && self.config.machines.iter().all(Machine::is_local)
+        {
+            return false;
+        }
         let mut targets = Vec::new();
         targets.extend(self.status_endpoint());
         if self.sidebar_open {

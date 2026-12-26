@@ -1,7 +1,7 @@
 //! Blocking client built on `std` only, so the GUI can call it from plain threads.
 use crate::protocol::{
     DaemonInfo, Frame, INPUT_LIMIT, REQUEST_LIMIT, RESPONSE_LIMIT, Request, Response, SessionId,
-    SessionInfo, Size, read_message, write_message,
+    SessionInfo, Size, encode_binary_input, read_message, write_message,
 };
 use crate::session::CreateSpec;
 use std::io;
@@ -357,7 +357,13 @@ impl Client {
     /// Protocol 7 paced read-only stream. Consuming a viewport returns one
     /// unit of credit. No resize or input is implicit in following a session.
     pub fn observe(path: &Path, id: SessionId) -> io::Result<Attachment> {
-        Self::subscribe(path, id, Request::Observe { id }, true)
+        Self::subscribe(path, id, Request::Observe { id, delta: false }, true)
+    }
+
+    /// Protocol 18 paced read-only stream emitting row-level incremental VT diffs
+    /// and eliding repeated OSC 52 clipboard payloads on incremental frames.
+    pub fn observe_delta(path: &Path, id: SessionId) -> io::Result<Attachment> {
+        Self::subscribe(path, id, Request::Observe { id, delta: true }, true)
     }
 
     fn subscribe(
@@ -946,11 +952,12 @@ pub struct Pipeline {
     stream: UnixStream,
     pending: mpsc::SyncSender<Option<Instant>>,
     reader: std::thread::JoinHandle<io::Result<()>>,
+    binary_input: bool,
 }
 
 impl Client {
     pub fn pipeline(self, abort: Option<ShutdownHandle>) -> io::Result<Pipeline> {
-        self.pipeline_with_input_ack(abort, |_| {})
+        self.pipeline_with_options(false, abort, |_| {})
     }
 
     /// Sample the delay from submitting an input chunk to its ordered ACK.
@@ -958,6 +965,17 @@ impl Client {
     /// so the callback must not block or call back into the same pipeline.
     pub fn pipeline_with_input_ack(
         self,
+        abort: Option<ShutdownHandle>,
+        on_ack: impl FnMut(Duration) + Send + 'static,
+    ) -> io::Result<Pipeline> {
+        self.pipeline_with_options(false, abort, on_ack)
+    }
+
+    /// Like [`Self::pipeline_with_input_ack`], optionally framing `input()` as
+    /// raw Protocol 18 binary packets (`0x82`) without JSON byte-array encoding.
+    pub fn pipeline_with_options(
+        self,
+        binary_input: bool,
         abort: Option<ShutdownHandle>,
         mut on_ack: impl FnMut(Duration) + Send + 'static,
     ) -> io::Result<Pipeline> {
@@ -988,6 +1006,7 @@ impl Client {
             stream: self.stream,
             pending,
             reader,
+            binary_input,
         })
     }
 }
@@ -1004,11 +1023,25 @@ impl Pipeline {
         Ok(())
     }
     pub fn input(&mut self, id: SessionId, bytes: &[u8]) -> io::Result<()> {
+        if !self.binary_input {
+            return bytes.chunks(INPUT_LIMIT).try_for_each(|chunk| {
+                self.submit(Request::Input {
+                    id,
+                    bytes: chunk.to_vec(),
+                })
+            });
+        }
+        use std::io::Write;
         bytes.chunks(INPUT_LIMIT).try_for_each(|chunk| {
-            self.submit(Request::Input {
-                id,
-                bytes: chunk.to_vec(),
-            })
+            self.pending
+                .send(Some(Instant::now()))
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            let frame = encode_binary_input(id, chunk)?;
+            if let Err(error) = self.stream.write_all(&frame) {
+                let _ = self.stream.shutdown(Shutdown::Both);
+                return Err(error);
+            }
+            Ok(())
         })
     }
     pub fn resize(&mut self, id: SessionId, size: Size) -> io::Result<()> {

@@ -61,7 +61,7 @@ flowchart TB
   DeskDB["Desktop 持久化目录 (~/.config/retty 或 %LOCALAPPDATA%\\Retty)"]
 
   subgraph Remote["本地 / 远端主机 (Unix Socket / SSH 转发隧道 / Mesh Relay)"]
-    Daemon["4. Retty Daemon (daemon/ · 协议 17 · pty-holder 进程池)"]
+    Daemon["4. Retty Daemon (daemon/ · 协议 18 · pty-holder 进程池)"]
     DaemonDB["Daemon 持久化目录 (~/.retty/remote/ · agents.json · PREFS.md · notes · outbox · cache)"]
   end
 
@@ -76,7 +76,7 @@ flowchart TB
 
   DiskIO -- "唯一写者" --> DeskDB
   HostRT <-- "SSH ControlMaster / 独立 Forward & SOCKS 通道" --> Daemon
-  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 17)" --> Daemon
+  DaemonPort <-- "Unix Socket / SSH 转发 Socket (协议 18)" --> Daemon
   TermRT <-- "PTY 帧流 / 输入字节" --> Daemon
 
   Daemon -- "唯一写者" --> DaemonDB

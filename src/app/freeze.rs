@@ -176,18 +176,20 @@ impl AppState {
         let mut changed = false;
 
         // Clear "restored from freeze" notices once the user sends new input in that tab.
-        let typed_ids: Vec<usize> = self
-            .restored_notice
-            .iter()
-            .filter_map(|(&id, &(_, baseline))| {
-                self.session(id)
-                    .is_some_and(|s| s.input_version() != baseline)
-                    .then_some(id)
-            })
-            .collect();
-        for id in typed_ids {
-            self.restored_notice.remove(&id);
-            changed = true;
+        if !self.restored_notice.is_empty() {
+            let typed_ids: Vec<usize> = self
+                .restored_notice
+                .iter()
+                .filter_map(|(&id, &(_, baseline))| {
+                    self.session(id)
+                        .is_some_and(|s| s.input_version() != baseline)
+                        .then_some(id)
+                })
+                .collect();
+            for id in typed_ids {
+                self.restored_notice.remove(&id);
+                changed = true;
+            }
         }
 
         // Check passive OS shutdown watcher (PrepareForShutdown fallback).

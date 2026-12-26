@@ -302,7 +302,7 @@ impl AppState {
                     (info.size.rows, info.size.cols),
                     info.pid,
                     remote,
-                    |frames, ended| link.open(&info, frames, ended),
+                    |waker| link.open(&info, waker),
                     wake.clone(),
                 )?;
                 Ok(Some((link, session)))

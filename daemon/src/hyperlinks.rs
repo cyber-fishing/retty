@@ -202,6 +202,7 @@ impl Links {
     #[cfg(unix)]
     pub fn restore_on(&mut self, screen: &mut Screen, links: &[Hyperlink]) {
         self.clear(screen);
+        screen.clear_visible_hyperlinks();
         for link in links.iter().take(MAX_SPANS) {
             if !allowed(&link.url)
                 || link.start >= link.end

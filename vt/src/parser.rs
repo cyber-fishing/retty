@@ -321,6 +321,21 @@ impl<CB: Callbacks> Parser<CB> {
         self.screen.callbacks.osc_cancelled(&mut self.screen.screen);
     }
 
+    /// Reset parser framing and screen state for a full-frame replay, reusing
+    /// the backing grid allocation when dimensions and zero scrollback match.
+    pub fn reset_for_frame(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
+        self.parser = vte::Parser::new();
+        self.framing = Framing::Text;
+        self.graphics.clear();
+        self.sixel_params = [0; 3];
+        if self.screen.screen.size() == (rows, cols) && self.screen.screen.scrollback_capacity == 0
+        {
+            self.screen.screen.reset_in_place();
+        } else {
+            self.screen.screen = Screen::new(rows, cols, 0);
+        }
+    }
+
     /// Resize the terminal, invoking `on_scroll` for any evicted scrollback rows.
     pub fn set_size(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
         self.screen.set_size_with_cb(rows, cols);

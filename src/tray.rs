@@ -65,7 +65,7 @@ impl Summary {
         let unread = state.inbox.unread();
         #[cfg(not(unix))]
         let unread = 0;
-        let attention = state.attention_candidates().len();
+        let attention = state.attention_summary().map_or(0, |(_, count)| count);
         let unread_notifications = state.notify_center.unread_count();
         Self {
             terminals,

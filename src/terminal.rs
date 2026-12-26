@@ -10,6 +10,9 @@ use rune::Waker;
 #[cfg(test)]
 use crate::render::{Overlay, Palette};
 
+#[cfg(unix)]
+mod frame;
+
 pub const INITIAL_ROWS: u16 = 30;
 pub const INITIAL_COLS: u16 = 100;
 const SCROLLBACK: usize = 4_000;
@@ -450,7 +453,7 @@ fn parser(rows: u16, cols: u16, scrollback: usize) -> retty_vt::Parser<Tracker> 
 
 enum Event {
     Output(Vec<u8>),
-    #[cfg(unix)]
+    #[cfg(all(test, unix))]
     Frame(Box<retty_daemon::Frame>),
     Ended(SessionStatus),
 }
@@ -465,7 +468,7 @@ struct DirectPty {
 enum Backend {
     Direct(DirectPty),
     #[cfg(unix)]
-    Daemon(crate::remote::DaemonSession),
+    Daemon(Box<crate::remote::DaemonSession>),
     #[cfg(unix)]
     Pending(Option<retty_daemon::SessionId>),
 }
@@ -517,6 +520,8 @@ pub struct TerminalSession {
     /// older response must never repaint over more recent live output.
     #[cfg(unix)]
     live_revision: u64,
+    #[cfg(unix)]
+    live_diverged: bool,
     /// Highest session revision from which `self.history` was learned.
     #[cfg(unix)]
     history_revision: u64,
@@ -721,6 +726,8 @@ impl TerminalSession {
             #[cfg(unix)]
             live_revision: 0,
             #[cfg(unix)]
+            live_diverged: false,
+            #[cfg(unix)]
             history_revision: 0,
             clipboard_seen: 0,
             #[cfg(unix)]
@@ -732,7 +739,7 @@ impl TerminalSession {
         })
     }
 
-    /// Wraps a session hosted by the Retty daemon.
+    /// Wraps a session hosted by the Retty daemon (single attach reader thread -> mailbox).
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_daemon(
@@ -743,44 +750,20 @@ impl TerminalSession {
         size: (u16, u16),
         pid: u32,
         remote: bool,
-        connect: impl FnOnce(
-            mpsc::SyncSender<Box<retty_daemon::Frame>>,
-            mpsc::Sender<SessionStatus>,
-        ) -> Result<crate::remote::DaemonSession, String>,
+        connect: impl FnOnce(SharedWaker) -> Result<crate::remote::DaemonSession, String>,
         wake_slot: SharedWaker,
     ) -> Result<Self, String> {
-        let (event_tx, events) = mpsc::sync_channel::<Event>(2);
-        let (frame_tx, frame_rx) = mpsc::sync_channel::<Box<retty_daemon::Frame>>(2);
-        let (end_tx, end_rx) = mpsc::channel::<SessionStatus>();
-        let mut session = connect(frame_tx, end_tx)?;
+        let (_event_tx, events) = mpsc::sync_channel::<Event>(1);
+        let mut session = connect(wake_slot.clone())?;
         let capabilities = session.capabilities();
-        session.waker = wake_slot.clone();
-        // Funnel both channels into the session's single event queue.
-        let frames_events = event_tx.clone();
-        let frame_wake = Arc::clone(&wake_slot);
-        std::thread::Builder::new()
-            .name(format!("retty-daemon-frames-{id}"))
-            .spawn(move || {
-                while let Ok(frame) = frame_rx.recv() {
-                    if frames_events.send(Event::Frame(frame)).is_err() {
-                        return;
-                    }
-                    wake(&frame_wake);
-                }
-                if let Ok(status) = end_rx.recv() {
-                    let _ = frames_events.send(Event::Ended(status));
-                    wake(&frame_wake);
-                }
-            })
-            .map_err(|error| tr!("terminal.daemonThread", error = error))?;
-        drop(event_tx);
+        session.waker = wake_slot;
         Ok(Self {
             id,
             page_id,
             cwd,
             shell_name,
             parser: parser(size.0, size.1, 0),
-            backend: Backend::Daemon(session),
+            backend: Backend::Daemon(Box::new(session)),
             events,
             pending_output: None,
             queued_output: Arc::new(AtomicUsize::new(0)),
@@ -800,6 +783,8 @@ impl TerminalSession {
             history: 0,
             #[cfg(unix)]
             live_revision: 0,
+            #[cfg(unix)]
+            live_diverged: false,
             #[cfg(unix)]
             history_revision: 0,
             clipboard_seen: 0,
@@ -846,6 +831,8 @@ impl TerminalSession {
             history: 0,
             #[cfg(unix)]
             live_revision: 0,
+            #[cfg(unix)]
+            live_diverged: false,
             #[cfg(unix)]
             history_revision: 0,
             clipboard_seen: 0,
@@ -1090,6 +1077,25 @@ impl TerminalSession {
         let mut allowance = per_session.min(b.remaining);
         let mut more = false;
         #[cfg(unix)]
+        let mut daemon_frames = Vec::new();
+        #[cfg(unix)]
+        if let Backend::Daemon(daemon) = &self.backend {
+            let ended = daemon.drain_frames(&mut daemon_frames);
+            if !daemon_frames.is_empty() {
+                changed = true;
+                for frame in daemon_frames {
+                    self.consume_live_frame(&frame, b);
+                }
+            }
+            if let Some(status) = ended {
+                changed = true;
+                if matches!(self.status, SessionStatus::Running) {
+                    self.record_ended_diagnostic(&status);
+                    self.status = status;
+                }
+            }
+        }
+        #[cfg(all(test, unix))]
         let mut latest_frame: Option<Box<retty_daemon::Frame>> = None;
 
         loop {
@@ -1109,7 +1115,7 @@ impl TerminalSession {
                         self.pending_output = Some((bytes, 0));
                         continue;
                     }
-                    #[cfg(unix)]
+                    #[cfg(all(test, unix))]
                     Ok(Event::Frame(frame)) => {
                         changed = true;
                         latest_frame = Some(frame);
@@ -1143,43 +1149,9 @@ impl TerminalSession {
                 break;
             }
         }
-        #[cfg(unix)]
-        if let Some(frame) = latest_frame
-            && frame.session.revision >= self.live_revision
-        {
-            if self.scroll == 0 || frame.history_rows == 0 || frame.alternate_screen {
-                self.scroll = 0;
-                self.displayed_scroll = 0;
-                if let Some(daemon) = self.daemon() {
-                    daemon.invalidate_viewport();
-                }
-                b.remaining = b.remaining.saturating_sub(frame.vt.len());
-                self.apply_frame(&frame);
-            } else {
-                // Keep the reading position anchored while live output appends scrollback.
-                if frame.session.revision >= self.history_revision {
-                    let previous = self.history;
-                    self.history_revision = frame.session.revision;
-                    self.history = frame.history_rows;
-                    if frame.history_rows > previous {
-                        let added = frame.history_rows - previous;
-                        self.scroll = self.scroll.saturating_add(added).min(self.history);
-                        self.displayed_scroll = self
-                            .displayed_scroll
-                            .saturating_add(added)
-                            .min(self.history);
-                    } else {
-                        self.scroll = self.scroll.min(self.history);
-                        self.displayed_scroll = self.displayed_scroll.min(self.history);
-                    }
-                }
-                self.note_frame_clipboard(&frame.clipboard);
-                let tracker = self.parser.callbacks_mut();
-                tracker.bell = frame.bell;
-                tracker.program = frame.program;
-                tracker.clipboard = frame.clipboard.clone();
-                tracker.shell = crate::shell::Commands::restore(frame.shell.clone());
-            }
+        #[cfg(all(test, unix))]
+        if let Some(frame) = latest_frame {
+            self.consume_live_frame(&frame, b);
         }
         #[cfg(unix)]
         if let Some(update) = self
@@ -1256,88 +1228,6 @@ impl TerminalSession {
                 self.parser.screen_mut().set_scrollback(self.scroll + added);
                 self.scroll = self.parser.screen().scrollback();
                 self.displayed_scroll = self.scroll;
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn note_frame_clipboard(&mut self, clipboard: &Option<(u64, String)>) {
-        if !self.clipboard_baseline_pending {
-            return;
-        }
-        self.clipboard_baseline_pending = false;
-        if let Some((seq, _)) = clipboard {
-            self.clipboard_seen = self.clipboard_seen.max(*seq);
-        }
-    }
-
-    #[cfg(unix)]
-    fn apply_frame(&mut self, frame: &retty_daemon::Frame) {
-        if frame.offset == 0 {
-            if frame.session.revision < self.live_revision {
-                return;
-            }
-            self.live_revision = frame.session.revision;
-        }
-        // A legacy holder can supply usable metadata before it advertises
-        // feature flags. Accept the actual payload without enabling requests
-        // whose wire support is unknown.
-        self.capabilities = frame.session.capabilities;
-        self.capabilities.hyperlinks |= !frame.links.is_empty();
-        self.capabilities.graphics |= !frame.pictures.is_empty();
-        self.note_frame_clipboard(&frame.clipboard);
-        let size = frame.session.size;
-        if self.parser.screen().size().1.get() != size.cols {
-            self.command_generation = self.command_generation.wrapping_add(1);
-        }
-        let mut next = parser(size.rows, size.cols, 0);
-        if frame.alternate_screen {
-            next.process(b"\x1b[?1049h");
-        }
-        next.process(frame.vt.as_bytes());
-        let prev_title = self.parser.callbacks().title.as_deref();
-        let prev_cwd = self.parser.callbacks().cwd.as_deref();
-        let prev_title_rev = self.parser.callbacks().title_revision;
-        let (screen, tracker) = next.screen_and_callbacks_mut();
-        tracker.links.restore_on(screen, &frame.links);
-        self.pictures.remote.clone_from(&frame.pictures);
-        tracker.title = (!frame.title.is_empty()).then(|| frame.title.clone());
-        tracker.cwd = if self.remote && !self.hosted_remote {
-            frame.cwd.clone()
-        } else {
-            frame.cwd.clone().or_else(|| frame.session.cwd.clone())
-        };
-        tracker.title_revision =
-            if tracker.title.as_deref() != prev_title || tracker.cwd.as_deref() != prev_cwd {
-                prev_title_rev.wrapping_add(1)
-            } else {
-                prev_title_rev
-            };
-        tracker.clipboard = frame.clipboard.clone();
-        tracker.bell = frame.bell;
-        tracker.program = frame.program;
-        tracker.shell = crate::shell::Commands::restore(frame.shell.clone());
-        self.parser = next;
-        if frame.session.revision >= self.history_revision {
-            self.history_revision = frame.session.revision;
-            self.history = frame.history_rows;
-        }
-        match &frame.session.status {
-            retty_daemon::Status::Running => {
-                self.diagnostic = None;
-            }
-            retty_daemon::Status::Exited { code, signal } => {
-                self.diagnostic = Some(crate::diagnostics::ConnectionDiagnostic::process_exit(
-                    self.remote,
-                    Some(*code),
-                    signal.as_deref(),
-                ));
-                self.status = SessionStatus::Exited(Some(*code));
-            }
-            retty_daemon::Status::Failed(_) => {
-                self.diagnostic = Some(crate::diagnostics::ConnectionDiagnostic::new(
-                    crate::diagnostics::ConnectionStage::ProcessExit,
-                ));
             }
         }
     }
@@ -2233,6 +2123,7 @@ mod tests {
             application_cursor: false,
             bracketed_paste: false,
             vt: String::new(),
+            incremental: false,
             links: vec![],
             pictures: vec![],
             cwd: None,

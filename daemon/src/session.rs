@@ -482,7 +482,7 @@ impl Session {
     pub(crate) fn frame(&self, offset: usize) -> Frame {
         let mut term = self.term();
         term.parser.callbacks_mut().replies.expire();
-        Self::build_frame(&mut term, offset)
+        Self::build_frame(&mut term, offset, None)
     }
 
     /// Only the live viewport has a frozen copy. Streams and scrolled snapshots
@@ -496,10 +496,31 @@ impl Session {
         {
             return Err(until);
         }
-        Ok(Self::build_frame(&mut term, offset))
+        Ok(Self::build_frame(&mut term, offset, None))
     }
 
-    fn build_frame(term: &mut Term, offset: usize) -> Frame {
+    pub(crate) fn ready_frame_incremental(
+        &self,
+        offset: usize,
+        now: Instant,
+        inc: &mut retty_vt::IncrementalState,
+    ) -> Result<Frame, Instant> {
+        let mut term = self.term();
+        let replies = &mut term.parser.callbacks_mut().replies;
+        replies.expire_at(now);
+        if let Some(until) = replies.deadline()
+            && term.info.status == Status::Running
+        {
+            return Err(until);
+        }
+        Ok(Self::build_frame(&mut term, offset, Some(inc)))
+    }
+
+    fn build_frame(
+        term: &mut Term,
+        offset: usize,
+        inc: Option<&mut retty_vt::IncrementalState>,
+    ) -> Frame {
         let session = term.info();
         let parser = &mut term.parser;
         let history_rows = parser.screen().scrollback_len();
@@ -510,6 +531,16 @@ impl Session {
             .frozen()
             .filter(|_| offset == 0 && session.status == Status::Running);
         let screen = frozen.unwrap_or_else(|| parser.screen());
+        let (vt, incremental) = match inc {
+            Some(state) if offset == 0 && frozen.is_none() => {
+                screen.state_formatted_incremental(state)
+            }
+            Some(state) => {
+                state.reset();
+                (screen.state_formatted(), false)
+            }
+            None => (screen.state_formatted(), false),
+        };
         let frame = Frame {
             session,
             offset: screen.scrollback(),
@@ -518,7 +549,8 @@ impl Session {
             title: events.title.clone(),
             application_cursor: screen.application_cursor(),
             bracketed_paste: screen.bracketed_paste(),
-            vt: screen.state_formatted(),
+            vt,
+            incremental,
             pictures: if frozen.is_some() {
                 Vec::new()
             } else {

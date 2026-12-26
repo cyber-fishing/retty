@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -526,7 +526,6 @@ impl RelayServer {
         }
         let listener = TcpListener::bind(listen)?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let state = Arc::new(Mutex::new(RelayState::default()));
@@ -536,10 +535,12 @@ impl RelayServer {
         let handle = thread::Builder::new()
             .name("retty-relay-accept".into())
             .spawn(move || {
-                while !stop_flag.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            let _ = stream.set_nonblocking(false);
+                for incoming in listener.incoming() {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match incoming {
+                        Ok(stream) => {
                             configure_tcp(&stream);
                             let state = Arc::clone(&accept_state);
                             let token = Arc::clone(&token);
@@ -547,9 +548,6 @@ impl RelayServer {
                             let _ = thread::Builder::new()
                                 .name("retty-relay-conn".into())
                                 .spawn(move || handle_server_conn(stream, &state, &token, &stop));
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
                         }
                         Err(_) => {
                             thread::sleep(Duration::from_millis(50));
@@ -583,7 +581,9 @@ impl RelayServer {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            crate::wake_tcp_listener(self.addr);
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -973,12 +973,18 @@ impl AgentConfig {
     }
 }
 
+/// Shared state and wakeup signal for [`RelayAgent`] backoff and metadata updates.
+struct AgentSignal {
+    meta_ver: u64,
+    meta: NodeMeta,
+}
+
 /// Outbound relay agent that keeps a NAT/intranet host permanently reachable
 /// through a [`RelayServer`], reconnecting automatically with backoff.
 pub struct RelayAgent {
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
-    meta: Arc<Mutex<(u64, NodeMeta)>>,
+    signal: Arc<(Mutex<AgentSignal>, Condvar)>,
     has_daemon_handler: bool,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -1013,19 +1019,25 @@ impl RelayAgent {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
-        let meta = Arc::new(Mutex::new((1u64, config.meta.clone())));
+        let signal = Arc::new((
+            Mutex::new(AgentSignal {
+                meta_ver: 1,
+                meta: config.meta.clone(),
+            }),
+            Condvar::new(),
+        ));
         let stop_flag = Arc::clone(&stop);
         let connected_flag = Arc::clone(&connected);
-        let meta_ref = Arc::clone(&meta);
+        let signal_ref = Arc::clone(&signal);
 
         let handle = thread::Builder::new()
             .name(format!("retty-relay-agent-{}", config.node))
-            .spawn(move || agent_loop(config, stop_flag, connected_flag, meta_ref))?;
+            .spawn(move || agent_loop(config, stop_flag, connected_flag, signal_ref))?;
 
         Ok(Self {
             stop,
             connected,
-            meta,
+            signal,
             has_daemon_handler,
             handle: Some(handle),
         })
@@ -1044,9 +1056,11 @@ impl RelayAgent {
         if next.arch.is_empty() {
             next.arch = std::env::consts::ARCH.to_owned();
         }
-        let mut guard = self.meta.lock().unwrap();
-        guard.0 = guard.0.wrapping_add(1);
-        guard.1 = next;
+        let (lock, cvar) = &*self.signal;
+        let mut guard = lock.lock().unwrap();
+        guard.meta_ver = guard.meta_ver.wrapping_add(1);
+        guard.meta = next;
+        cvar.notify_all();
     }
 
     pub fn wait(mut self) {
@@ -1057,6 +1071,10 @@ impl RelayAgent {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.signal;
+        let _guard = lock.lock().unwrap();
+        cvar.notify_all();
+        drop(_guard);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -1073,11 +1091,11 @@ fn agent_loop(
     config: AgentConfig,
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
-    meta: Arc<Mutex<(u64, NodeMeta)>>,
+    signal: Arc<(Mutex<AgentSignal>, Condvar)>,
 ) {
     let mut backoff = Duration::from_secs(1);
     while !stop.load(Ordering::Acquire) {
-        match run_agent_session(&config, &stop, &connected, &meta) {
+        match run_agent_session(&config, &stop, &connected, &signal) {
             Ok(()) => backoff = Duration::from_secs(1),
             Err(err) => {
                 connected.store(false, Ordering::Release);
@@ -1088,9 +1106,17 @@ fn agent_loop(
                     // Authentication error: back off longer so we don't spam the relay.
                     backoff = Duration::from_secs(15);
                 }
-                let sleep_until = Instant::now() + backoff;
-                while !stop.load(Ordering::Acquire) && Instant::now() < sleep_until {
-                    thread::sleep(Duration::from_millis(100));
+                let deadline = Instant::now() + backoff;
+                let (lock, cvar) = &*signal;
+                let mut guard = lock.lock().unwrap();
+                while !stop.load(Ordering::Acquire) {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if rem.is_zero() {
+                        break;
+                    }
+                    guard = cvar.wait_timeout(guard, rem).unwrap().0;
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
@@ -1103,7 +1129,7 @@ fn run_agent_session(
     config: &AgentConfig,
     stop: &Arc<AtomicBool>,
     connected: &Arc<AtomicBool>,
-    meta_state: &Arc<Mutex<(u64, NodeMeta)>>,
+    signal: &Arc<(Mutex<AgentSignal>, Condvar)>,
 ) -> io::Result<()> {
     let mut stream = connect_tcp(&config.server, HANDSHAKE_TIMEOUT)?;
     client_handshake(
@@ -1117,7 +1143,10 @@ fn run_agent_session(
 
     // Announce initial node metadata and wait for one ping/pong round-trip so the
     // hub's peer table is guaranteed to hold our flags before `is_connected()` flips true.
-    let (mut sent_meta_ver, initial_meta) = meta_state.lock().unwrap().clone();
+    let (mut sent_meta_ver, initial_meta) = {
+        let guard = signal.0.lock().unwrap();
+        (guard.meta_ver, guard.meta.clone())
+    };
     let mut init_buf = encode_meta_frame(&initial_meta);
     init_buf.push(CTRL_PING);
     stream.write_all(&init_buf)?;
@@ -1141,20 +1170,29 @@ fn run_agent_session(
     let ping_alive = Arc::clone(&session_alive);
     let ping_stop = Arc::clone(stop);
     let ping_writer = Arc::clone(&writer);
-    let ping_meta = Arc::clone(meta_state);
+    let ping_signal = Arc::clone(signal);
     let ping_thread = thread::spawn(move || {
         let mut last_ping = Instant::now();
+        let (lock, cvar) = &*ping_signal;
         while ping_alive.load(Ordering::Acquire) && !ping_stop.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(100));
             let pending_meta = {
-                let guard = ping_meta.lock().unwrap();
-                if guard.0 != sent_meta_ver {
-                    sent_meta_ver = guard.0;
-                    Some(guard.1.clone())
+                let mut guard = lock.lock().unwrap();
+                if guard.meta_ver == sent_meta_ver {
+                    let wait = AGENT_HEARTBEAT_INTERVAL.saturating_sub(last_ping.elapsed());
+                    if !wait.is_zero() {
+                        guard = cvar.wait_timeout(guard, wait).unwrap().0;
+                    }
+                }
+                if guard.meta_ver != sent_meta_ver {
+                    sent_meta_ver = guard.meta_ver;
+                    Some(guard.meta.clone())
                 } else {
                     None
                 }
             };
+            if !ping_alive.load(Ordering::Acquire) || ping_stop.load(Ordering::Acquire) {
+                break;
+            }
             if let Some(meta) = pending_meta {
                 let frame = encode_meta_frame(&meta);
                 let mut w = ping_writer.lock().unwrap();
@@ -1246,6 +1284,7 @@ fn run_agent_session(
     };
 
     session_alive.store(false, Ordering::Release);
+    signal.1.notify_all();
     connected.store(false, Ordering::Release);
     let _ = stream.shutdown(Shutdown::Both);
     let _ = ping_thread.join();
@@ -1849,5 +1888,26 @@ mod tests {
 
         worker_b.stop();
         ssh_only.stop();
+    }
+
+    #[test]
+    fn relay_server_and_agent_stop_promptly_without_polling() {
+        let mut server = RelayServer::start("127.0.0.1:0", "tok".into()).unwrap();
+        let addr = server.local_addr().to_string();
+        let started = Instant::now();
+        server.stop();
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        let mut agent = RelayAgent::start(AgentConfig::new(
+            addr,
+            "node-stop".into(),
+            "tok".into(),
+            "127.0.0.1:22".into(),
+        ))
+        .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let agent_started = Instant::now();
+        agent.stop();
+        assert!(agent_started.elapsed() < Duration::from_millis(100));
     }
 }

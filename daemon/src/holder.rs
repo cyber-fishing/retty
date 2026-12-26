@@ -67,6 +67,16 @@ impl Pool {
         }
     }
 
+    pub fn owner_by_id(&self, id: &SessionId) -> Holder {
+        let routing = self.routing.lock().unwrap();
+        routing
+            .owners
+            .get(id)
+            .and_then(|path| routing.previous.iter().find(|h| &h.path == path))
+            .cloned()
+            .unwrap_or_else(|| self.current.clone())
+    }
+
     pub fn owner(&self, req: &Request) -> Holder {
         let id = match req {
             Request::Palette { id, .. }
@@ -79,16 +89,10 @@ impl Pool {
             | Request::Signal { id, .. }
             | Request::Inspect { id }
             | Request::Attach { id, .. }
-            | Request::Observe { id } => id,
+            | Request::Observe { id, .. } => id,
             _ => return self.current.clone(),
         };
-        let routing = self.routing.lock().unwrap();
-        routing
-            .owners
-            .get(id)
-            .and_then(|path| routing.previous.iter().find(|h| &h.path == path))
-            .cloned()
-            .unwrap_or_else(|| self.current.clone())
+        self.owner_by_id(id)
     }
 
     /// Live holders that can answer aggregate queries. An empty holder that is

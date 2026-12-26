@@ -8,11 +8,13 @@ pub type SessionId = uuid::Uuid;
 pub type TextRange = ((usize, u16), (usize, u16));
 /// Framing version byte. Message-level compatibility is tracked by [`PROTOCOL_VERSION`].
 const VERSION: u8 = 1;
+/// Binary framing version byte for raw PTY input: `[0x82, len_be_u32, id(16), raw_bytes...]`.
+pub(crate) const BINARY_INPUT_FRAME: u8 = 0x82;
 
 /// Bump on every change to the request/response messages. Daemons that predate `hello` count as 1.
 macro_rules! protocol_version {
     () => {
-        17
+        18
     };
 }
 
@@ -275,7 +277,11 @@ pub struct Frame {
     pub application_cursor: bool,
     pub bracketed_paste: bool,
     /// VT escape sequences that reproduce the viewport in a fresh parser of `session.size`.
+    /// When `incremental` is `true`, sequences update the client's existing live screen in place.
     pub vt: String,
+    /// True when `vt` is a row-level incremental diff from the previous frame on this stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incremental: bool,
     /// OSC 8 destinations omitted by formatted VT text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::hyperlinks::Hyperlink>,
@@ -332,6 +338,10 @@ pub(crate) enum Request {
     /// credit and interval updates, never keyboard input or size changes.
     Observe {
         id: SessionId,
+        /// When true (protocol 18+), the stream emits row-level incremental VT diffs
+        /// and elides repeated OSC 52 clipboard payloads on incremental frames.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delta: bool,
     },
     Credit,
     List,
@@ -620,6 +630,49 @@ pub(crate) fn encode(message: &impl Serialize, limit: usize) -> io::Result<Vec<u
     Ok(buf)
 }
 
+pub(crate) fn encode_binary_input(id: SessionId, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if bytes.len() > INPUT_LIMIT {
+        return Err(invalid("input chunk over 64 KiB"));
+    }
+    let body_len = 16 + bytes.len();
+    let mut buf = Vec::with_capacity(5 + body_len);
+    buf.push(BINARY_INPUT_FRAME);
+    buf.extend_from_slice(&(body_len as u32).to_be_bytes());
+    buf.extend_from_slice(id.as_bytes());
+    buf.extend_from_slice(bytes);
+    Ok(buf)
+}
+
+pub(crate) fn decode_binary_input_body(body: &[u8]) -> io::Result<(SessionId, &[u8])> {
+    if body.len() < 16 || body.len() > 16 + INPUT_LIMIT {
+        return Err(invalid("invalid binary input frame length"));
+    }
+    let id_bytes: [u8; 16] = body[..16]
+        .try_into()
+        .map_err(|_| invalid("invalid session id in binary input"))?;
+    Ok((SessionId::from_bytes(id_bytes), &body[16..]))
+}
+
+pub(crate) fn raw_frame_length(header: [u8; 5], json_limit: usize) -> io::Result<(u8, usize)> {
+    let [version, a, b, c, d] = header;
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+    match version {
+        VERSION => {
+            if !(1..=json_limit).contains(&len) {
+                return Err(invalid("invalid frame length"));
+            }
+            Ok((version, len))
+        }
+        BINARY_INPUT_FRAME => {
+            if !(16..=16 + INPUT_LIMIT).contains(&len) {
+                return Err(invalid("invalid binary input frame length"));
+            }
+            Ok((version, len))
+        }
+        _ => Err(invalid("unsupported IPC version")),
+    }
+}
+
 pub(crate) fn length(header: [u8; 5], limit: usize) -> io::Result<usize> {
     let [version, a, b, c, d] = header;
     if version != VERSION {
@@ -656,8 +709,17 @@ pub(crate) fn write_message(
     writer.write_all(&encode(message, limit)?)
 }
 
-/// Public fuzz/operator entry point decoding arbitrary wire bytes as Protocol 16 frames.
+/// Public fuzz/operator entry point decoding arbitrary wire bytes as Protocol 18 frames.
 pub fn fuzz_wire_frame(data: &[u8]) {
+    if data.first() == Some(&BINARY_INPUT_FRAME) && data.len() >= 5 {
+        if let Ok(header) = data[..5].try_into()
+            && let Ok((_, len)) = raw_frame_length(header, REQUEST_LIMIT)
+            && data.len() >= 5 + len
+        {
+            let _ = decode_binary_input_body(&data[5..5 + len]);
+        }
+        return;
+    }
     let mut cursor = io::Cursor::new(data);
     let _ = read_message::<Request>(&mut cursor, REQUEST_LIMIT);
     let mut cursor = io::Cursor::new(data);
@@ -838,6 +900,39 @@ mod tests {
                 3,
                 Some(99),
             ))
+        );
+    }
+
+    #[test]
+    fn binary_input_round_trips_and_observe_omits_false_delta() {
+        let id = SessionId::new_v4();
+        let payload = b"echo binary\x00\xff\r";
+        let frame = encode_binary_input(id, payload).unwrap();
+        assert_eq!(frame[0], BINARY_INPUT_FRAME);
+        let (ver, len) = raw_frame_length(frame[..5].try_into().unwrap(), REQUEST_LIMIT).unwrap();
+        assert_eq!(ver, BINARY_INPUT_FRAME);
+        assert_eq!(len, frame.len() - 5);
+        let (decoded_id, decoded_bytes) = decode_binary_input_body(&frame[5..]).unwrap();
+        assert_eq!(decoded_id, id);
+        assert_eq!(decoded_bytes, payload);
+
+        // Oversized binary input is rejected cleanly.
+        assert!(encode_binary_input(id, &vec![0u8; INPUT_LIMIT + 1]).is_err());
+        assert!(decode_binary_input_body(&[0u8; 15]).is_err());
+
+        // Non-delta Observe omits "delta" for Protocol 7..17 compatibility.
+        let observe = Request::Observe { id, delta: false };
+        assert_eq!(
+            serde_json::to_value(&observe).unwrap(),
+            serde_json::json!({"op": "observe", "id": id})
+        );
+        let old: Request =
+            serde_json::from_value(serde_json::json!({"op": "observe", "id": id})).unwrap();
+        assert_eq!(old, observe);
+        let delta = Request::Observe { id, delta: true };
+        assert_eq!(
+            serde_json::to_value(&delta).unwrap(),
+            serde_json::json!({"op": "observe", "id": id, "delta": true})
         );
     }
 

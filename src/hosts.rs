@@ -661,7 +661,7 @@ impl Request {
             (info.size.rows, info.size.cols),
             info.pid,
             true,
-            |frames, ended| link.open_guarded(&info, frames, ended, source.clone()),
+            |waker| link.open_guarded(&info, waker, source.clone()),
             self.waker.clone(),
         );
         let mut session = match session {
@@ -976,11 +976,7 @@ impl AppState {
                         (info.size.rows, info.size.cols),
                         info.pid,
                         true,
-                        |frames, ended| {
-                            new_conn
-                                .link
-                                .open_guarded(info, frames, ended, Arc::clone(&source))
-                        },
+                        |waker| new_conn.link.open_guarded(info, waker, Arc::clone(&source)),
                         waker.clone(),
                     ) else {
                         continue;
@@ -1865,7 +1861,7 @@ fn discover_from_link(
             (info.size.rows, info.size.cols),
             info.pid,
             true,
-            |frames, ended| link.open_guarded(&info, frames, ended, source.clone()),
+            |waker| link.open_guarded(&info, waker, source.clone()),
             waker.clone(),
         ) {
             session.hosted_remote = true;

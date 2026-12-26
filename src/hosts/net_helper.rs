@@ -440,6 +440,9 @@ impl AppState {
     /// Polled on every frame tick to detect when an active `AwaitingSudo` hosted
     /// install terminal finishes and trigger post-exit staged `status --json` verification (#35).
     pub(crate) fn poll_net_helper_exits(&mut self) -> bool {
+        if self.net_ui.helper.is_empty() {
+            return false;
+        }
         let finished: Vec<(String, PathBuf, Option<u32>)> = self
             .net_ui
             .helper

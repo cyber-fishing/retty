@@ -309,6 +309,7 @@ mod tests {
             application_cursor: false,
             bracketed_paste: false,
             vt: format!("offset-{offset}"),
+            incremental: false,
             links: vec![],
             pictures: vec![],
             cwd: None,

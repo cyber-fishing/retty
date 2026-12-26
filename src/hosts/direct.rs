@@ -121,6 +121,14 @@ impl AppState {
     /// Reconcile on the UI thread, including after daemon reattachment. The
     /// worker sends one wake per acknowledgement and sleeps while forwarding.
     pub(crate) fn poll_direct_shares(&mut self) -> bool {
+        if self.hosts.direct.is_empty()
+            && !self
+                .sessions
+                .iter()
+                .any(|s| s.is_remote() && !s.hosted_remote && s.alive())
+        {
+            return false;
+        }
         let mut active = HashMap::new();
         for session in &self.sessions {
             if !session.is_remote() || session.hosted_remote || !session.alive() {

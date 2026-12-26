@@ -2336,3 +2336,64 @@ fn conversation_registration_fences_delayed_writes_and_exits() {
     c.close(a).unwrap();
     c.close(b).unwrap();
 }
+
+#[test]
+fn protocol_18_binary_input_and_incremental_observe_through_holder() {
+    let d = Daemon::start();
+    let mut client = d.client();
+    let hello = client.hello().unwrap();
+    assert_eq!(hello.protocol, PROTOCOL_VERSION);
+
+    let id = client.create(spec(d._dir.path())).unwrap().id;
+    let mut obs = Client::observe_delta(&d.socket, id).unwrap();
+    let first = obs.recv().unwrap();
+    assert!(!first.incremental);
+    let rx = frames(obs);
+
+    let mut pipe = Client::connect(&d.socket)
+        .unwrap()
+        .pipeline_with_options(true, None, |_| {})
+        .unwrap();
+    pipe.input(id, b"printf '\\033]52;c;aGVsbG8gd29ybGQ=\\007'\r")
+        .unwrap();
+    let clip_frame = wait_frame(&rx, "OSC 52 clipboard", |f| f.clipboard.is_some());
+    assert_eq!(clip_frame.clipboard, Some((1, "hello world".into())));
+
+    // Subsequent single-row update arrives as an incremental diff with repeated clipboard elided.
+    pipe.input(id, b"printf 'DELTA_P18_%s\\n' OK\r").unwrap();
+    let mut saw_incremental_elided = false;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut mirror = retty_vt::Parser::new(
+        first.session.size.rows.try_into().unwrap(),
+        first.session.size.cols.try_into().unwrap(),
+        0,
+    );
+    mirror.process(first.vt.as_bytes());
+    while Instant::now() < deadline {
+        if let Ok(Ok(f)) = rx.recv_timeout(Duration::from_millis(200)) {
+            if f.incremental {
+                mirror.process(f.vt.as_bytes());
+                if f.clipboard.is_none() && mirror.screen().contents().contains("DELTA_P18_OK") {
+                    saw_incremental_elided = true;
+                    break;
+                }
+            } else {
+                mirror.reset_for_frame(
+                    f.session.size.rows.try_into().unwrap(),
+                    f.session.size.cols.try_into().unwrap(),
+                );
+                if f.alternate_screen {
+                    mirror.process(b"\x1b[?1049h");
+                }
+                mirror.process(f.vt.as_bytes());
+            }
+        }
+    }
+    assert!(
+        saw_incremental_elided,
+        "expected incremental frame with elided OSC 52 clipboard; screen:\n{}",
+        mirror.screen().contents()
+    );
+    pipe.close(id).unwrap();
+    pipe.finish().unwrap();
+}

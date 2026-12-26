@@ -123,10 +123,81 @@ impl AppState {
         self.tools_open && matches!(self.drawer_tab, DrawerTab::Notifications)
     }
 
+    fn session_attention_priority(&self, sid: usize, focused: Option<usize>) -> Option<u8> {
+        if Some(sid) == focused {
+            return None;
+        }
+        let session = self.session(sid)?;
+        if !session.alive() {
+            return None;
+        }
+        let activity = self.session_activity(sid);
+        let alert_kind = self
+            .notify_core
+            .active_alerts()
+            .iter()
+            .find(|a| a.session_id == sid)
+            .map(|a| a.kind);
+        if activity == SessionActivity::Blocked
+            || alert_kind == Some(crate::core::notify::AlertKind::Blocked)
+        {
+            return Some(0);
+        }
+        if activity == SessionActivity::Error
+            || alert_kind == Some(crate::core::notify::AlertKind::Error)
+            || self.tab_has_network_anomaly(sid)
+        {
+            return Some(1);
+        }
+        let has_unread_pad = self.config.agent_integration
+            && self
+                .registered_scope(sid)
+                .is_some_and(|scope| self.scratchpad.unread_for(&scope) > 0);
+        #[cfg(unix)]
+        let has_unseen_done = session.program_signal().is_some_and(|(seq, st)| {
+            matches!(st, retty_daemon::program::State::Done)
+                && seq > self.signals_seen.get(&sid).copied().unwrap_or(0)
+        });
+        #[cfg(not(unix))]
+        let has_unseen_done = false;
+        if has_unread_pad
+            || has_unseen_done
+            || alert_kind == Some(crate::core::notify::AlertKind::Done)
+        {
+            return Some(2);
+        }
+        let has_unseen_bell =
+            session.bell_count() > self.bells_seen.get(&sid).copied().unwrap_or(0);
+        if has_unseen_bell || alert_kind == Some(crate::core::notify::AlertKind::Bell) {
+            return Some(3);
+        }
+        None
+    }
+
+    /// Zero-allocation `(best_priority, count)` summary across unfocused live sessions.
+    pub(crate) fn attention_summary(&self) -> Option<(u8, usize)> {
+        if self.sessions.len() <= 1 {
+            return None;
+        }
+        let focused = self.focused_id();
+        let mut best: Option<u8> = None;
+        let mut count = 0usize;
+        for session in &self.sessions {
+            if let Some(p) = self.session_attention_priority(session.id, focused) {
+                best = Some(best.map_or(p, |cur| cur.min(p)));
+                count += 1;
+            }
+        }
+        best.map(|p| (p, count))
+    }
+
     /// Priority-ordered attention sessions across all pages (excluding the currently focused tab):
     /// `0` = Blocked (approval/input needed), `1` = Error or background network anomaly,
     /// `2` = Unread Scratchpad reply or Done/active alert, `3` = Unseen terminal bell.
     pub fn attention_candidates(&self) -> Vec<(u8, String, usize)> {
+        if self.attention_summary().is_none() {
+            return Vec::new();
+        }
         let focused = self.focused_id();
         let active_page = self.active_page_id();
 
@@ -151,56 +222,7 @@ impl AppState {
 
         let mut ranked: Vec<(u8, usize, String, usize)> = Vec::new();
         for (order_idx, (page_id, sid)) in ordered.into_iter().enumerate() {
-            if Some(sid) == focused {
-                continue;
-            }
-            let Some(session) = self.session(sid) else {
-                continue;
-            };
-            if !session.alive() {
-                continue;
-            }
-            let activity = self.session_activity(sid);
-            let alert_kind = self
-                .notify_core
-                .active_alerts()
-                .iter()
-                .find(|a| a.session_id == sid)
-                .map(|a| a.kind);
-            let has_unread_pad = self.config.agent_integration
-                && self
-                    .registered_scope(sid)
-                    .is_some_and(|scope| self.scratchpad.unread_for(&scope) > 0);
-            let has_unseen_bell =
-                session.bell_count() > self.bells_seen.get(&sid).copied().unwrap_or(0);
-            #[cfg(unix)]
-            let has_unseen_done = session.program_signal().is_some_and(|(seq, st)| {
-                matches!(st, retty_daemon::program::State::Done)
-                    && seq > self.signals_seen.get(&sid).copied().unwrap_or(0)
-            });
-            #[cfg(not(unix))]
-            let has_unseen_done = false;
-
-            let priority = if activity == SessionActivity::Blocked
-                || alert_kind == Some(crate::core::notify::AlertKind::Blocked)
-            {
-                Some(0)
-            } else if activity == SessionActivity::Error
-                || alert_kind == Some(crate::core::notify::AlertKind::Error)
-                || self.tab_has_network_anomaly(sid)
-            {
-                Some(1)
-            } else if has_unread_pad
-                || has_unseen_done
-                || alert_kind == Some(crate::core::notify::AlertKind::Done)
-            {
-                Some(2)
-            } else if has_unseen_bell || alert_kind == Some(crate::core::notify::AlertKind::Bell) {
-                Some(3)
-            } else {
-                None
-            };
-            if let Some(p) = priority {
+            if let Some(p) = self.session_attention_priority(sid, focused) {
                 ranked.push((p, order_idx, page_id, sid));
             }
         }
@@ -327,20 +349,21 @@ impl AppState {
             clock,
         );
 
-        let ids_and_bells: Vec<(usize, u64)> = self
-            .sessions
-            .iter()
-            .filter(|s| s.alive() && !self.reattaching_notify_seed.contains(&s.id))
-            .map(|s| (s.id, s.bell_count()))
-            .collect();
         let lang = self.config.appearance.language.messages();
-        let home = crate::config::home_dir();
-
-        for (id, bell_count) in ids_and_bells {
+        let mut home: Option<std::path::PathBuf> = None;
+        for idx in 0..self.sessions.len() {
+            let (id, bell_count, alive) = {
+                let s = &self.sessions[idx];
+                (s.id, s.bell_count(), s.alive())
+            };
+            if !alive || self.reattaching_notify_seed.contains(&id) {
+                continue;
+            }
             let activity = self.session_activity(id);
             if !self.notify_core.needs_observe(id, activity, bell_count) {
                 continue;
             }
+            let home_ref = home.get_or_insert_with(crate::config::home_dir);
             let Some(session) = self.session(id) else {
                 continue;
             };
@@ -351,7 +374,7 @@ impl AppState {
                 .and_then(|p| self.config.machine(&p.machine_id))
                 .map(|m| m.display_name(lang).to_owned())
                 .unwrap_or_else(|| tr!(@get lang, "machine.local").to_owned());
-            let tab_title = self.short_notification_title(id, &page_id, &home);
+            let tab_title = self.short_notification_title(id, &page_id, home_ref);
             let agent_name = if self.config.agent_integration {
                 self.session_scope(id)
                     .and_then(|scope| self.scratchpad.agent_for_scope(&scope))

@@ -328,15 +328,109 @@ impl AdaptivePacer {
     }
 }
 
+/// Bounded mailbox bridging the daemon attach reader straight to the UI poll loop.
+/// Full snapshots supersede queued stale frames with zero wait; incremental diffs
+/// are delivered in order and apply gentle backpressure (`cap = 2`) so no diff is
+/// ever dropped mid-stream.
+#[derive(Debug)]
+pub(crate) struct FrameMailbox<T, E> {
+    state: Mutex<FrameMailboxState<T, E>>,
+    space: Condvar,
+}
+
+#[derive(Debug)]
+struct FrameMailboxState<T, E> {
+    queue: VecDeque<T>,
+    superseded: usize,
+    ended: Option<E>,
+    closed: bool,
+}
+
+impl<T, E> Default for FrameMailbox<T, E> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(FrameMailboxState {
+                queue: VecDeque::with_capacity(2),
+                superseded: 0,
+                ended: None,
+                closed: false,
+            }),
+            space: Condvar::new(),
+        }
+    }
+}
+
+impl<T, E> FrameMailbox<T, E> {
+    pub fn offer(&self, value: T, incremental: bool) -> (bool, Duration) {
+        let Ok(mut state) = self.state.lock() else {
+            return (false, Duration::ZERO);
+        };
+        if state.closed {
+            return (false, Duration::ZERO);
+        }
+        if !incremental {
+            if !state.queue.is_empty() {
+                state.superseded = state.superseded.saturating_add(state.queue.len());
+                state.queue.clear();
+            }
+            state.queue.push_back(value);
+            self.space.notify_all();
+            return (true, Duration::ZERO);
+        }
+        let started = std::time::Instant::now();
+        while !state.closed && state.queue.len() >= 2 {
+            let Ok(next) = self.space.wait(state) else {
+                return (false, started.elapsed());
+            };
+            state = next;
+        }
+        if state.closed {
+            return (false, started.elapsed());
+        }
+        state.queue.push_back(value);
+        (true, started.elapsed())
+    }
+
+    pub fn try_drain(&self, out: &mut Vec<T>) -> (usize, Option<E>) {
+        let Ok(mut state) = self.state.lock() else {
+            return (0, None);
+        };
+        let had = !state.queue.is_empty();
+        out.extend(state.queue.drain(..));
+        let superseded = std::mem::take(&mut state.superseded);
+        let ended = if state.queue.is_empty() {
+            state.ended.take()
+        } else {
+            None
+        };
+        if had {
+            self.space.notify_all();
+        }
+        (superseded, ended)
+    }
+
+    pub fn close_with(&self, ended: Option<E>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            if let Some(status) = ended {
+                state.ended = Some(status);
+            }
+            self.space.notify_all();
+        }
+    }
+}
+
 /// A one-slot rendezvous for values that are safe to replace wholesale.
 /// Closing preserves the last value, which is essential for terminal exit
 /// frames. There is no unbounded producer queue and no producer-side wait.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct LatestMailbox<T> {
     state: Mutex<MailboxState<T>>,
     ready: Condvar,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct MailboxState<T> {
     value: Option<T>,
@@ -344,6 +438,7 @@ struct MailboxState<T> {
     closed: bool,
 }
 
+#[cfg(test)]
 impl<T> Default for LatestMailbox<T> {
     fn default() -> Self {
         Self {
@@ -357,6 +452,7 @@ impl<T> Default for LatestMailbox<T> {
     }
 }
 
+#[cfg(test)]
 impl<T> LatestMailbox<T> {
     /// Returns false after close. The count returned to the consumer includes
     /// every replacement since the previously delivered value.
@@ -597,6 +693,45 @@ mod tests {
         assert_eq!(snapshot.input_ack.p99, Some(Duration::from_millis(30)));
         assert_eq!(snapshot.payload_bytes, 600);
         assert_eq!(snapshot.frames, 2);
+    }
+
+    #[test]
+    fn frame_mailbox_preserves_incrementals_supersedes_full_and_unblocks_close() {
+        use std::sync::Arc;
+        let mailbox = Arc::new(FrameMailbox::<u32, &'static str>::default());
+        assert!(mailbox.offer(1, true).0);
+        assert!(mailbox.offer(2, true).0);
+        // Third incremental blocks until drained.
+        let producer = Arc::clone(&mailbox);
+        let handle = std::thread::spawn(move || producer.offer(3, true).0);
+        std::thread::sleep(Duration::from_millis(15));
+        let mut out = Vec::new();
+        assert_eq!(mailbox.try_drain(&mut out), (0, None));
+        assert_eq!(out, vec![1, 2]);
+        assert!(handle.join().unwrap());
+        out.clear();
+        assert_eq!(mailbox.try_drain(&mut out), (0, None));
+        assert_eq!(out, vec![3]);
+
+        // Full snapshot supersedes queued incremental frames.
+        assert!(mailbox.offer(10, true).0);
+        assert!(mailbox.offer(11, true).0);
+        assert!(mailbox.offer(20, false).0);
+        out.clear();
+        assert_eq!(mailbox.try_drain(&mut out), (2, None));
+        assert_eq!(out, vec![20]);
+
+        // close_with unblocks a waiting incremental producer immediately.
+        assert!(mailbox.offer(30, true).0);
+        assert!(mailbox.offer(31, true).0);
+        let producer2 = Arc::clone(&mailbox);
+        let handle2 = std::thread::spawn(move || producer2.offer(32, true).0);
+        std::thread::sleep(Duration::from_millis(15));
+        mailbox.close_with(Some("eof"));
+        assert!(!handle2.join().unwrap());
+        out.clear();
+        assert_eq!(mailbox.try_drain(&mut out), (0, Some("eof")));
+        assert_eq!(out, vec![30, 31]);
     }
 
     #[test]

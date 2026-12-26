@@ -14,7 +14,10 @@ use retty_daemon::{
 
 use crate::diagnostics::{ConnectionDiagnostic, ConnectionStage};
 use crate::terminal::{LaunchCommand, SessionStatus};
-use pacing::{AdaptivePacer, FrameSample, LatestMailbox, PacingSnapshot};
+use pacing::{AdaptivePacer, FrameMailbox, FrameSample, PacingSnapshot};
+
+type MailboxItem = (Frame, usize, Duration, Instant);
+type DaemonMailbox = FrameMailbox<MailboxItem, SessionStatus>;
 
 /// Frame rate for terminals nobody is looking at.
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(1);
@@ -267,10 +270,9 @@ impl DaemonLink {
     pub fn open(
         &self,
         info: &SessionInfo,
-        frames: mpsc::SyncSender<Box<Frame>>,
-        ended: mpsc::Sender<SessionStatus>,
+        waker: crate::terminal::SharedWaker,
     ) -> Result<DaemonSession, String> {
-        self.open_guarded(info, frames, ended, ())
+        self.open_guarded(info, waker, ())
     }
 
     /// Keep the master alive until all input preceding a user disconnect has
@@ -278,13 +280,16 @@ impl DaemonLink {
     pub fn open_guarded(
         &self,
         info: &SessionInfo,
-        frames: mpsc::SyncSender<Box<Frame>>,
-        ended: mpsc::Sender<SessionStatus>,
+        waker: crate::terminal::SharedWaker,
         lease: impl Send + 'static,
     ) -> Result<DaemonSession, String> {
         let pacing_started = Instant::now();
         let id = info.id;
-        let mut attachment = if self.info.as_ref().is_some_and(|i| i.protocol >= 7) {
+        let proto = self.info.as_ref().map_or(0, |i| i.protocol);
+        let p18 = proto >= 18;
+        let mut attachment = if p18 {
+            Client::observe_delta(&self.socket, id)
+        } else if proto >= 7 {
             Client::observe(&self.socket, id)
         } else {
             Client::attach(&self.socket, id)
@@ -301,7 +306,7 @@ impl DaemonLink {
         let detach = attachment.shutdown_handle().ok();
         let abort = attachment.shutdown_handle().ok();
         let visibility = attachment.shutdown_handle().ok();
-        let live_interval = self.info.as_ref().is_some_and(|info| info.protocol >= 2);
+        let live_interval = proto >= 2;
         let pacing = if live_interval {
             attachment.shutdown_handle().ok()
         } else {
@@ -313,7 +318,7 @@ impl DaemonLink {
         let (commands, command_rx) = mpsc::channel::<Command>();
         let mut client = self
             .client()?
-            .pipeline_with_input_ack(abort, move |elapsed| {
+            .pipeline_with_options(p18, abort, move |elapsed| {
                 if let Some(pacing) = &ack_pacing {
                     pacing.input_acked(elapsed);
                 }
@@ -384,43 +389,10 @@ impl DaemonLink {
             })
             .map_err(|error| tr!("daemon.controlThread", error = error))?;
 
-        // Hydrated frames are complete snapshots. Keep one pending snapshot instead of
-        // stopping credit (and building stale work) when the UI is busy. The final frame
-        // cannot be superseded because the reader closes the mailbox immediately after it.
-        let mailbox = Arc::new(LatestMailbox::<(Box<Frame>, usize, Duration)>::default());
-        let delivery_mailbox = Arc::clone(&mailbox);
-        let delivery_abort = attachment.shutdown_handle().ok();
-        let delivery_pacing = pacing.clone();
-        std::thread::Builder::new()
-            .name(format!("retty-deliver-{id}"))
-            .spawn(move || {
-                while let Some(((frame, payload_bytes, handling), coalesced)) =
-                    delivery_mailbox.recv()
-                {
-                    let started = Instant::now();
-                    if frames.send(frame).is_err() {
-                        delivery_mailbox.close();
-                        if let Some(abort) = &delivery_abort {
-                            let _ = abort.shutdown();
-                        }
-                        return;
-                    }
-                    if let Some(pacing) = &delivery_pacing {
-                        pacing.frame_delivered(FrameSample {
-                            at: Duration::ZERO,
-                            payload_bytes,
-                            handling,
-                            downstream_wait: started.elapsed(),
-                            coalesced,
-                        });
-                    }
-                }
-            })
-            .map_err(|error| tr!("daemon.attachThread", error = error))?;
-
-        // Start reading frames only after the control channel is ready. If this
-        // spawn fails, closing the mailbox also releases the delivery worker.
+        // Single reader thread feeds the UI mailbox directly and wakes Rune.
+        let mailbox = Arc::new(DaemonMailbox::default());
         let reader_mailbox = Arc::clone(&mailbox);
+        let reader_wake = Arc::clone(&waker);
         let reader = std::thread::Builder::new()
             .name(format!("retty-attach-{id}"))
             .spawn(move || {
@@ -430,23 +402,25 @@ impl DaemonLink {
                         Ok(frame) => {
                             last_status = frame.session.status.clone();
                             let handling = Instant::now();
+                            let incremental = frame.incremental;
                             let payload_bytes = frame_payload_bytes(&frame);
-                            if !reader_mailbox.offer((
-                                Box::new(frame),
-                                payload_bytes,
-                                handling.elapsed(),
-                            )) {
+                            let (ok, _) = reader_mailbox.offer(
+                                (frame, payload_bytes, handling.elapsed(), handling),
+                                incremental,
+                            );
+                            if !ok {
                                 return;
                             }
+                            crate::terminal::wake(&reader_wake);
                         }
                         Err(error) => break ended_status(&last_status, &error),
                     }
                 };
-                reader_mailbox.close();
-                let _ = ended.send(status);
+                reader_mailbox.close_with(Some(status));
+                crate::terminal::wake(&reader_wake);
             });
         if let Err(error) = reader {
-            mailbox.close();
+            mailbox.close_with(None);
             return Err(tr!("daemon.attachThread", error = error));
         }
 
@@ -460,9 +434,10 @@ impl DaemonLink {
             socket: self.socket.clone(),
             commands,
             detach,
+            mailbox,
             pacing,
             viewport: None,
-            waker: Default::default(),
+            waker,
         })
     }
 }
@@ -523,12 +498,14 @@ pub struct DaemonSession {
     pub waker: crate::terminal::SharedWaker,
     commands: mpsc::Sender<Command>,
     detach: Option<ShutdownHandle>,
+    mailbox: Arc<DaemonMailbox>,
     pacing: Option<SharedPacing>,
 }
 
 impl Drop for DaemonSession {
     /// Ends the frame subscription only; the shell keeps running in the daemon.
     fn drop(&mut self) {
+        self.mailbox.close_with(None);
         if let Some(handle) = &self.detach {
             let _ = handle.shutdown();
         }
@@ -536,6 +513,24 @@ impl Drop for DaemonSession {
 }
 
 impl DaemonSession {
+    pub(crate) fn drain_frames(&self, out: &mut Vec<Frame>) -> Option<SessionStatus> {
+        let mut raw = Vec::new();
+        let (coalesced, ended) = self.mailbox.try_drain(&mut raw);
+        let count = raw.len();
+        for (idx, (frame, payload_bytes, handling, offered_at)) in raw.into_iter().enumerate() {
+            if let Some(pacing) = &self.pacing {
+                pacing.frame_delivered(FrameSample {
+                    at: Duration::ZERO,
+                    payload_bytes,
+                    handling,
+                    downstream_wait: offered_at.elapsed(),
+                    coalesced: if idx + 1 == count { coalesced } else { 0 },
+                });
+            }
+            out.push(frame);
+        }
+        ended
+    }
     pub fn capabilities(&self) -> SessionCapabilities {
         self.capabilities
     }

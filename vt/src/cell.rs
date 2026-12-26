@@ -209,11 +209,6 @@ impl Cell {
     }
 
     #[must_use]
-    pub(crate) fn is_leading_wide_spacer(&self) -> bool {
-        self.is_leading_wide_spacer
-    }
-
-    #[must_use]
     pub(crate) fn attrs(&self) -> Attrs {
         self.attrs
     }

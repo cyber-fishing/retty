@@ -190,6 +190,8 @@ pub struct AppState {
     pub(crate) cursor_tracks: std::cell::RefCell<HashMap<usize, CursorTrack>>,
     /// Per-session memoized `rune::GridRow` caches for incremental terminal rendering.
     pub(crate) grid_caches: std::cell::RefCell<HashMap<usize, crate::render::GridRenderCache>>,
+    /// Memoized tab labels for the active page.
+    pub(crate) tab_title_cache: std::cell::RefCell<crate::tab_title::TabTitleCache>,
     last_exit_check: f64,
     /// Brief visual bell pulse deadline per focused terminal: `(bell_count, until_clock)`.
     pub(crate) bell_flash: HashMap<usize, (u64, f64)>,
@@ -611,6 +613,7 @@ impl AppState {
             cursor_blink: CursorBlink::default(),
             cursor_tracks: std::cell::RefCell::new(HashMap::new()),
             grid_caches: std::cell::RefCell::new(HashMap::new()),
+            tab_title_cache: std::cell::RefCell::new(crate::tab_title::TabTitleCache::default()),
             last_exit_check: -1.0,
             bell_flash: HashMap::new(),
             pending_paste: None,

@@ -137,7 +137,7 @@ impl AppState {
                     (info.size.rows, info.size.cols),
                     info.pid,
                     !machine.is_local(),
-                    |frames, ended| link.open(&info, frames, ended),
+                    |waker| link.open(&info, waker),
                     Arc::clone(&self.wake),
                 )?;
             }

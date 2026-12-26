@@ -170,8 +170,86 @@ fn would_extend_grapheme(prev: &str, next: char) -> bool {
     graphemes.next().is_some() && graphemes.next().is_none()
 }
 
-fn cell_is_default_blank(cell: &Cell) -> bool {
-    !cell.has_contents() && !cell.is_wide_continuation() && !cell.attrs().has_visible_style()
+#[inline]
+fn alac_is_default_blank(alac: &AlacCell) -> bool {
+    let flags = alac.flags;
+    if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+        return !flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT | Flags::INVERSE)
+            && Color::from_alac(alac.bg) == Color::Default;
+    }
+    let base = if alac.c == '\t' { ' ' } else { alac.c };
+    base == ' '
+        && alac.zerowidth().is_none_or(<[_]>::is_empty)
+        && !flags.intersects(
+            Flags::WIDE_CHAR
+                | Flags::WIDE_CHAR_SPACER
+                | Flags::ALL_UNDERLINES
+                | Flags::STRIKEOUT
+                | Flags::INVERSE,
+        )
+        && Color::from_alac(alac.bg) == Color::Default
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ModeSnapshot {
+    hide_cursor: bool,
+    cursor_style: CursorStyle,
+    autowrap: bool,
+    alternate_scroll: bool,
+    report_focus: bool,
+    report_color_scheme: bool,
+    keyboard_flags: u16,
+    modify_other_keys: u16,
+    application_keypad: bool,
+    application_cursor: bool,
+    bracketed_paste: bool,
+    mouse_mode: MouseProtocolMode,
+    mouse_encoding: MouseProtocolEncoding,
+    grapheme_cluster: bool,
+    template_attrs: Attrs,
+}
+
+impl ModeSnapshot {
+    fn capture(screen: &Screen) -> Self {
+        Self {
+            hide_cursor: screen.hide_cursor(),
+            cursor_style: screen.cursor_style(),
+            autowrap: screen.autowrap(),
+            alternate_scroll: screen.alternate_scroll(),
+            report_focus: screen.report_focus(),
+            report_color_scheme: screen.report_color_scheme(),
+            keyboard_flags: screen.keyboard_flags(),
+            modify_other_keys: screen.modify_other_keys(),
+            application_keypad: screen.application_keypad(),
+            application_cursor: screen.application_cursor(),
+            bracketed_paste: screen.bracketed_paste(),
+            mouse_mode: screen.mouse_protocol_mode(),
+            mouse_encoding: screen.mouse_protocol_encoding(),
+            grapheme_cluster: screen.grapheme_cluster_mode(),
+            template_attrs: screen.template_attrs(),
+        }
+    }
+}
+
+/// Per-stream snapshot used by [`Screen::state_formatted_incremental`] to emit
+/// minimal row-level VT diffs instead of full screen snapshots.
+#[derive(Clone, Debug, Default)]
+pub struct IncrementalState {
+    rows: u16,
+    cols: u16,
+    alternate_screen: bool,
+    cursor: (u16, u16),
+    row_hashes: Vec<u64>,
+    row_wrapped: Vec<bool>,
+    mode: ModeSnapshot,
+}
+
+impl IncrementalState {
+    /// Clears cached row state so the next call emits a full snapshot.
+    pub fn reset(&mut self) {
+        self.row_hashes.clear();
+        self.row_wrapped.clear();
+    }
 }
 
 pub(crate) fn write_row_formatted_basic(
@@ -262,12 +340,15 @@ impl Screen {
         let mut prev_cell_text = String::new();
 
         for r in 0..rows {
-            let wrapped = self.row_wrapped(r);
+            let Some(grid_row) = self.visible_row_ref(r) else {
+                continue;
+            };
+            let wrapped = row_wrapped(grid_row);
             let row_ends_with_wide_spacer = wrapped
                 && cols >= 2
-                && self
-                    .cell(r, cols - 1)
-                    .is_some_and(|c| c.is_leading_wide_spacer());
+                && grid_row[Column(usize::from(cols - 1))]
+                    .flags
+                    .contains(Flags::LEADING_WIDE_CHAR_SPACER);
 
             let end_col = if wrapped {
                 if row_ends_with_wide_spacer {
@@ -278,9 +359,7 @@ impl Screen {
             } else {
                 let mut last = 0u16;
                 for c in (0..cols).rev() {
-                    if let Some(cell) = self.cell(r, c)
-                        && !cell_is_default_blank(&cell)
-                    {
+                    if !alac_is_default_blank(&grid_row[Column(usize::from(c))]) {
                         last = c + 1;
                         break;
                     }
@@ -293,9 +372,7 @@ impl Screen {
             } else {
                 let mut first = end_col;
                 for c in 0..end_col {
-                    if let Some(cell) = self.cell(r, c)
-                        && !cell_is_default_blank(&cell)
-                    {
+                    if !alac_is_default_blank(&grid_row[Column(usize::from(c))]) {
                         first = c;
                         break;
                     }
@@ -338,7 +415,7 @@ impl Screen {
                     if !spacer_wrapped_ready {
                         // Empty wrapped continuation row: write a single blank cell at (r, 0) so
                         // wrapline() marks row r - 1 as wrapped.
-                        let blank_attrs = self.cell(r, 0).map(|c| c.attrs()).unwrap_or_default();
+                        let blank_attrs = Attrs::from_alac(&grid_row[Column(0)]);
                         blank_attrs.write_escape_code_diff(contents, &cur_attrs);
                         cur_attrs = blank_attrs;
                         contents.push(' ');
@@ -353,9 +430,6 @@ impl Screen {
             } else if start_col < end_col {
                 if cur_row != r || cur_col != start_col || cur_pending_wrap {
                     push_cup(contents, r, start_col);
-                    cur_row = r;
-                    cur_col = start_col;
-                    cur_pending_wrap = false;
                     prev_cell_text.clear();
                 }
             } else if wrapped && r + 1 < rows {
@@ -386,146 +460,240 @@ impl Screen {
                 continue;
             }
 
-            let mut c = start_col;
-            while c < end_col {
-                let Some(cell) = self.cell(r, c) else {
-                    c += 1;
-                    continue;
-                };
-                if cell.is_wide_continuation() {
-                    c += 1;
-                    continue;
-                }
-                let cell_attrs = cell.attrs();
-                cell_attrs.write_escape_code_diff(contents, &cur_attrs);
-                cur_attrs = cell_attrs;
-                let text = if cell.has_contents() {
-                    cell.contents()
-                } else {
-                    " "
-                };
-                let use_grapheme = cell.has_contents() && cell.needs_grapheme_cluster(cols);
-                let shrunk_wide_at_edge = use_grapheme
-                    && !cell.is_wide()
-                    && cols >= 2
-                    && c + 1 == cols
-                    && cell
-                        .contents()
-                        .chars()
-                        .next()
-                        .is_some_and(|ch| ch.width().unwrap_or(1) > 1);
-                if shrunk_wide_at_edge {
-                    // A 2-column base char shrunk to width 1 (e.g. U+26A1 + U+FE0E) cannot
-                    // be emitted directly at the rightmost column because the leading base
-                    // char would wrap before U+FE0E arrives. Emit it at cols - 2, shift it
-                    // into cols - 1 with ICH, and restore the preceding cell.
-                    if cur_grapheme {
-                        contents.push_str("\x1b[?2027l");
-                        cur_grapheme = false;
-                    }
-                    push_cup(contents, r, cols - 2);
-                    contents.push_str("\x1b[?2027h");
-                    contents.push_str(text);
-                    contents.push_str("\x1b[?2027l");
-                    push_cup(contents, r, cols - 2);
-                    contents.push_str("\x1b[1@");
-                    if let Some(prev) = self.cell(r, cols - 2) {
-                        if prev.is_wide_continuation() && cols >= 3 {
-                            if let Some(lead) = self.cell(r, cols - 3) {
-                                push_cup(contents, r, cols - 3);
-                                let pa = lead.attrs();
-                                pa.write_escape_code_diff(contents, &cur_attrs);
-                                cur_attrs = pa;
-                                let pg = lead.has_contents() && lead.needs_grapheme_cluster(cols);
-                                if pg {
-                                    contents.push_str("\x1b[?2027h");
-                                }
-                                contents.push_str(if lead.has_contents() {
-                                    lead.contents()
-                                } else {
-                                    " "
-                                });
-                                if pg {
-                                    contents.push_str("\x1b[?2027l");
-                                }
-                            }
-                        } else {
-                            let prev_shrunk_wide = prev.has_contents()
-                                && !prev.is_wide()
-                                && prev
-                                    .contents()
-                                    .chars()
-                                    .next()
-                                    .is_some_and(|ch| ch.width().unwrap_or(1) > 1);
-                            if !prev_shrunk_wide {
-                                push_cup(contents, r, cols - 2);
-                                let pa = prev.attrs();
-                                pa.write_escape_code_diff(contents, &cur_attrs);
-                                cur_attrs = pa;
-                                let pg = prev.has_contents() && prev.needs_grapheme_cluster(cols);
-                                if pg {
-                                    contents.push_str("\x1b[?2027h");
-                                }
-                                contents.push_str(if prev.has_contents() {
-                                    prev.contents()
-                                } else {
-                                    " "
-                                });
-                                if pg {
-                                    contents.push_str("\x1b[?2027l");
-                                }
-                            }
-                        }
-                    }
-                    cur_row = r;
-                    cur_col = cols - 1;
-                    cur_pending_wrap = false;
-                    prev_cell_text.clear();
-                    c += 1;
-                    continue;
-                }
-                let would_merge = !prev_cell_text.is_empty()
-                    && text
-                        .chars()
-                        .next()
-                        .is_some_and(|ch| would_extend_grapheme(&prev_cell_text, ch));
-                if use_grapheme {
-                    if would_merge && cur_grapheme {
-                        // Break accidental cross-cell grapheme join before enabling 2027 for this cell.
-                        push_cup(contents, r, c);
-                    }
-                    if !cur_grapheme {
-                        contents.push_str("\x1b[?2027h");
-                        cur_grapheme = true;
-                    }
-                } else if cur_grapheme
-                    && (cell.conflicts_with_grapheme_cluster(cols) || would_merge)
-                {
-                    contents.push_str("\x1b[?2027l");
-                    cur_grapheme = false;
-                }
-                contents.push_str(text);
-                prev_cell_text.clear();
-                if cell.has_contents() {
-                    prev_cell_text.push_str(text);
-                }
-                let width = if cell.is_wide() && c + 1 < cols { 2 } else { 1 };
-                cur_row = r;
-                if c + width >= cols {
-                    cur_col = cols - 1;
-                    cur_pending_wrap = true;
-                } else {
-                    cur_col = c + width;
-                    cur_pending_wrap = false;
-                }
-                c += width;
-            }
+            let (next_col, next_pending) = self.write_row_cells(
+                grid_row,
+                r,
+                cols,
+                start_col,
+                end_col,
+                contents,
+                &mut cur_attrs,
+                &mut cur_grapheme,
+                &mut prev_cell_text,
+            );
+            cur_row = r;
+            cur_col = next_col;
+            cur_pending_wrap = next_pending;
 
             prev_wrapped = wrapped;
             prev_ended_with_wide_spacer = row_ends_with_wide_spacer;
         }
 
         // Restore cursor position.
+        self.write_cursor_restore(
+            contents,
+            cols,
+            cur_row,
+            cur_col,
+            cur_pending_wrap,
+            &mut cur_attrs,
+            &mut cur_grapheme,
+        );
+
+        // Restore active template SGR attributes.
+        let active_attrs = self.template_attrs();
+        active_attrs.write_escape_code_diff(contents, &cur_attrs);
+
+        if cur_grapheme != self.grapheme_cluster_mode() {
+            contents.push_str(if self.grapheme_cluster_mode() {
+                "\x1b[?2027h"
+            } else {
+                "\x1b[?2027l"
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_row_cells(
+        &self,
+        grid_row: &Row<AlacCell>,
+        r: u16,
+        cols: u16,
+        start_col: u16,
+        end_col: u16,
+        contents: &mut String,
+        cur_attrs: &mut Attrs,
+        cur_grapheme: &mut bool,
+        prev_cell_text: &mut String,
+    ) -> (u16, bool) {
+        let mut cur_col = start_col;
+        let mut cur_pending_wrap = false;
+        let mut prev_ascii: Option<char> = None;
+        let mut c = start_col;
+        while c < end_col {
+            let alac = &grid_row[Column(usize::from(c))];
+            let flags = alac.flags;
+            if flags.contains(Flags::WIDE_CHAR_SPACER) {
+                c += 1;
+                continue;
+            }
+            if alac.c.is_ascii()
+                && alac.zerowidth().is_none_or(<[_]>::is_empty)
+                && !flags.intersects(
+                    Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+                )
+            {
+                let cell_attrs = Attrs::from_alac(alac);
+                if cell_attrs != *cur_attrs {
+                    cell_attrs.write_escape_code_diff(contents, cur_attrs);
+                    *cur_attrs = cell_attrs;
+                }
+                let ch = if alac.c == '\t' { ' ' } else { alac.c };
+                contents.push(ch);
+                prev_ascii = (ch != ' ').then_some(ch);
+                prev_cell_text.clear();
+                if c + 1 >= cols {
+                    cur_col = cols - 1;
+                    cur_pending_wrap = true;
+                } else {
+                    cur_col = c + 1;
+                    cur_pending_wrap = false;
+                }
+                c += 1;
+                continue;
+            }
+
+            if let Some(ch) = prev_ascii.take() {
+                prev_cell_text.clear();
+                prev_cell_text.push(ch);
+            }
+            let cell = Cell::from_alac(alac);
+            let cell_attrs = cell.attrs();
+            if cell_attrs != *cur_attrs {
+                cell_attrs.write_escape_code_diff(contents, cur_attrs);
+                *cur_attrs = cell_attrs;
+            }
+            let text = if cell.has_contents() {
+                cell.contents()
+            } else {
+                " "
+            };
+            let use_grapheme = cell.has_contents() && cell.needs_grapheme_cluster(cols);
+            let shrunk_wide_at_edge = use_grapheme
+                && !cell.is_wide()
+                && cols >= 2
+                && c + 1 == cols
+                && cell
+                    .contents()
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.width().unwrap_or(1) > 1);
+            if shrunk_wide_at_edge {
+                // A 2-column base char shrunk to width 1 (e.g. U+26A1 + U+FE0E) cannot
+                // be emitted directly at the rightmost column because the leading base
+                // char would wrap before U+FE0E arrives. Emit it at cols - 2, shift it
+                // into cols - 1 with ICH, and restore the preceding cell.
+                if *cur_grapheme {
+                    contents.push_str("\x1b[?2027l");
+                    *cur_grapheme = false;
+                }
+                push_cup(contents, r, cols - 2);
+                contents.push_str("\x1b[?2027h");
+                contents.push_str(text);
+                contents.push_str("\x1b[?2027l");
+                push_cup(contents, r, cols - 2);
+                contents.push_str("\x1b[1@");
+                if let Some(prev) = self.cell(r, cols - 2) {
+                    if prev.is_wide_continuation() && cols >= 3 {
+                        if let Some(lead) = self.cell(r, cols - 3) {
+                            push_cup(contents, r, cols - 3);
+                            let pa = lead.attrs();
+                            pa.write_escape_code_diff(contents, cur_attrs);
+                            *cur_attrs = pa;
+                            let pg = lead.has_contents() && lead.needs_grapheme_cluster(cols);
+                            if pg {
+                                contents.push_str("\x1b[?2027h");
+                            }
+                            contents.push_str(if lead.has_contents() {
+                                lead.contents()
+                            } else {
+                                " "
+                            });
+                            if pg {
+                                contents.push_str("\x1b[?2027l");
+                            }
+                        }
+                    } else {
+                        let prev_shrunk_wide = prev.has_contents()
+                            && !prev.is_wide()
+                            && prev
+                                .contents()
+                                .chars()
+                                .next()
+                                .is_some_and(|ch| ch.width().unwrap_or(1) > 1);
+                        if !prev_shrunk_wide {
+                            push_cup(contents, r, cols - 2);
+                            let pa = prev.attrs();
+                            pa.write_escape_code_diff(contents, cur_attrs);
+                            *cur_attrs = pa;
+                            let pg = prev.has_contents() && prev.needs_grapheme_cluster(cols);
+                            if pg {
+                                contents.push_str("\x1b[?2027h");
+                            }
+                            contents.push_str(if prev.has_contents() {
+                                prev.contents()
+                            } else {
+                                " "
+                            });
+                            if pg {
+                                contents.push_str("\x1b[?2027l");
+                            }
+                        }
+                    }
+                }
+                cur_col = cols - 1;
+                cur_pending_wrap = false;
+                prev_cell_text.clear();
+                c += 1;
+                continue;
+            }
+            let would_merge = !prev_cell_text.is_empty()
+                && text
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| would_extend_grapheme(prev_cell_text, ch));
+            if use_grapheme {
+                if would_merge && *cur_grapheme {
+                    // Break accidental cross-cell grapheme join before enabling 2027 for this cell.
+                    push_cup(contents, r, c);
+                }
+                if !*cur_grapheme {
+                    contents.push_str("\x1b[?2027h");
+                    *cur_grapheme = true;
+                }
+            } else if *cur_grapheme && (cell.conflicts_with_grapheme_cluster(cols) || would_merge) {
+                contents.push_str("\x1b[?2027l");
+                *cur_grapheme = false;
+            }
+            contents.push_str(text);
+            prev_cell_text.clear();
+            if cell.has_contents() {
+                prev_cell_text.push_str(text);
+            }
+            let width = if cell.is_wide() && c + 1 < cols { 2 } else { 1 };
+            if c + width >= cols {
+                cur_col = cols - 1;
+                cur_pending_wrap = true;
+            } else {
+                cur_col = c + width;
+                cur_pending_wrap = false;
+            }
+            c += width;
+        }
+        (cur_col, cur_pending_wrap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_cursor_restore(
+        &self,
+        contents: &mut String,
+        cols: u16,
+        cur_row: u16,
+        cur_col: u16,
+        cur_pending_wrap: bool,
+        cur_attrs: &mut Attrs,
+        cur_grapheme: &mut bool,
+    ) {
         let (target_row, target_col_raw) = self.cursor_position();
         if self.scrollback() > 0 {
             let target_col = target_col_raw.min(cols - 1);
@@ -548,18 +716,18 @@ impl Screen {
                 {
                     push_cup(contents, target_row, pos_col);
                     let cell_attrs = cell.attrs();
-                    cell_attrs.write_escape_code_diff(contents, &cur_attrs);
-                    cur_attrs = cell_attrs;
+                    cell_attrs.write_escape_code_diff(contents, cur_attrs);
+                    *cur_attrs = cell_attrs;
                     let use_grapheme = cell.needs_grapheme_cluster(cols);
-                    if use_grapheme && !cur_grapheme {
+                    if use_grapheme && !*cur_grapheme {
                         contents.push_str("\x1b[?2027h");
-                        cur_grapheme = true;
+                        *cur_grapheme = true;
                     } else if !use_grapheme
-                        && cur_grapheme
+                        && *cur_grapheme
                         && cell.conflicts_with_grapheme_cluster(cols)
                     {
                         contents.push_str("\x1b[?2027l");
-                        cur_grapheme = false;
+                        *cur_grapheme = false;
                     }
                     contents.push_str(cell.contents());
                 } else {
@@ -570,26 +738,162 @@ impl Screen {
                         .cell(target_row, cols - 1)
                         .map(|c| c.attrs())
                         .unwrap_or_default();
-                    cell_attrs.write_escape_code_diff(contents, &cur_attrs);
-                    cur_attrs = cell_attrs;
+                    cell_attrs.write_escape_code_diff(contents, cur_attrs);
+                    *cur_attrs = cell_attrs;
                     contents.push_str(" \x1b7\x1b[1X\x1b8");
                 }
             }
         } else if cur_row != target_row || cur_col != target_col_raw || cur_pending_wrap {
             push_cup(contents, target_row, target_col_raw);
         }
+    }
 
-        // Restore active template SGR attributes.
-        let active_attrs = self.template_attrs();
-        active_attrs.write_escape_code_diff(contents, &cur_attrs);
+    /// Emits a minimal row-level VT diff from `state` when eligible (live screen,
+    /// matching dimensions and alt-screen state, <= 50% dirty rows, and no dirty row
+    /// participating in soft-wrapping). Otherwise emits full [`Self::state_formatted`].
+    /// Returns `(vt_sequences, is_incremental)`.
+    pub fn state_formatted_incremental(&self, state: &mut IncrementalState) -> (String, bool) {
+        let (rows_nz, cols_nz) = self.size();
+        let (rows, cols) = (rows_nz.get(), cols_nz.get());
+        let rows_len = usize::from(rows);
+        let alt = self.alternate_screen();
+        let mode = ModeSnapshot::capture(self);
+        let cursor = self.cursor_position();
 
-        if cur_grapheme != self.grapheme_cluster_mode() {
-            contents.push_str(if self.grapheme_cluster_mode() {
+        let mut cur_hashes = Vec::with_capacity(rows_len);
+        let mut cur_wrapped = Vec::with_capacity(rows_len);
+        for r in 0..rows {
+            cur_hashes.push(self.visible_row_hash(r));
+            cur_wrapped.push(self.row_wrapped(r));
+        }
+
+        let eligible = self.scrollback() == 0
+            && state.rows == rows
+            && state.cols == cols
+            && state.alternate_screen == alt
+            && state.row_hashes.len() == rows_len
+            && state.row_wrapped.len() == rows_len;
+
+        let mut dirty = Vec::new();
+        let mut wrap_touched = false;
+        if eligible {
+            for r in 0..rows_len {
+                if cur_hashes[r] != state.row_hashes[r] {
+                    if cur_wrapped[r]
+                        || state.row_wrapped[r]
+                        || (r > 0 && (cur_wrapped[r - 1] || state.row_wrapped[r - 1]))
+                    {
+                        wrap_touched = true;
+                        break;
+                    }
+                    dirty.push(r as u16);
+                    if dirty.len() > rows_len / 2 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !eligible || wrap_touched || dirty.len() > rows_len / 2 {
+            let full = self.state_formatted();
+            *state = IncrementalState {
+                rows,
+                cols,
+                alternate_screen: alt,
+                cursor,
+                row_hashes: cur_hashes,
+                row_wrapped: cur_wrapped,
+                mode,
+            };
+            return (full, false);
+        }
+
+        let mut contents = String::with_capacity(dirty.len() * usize::from(cols) + 64);
+        let mut cur_attrs = state.mode.template_attrs;
+        let mut cur_grapheme = state.mode.grapheme_cluster;
+        let mut cur_row = u16::MAX;
+        let mut cur_col = 0u16;
+        let mut cur_pending_wrap = false;
+        let mut prev_cell_text = String::new();
+
+        for &r in &dirty {
+            let Some(grid_row) = self.visible_row_ref(r) else {
+                continue;
+            };
+            let mut end_col = 0u16;
+            for c in (0..cols).rev() {
+                if !alac_is_default_blank(&grid_row[Column(usize::from(c))]) {
+                    end_col = c + 1;
+                    break;
+                }
+            }
+            push_cup(&mut contents, r, 0);
+            if cur_attrs != Attrs::default() {
+                contents.push_str("\x1b[m");
+                cur_attrs = Attrs::default();
+            }
+            contents.push_str("\x1b[2K");
+            prev_cell_text.clear();
+            if end_col > 0 {
+                let (next_col, next_pending) = self.write_row_cells(
+                    grid_row,
+                    r,
+                    cols,
+                    0,
+                    end_col,
+                    &mut contents,
+                    &mut cur_attrs,
+                    &mut cur_grapheme,
+                    &mut prev_cell_text,
+                );
+                cur_row = r;
+                cur_col = next_col;
+                cur_pending_wrap = next_pending;
+            } else {
+                cur_row = r;
+                cur_col = 0;
+                cur_pending_wrap = false;
+            }
+        }
+
+        if mode.hide_cursor != state.mode.hide_cursor {
+            contents.push_str(if mode.hide_cursor {
+                "\x1b[?25l"
+            } else {
+                "\x1b[?25h"
+            });
+        }
+
+        if !dirty.is_empty() || cursor != state.cursor {
+            self.write_cursor_restore(
+                &mut contents,
+                cols,
+                cur_row,
+                cur_col,
+                cur_pending_wrap,
+                &mut cur_attrs,
+                &mut cur_grapheme,
+            );
+        }
+
+        mode.template_attrs
+            .write_escape_code_diff(&mut contents, &cur_attrs);
+
+        if cur_grapheme != mode.grapheme_cluster {
+            contents.push_str(if mode.grapheme_cluster {
                 "\x1b[?2027h"
             } else {
                 "\x1b[?2027l"
             });
         }
+
+        write_mode_diff_from_snapshot(&mut contents, &mode, &state.mode);
+
+        state.cursor = cursor;
+        state.row_hashes = cur_hashes;
+        state.row_wrapped = cur_wrapped;
+        state.mode = mode;
+        (contents, true)
     }
 
     pub(crate) fn write_contents_diff(&self, contents: &mut String, _prev: &Self) {
@@ -732,6 +1036,63 @@ impl Screen {
         }
         Ok(())
     }
+}
+
+fn write_mode_diff_from_snapshot(buf: &mut String, cur: &ModeSnapshot, prev: &ModeSnapshot) {
+    if cur.alternate_scroll != prev.alternate_scroll {
+        buf.push_str(if cur.alternate_scroll {
+            "\x1b[?1007h"
+        } else {
+            "\x1b[?1007l"
+        });
+    }
+    if cur.report_focus != prev.report_focus {
+        buf.push_str(if cur.report_focus {
+            "\x1b[?1004h"
+        } else {
+            "\x1b[?1004l"
+        });
+    }
+    if cur.report_color_scheme != prev.report_color_scheme {
+        buf.push_str(if cur.report_color_scheme {
+            "\x1b[?2031h"
+        } else {
+            "\x1b[?2031l"
+        });
+    }
+    if cur.keyboard_flags != prev.keyboard_flags {
+        let _ = write!(buf, "\x1b[={}u", cur.keyboard_flags);
+    }
+    if cur.modify_other_keys != prev.modify_other_keys {
+        let _ = write!(buf, "\x1b[>4;{}m", cur.modify_other_keys);
+    }
+    if cur.autowrap != prev.autowrap {
+        buf.push_str(if cur.autowrap { "\x1b[?7h" } else { "\x1b[?7l" });
+    }
+    if cur.application_keypad != prev.application_keypad {
+        buf.push_str(if cur.application_keypad {
+            "\x1b="
+        } else {
+            "\x1b>"
+        });
+    }
+    if cur.application_cursor != prev.application_cursor {
+        buf.push_str(if cur.application_cursor {
+            "\x1b[?1h"
+        } else {
+            "\x1b[?1l"
+        });
+    }
+    if cur.bracketed_paste != prev.bracketed_paste {
+        buf.push_str(if cur.bracketed_paste {
+            "\x1b[?2004h"
+        } else {
+            "\x1b[?2004l"
+        });
+    }
+    write_mouse_mode(buf, cur.mouse_mode, prev.mouse_mode);
+    write_mouse_encoding(buf, cur.mouse_encoding, prev.mouse_encoding);
+    write_cursor_style(buf, cur.cursor_style, prev.cursor_style);
 }
 
 fn write_mouse_mode(buf: &mut String, cur: MouseProtocolMode, prev: MouseProtocolMode) {

@@ -32,7 +32,7 @@ pub use transfer::{Transfer, TransferId, MAX_FILE_SIZE};
 pub use protocol::{DaemonInfo, Frame, SessionId, SessionInfo, Size, Status, TextRange};
 pub use server::serve;          // async fn serve(path: &Path) -> io::Result<()>
 pub use session::CreateSpec;    // { cwd, size, shell, args, env }，实现 Default/Clone/Debug
-pub const PROTOCOL_VERSION: u32; // 当前为 17
+pub const PROTOCOL_VERSION: u32; // 当前为 18
 pub fn build_id() -> &'static str; // "0.1.0+protocol.9+<64 个十六进制字符>"
 pub fn process_cwd(pid: u32) -> Option<PathBuf>;
 pub fn socket_path() -> io::Result<PathBuf>;
@@ -113,7 +113,9 @@ impl ShutdownHandle {
 
 协议 8 在 `Frame` 中增加可选的 `links` 字段，用于保留 OSC 8 的 HTTP(S) 地址、可见行号和列区间。旧版本缺少此字段时，客户端仍可从显示文本中识别普通网址。
 
-每条控制消息是 1 字节帧格式版本号（当前为 1）、4 字节大端长度和 UTF-8 JSON 消息体。接收端先检查版本和长度再读取消息体：请求上限 300 KiB，响应上限 16 MiB，单个 `Input` 上限 64 KiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 17）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
+每条控制消息是 1 字节帧格式版本号（JSON 为 1，二进制 `Input` 帧为 `0x82`）、4 字节大端长度和消息体。接收端先检查版本和长度再读取消息体：JSON 请求上限 300 KiB，二进制 `Input` 为 16 字节 `SessionId` + 最多 64 KiB 原始字节，响应上限 16 MiB。消息层面的兼容性由 `hello` 返回的协议版本（`PROTOCOL_VERSION`，当前为 18）表示，与帧格式版本号无关。新增字段都带默认值，新客户端可以解析旧 daemon 的 `frame` 和会话信息。
+
+协议 18 新增 `observe { id, delta: true }` 增量行级 VT 差分帧（`Frame.incremental = true` 时省略未变化的 OSC 52 `clipboard` 载荷）、二进制 `Input` 帧（`0x82`），以及 `pty-holder` 零拷贝透传转发。
 
 | 请求（`op` 字段） | 响应 |
 | --- | --- |

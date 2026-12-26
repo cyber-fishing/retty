@@ -322,3 +322,214 @@ fn decstr_soft_reset_clears_mouse_and_input_modes_without_erasing_screen() {
     assert_eq!(p.screen().keyboard_flags(), 0);
     assert_eq!(p.screen().fgcolor(), Color::Default);
 }
+
+fn assert_screens_equal(a: &retty_vt::Screen, b: &retty_vt::Screen, step: usize) {
+    assert_eq!(a.size(), b.size(), "step {step}: size mismatch");
+    assert_eq!(
+        a.alternate_screen(),
+        b.alternate_screen(),
+        "step {step}: alt mismatch"
+    );
+    assert_eq!(
+        a.cursor_position(),
+        b.cursor_position(),
+        "step {step}: cursor mismatch"
+    );
+    assert_eq!(
+        a.hide_cursor(),
+        b.hide_cursor(),
+        "step {step}: hide_cursor mismatch"
+    );
+    assert_eq!(
+        a.cursor_style(),
+        b.cursor_style(),
+        "step {step}: cursor_style mismatch"
+    );
+    assert_eq!(
+        a.mouse_protocol_mode(),
+        b.mouse_protocol_mode(),
+        "step {step}: mouse mode mismatch"
+    );
+    assert_eq!(
+        a.mouse_protocol_encoding(),
+        b.mouse_protocol_encoding(),
+        "step {step}: mouse encoding mismatch"
+    );
+    assert_eq!(
+        a.bracketed_paste(),
+        b.bracketed_paste(),
+        "step {step}: bracketed_paste mismatch"
+    );
+    assert_eq!(
+        a.application_cursor(),
+        b.application_cursor(),
+        "step {step}: application_cursor mismatch"
+    );
+    assert_eq!(
+        a.application_keypad(),
+        b.application_keypad(),
+        "step {step}: application_keypad mismatch"
+    );
+    assert_eq!(
+        a.report_focus(),
+        b.report_focus(),
+        "step {step}: report_focus mismatch"
+    );
+    assert_eq!(
+        a.report_color_scheme(),
+        b.report_color_scheme(),
+        "step {step}: report_color_scheme mismatch"
+    );
+    assert_eq!(
+        a.keyboard_flags(),
+        b.keyboard_flags(),
+        "step {step}: keyboard_flags mismatch"
+    );
+    assert_eq!(
+        a.modify_other_keys(),
+        b.modify_other_keys(),
+        "step {step}: modify_other_keys mismatch"
+    );
+    assert_eq!(a.autowrap(), b.autowrap(), "step {step}: autowrap mismatch");
+    assert_eq!(
+        a.alternate_scroll(),
+        b.alternate_scroll(),
+        "step {step}: alternate_scroll mismatch"
+    );
+    assert_eq!(
+        a.grapheme_cluster_mode(),
+        b.grapheme_cluster_mode(),
+        "step {step}: grapheme_cluster_mode mismatch"
+    );
+    assert_eq!(
+        a.fgcolor(),
+        b.fgcolor(),
+        "step {step}: template fgcolor mismatch"
+    );
+    assert_eq!(
+        a.bgcolor(),
+        b.bgcolor(),
+        "step {step}: template bgcolor mismatch"
+    );
+    let (rows, cols) = a.size();
+    for r in 0..rows.get() {
+        assert_eq!(
+            a.row_wrapped(r),
+            b.row_wrapped(r),
+            "step {step} row {r}: wrap mismatch"
+        );
+        for c in 0..cols.get() {
+            assert_eq!(
+                a.cell(r, c),
+                b.cell(r, c),
+                "step {step} ({r},{c}): cell mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn incremental_diff_matches_full_state_formatted_across_random_mutations() {
+    let rows = 10u16;
+    let cols = 24u16;
+    let mut src = parser(rows, cols, 20);
+    let mut inc_mirror = parser(rows, cols, 0);
+    let mut inc_state = retty_vt::IncrementalState::default();
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let payloads: &[&[u8]] = &[
+        b"hello world",
+        b"\x1b[31mred\x1b[0m",
+        b"\x1b[38;2;12;34;56;48;2;200;100;50;4:3mundercurl\x1b[m",
+        b"\xe4\xb8\xad\xe6\x96\x87ok",
+        b"e\xcc\x81\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x92\xbb",
+        b"\x1b[1;24H*",
+        b"\x1b[?25l",
+        b"\x1b[?25h",
+        b"\x1b[3 q",
+        b"\x1b[2 q",
+        b"\x1b[?1003h\x1b[?1006h",
+        b"\x1b[?1003l\x1b[?1006l",
+        b"\x1b[?2004h",
+        b"\x1b[?1004h",
+        b"\x1b[?2031h",
+        b"\x1b[?1h",
+        b"\x1b[?1l",
+        b"\x1b=",
+        b"\x1b>",
+        b"\x1b[?7l",
+        b"\x1b[?7h",
+        b"\x1b[>1u",
+        b"\x1b[>0u",
+        b"\x1b[!p",
+        b"\x1b[?1049h\x1b[2Jalt\x1b[H",
+        b"\x1b[?1049l",
+        b"\r\nscroll line 12345678901234567890extra\r\n",
+        b"\x1b[2K\x1b[32mgreen status\x1b[m",
+        b"\x1b[10;1Hbottom",
+        b"\x1b[2;24H\xe2\x9a\xa1\xef\xb8\x8e",
+        b"\x1b[?2027h",
+        b"\x1b[?2027l",
+        b"\x1b[4;1H   \x1b[44m   \x1b[m",
+    ];
+
+    let mut incremental_count = 0usize;
+    let mut full_count = 0usize;
+    for step in 0..260 {
+        let r = (next_u64() % u64::from(rows)) + 1;
+        let c = (next_u64() % u64::from(cols)) + 1;
+        let seq = payloads[(next_u64() as usize) % payloads.len()];
+        if next_u64() % 3 != 0 {
+            src.process(format!("\x1b[{r};{c}H").as_bytes());
+        }
+        src.process(seq);
+
+        let full = src.screen().state_formatted();
+        let mut full_mirror = parser(rows, cols, 0);
+        if src.screen().alternate_screen() {
+            full_mirror.process(b"\x1b[?1049h");
+        }
+        full_mirror.process(full.as_bytes());
+
+        let (vt, incremental) = src.screen().state_formatted_incremental(&mut inc_state);
+        if incremental {
+            incremental_count += 1;
+            inc_mirror.process(vt.as_bytes());
+        } else {
+            full_count += 1;
+            inc_mirror.reset_for_frame(
+                NonZeroU16::new(rows).unwrap(),
+                NonZeroU16::new(cols).unwrap(),
+            );
+            if src.screen().alternate_screen() {
+                inc_mirror.process(b"\x1b[?1049h");
+            }
+            inc_mirror.process(vt.as_bytes());
+        }
+        assert_screens_equal(inc_mirror.screen(), full_mirror.screen(), step);
+    }
+    assert!(
+        incremental_count > 100 && full_count > 0,
+        "expected mix of incremental ({incremental_count}) and full ({full_count}) frames"
+    );
+}
+
+#[test]
+fn parser_reset_for_frame_matches_fresh_parser() {
+    let rows = NonZeroU16::new(6).unwrap();
+    let cols = NonZeroU16::new(20).unwrap();
+    let mut reused = Parser::new(rows, cols, 0);
+    reused.process(b"\x1b[?1049h\x1b[31;44mdirty\x1b[?1003h\x1b[?2004h\x1b[?25l\x1b[>1u");
+    reused.reset_for_frame(rows, cols);
+    reused.process(b"fresh\r\nline2");
+
+    let mut fresh = Parser::new(rows, cols, 0);
+    fresh.process(b"fresh\r\nline2");
+    assert_screens_equal(reused.screen(), fresh.screen(), 0);
+}

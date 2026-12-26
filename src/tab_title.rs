@@ -6,6 +6,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path};
 
+#[derive(Default)]
+pub(crate) struct TabTitleCache {
+    pub(crate) page_id: String,
+    pub(crate) key: Vec<(usize, u64, u64)>,
+    pub(crate) titles: HashMap<usize, String>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct TitleInput<'a> {
     pub shell: &'a str,

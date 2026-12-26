@@ -12,6 +12,7 @@ mod screen;
 
 pub use callbacks::Callbacks;
 pub use cell::{Cell, Color};
+pub use format::IncrementalState;
 pub use parser::Parser;
 pub use screen::{CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen};
 
